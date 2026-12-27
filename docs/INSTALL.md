@@ -2,6 +2,8 @@
 
 # Download and run AK Configurator
 
+**[Keyboard updates](KEYBOARD-UPDATE.md) require a test build from `desktop-dev`.** The published 0.1.0-beta.1 packages below do not include this feature.
+
 Open the [0.1.0-beta.1 release](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1). Pick your operating system and processor. A typical Intel or AMD PC uses `x86_64`. Choose `arm64` for Apple silicon or a Windows or Linux PC with an ARM64 processor.
 
 | System | Intel / AMD · x86_64 | ARM64 |
@@ -99,4 +101,4 @@ Try the standard and Fn layers, [lighting](RGB-PLAN.md) and **F1**. Python and a
 
 App update checks are optional. Open **Config → About the app** in the regular application, enable **Include prereleases** for betas and click **Check for updates**. A downloaded archive is verified before use. Quit and follow the instructions for your installation type. For portable copies, extract into a fresh directory. Do not mix builds. Remove a portable copy by deleting only its extracted directory after quitting.
 
-The published 0.1.0-beta.1 targets the single wired AK820 [beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). Older projects and backups cannot be opened. Installing the app does not change the keyboard. These packages cannot update the keyboard. [Keyboard updates](KEYBOARD-UPDATE.md) are available in the development source only. See [verified behavior and limits](STATUS.md) or [build from source](../BUILD.md).
+The published 0.1.0-beta.1 targets the single wired AK820 [beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). Older projects and backups cannot be opened. Installing the app does not change the keyboard. See [verified behavior and limits](STATUS.md) or [build from source](../BUILD.md).

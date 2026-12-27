@@ -1,0 +1,107 @@
+{
+  "format": "ak-configurator-development-checks-1",
+  "application_version": "0.1.0-beta.1.dev.1",
+  "source_commit": "4c6c7feff4075e8a19556045660b42c2795cc10b",
+  "branch": "desktop-dev",
+  "public_release": false,
+  "workflow": "https://github.com/dvino/ak-configurator/actions/runs/52115889628",
+  "physical_keyboard_tested": false,
+  "platforms": {
+    "linux-arm64": {
+      "artifact_id": 17979458790,
+      "artifact_sha256": "999688291ab7c3a488a3af75309064664cbdb9eb02bbafb776b450d9c4507c08",
+      "artifact_bytes": 32807354,
+      "artifact_expires_at": "2027-01-03T13:58:38Z",
+      "files": [
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-linux-arm64.tar.gz",
+          "size": 32923531,
+          "sha256": "1ebc59d5c526c9f495174d58504fd6800048f2805ea65731c42d636541f8d4cc"
+        }
+      ],
+      "executable_sha256": "acbd8937f3f5e0bb93554823c08397cc3825d083b8af3214b6dd3cb9ec0c1514"
+    },
+    "linux-x86_64": {
+      "artifact_id": 17980845514,
+      "artifact_sha256": "23725bdc144587581f3d6560bbc3425f96e654e86a819ecc2c6b2d0221040982",
+      "artifact_bytes": 33884109,
+      "artifact_expires_at": "2027-01-03T14:09:02Z",
+      "files": [
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-linux-x86_64.tar.gz",
+          "size": 33987056,
+          "sha256": "881fa3b02485fc2d7fd5b7f435df354eb00b7658a865d0fbf20f233ad0de5ea1"
+        }
+      ],
+      "executable_sha256": "c623ab90d216c28704b12fbe88c123d0ae192137ef52533ec9aaff2cd66e95e4"
+    },
+    "macos-arm64": {
+      "artifact_id": 17979318139,
+      "artifact_sha256": "4c5e281e6622b8100df445eb6ae562f21b4cbe0db3b432cb56f4265a5ead1ab1",
+      "artifact_bytes": 36748863,
+      "artifact_expires_at": "2027-01-03T13:52:28Z",
+      "files": [
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-macos-arm64.app.zip",
+          "size": 36849870,
+          "sha256": "904676bd0ab702212eb20598138930a31a5e77e55d27ad435555eee34f267ff4"
+        }
+      ],
+      "executable_sha256": "ed36579e3cbf131b174c85b91dd647a3f78b153e236beff8eb7d6d351fb82d6b"
+    },
+    "macos-x86_64": {
+      "artifact_id": 17980683189,
+      "artifact_sha256": "eed30c34cc68978df2e3db2aa384c6a3f89026545e4c47b61ca5cb48bbbe4c21",
+      "artifact_bytes": 37698046,
+      "artifact_expires_at": "2027-01-03T14:14:29Z",
+      "files": [
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-macos-x86_64.app.zip",
+          "size": 37794399,
+          "sha256": "4b035922be72e00ac1472ed697377f0d21f26f3efb51149bb0a18e4e9cc00803"
+        }
+      ],
+      "executable_sha256": "543a6f77777e294bb7d43c55985052f23d4738681ebd5e14f68e3b740911fc66"
+    },
+    "windows-arm64": {
+      "artifact_id": 17981272093,
+      "artifact_sha256": "ace9538997b844ca1730065679029044fbe8ce265eea08e34ef8aa9d378c8bd4",
+      "artifact_bytes": 65062456,
+      "artifact_expires_at": "2027-01-03T14:22:06Z",
+      "files": [
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-windows-arm64.zip",
+          "size": 33815966,
+          "sha256": "b7c774c6e6a6e695408e338eec9b9cd1920076de107767b7ed4dc875f3d45bc7"
+        },
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-windows-arm64-setup.exe",
+          "size": 32213576,
+          "sha256": "aa44446b710c9214676e64082f3ae5b834507793c9cca789bd8839d125525f8d"
+        }
+      ],
+      "signing": "local-development",
+      "executable_sha256": "98c87f50d94b30dfe00c297d3e667b841b2199c32f773482a908818d514dae89"
+    },
+    "windows-x86_64": {
+      "artifact_id": 17980168895,
+      "artifact_sha256": "825daa425a4547661e1c590042da4fa8da41088ad5589398be3929f512ac422c",
+      "artifact_bytes": 66954507,
+      "artifact_expires_at": "2027-01-03T14:17:53Z",
+      "files": [
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-windows-x86_64.zip",
+          "size": 34821226,
+          "sha256": "03a8335d89c7b228da17df24736ff5981ad362657e12abc4aa46776ee36fc03b"
+        },
+        {
+          "name": "ak-configurator-0.1.0-beta.1.dev.1-windows-x86_64-setup.exe",
+          "size": 33098056,
+          "sha256": "d4775603763df064e9bd7f78de5275cd383f2f103cc622ed2266dfe0b57db983"
+        }
+      ],
+      "signing": "local-development",
+      "executable_sha256": "0d86b10e956776c802b059c75283a87c23e59b45d856cb3289c4d62fc52441ba"
+    }
+  }
+}

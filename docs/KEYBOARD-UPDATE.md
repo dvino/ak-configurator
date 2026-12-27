@@ -2,7 +2,9 @@
 
 # Keyboard updates
 
-This feature is available in the `desktop-dev` source. The published application **0.1.0-beta.1** cannot install keyboard updates.
+Use a test build of the configurator from `desktop-dev`. The published application **0.1.0-beta.1** cannot install keyboard updates.
+
+GitHub Actions retains the [Windows, Linux and macOS builds](https://github.com/dvino/ak-configurator/actions/runs/52115889628) of `0.1.0-beta.1.dev.1` for a limited time. Extract the GitHub archive and check the package name, size and [SHA-256 digest](https://github.com/dvino/ak-configurator/blob/desktop-dev/docs/session-evidence/KEYBOARD-UPDATE-BUILDS.json). Tests simulated the update over USB. Testing on a physical keyboard is still pending.
 
 1. Connect the wired AK820. The update page opens automatically on beta.5. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
 2. Click **Update**. The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.

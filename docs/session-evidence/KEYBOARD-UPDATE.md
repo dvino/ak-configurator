@@ -31,6 +31,58 @@ The GitHub list for [dvino/ak820](https://github.com/dvino/ak820/releases) conta
 - Native screens were inspected in Russian and English at 800 × 500 using isolated X11. Connection, hold and result states used a model. System notifications were left disabled.
 - Further review found that unchanged computer utilities could mask changes on the keyboard. Checking seven direct source files also missed dependencies such as the matrix and timer. The revised check covers the attested build report, configuration, 518 input paths and 81 compiled object paths of beta.6. A change to the matrix, timer, debounce, board controls, USB, key configuration or compiler flags prevented automatic recognition of the old protocol. Review also identified persistent settings writes in the board renderer. Changed source or object hashes for this renderer now require a protocol declaration. Only isolated color conversion and brightness table changes still matched. These tests changed public metadata in memory. They cannot verify a publisher’s claims about the source or physical behavior.
 
+## Linux checks
+
+The [tested source](https://github.com/dvino/ak-configurator/commit/4c6c7feff4075e8a19556045660b42c2795cc10b) passed the full local suites with one test thread per process. Each run used a separate executable in an isolated environment without USB or network access.
+
+| Build | Passed | Skipped by default |
+| --- | ---: | ---: |
+| Default | 3,364 | 40 |
+| `mcp-mock` | 3,424 | 41 |
+
+The 206 focused checks overlap the full suites. The four additional cases ran separately with the saved release list, tagged packers, private diagnostic reference and isolated X11 display. All ten states in each language matched the previous captures byte for byte.
+
+For MCP versions `2025-11-25` and `2026-07-28`, the stdio checks covered simulated device operations in the mock build and metadata only in the production build. The production binary refused the mock backend and its offline self-check matched the embedded identities. All 81 packaging checks passed against a fixed copy of the source. Clippy completed with warnings.
+
+## Release producer and configurator
+
+The catalog promotion code from [AK820 beta.6](https://github.com/dvino/ak820/blob/v0.6.0-beta.6/ci/beta41_catalog.py) matched the published source hash. Its five tests passed. A separate device-free test used the same code in a temporary directory. Only the test process changed the expected tag to a synthetic successor. The published tag and files stayed unchanged.
+
+For a new release, the producer can put this field in the release catalog before computing the manifest when the [wired protocol](../KEYBOARD-UPDATE.md#for-release-maintainers) is unchanged.
+
+```json
+{"update_policy":{"update_protocol":"ak820-wired-1"}}
+```
+
+The declaration covers the update protocol only. It leaves installation approval, settings transfers and physical confirmation independent. It is absent from the published beta.6 catalog. The test supplied it explicitly. The current AK820 release script does not add it automatically.
+
+| Modeled successor | Configurator result |
+| --- | --- |
+| Direct beta.6 pair, beta.5 explicitly blocked | Kept beta.6 settings. Rejected beta.5. |
+| Explicit prohibition on transfers despite the direct pair | Warned of a reset due to missing backward compatibility. |
+| No transfer information | Warned of a reset due to unconfirmed compatibility. |
+| Blocked beta.6 source | No update from beta.6. |
+| Higher minimum app version | Required an app update. |
+| Different wired protocol | Required an app update. |
+
+For all six cases the standalone files, catalog inside the archive and manifest digests agreed. The unmodified configurator selection and preparation code ran through an additional temporary test case. For each of the three allowed cases the parent and helper reproduced the expected bytes from the tagged packer. This test covered catalog promotion and consumption. No public successor was built or installed.
+
+The fallback check uses the attested source inventory, compilation settings, tool hashes and objects before optimization. It does not rebuild the program or replay compiler and linker commands. The beta.6 builder derives the memory ranges for the linker and the report from the same arguments. Publisher review and hardware qualification remain separate.
+
+## Desktop packages
+
+All nine jobs in [the six-platform build](https://github.com/dvino/ak-configurator/actions/runs/52115889628) passed for `0.1.0-beta.1.dev.1`. The builds are development artifacts. Windows signatures use the local development certificate. The macOS apps are not notarized.
+
+| Native runners | Checks |
+| --- | --- |
+| [Linux x86_64](https://github.com/dvino/ak-configurator/actions/runs/52115889628/job/161149479233) and [ARM64](https://github.com/dvino/ak-configurator/actions/runs/52115889628/job/161149479283) | 3,364 passed and 40 skipped on each. Both ran 39 additional MCP tests, both stdio protocol versions, private D-Bus layout fixtures, X11 lighting and synthetic audio checks. |
+| [Windows x86_64](https://github.com/dvino/ak-configurator/actions/runs/52115889628/job/161149479214) and [ARM64](https://github.com/dvino/ak-configurator/actions/runs/52115889628/job/161149479263) | 3,092 passed and 28 skipped on each, plus 39 MCP tests and both stdio protocol versions. On x86_64 all six foreground language samples agreed with MCP. ARM64 withheld focus, so the foreground language check is incomplete. |
+| [macOS x86_64](https://github.com/dvino/ak-configurator/actions/runs/52115889628/job/161149479234) and [ARM64](https://github.com/dvino/ak-configurator/actions/runs/52115889628/job/161149479212) | Eight selected filesystem, ownership and USB metadata checks on each. Both MCP protocol versions matched English twice. No language switch was verified. |
+
+After the run, all six downloaded artifacts matched the sizes and SHA-256 digests in GitHub Actions. The [package identities](KEYBOARD-UPDATE-BUILDS.json) include the six desktop archives and two Windows installers. The release verifier checked the 34 files against the source commit, including the two Windows signing reports. The artifacts have a limited retention period.
+
+The downloaded Linux x86_64 package also passed a separate offline install, upgrade, self-check and uninstall. User data survived. The same executable passed the X11 window, RGB navigation, settings and tray checks under Xvfb. The local MCP tests verified metadata access, mock backend rejection, and preference persistence across two processes with temporary settings.
+
 ## Reproducing the model
 
 Use an isolated Linux environment without host devices or network and a populated Cargo cache. Run the test binary printed by Cargo as `TEST_BINARY`. The two reference roots contain the tagged keyboard sources, including `tools` and `qmk-8051-ak820/util`. `BETA6_BUILD` contains the exact beta.6 `ajazz_ak820_vial.ihx` and `.map` files. `INDEX` is the recorded public releases response for `per_page=20&page=1`. A later index may select another release. The last check requires a separate private local reference. Keep it outside the repository.
