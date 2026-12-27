@@ -4,35 +4,53 @@
 set -euo pipefail
 runner="${1:?pass the Rust test executable}"
 root="$(mktemp -d)"
+stage="starting Xvfb"
 cleanup_lighting_display() {
+    local status=$? pid file
     for pid in "${game:-}" "${desk:-}" "${server:-}"; do
         if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
     done
     wait || true
+    if (( status != 0 )); then
+        printf 'X11 check failed while %s (exit %d)\n' "$stage" "$status" >&2
+        for file in "$root"/{xvfb,game,desk}.log; do
+            if [[ -s "$file" ]]; then
+                printf '%s\n' "${file##*/}" >&2
+                tail -n 12 -- "$file" >&2
+            fi
+        done
+    fi
     if [[ -d "$root" ]]; then
-        rm -- "$root"/{display,xvfb.log,game.log,desk.log} 2>/dev/null || true
+        rm -- "$root"/{xvfb.log,game.log,desk.log} 2>/dev/null || true
         rmdir "$root"
     fi
 }
 trap cleanup_lighting_display EXIT
-Xvfb -displayfd 3 -screen 0 1280x720x24 -noreset -nolisten tcp 3>"$root/display" >"$root/xvfb.log" 2>&1 &
+# Read Xvfb's readiness line directly. An early exit closes the pipe immediately.
+exec 3< <(exec Xvfb -displayfd 1 -screen 0 1280x720x24 -noreset -nolisten tcp 2>"$root/xvfb.log")
 server=$!
-for ((i=0;i<100;i++)); do
-    if [[ -s "$root/display" ]]; then break; fi
-    sleep 0.05
-done
-display_number="$(cat "$root/display")"
+if ! IFS= read -r -t 30 -u 3 display_number; then
+    echo "Xvfb exited or did not report a display within 30 seconds" >&2
+    exit 1
+fi
+exec 3<&-
 [[ "$display_number" =~ ^[0-9]+$ ]]
+kill -0 "$server"
 export DISPLAY=":$display_number"
+stage="opening the test windows"
 xmessage -name GameView -title "AK_Test_Game_Private" -buttons ok:0 -geometry 470x150+30+40 Game >"$root/game.log" 2>&1 &
 game=$!
 xmessage -name EditorView -title "AK_Test_Desk_Private" -buttons ok:0 -geometry 470x150+530+40 Editor >"$root/desk.log" 2>&1 &
 desk=$!
-AK820_XVFB_GAME="$(timeout 5 xdotool search --onlyvisible --sync --name '^AK_Test_Game_Private$' | tail -1)"
-AK820_XVFB_EDITOR="$(timeout 5 xdotool search --onlyvisible --sync --name '^AK_Test_Desk_Private$' | tail -1)"
+stage="waiting for the game window"
+AK820_XVFB_GAME="$(timeout 20 xdotool search --onlyvisible --sync --name '^AK_Test_Game_Private$' | tail -1)"
+stage="waiting for the editor window"
+AK820_XVFB_EDITOR="$(timeout 20 xdotool search --onlyvisible --sync --name '^AK_Test_Desk_Private$' | tail -1)"
 export AK820_XVFB_GAME AK820_XVFB_EDITOR
+stage="setting the test window classes"
 xdotool set_window --class GameExample --classname GameExample "$AK820_XVFB_GAME"
 xdotool set_window --class DeskExample --classname DeskExample "$AK820_XVFB_EDITOR"
+stage="checking lighting after focus changes"
 result="$("$runner" --ignored --test-threads=1 --exact app_discovery::tests::lighting_follows_x11_focus_and_returns_to_the_same_desktop_scene)" || {
     printf '%s\n' "$result" >&2
     exit 1
@@ -42,6 +60,7 @@ printf '%s\n' "$result"
 
 if [[ -n "${2:-}" ]]; then
     # Change XKB state only on the nested X server created here.
+    stage="checking input languages through MCP"
     kill -0 "$server"
     script_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
     PYTHONPATH="$script_dir" python3 -B - "$2" <<'PY'
