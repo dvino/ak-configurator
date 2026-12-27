@@ -11,7 +11,7 @@ use crate::ui_style::{
 #[derive(Default)]
 pub(crate) struct Runtime {
     allow_prereleases: bool,
-    check: Option<Job<Offer>>,
+    check: Option<Job<Option<Offer>>>,
     download: Option<Job<VerifiedDownload>>,
     offer: Option<Offer>,
     downloaded: Option<VerifiedDownload>,
@@ -49,35 +49,47 @@ impl Runtime {
         self.cancelled = true;
     }
 
-    pub(crate) fn poll(&mut self, summary: &mut UpdateCheckState) {
-        if let Some(result) = self.check.as_ref().and_then(Job::poll) {
-            self.check = None;
-            match result {
-                Ok(offer) => {
-                    if let Some(relation) = relation(&offer.version) {
-                        *summary = UpdateCheckState::Ready(UpdateCheckResult {
-                            latest_version: offer.tag.clone(),
-                            #[cfg(test)]
-                            release_url: offer.release_url.clone(),
-                            platform_label: super::current_platform_label(),
-                            asset: UpdateAssetState::Available(UpdateAsset {
-                                name: offer.name.clone(),
-                                url: offer.asset_url().to_owned(),
-                            }),
-                            relation,
-                        });
-                        self.offer = Some(offer);
-                    } else {
-                        let error = "Invalid application version".to_owned();
-                        *summary = UpdateCheckState::Failed(error.clone());
-                        self.error = Some(error);
-                    }
-                }
-                Err(error) => {
+    fn finish_check(
+        &mut self,
+        summary: &mut UpdateCheckState,
+        result: Result<Option<Offer>, String>,
+    ) {
+        match result {
+            Ok(None) => {
+                self.reset_selection(summary);
+                *summary = UpdateCheckState::PrereleasesOnly;
+            }
+            Ok(Some(offer)) => {
+                if let Some(relation) = relation(&offer.version) {
+                    *summary = UpdateCheckState::Ready(UpdateCheckResult {
+                        latest_version: offer.tag.clone(),
+                        #[cfg(test)]
+                        release_url: offer.release_url.clone(),
+                        platform_label: super::current_platform_label(),
+                        asset: UpdateAssetState::Available(UpdateAsset {
+                            name: offer.name.clone(),
+                            url: offer.asset_url().to_owned(),
+                        }),
+                        relation,
+                    });
+                    self.offer = Some(offer);
+                } else {
+                    let error = "Invalid application version".to_owned();
                     *summary = UpdateCheckState::Failed(error.clone());
                     self.error = Some(error);
                 }
             }
+            Err(error) => {
+                *summary = UpdateCheckState::Failed(error.clone());
+                self.error = Some(error);
+            }
+        }
+    }
+
+    pub(crate) fn poll(&mut self, summary: &mut UpdateCheckState) {
+        if let Some(result) = self.check.as_ref().and_then(Job::poll) {
+            self.check = None;
+            self.finish_check(summary, result);
         }
         if let Some(result) = self.download.as_ref().and_then(Job::poll) {
             self.download = None;
@@ -284,6 +296,29 @@ mod tests {
         assert!(state.offer.is_none());
         assert!(state.downloaded.is_none());
         assert!(matches!(summary, UpdateCheckState::Idle));
+    }
+
+    #[test]
+    fn stable_without_a_release_has_a_localized_status_and_no_offer() {
+        let mut state = Runtime::default();
+        let mut summary = UpdateCheckState::Idle;
+        state.finish_check(&mut summary, Ok(None));
+        assert!(matches!(summary, UpdateCheckState::PrereleasesOnly));
+        assert!(state.error.is_none() && state.offer.is_none() && !state.busy());
+        for (lang, expected) in [
+            (Language::Russian, "Стабильных версий пока нет"),
+            (Language::English, "No stable release yet"),
+        ] {
+            assert_eq!(
+                super::super::about_device_ui::app_update_summary(lang, &summary),
+                expected
+            );
+        }
+        state.reset_selection(&mut summary);
+        assert!(matches!(summary, UpdateCheckState::Idle));
+        state.finish_check(&mut summary, Err("offline".to_owned()));
+        assert!(matches!(summary, UpdateCheckState::Failed(_)));
+        assert_eq!(state.error.as_deref(), Some("offline"));
     }
 
     #[test]

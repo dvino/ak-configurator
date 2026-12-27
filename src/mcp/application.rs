@@ -151,6 +151,9 @@ impl Engine {
                 if cancelled() {
                     return Err(("CANCELLED", "Operation cancelled"));
                 }
+                let Some(offer) = offer else {
+                    return Ok(json!({"update_available":false,"prereleases_only":true}));
+                };
                 if !verified::is_newer(&offer) {
                     return Ok(json!({"update_available":false}));
                 }

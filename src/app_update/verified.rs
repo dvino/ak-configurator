@@ -11,7 +11,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-const API: &str = "https://api.github.com/repos/dvino/ak-configurator/releases?per_page=100";
+const API: &str = "https://api.github.com/repos/dvino/ak-configurator/releases";
+const PAGE_SIZE: usize = 20;
+const PAGE_LIMIT: usize = 10;
 const BASE: &str = "https://github.com/dvino/ak-configurator/releases";
 const INDEX: &str = "app-update-index.json";
 const META_LIMIT: u64 = 2 * 1024 * 1024;
@@ -22,7 +24,7 @@ pub(crate) enum Channel {
     Stable,
     IncludePrereleases,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Offer {
     pub tag: String,
     pub version: String,
@@ -91,7 +93,7 @@ fn spawn<T: Send + 'static>(
         cancelled,
     }
 }
-pub(crate) fn start_check(channel: Channel) -> Job<Offer> {
+pub(crate) fn start_check(channel: Channel) -> Job<Option<Offer>> {
     spawn(move |cancel| check_sync(channel, &cancel))
 }
 pub(crate) fn start_download(offer: Offer) -> Job<VerifiedDownload> {
@@ -110,11 +112,20 @@ pub(crate) fn is_newer(offer: &Offer) -> bool {
         })
 }
 
-pub(crate) fn check_sync(channel: Channel, cancel: &AtomicBool) -> Result<Offer, String> {
+/// None means the stable channel has only valid prereleases to exclude.
+/// Missing or malformed release data is still an error.
+pub(crate) fn check_sync(channel: Channel, cancel: &AtomicBool) -> Result<Option<Offer>, String> {
     if crate::isolated_runtime() {
         return Err("Network updates are disabled in isolated mode".into());
     }
     check(channel, cancel)
+}
+
+fn recheck_offer(offer: &Offer, current: Option<&Offer>) -> Result<(), String> {
+    if current != Some(offer) {
+        return Err("Release changed or was withdrawn. Check for updates again".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn download_sync(offer: Offer, cancel: &AtomicBool) -> Result<VerifiedDownload, String> {
@@ -133,16 +144,7 @@ pub(crate) fn download_sync(offer: Offer, cancel: &AtomicBool) -> Result<Verifie
         },
         cancel,
     )?;
-    if current.tag != offer.tag
-        || current.name != offer.name
-        || current.size != offer.size
-        || current.sha256 != offer.sha256
-        || current.url != offer.url
-        || current.version != offer.version
-        || current.release_url != offer.release_url
-    {
-        return Err("Release changed or was withdrawn; check for updates again".into());
-    }
+    recheck_offer(&offer, current.as_ref())?;
     cancelled(cancel)?;
     let root = crate::cache_dir()
         .ok_or("No application cache directory")?
@@ -194,33 +196,83 @@ fn canonical_version(tag: &str) -> Option<semver::Version> {
     let version = semver::Version::parse(tag.strip_prefix('v')?).ok()?;
     (version.build.is_empty() && format!("v{version}") == tag).then_some(version)
 }
-fn select_release(bytes: &[u8], channel: Channel) -> Result<Release, String> {
-    if bytes.len() as u64 > META_LIMIT {
-        return Err("Release metadata exceeds limit".into());
+fn release_version(r: &Release) -> Option<semver::Version> {
+    let v = canonical_version(&r.tag_name)?;
+    if r.prerelease == v.pre.is_empty()
+        || r.html_url != format!("{BASE}/tag/{}", r.tag_name)
+        || r.assets.len() > 64
+    {
+        return None;
     }
-    let releases: Vec<Release> =
-        serde_json::from_slice(bytes).map_err(|e| format!("Invalid release metadata: {e}"))?;
-    if releases.len() > 100 {
-        return Err("Too many releases".into());
-    }
-    releases
-        .into_iter()
-        .filter(|r| !r.draft && (channel == Channel::IncludePrereleases || !r.prerelease))
-        .filter_map(|r| {
-            let v = canonical_version(&r.tag_name)?;
-            if r.prerelease == v.pre.is_empty()
-                || r.html_url != format!("{BASE}/tag/{}", r.tag_name)
-                || r.assets.len() > 64
-            {
-                return None;
+    Some(v)
+}
+fn has_next_page(link: Option<&str>) -> bool {
+    link.is_some_and(|links| {
+        links.split(',').any(|entry| {
+            entry.split(';').skip(1).any(|p| {
+                p.trim().split_once('=').is_some_and(|(key, value)| {
+                    key.trim().eq_ignore_ascii_case("rel")
+                        && value
+                            .trim()
+                            .trim_matches('"')
+                            .split_ascii_whitespace()
+                            .any(|v| v.eq_ignore_ascii_case("next"))
+                })
+            })
+        })
+    })
+}
+
+// Only the page number changes. Never send a request to a URL from a Link header.
+// An incomplete history cannot establish either the newest version or its absence.
+fn select_release(
+    channel: Channel,
+    mut fetch: impl FnMut(usize) -> Result<(Vec<u8>, bool), String>,
+) -> Result<Option<Release>, String> {
+    let mut newest: Option<(semver::Version, Release)> = None;
+    let mut tags = std::collections::HashSet::new();
+    let mut promised_page = false;
+    for page in 1..=PAGE_LIMIT {
+        let (bytes, more) = fetch(page)?;
+        if bytes.len() as u64 > META_LIMIT {
+            return Err("Release metadata exceeds limit".into());
+        }
+        let releases: Vec<Release> =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid release metadata: {e}"))?;
+        let count = releases.len();
+        if count > PAGE_SIZE || (count == 0 && (promised_page || more)) {
+            return Err("Unexpected application release page".into());
+        }
+        for r in releases.into_iter().filter(|r| !r.draft) {
+            let v = release_version(&r).ok_or("Malformed published application release")?;
+            if !tags.insert(r.tag_name.clone()) {
+                return Err("Application release list changed during the check".into());
             }
-            Some((v, r))
-        })
-        .max_by(|a, b| a.0.cmp_precedence(&b.0))
-        .map(|(_, r)| r)
-        .ok_or_else(|| {
-            "No eligible published application release; pre-releases require opt-in".into()
-        })
+            if r.prerelease && channel == Channel::Stable {
+                continue;
+            }
+            if newest
+                .as_ref()
+                .is_none_or(|(best, _)| v.cmp_precedence(best).is_gt())
+            {
+                newest = Some((v, r));
+            }
+        }
+        // A proxy can strip Link. After a full page, probe the next number
+        // even without a next link. Only this probe can return an empty page.
+        promised_page = more;
+        if !more && count < PAGE_SIZE {
+            if let Some((_, release)) = newest {
+                return Ok(Some(release));
+            }
+            return if channel == Channel::Stable && !tags.is_empty() {
+                Ok(None)
+            } else {
+                Err("No valid published application release".into())
+            };
+        }
+    }
+    Err("Application release history exceeds the page limit".into())
 }
 fn platform(os: &str, arch: &str) -> Option<(&'static str, &'static str, &'static str)> {
     match (os, arch) {
@@ -405,9 +457,17 @@ fn bounded(mut reader: impl Read, limit: u64, flag: &AtomicBool) -> Result<Vec<u
     }
     Ok(out)
 }
-fn check(channel: Channel, flag: &AtomicBool) -> Result<Offer, String> {
-    let bytes = bounded(request(API, flag)?.into_reader(), META_LIMIT, flag)?;
-    let release = select_release(&bytes, channel)?;
+fn check(channel: Channel, flag: &AtomicBool) -> Result<Option<Offer>, String> {
+    let selected = select_release(channel, |page| {
+        let response = request(&format!("{API}?per_page={PAGE_SIZE}&page={page}"), flag)?;
+        let more = has_next_page(response.header("Link"));
+        let bytes = bounded(response.into_reader(), META_LIMIT, flag)?;
+        cancelled(flag)?;
+        Ok((bytes, more))
+    })?;
+    let Some(release) = selected else {
+        return Ok(None);
+    };
     let index = asset(&release, INDEX)?;
     if index.size > META_LIMIT {
         return Err("Update index exceeds limit".into());
@@ -423,6 +483,7 @@ fn check(channel: Channel, flag: &AtomicBool) -> Result<Offer, String> {
         std::env::consts::OS,
         std::env::consts::ARCH,
     )
+    .map(Some)
 }
 fn verify(bytes: &[u8], size: u64, hash: &str) -> Result<(), String> {
     if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(bytes)) != hash {
@@ -541,7 +602,9 @@ mod tests {
         };
         let ru = download.installer_instructions(crate::i18n::Language::Russian);
         let en = download.installer_instructions(crate::i18n::Language::English);
-        assert!(ru.contains("Ctrl+Q") && ru.contains("INSTALL.ru.md") && ru.contains("новую папку"));
+        assert!(
+            ru.contains("Ctrl+Q") && ru.contains("INSTALL.ru.md") && ru.contains("новую папку")
+        );
         assert!(en.contains("Ctrl+Q") && en.contains("INSTALL.en.md") && en.contains("new folder"));
         for text in [ru, en] {
             assert_eq!(text.contains("-setup.exe"), cfg!(windows));
@@ -631,6 +694,155 @@ mod tests {
         });
         assert!(offer_from_index(&release, &bytes, "linux", "x86_64").is_err());
     }
+    fn select_single_page(bytes: &[u8], channel: Channel) -> Result<Option<Release>, String> {
+        select_release(channel, |_| Ok((bytes.to_vec(), false)))
+    }
+    fn preview_page(page: usize) -> Vec<u8> {
+        let entries = (0..PAGE_SIZE)
+            .map(|offset| {
+                let tag = format!("v2.0.0-beta.{}", page * PAGE_SIZE + offset);
+                serde_json::json!({"tag_name":tag, "html_url":format!("{BASE}/tag/{tag}"),
+                "prerelease":true, "draft":false, "assets":[]})
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&entries).unwrap()
+    }
+    #[test]
+    fn stable_after_a_hundred_previews_is_still_discovered() {
+        let link = r#"<https://api.github.com/repositories/1/releases?page=2>; rel="next", <https://api.github.com/repositories/1/releases?page=6>; rel="last""#;
+        assert!(has_next_page(Some(link)));
+        assert!(has_next_page(Some("<https://example.invalid>; rel=next")));
+        assert!(!has_next_page(None));
+        assert!(!has_next_page(Some(
+            r#"<https://example.invalid>; rel="prev""#
+        )));
+        let stable = serde_json::json!([{"tag_name":"v1.0.0","html_url":format!("{BASE}/tag/v1.0.0"),
+            "prerelease":false,"draft":false,"assets":[]}]);
+        let mut count = 0;
+        let release = select_release(Channel::Stable, |page| {
+            count += 1;
+            assert_eq!(page, count);
+            if page <= 5 {
+                Ok((preview_page(page), true))
+            } else {
+                Ok((serde_json::to_vec(&stable).unwrap(), false))
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(count, 6);
+        assert_eq!(release.tag_name, "v1.0.0");
+        let preview = select_release(Channel::IncludePrereleases, |page| match page {
+            1 => Ok((preview_page(page), true)),
+            2 => Ok((preview_page(page), false)),
+            3 => Ok((b"[]".to_vec(), false)),
+            _ => panic!("read past the terminal page"),
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            preview.tag_name,
+            format!("v2.0.0-beta.{}", PAGE_SIZE * 3 - 1)
+        );
+    }
+    #[test]
+    fn full_page_with_missing_or_broken_link_cannot_hide_a_later_release() {
+        let stable = serde_json::json!([{"tag_name":"v3.0.0","html_url":format!("{BASE}/tag/v3.0.0"),
+            "prerelease":false,"draft":false,"assets":[]}]);
+        for header in [None, Some("bad link"), Some("<invalid>; rel=prev")] {
+            for channel in [Channel::Stable, Channel::IncludePrereleases] {
+                let found = select_release(channel, |page| match page {
+                    1 => Ok((preview_page(1), has_next_page(header))),
+                    2 => Ok((serde_json::to_vec(&stable).unwrap(), false)),
+                    _ => panic!("read past a short page"),
+                })
+                .unwrap()
+                .unwrap();
+                assert_eq!(found.tag_name, "v3.0.0");
+                assert!(select_release(channel, |page| {
+                    Ok((preview_page(page), has_next_page(header)))
+                })
+                .is_err());
+            }
+        }
+        let mut count = 0;
+        assert!(select_release(Channel::Stable, |page| {
+            count += 1;
+            match page {
+                1 => Ok((preview_page(1), false)),
+                2 => Ok((b"[]".to_vec(), false)),
+                _ => panic!("read past the terminal page"),
+            }
+        })
+        .unwrap()
+        .is_none());
+        assert_eq!(count, 2);
+    }
+    #[test]
+    fn truncated_or_changing_lists_cannot_report_success() {
+        for channel in [Channel::Stable, Channel::IncludePrereleases] {
+            let mut last = 0;
+            assert!(select_release(channel, |page| {
+                last = page;
+                Ok((preview_page(page), true))
+            })
+            .is_err());
+            assert_eq!(last, PAGE_LIMIT);
+            for second in [
+                Ok(b"[]".to_vec()),
+                Ok(preview_page(1)),
+                Err("connection closed".to_owned()),
+            ] {
+                assert!(select_release(channel, |page| {
+                    if page == 1 {
+                        Ok((preview_page(1), true))
+                    } else {
+                        Ok((second.clone()?, false))
+                    }
+                })
+                .is_err());
+            }
+        }
+    }
+    #[test]
+    fn malformed_newer_release_cannot_hide_behind_an_older_offer() {
+        let good = serde_json::json!({
+            "tag_name":"v1.0.0", "html_url":format!("{BASE}/tag/v1.0.0"),
+            "prerelease":false, "draft":false, "assets":[]
+        });
+        let mut bad = good.clone();
+        bad["tag_name"] = "v2.0.0".into();
+        for channel in [Channel::Stable, Channel::IncludePrereleases] {
+            for pair in [[&good, &bad], [&bad, &good]] {
+                let data = serde_json::to_vec(&pair).unwrap();
+                assert!(select_single_page(&data, channel).is_err());
+                assert!(select_release(channel, |page| {
+                    let bytes = serde_json::to_vec(&[pair[page - 1]]).unwrap();
+                    Ok((bytes, page == 1))
+                })
+                .is_err());
+            }
+        }
+        bad["draft"] = true.into();
+        let data = serde_json::to_vec(&[bad, good]).unwrap();
+        assert_eq!(
+            select_single_page(&data, Channel::Stable)
+                .unwrap()
+                .unwrap()
+                .tag_name,
+            "v1.0.0"
+        );
+    }
+    #[test]
+    fn downloads_require_the_same_offer_after_rechecking() {
+        let (release, bytes) = fixture();
+        let offer = offer_from_index(&release, &bytes, "linux", "x86_64").unwrap();
+        assert!(recheck_offer(&offer, Some(&offer)).is_ok());
+        assert!(recheck_offer(&offer, None).is_err());
+        let mut changed = offer.clone();
+        changed.size += 1;
+        assert!(recheck_offer(&offer, Some(&changed)).is_err());
+    }
     #[test]
     fn verified_stable_default_excludes_prerelease_and_draft() {
         let release = |tag: &str, pre: bool, draft: bool| serde_json::json!({"tag_name":tag,"html_url":format!("{BASE}/tag/{tag}"),"prerelease":pre,"draft":draft,"assets":[]});
@@ -641,20 +853,58 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            select_release(&bytes, Channel::default()).unwrap().tag_name,
+            select_single_page(&bytes, Channel::default())
+                .unwrap()
+                .unwrap()
+                .tag_name,
             "v1.0.0"
         );
         assert_eq!(
-            select_release(&bytes, Channel::IncludePrereleases)
+            select_single_page(&bytes, Channel::IncludePrereleases)
+                .unwrap()
                 .unwrap()
                 .tag_name,
             "v2.0.0-rc.1"
         );
-        assert!(select_release(
-            &serde_json::to_vec(&vec![release("v1.0.0-beta.1", true, false)]).unwrap(),
-            Channel::Stable
-        )
-        .is_err());
+    }
+    #[test]
+    fn stable_without_a_release_requires_valid_published_previews() {
+        let preview = serde_json::json!({"tag_name":"v0.1.0-beta.1","html_url":format!("{BASE}/tag/v0.1.0-beta.1"),
+            "prerelease":true,"draft":false,"assets":[]});
+        let mut draft = preview.clone();
+        draft["draft"] = true.into();
+        let data = serde_json::to_vec(&[&draft, &preview]).unwrap();
+        assert!(select_single_page(&data, Channel::Stable)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            select_single_page(&data, Channel::IncludePrereleases)
+                .unwrap()
+                .unwrap()
+                .tag_name,
+            "v0.1.0-beta.1"
+        );
+
+        for invalid in [
+            b"[]".as_slice(),
+            b"broken",
+            &serde_json::to_vec(&[draft]).unwrap(),
+        ] {
+            assert!(select_single_page(invalid, Channel::Stable).is_err());
+        }
+        for (field, value) in [
+            ("prerelease", serde_json::json!(false)),
+            ("tag_name", serde_json::json!("not-a-version")),
+            (
+                "html_url",
+                serde_json::json!("https://example.invalid/release"),
+            ),
+        ] {
+            let mut bad = preview.clone();
+            bad[field] = value;
+            let data = serde_json::to_vec(&[&preview, &bad]).unwrap();
+            assert!(select_single_page(&data, Channel::Stable).is_err());
+        }
     }
     #[test]
     fn verified_download_publishes_only_complete_matching_bytes() {

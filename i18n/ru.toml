@@ -2781,6 +2781,7 @@ right_charge_tip = "Заряд батареи в правой половине �
 usb_power_connected = "USB-питание подключено"
 not_checked = "Ещё не проверяли"
 checking = "Ищем обновления…"
+prereleases_only = "Стабильных версий пока нет"
 check_failed = "Не удалось проверить"
 update_available = "Доступна версия {version}"
 qmk_migration_available = "Доступен переход на QMK/Vial {version}"

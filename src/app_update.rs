@@ -100,6 +100,7 @@ pub(crate) enum UpdateCheckState {
         #[cfg(not(target_arch = "wasm32"))]
         receiver: std::sync::mpsc::Receiver<UpdateCheckOutcome>,
     },
+    PrereleasesOnly,
     Ready(UpdateCheckResult),
     Failed(String),
 }

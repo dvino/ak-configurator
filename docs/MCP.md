@@ -52,7 +52,13 @@ Read `ak820_preferences` before `set`. Include the current `revision` and only t
 
 `ak820_startup` uses the same revision. `read` returns the saved options. `set_device` requires the `device_id` of a unique candidate from `ak820_devices`. `clear_device` returns to manual selection when multiple boards are present. `set_launch` requires both `launch_at_startup` and `launch_minimized`. It changes the current user's sign-in registration for the desktop app. These operations never open a keyboard.
 
-`ak820_application` with `action: "about"` reads local version information. In control mode, `check` queries GitHub. Set `include_prereleases: true` to include previews. If `update_available` is true, call `download` with the returned `offer_id`. Poll `ak820_operation` for both jobs. The app checks the release again and saves the file under `ak-configurator/app-updates` in the application cache. SHA256 is checked against the release metadata. This does not establish publisher identity. Installation is manual. After a successful download, read `release_url` and `install_hint` in `data.result.data` of the `ak820_operation` status response. For an installation made with Windows setup, download the new `-setup.exe` and its `.sha256` file from that release. [Verify the installer](INSTALL.md) separately. This tool cannot update a keyboard.
+`ak820_application` with `action: "about"` reads local version information. In control mode, `check` queries GitHub. When only previews are published, a stable check returns `update_available: false` and `prereleases_only: true`. It provides no download offer. Set `include_prereleases: true` to include previews.
+
+The check reads up to ten pages of 20 releases, with a 2 MiB limit per page. After a full page it checks the next page even if the pagination link is missing. A full tenth page, an incomplete response, an invalid release identity or a repeated published tag stops the check with an error.
+
+If `update_available` is true, call `download` with the returned `offer_id`. Poll `ak820_operation` for both jobs. The app checks the release again and saves the file under `ak-configurator/app-updates` in the application cache. SHA256 is checked against the release metadata. This does not establish publisher identity. Installation is manual.
+
+After a successful download, read `release_url` and `install_hint` in `data.result.data` of the `ak820_operation` status response. For an installation made with Windows setup, download the new `-setup.exe` and its `.sha256` file from that release. [Verify the installer](INSTALL.md) separately. This tool cannot update a keyboard.
 
 ## Work with a keyboard
 

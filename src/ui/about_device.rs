@@ -422,6 +422,7 @@ pub(super) fn app_update_summary(lang: Language, state: &UpdateCheckState) -> St
         UpdateCheckState::Idle => "about.not_checked",
         #[cfg(test)]
         UpdateCheckState::Checking { .. } => "about.checking",
+        UpdateCheckState::PrereleasesOnly => "about.prereleases_only",
         UpdateCheckState::Failed(_) => "about.check_failed",
         UpdateCheckState::Ready(result) => {
             let key = match result.relation {
