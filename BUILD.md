@@ -44,7 +44,17 @@ python3 -B scripts/capture_ak820_settings.py --source "$SOURCE" --build "$PROFIL
 cmp "$CAPTURE" tests/fixtures/ak820-beta6-vial-settings.json
 ```
 
-The simulated C52 executes the linked raw HID handler for three synthetic settings records. Each case covers one query, ten valid reads and ten reads with the wrong command prefix. It uses no physical device, setters or recovery files. The Rust connection test replays the captured replies. Other connection traffic is synthetic.
+The simulated C52 executes the linked raw HID handler for three synthetic settings records. Each case covers one query, ten valid reads and ten reads with the wrong command prefix. It uses no physical device, setters or recovery files. The Rust connection test replays the captured replies. The other replies in this settings test are synthetic.
+
+## Check a complete session on the CPU model
+
+Use the same trusted inputs. The command checks the [recorded session](tests/fixtures/ak820-beta6-session.json) against the linked code. Each pair holds a request and its reply with trailing zeros omitted. Both tests compare the full 32 bytes.
+
+```sh
+python3 -B scripts/check_ak820_session.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51"
+```
+
+The Rust test `replay_linked_connection_rgb_restore_and_lock` starts after image verification. It reads the keyboard, changes the temporary language indicator, plays two frames, restores lighting and checks the lock. The CPU model uses the same packets with public layout defaults and synthetic storage, timing, matrix input and endpoint registers. One run starts playback in a built-in effect. The other starts in Direct with 82 distinct colors. The check stops on a storage write or an unexpected reply. No physical input, USB timing or device persistence is tested.
 
 ## Verification and packages
 

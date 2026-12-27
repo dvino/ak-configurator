@@ -9,7 +9,7 @@ The active branch is `desktop-dev`. Integrate Entropy 0.10.0 [48c10912](https://
 | Area | Implemented | Acceptance check |
 | --- | --- | --- |
 | Navigation | Layout, Advanced and Config use the native menu bar. Device details contain the update action. | Russian and English, Auto, Light and Dark, 800 × 500 and larger. No second toolbar, profile choice, installation plan or duplicate device selection. |
-| Vial | Eight standard settings and two AK820 settings share one editor. | Compare the C52 replies with the connection loader. Check all ten ranges via MCP and the keyboard release files against the public metadata. |
+| Vial | Eight standard settings and two AK820 settings share one editor. | Replay the full C52 connection, lighting restore and lock sequence. Check all ten ranges via MCP and the keyboard release files against the public metadata. |
 | Editor | Standard and Fn assignments, six layers, knob, macros, Combo, Tap Dance, Key Overrides, timing, file exchange and undo. | Compare with compiled defaults. Check each assignment destination, a project round trip, stale dialogs and incompatible files. |
 | Connection | Check image and storage before exposing the editor. Keep the owner during input-language refreshes and explicit operations. | Deliberate disconnect, failure, stale generation, lock, unlock, indicator lease and stable repaint checks. |
 | Lighting | Built-in effects, scenes, per-key colors, groups, quiet hours, music, OpenRGB and application switching. | Match all LEDs and return to the desktop scene after leaving the app. Check startup, stop, explicit restore, faults and exit. See [lighting](RGB-PLAN.md). |

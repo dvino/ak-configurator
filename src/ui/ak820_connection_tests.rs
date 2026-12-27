@@ -658,3 +658,116 @@ fn replay_linked_vial_and_private_settings_through_the_connection() {
         assert_eq!(ids, image.qsid_ids());
     }
 }
+
+// The C52 model supplies all replies after the separate image check. The
+// fixture omits trailing zeros only. Match all 32 bytes and the exact order.
+#[test]
+fn replay_linked_connection_rgb_restore_and_lock() {
+    use crate::ak820_os_indicator::Mode;
+    use crate::hid::{Ak820RgbRestoreResult, Ak820RgbStreamResult};
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+
+    type Exchange = (Vec<u8>, Vec<u8>);
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Capture {
+        ihx_sha256: String,
+        connection: Vec<Exchange>,
+        built_in: Vec<Exchange>,
+        direct: Vec<Exchange>,
+        lock: Vec<Exchange>,
+    }
+    fn packet(bytes: &[u8]) -> [u8; 32] {
+        assert_ne!(bytes.last(), Some(&0));
+        let mut block = [0; 32];
+        block[..bytes.len()].copy_from_slice(bytes);
+        block
+    }
+    let trace: Capture = serde_json::from_str(include_str!(
+        "../../tests/fixtures/ak820-beta6-session.json"
+    ))
+    .unwrap();
+    assert_eq!(trace.ihx_sha256, crate::ak820_current::IHX_SHA256);
+    assert_eq!(trace.connection.len(), 967);
+
+    for (mode, lighting) in [(2, trace.built_in), (1, trace.direct)] {
+        let mut packets: VecDeque<_> = trace
+            .connection
+            .iter()
+            .chain(&lighting)
+            .chain(&trace.lock)
+            .map(|(q, r)| (packet(q), packet(r)))
+            .collect();
+        let count = packets.len();
+        let (hid, log) =
+            crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::Beta6);
+        log.respond_by(move |p| {
+            let (request, reply) = packets.pop_front().expect("unrecorded request");
+            assert_eq!(request, *p, "packet {}", count - packets.len());
+            Some(Ok(reply))
+        });
+        let loaded = load_verified_ak820(&test_device(), hid, |_| Ok(())).unwrap();
+        assert_read_only(&log);
+        assert_eq!(log.requests().len(), trace.connection.len());
+        assert_eq!(loaded.layout.layers.len(), 6);
+        assert_eq!(loaded.supported_qmk_settings, [1, 2, 3, 4, 6, 7, 18, 19]);
+        let behavior = loaded.ak820_key_behavior.as_ref().unwrap();
+        assert_eq!(behavior.get(22).unwrap(), 1);
+        assert_eq!(behavior.get(23).unwrap(), 300);
+        let hid = loaded.hid_device.as_ref().unwrap().as_vial().unwrap();
+        assert!(hid.ak820_editing_ready() && !hid.ak820_saved_writes_allowed());
+        for indicator in [
+            Mode::Normal,
+            Mode::Breathing,
+            Mode::Off,
+            Mode::Off,
+            Mode::On,
+            Mode::Normal,
+        ] {
+            hid.ak820_os_indicator_set(indicator).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let frame =
+            std::array::from_fn(|i| [(i + 11) as u8, (130 - i) as u8, (2 * i).min(160) as u8]);
+        let Ak820RgbStreamResult::Applied(first) =
+            hid.ak820_stream_rgb_frame(&frame, None, &cancel).unwrap()
+        else {
+            panic!("first frame was not applied")
+        };
+        let Ak820RgbStreamResult::Applied(second) = hid
+            .ak820_stream_rgb_frame(&[[160, 0, 0]; 82], Some(&first), &cancel)
+            .unwrap()
+        else {
+            panic!("second frame was not applied")
+        };
+        assert_eq!(
+            hid.ak820_restore_rgb_stream(&second, &cancel).unwrap(),
+            Ak820RgbRestoreResult::Restored([mode, 0, 96, 0, 255, 80])
+        );
+        assert!(hid.ak820_editing_ready() && !hid.ak820_saved_writes_allowed());
+        // The simulated matrix supplies no key, Esc alone, an interrupted
+        // hold, a full three seconds, then a second hold cancelled by Lock.
+        let check_status = |unlocked, pending| {
+            assert_eq!(
+                hid.get_unlock_status_with_progress().unwrap(),
+                (unlocked, pending, vec![(0, 0), (0, 5)])
+            );
+        };
+        check_status(false, false);
+        hid.unlock_start().unwrap();
+        check_status(false, true);
+        for ticks in [30, 30, 30, 30, 16, 30, 30, 15, 1, 0] {
+            assert_eq!(hid.unlock_poll().unwrap(), (ticks == 0, ticks != 0, ticks));
+        }
+        check_status(true, false);
+        assert!(!hid.ak820_saved_writes_allowed());
+        hid.lock().unwrap();
+        check_status(false, false);
+        hid.unlock_start().unwrap();
+        assert_eq!(hid.unlock_poll().unwrap(), (false, true, 30));
+        hid.lock().unwrap();
+        check_status(false, false);
+        assert_eq!(log.requests().len(), count);
+    }
+}
