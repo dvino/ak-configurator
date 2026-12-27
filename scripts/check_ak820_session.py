@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay the desktop connection and temporary controls on a linked C52 model.
 
-Inputs are a trusted matching source tree, three verified build files and s51.
+Use a trusted source tree, matching main build with relocated listings and s51.
 The fixture has public defaults, synthetic storage and no physical USB captures.
 """
 import argparse

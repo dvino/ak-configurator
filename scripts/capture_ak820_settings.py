@@ -7,7 +7,7 @@ network, writes to the source checkout or calls to storage setters are needed.
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 import tempfile
 
@@ -25,10 +25,44 @@ VECTORS = {
 
 
 def verify_inputs(build, model):
+    """Match every address source used by the linked C52 test helpers."""
+    identity = model["identity"]
     for suffix in ("ihx", "map", "mem"):
         payload = (build / f"ajazz_ak820_vial.{suffix}").read_bytes()
-        if hashlib.sha256(payload).hexdigest() != model["identity"][f"{suffix}_sha256"]:
+        if hashlib.sha256(payload).hexdigest() != identity[f"{suffix}_sha256"]:
             raise ValueError(f"{suffix} differs from the bundled editor identity")
+
+    # The MAP omits static variables. The emulator resolves those symbols
+    # from every relocated listing under dce, including generated subtrees.
+    report = build / "build-report.json"
+    if not report.is_file():
+        raise ValueError("Missing build-report.json in the main profile build")
+    raw = report.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != identity["build_report_sha256"]:
+        raise ValueError("Build report differs from the bundled editor identity")
+    artifacts = json.loads(raw)["artifacts"]
+    images = [PurePosixPath(a["path"]) for a in artifacts
+              if PurePosixPath(a["path"]).name == "ajazz_ak820_vial.ihx"]
+    if len(images) != 1:
+        raise ValueError("Expected one main image in the build report")
+    expected = {}
+    for entry in artifacts:
+        path = PurePosixPath(entry["path"])
+        if path.suffix != ".rst":
+            continue
+        name = path.relative_to(images[0].parent / "dce").as_posix()
+        if name in expected:
+            raise ValueError("Duplicate relocated listing in the build report")
+        expected[name] = (entry["size"], entry["sha256"])
+
+    directory = build / "dce"
+    files = {path.relative_to(directory).as_posix(): path for path in directory.rglob("*.rst")}
+    if not expected or files.keys() != expected.keys():
+        raise ValueError("Use the complete dce tree with all relocated .rst listings")
+    for name, path in files.items():
+        data = path.read_bytes()
+        if (len(data), hashlib.sha256(data).hexdigest()) != expected[name]:
+            raise ValueError(f"Relocated listing differs from the build report: {name}")
 
 
 def capture(linked, firmware, name, values):

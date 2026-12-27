@@ -37,7 +37,16 @@ For the helper, initialize the pinned vcpkg checkout, set `VCPKG_ROOT` and follo
 
 ## Reproduce the settings replies
 
-This optional Linux check uses a trusted matching `dvino/ak820` checkout (`SOURCE`), its beta.6 build directory containing the IHX, MAP and MEM files for `main` (`PROFILE`), the uCsim `s51` executable (`S51`) and a new file path (`CAPTURE`). The script imports the keyboard project's test helpers. It verifies all three input hashes against the bundled metadata before and after the run. The ordinary Rust test suite reads the checked-in fixture directly.
+The Rust suite reads the included fixture. To reproduce it on Linux, set the following paths.
+
+| Variable | Required input |
+| --- | --- |
+| `SOURCE` | Trusted matching `dvino/ak820` checkout with the keyboard project's test helpers. |
+| `PROFILE` | Complete matching beta.6 `main` build directory. Keep the IHX, MAP and MEM files, `build-report.json` and the entire `dce` tree with its relocated `.rst` listings. |
+| `S51` | Path to the uCsim `s51` executable. |
+| `CAPTURE` | New output file. |
+
+The CPU model needs addresses of static variables omitted from the MAP. The script checks the hashes of the three linked files and the build report against the editor metadata. It also checks the path, size and SHA256 of each listing against the report. These checks run before and after simulation.
 
 ```sh
 python3 -B scripts/capture_ak820_settings.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$CAPTURE"

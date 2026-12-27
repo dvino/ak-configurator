@@ -1,12 +1,15 @@
 """Enforce the single AK820 beta.6 build policy across the runtime and package."""
+import hashlib
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import ak820_package_metadata as package
+from capture_ak820_settings import verify_inputs
 
 
 class CandidateTest(unittest.TestCase):
@@ -58,6 +61,78 @@ class CandidateTest(unittest.TestCase):
         codes = settings['supported_keycodes']
         self.assertEqual(len(codes), 15408)
         self.assertEqual(codes, sorted(set(codes)))
+
+
+class ModelInputTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.build = Path(temporary.name)
+        self.identity = {}
+        self.entries = []
+        self.model = {"identity": self.identity}
+        for ext in ("ihx", "map", "mem"):
+            self.add_file(f"ajazz_ak820_vial.{ext}")
+            self.identity[ext + "_sha256"] = self.entries[-1]["sha256"]
+        self.first = self.add_file("dce/a/common.rst")
+        self.second = self.add_file("dce/b/common.rst")
+        self.report = self.build / "build-report.json"
+        self.pin_report()
+
+    def add_file(self, name):
+        data = name.encode("ascii")
+        path = self.build / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        self.entries.append({"path": ".build/run/main/" + name, "size": len(data),
+                             "sha256": hashlib.sha256(data).hexdigest()})
+        return path
+
+    def pin_report(self):
+        data = json.dumps({"artifacts": self.entries}).encode()
+        self.report.write_bytes(data)
+        self.identity["build_report_sha256"] = hashlib.sha256(data).hexdigest()
+
+    def test_build_paths_and_hashes_match(self):
+        verify_inputs(self.build, self.model)
+        self.second.write_bytes(self.first.read_bytes())
+        with self.assertRaises(ValueError):
+            verify_inputs(self.build, self.model)
+
+    def test_missing_extra_or_renamed_symbols_cannot_enter_the_emulator(self):
+        for fault in ("missing", "extra", "rename"):
+            with self.subTest(fault=fault):
+                other = self.first.with_name("another.rst")
+                other.unlink(missing_ok=True)
+                self.first.write_bytes(b"dce/a/common.rst")
+                if fault == "extra":
+                    other.write_bytes(self.first.read_bytes())
+                elif fault == "rename":
+                    self.first.rename(other)
+                else:
+                    self.first.unlink()
+                with self.assertRaises(ValueError):
+                    verify_inputs(self.build, self.model)
+
+    def test_report_is_required_and_bound_to_the_contract(self):
+        self.report.write_bytes(self.report.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            verify_inputs(self.build, self.model)
+        self.report.unlink()
+        with self.assertRaises(ValueError):
+            verify_inputs(self.build, self.model)
+
+    def test_ambiguous_or_empty_listings_are_rejected(self):
+        self.entries.append(self.entries[-1])
+        self.pin_report()
+        with self.assertRaises(ValueError):
+            verify_inputs(self.build, self.model)
+        self.entries = self.entries[:3]
+        self.first.unlink()
+        self.second.unlink()
+        self.pin_report()
+        with self.assertRaises(ValueError):
+            verify_inputs(self.build, self.model)
 
 
 if __name__ == '__main__':
