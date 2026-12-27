@@ -31,7 +31,7 @@ The table distinguishes checks on a computer from observations that require a ke
 
 ## Local verification
 
-- Linux · 3,339 Rust checks passed across 155 groups. The default run skipped 39 environment-specific tests. Separate runs exercised the native renderer, the private keyboard model, X11 focus, D-Bus language sources and an isolated PulseAudio monitor. The packaging and build subset passed 76 Python tests.
+- Linux · With the default features on Rust 1.97.0, 3,291 tests passed and 38 were skipped. With `mcp-mock`, 3,339 tests passed across 155 groups and 39 were skipped. Separate runs exercised the native renderer, the private keyboard model, X11 focus, D-Bus language sources and an isolated PulseAudio monitor. The packaging and build subset passed 76 Python tests.
 - Linux input language · tested real XKB group changes and reordering. In separate sessions, virtual KWin 6.3.6 and IBus 1.5.32 each reported six switches to the desktop MCP server. Russian selected breathing, English selected off and German cleared the mapping. GNOME Shell was not run. A separate X11 test opened the editor 12 times in the same process. On all 11 returns to the helper the system theme listener stopped. The final Quit ended the process. No Entropy export socket was created.
 - Candidate · public metadata regenerated identically from the qualified beta.6 build. Three private offline tests checked program identity, settings decoding and byte-for-byte agreement with the reference packer. No recovery data is distributed.
 - Lighting · a focus change and return matched all 82 colors. A private audio signal produced frames, followed by darkness on silence. An independent OpenRGB client exercised controller, zone and individual LED updates over loopback.

@@ -22,4 +22,17 @@ The active branch is `desktop-dev`. Integrate Entropy 0.10.0 [48c10912](https://
 3. Verify the app on native Windows, Linux and macOS, including ARM64. Test the input language in different windows and system audio on each supported platform.
 4. Qualify physical behavior separately. Device operations need explicit authorization. A real update also needs a permitted exact transition, protected data, fresh physical confirmation and successful readback. A test fixture cannot enable it.
 
-Browser work follows a usable native milestone. The [previous plan](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/PLAN.md) and earlier execution records describe past builds.
+## Web editor after the first desktop beta
+
+Use `web-dev` for browser work. Keep the Rust editor, project format, validators and packet codecs shared with the desktop app. Serve static files over HTTPS. No account, local server or second UI toolkit is needed for the editor.
+
+A separate Chromium experiment ran the existing RGB compositor, frame scheduler and scene format through `eframe::WebRunner` and WebAssembly. A wave covered 82 LEDs. Four clicks set four LEDs to the same orange. All four kept that color after the preset was encoded and decoded. The test used a small canvas view without USB. The complete desktop binary still depends on native startup, HID, threads and OS services.
+
+1. **Offline demo.** Add a browser entry point with [WebRunner](../vendor/eframe/src/web/web_runner.rs). Start with the same keyboard, layers, key picker, undo and RGB preview. Open and download a project locally. Verify that projects round-trip between desktop and browser, invalid files are rejected and both languages fit at 800 × 500.
+2. **Connect.** Start in desktop Chrome and Edge. Call [WebHID](https://developer.chrome.com/docs/capabilities/hid) only on a user action. Keep demo and help available without access. Verify the exact keyboard image and storage health before enabling device actions. Test denied access, timeouts, two identical devices, unplug and stale replies with recorded traffic first.
+3. **Edit.** Once the device policy permits writes, check one assignment end to end with deliberate unlock and readback. Stop on any mismatch. Extend the same queue to the other editors. Test real writes separately with explicit permission. Keep system-wide input language and foreground app detection in the desktop helper.
+4. **Update separately.** The [browser device interface](https://developer.mozilla.org/en-US/docs/Web/API/HIDDevice) exposes no physical USB port path. Prove that the same keyboard can be identified across mode changes. Require an approved image pair, protected data checks, a fresh physical hold and verification. Keep browser updates unavailable until these checks pass.
+
+With a stable protocol and test hardware, allow one developer 3–5 working days for the offline demo and 2–3 weeks in total for basic connected editing. Update work is outside this estimate.
+
+The [previous plan](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/PLAN.md) and earlier execution records describe past builds.

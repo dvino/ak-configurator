@@ -21,3 +21,5 @@ Independent source reviews covered device identity, backup and restore, connecti
 ## Integrated review
 
 Separate reviews of the integrated source, guides and evidence covered device policy, desktop behavior, MCP and packaging. The guide conflict above came from packaging review. Approval of a device operation and qualification on a physical keyboard are outside this review.
+
+The final review of [81c104e4](https://github.com/dvino/ak-configurator/commit/81c104e48c4edd4d2f345b9007289d42f10e84cf) distinguished 11 returns to the helper from the final Quit. A repeat run recorded exit code 0 after the twelfth open. One packaging run compared documents while an edit was in progress. All 76 tests passed on an unchanged source tree.
