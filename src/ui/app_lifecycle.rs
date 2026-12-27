@@ -2883,6 +2883,8 @@ impl eframe::App for EntropyApp {
                     let access = self.test_device_scan_udev_access.unwrap_or(access);
                     super::device_scan::udev_rule_missing(self.device_manager.devices(), access)
                         || self.startup_target_needs_udev(access)
+                        || (self.linux_usb_setup_issue.is_some()
+                            && self.device_manager.devices().is_empty())
                 } {
                     let empty_rect = egui::Rect::from_center_size(
                         rect.center(),
@@ -2912,7 +2914,10 @@ impl eframe::App for EntropyApp {
                                 egui::Label::new(
                                     RichText::new(crate::i18n::tr_catalog(
                                         self.app_settings.language,
-                                        "connection.linux_device_udev_required_body",
+                                        self.linux_usb_setup_issue.map_or(
+                                            "connection.linux_device_udev_required_body",
+                                            super::app_settings_ui::UsbSetupIssue::key,
+                                        ),
                                     ))
                                     .size(13.0)
                                     .color(app_muted_text(self.dark_mode)),
@@ -2931,8 +2936,8 @@ impl eframe::App for EntropyApp {
                                 true,
                             )
                             .clicked()
+                                && self.run_linux_device_udev_rules_install()
                             {
-                                self.run_linux_device_udev_rules_install();
                                 self.start_device_scan();
                             }
                             ui.add_space(8.0);

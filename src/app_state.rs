@@ -6090,6 +6090,8 @@ pub struct EntropyApp {
     /// instance lends to a console export.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) connect_hid: Option<crate::hid::HidDevice>,
+    #[cfg(target_os = "linux")]
+    pub(super) linux_usb_setup_issue: Option<super::app_settings_ui::UsbSetupIssue>,
     #[cfg(all(test, target_os = "linux"))]
     pub(super) test_device_scan_udev_access: Option<super::app_settings_ui::UdevAccess>,
     #[cfg(not(target_arch = "wasm32"))]

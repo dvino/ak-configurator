@@ -601,6 +601,12 @@ impl EntropyApp {
                     if selected_language != self.app_settings.language {
                         #[cfg(not(target_arch = "wasm32"))]
                         self.set_app_language(selected_language);
+                        #[cfg(any(
+                            target_os = "windows",
+                            target_os = "macos",
+                            target_os = "linux"
+                        ))]
+                        self.refresh_tray_language(ui.ctx());
                         #[cfg(target_arch = "wasm32")]
                         {
                             self.app_settings.language = selected_language;
@@ -1093,26 +1099,43 @@ impl EntropyApp {
         suppress_tooltips: bool,
     ) {
         let lang = self.app_settings.language;
-        let tooltip = (!suppress_tooltips)
-            .then_some(crate::i18n::tr_catalog(lang, "ui.vial_udev_rules_tooltip"));
-
+        let demo = self.ak820_demo || crate::isolated_runtime();
+        let problem = self.linux_usb_setup_issue.filter(|_| !demo);
+        let tooltip = (!suppress_tooltips && !demo).then(|| {
+            crate::i18n::tr_catalog(
+                lang,
+                problem.map_or("ui.vial_udev_rules_tooltip", UsbSetupIssue::key),
+            )
+        });
+        let title = if problem.is_some() {
+            "ui.usb_incomplete"
+        } else {
+            "ui.vial_udev_rules_label"
+        };
         crate::ui_style::settings_list_row_with_tooltip(
             ui,
             content_width,
             row_height,
-            crate::i18n::tr_catalog(lang, "ui.vial_udev_rules_label"),
+            crate::i18n::tr_catalog(lang, title),
             true,
             tooltip,
             metrics.settings_control_width(),
             |ui| {
-                if crate::linux_setup::flatpak_app_id().is_some() {
+                if demo {
+                    draw_app_settings_value(
+                        ui,
+                        metrics,
+                        crate::i18n::tr_catalog(lang, "ui.usb_demo"),
+                        app_muted_text(dark),
+                    );
+                } else if crate::linux_setup::flatpak_app_id().is_some() {
                     draw_app_settings_value(
                         ui,
                         metrics,
                         crate::i18n::tr_catalog(lang, "ui.device_udev_rules_host"),
                         app_muted_text(dark),
                     );
-                } else if linux_udev_access().vial {
+                } else if problem.is_none() && linux_udev_access().vial {
                     draw_app_settings_value(
                         ui,
                         metrics,
@@ -1134,47 +1157,22 @@ impl EntropyApp {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn run_linux_device_udev_rules_install(&mut self) {
-        if crate::isolated_runtime() {
-            self.status_msg =
-                "Device access installation is unavailable in isolated runtime".into();
-            return;
-        }
-        if crate::linux_setup::flatpak_app_id().is_some() {
-            return;
-        }
-        let script = "linux/udev/install-vial-rules.sh";
-        let Some(script_path) = crate::linux_setup::setup_script_path(script) else {
-            self.status_msg =
-                format!("Could not find {script}; run it from the AK Configurator folder");
-            return;
-        };
-
-        if std::fs::read(&script_path).ok().as_deref()
-            != Some(include_bytes!("../../linux/udev/install-vial-rules.sh").as_slice())
+    pub(super) fn run_linux_device_udev_rules_install(&mut self) -> bool {
+        if self.ak820_demo
+            || crate::isolated_runtime()
+            || crate::linux_setup::flatpak_app_id().is_some()
         {
-            self.status_msg =
-                "Device access installer does not match the bundled AK820 installer".into();
-            return;
+            return false;
         }
-
-        let output = std::process::Command::new("sh").arg(&script_path).output();
-        self.status_msg = match output {
-            Ok(output) if output.status.success() => crate::i18n::tr_catalog(
-                self.app_settings.language,
-                "ui.vial_udev_rules_installed_status",
-            )
-            .to_owned(),
-            Ok(output) => {
-                let details = command_output_summary(&output.stderr, &output.stdout);
-                if details.is_empty() {
-                    format!("AK820 udev rules install failed: {}", output.status)
-                } else {
-                    format!("AK820 udev rules install failed: {details}")
-                }
-            }
-            Err(err) => format!("Could not run {}: {err}", script_path.display()),
-        };
+        let result = install_usb_rule();
+        self.linux_usb_setup_issue = result.err();
+        self.status_msg = crate::i18n::tr_catalog(
+            self.app_settings.language,
+            self.linux_usb_setup_issue
+                .map_or("ui.vial_udev_rules_installed_status", UsbSetupIssue::key),
+        )
+        .to_owned();
+        self.linux_usb_setup_issue.is_none()
     }
 }
 
@@ -1242,28 +1240,74 @@ fn ak820_udev_rule_is_current(contents: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn command_output_summary(primary: &[u8], fallback: &[u8]) -> String {
-    let text = if primary.is_empty() {
-        fallback
-    } else {
-        primary
-    };
-    String::from_utf8_lossy(text)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .rev()
-        .take(2)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join(" ")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UsbSetupIssue {
+    Bundle,
+    Approval,
+    Command,
+    Reload,
+}
+
+#[cfg(target_os = "linux")]
+impl UsbSetupIssue {
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Self::Bundle => "ui.usb_bundle_error",
+            Self::Approval => "ui.usb_approval_error",
+            Self::Command => "ui.usb_setup_error",
+            Self::Reload => "ui.usb_reload_error",
+        }
+    }
+
+    fn from_exit(code: Option<i32>, rule_present: bool) -> Result<(), Self> {
+        match (code, rule_present) {
+            (Some(0), true) => Ok(()),
+            (Some(126), _) => Err(Self::Approval),
+            (Some(0), false) | (_, true) => Err(Self::Reload),
+            _ => Err(Self::Command),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_usb_rule() -> Result<(), UsbSetupIssue> {
+    let path = crate::linux_setup::setup_script_path("linux/udev/install-vial-rules.sh")
+        .ok_or(UsbSetupIssue::Bundle)?;
+    if std::fs::read(&path).ok().as_deref()
+        != Some(include_bytes!("../../linux/udev/install-vial-rules.sh").as_slice())
+    {
+        return Err(UsbSetupIssue::Bundle);
+    }
+    let output = std::process::Command::new("sh")
+        .arg(&path)
+        .output()
+        .map_err(|_| UsbSetupIssue::Command)?;
+    UsbSetupIssue::from_exit(output.status.code(), linux_vial_udev_rules_installed())
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod linux_udev_tests {
-    use super::ak820_udev_rule_is_current;
+    use super::{ak820_udev_rule_is_current, UsbSetupIssue};
+
+    #[test]
+    fn usb_setup_needs_success_and_verified_rule_and_translates_failures() {
+        use crate::i18n::{tr_catalog, Language};
+        use UsbSetupIssue::*;
+        assert_eq!(UsbSetupIssue::from_exit(Some(0), true), Ok(()));
+        assert_eq!(UsbSetupIssue::from_exit(Some(0), false), Err(Reload));
+        assert_eq!(UsbSetupIssue::from_exit(Some(1), true), Err(Reload));
+        assert_eq!(UsbSetupIssue::from_exit(Some(1), false), Err(Command));
+        assert_eq!(UsbSetupIssue::from_exit(None, false), Err(Command));
+        assert_eq!(UsbSetupIssue::from_exit(Some(126), false), Err(Approval));
+        for error in [Bundle, Approval, Command, Reload] {
+            let key = error.key();
+            let ru = tr_catalog(Language::Russian, key);
+            let en = tr_catalog(Language::English, key);
+            assert_ne!(ru, en);
+            assert_ne!(key, en);
+            assert!(ru.contains("USB") && en.contains("USB"));
+        }
+    }
 
     const OLD_VIAL_RULE: &str = r#"# Entropy Vial hidraw access v2
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{serial}=="*vial:f64c2b3c*", MODE="0660", TAG+="uaccess""#;

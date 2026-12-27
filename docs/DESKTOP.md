@@ -29,6 +29,8 @@ Layer 1 and layer 2 together activate layer 3. There are six layers. **F1** open
 
 ## Connect a keyboard
 
+On Linux, choose **Set up access** if offered on the welcome screen or under **Config → App settings → AK820 USB access**. Approve the one-time setup as an administrator. The app checks its udev rule. If setup fails, follow the message on the welcome screen or hover over the USB access row. The demo needs no USB permissions. For Flatpak, configure USB access on the host. The setup button is unavailable in the sandbox.
+
 Plug the wired AK820 into USB. Select it if the app lists more than one device. **Layout → About the keyboard** shows the checked version. The app expects one exact beta.6 image. A model name or version string alone cannot unlock an unknown image. The connected editor shows read-only settings for this candidate. An unavailable action cannot be enabled by opening a local project.
 
 ## Follow the input language
@@ -51,4 +53,6 @@ There is currently no approved transition. Device backup, restore, reset, instal
 
 ## Closing the app
 
-Use **Config → App settings** to choose the language and close behavior. Change the scale at the top right. At the bottom right, choose **Auto** to follow the system theme or select **Light** or **Dark**. If closing the window keeps the app in the tray, open it again from the tray or relaunch the same application. If the indicator is enabled, closing the editor can leave its helper running even without a tray icon. Use **Quit** to stop both before allowing [MCP](MCP.md) to change its saved preferences or take ownership of the same keyboard.
+Use **Config → App settings** to choose the language and close behavior. Change the scale at the top right. At the bottom right, choose **Auto** to follow the system theme or select **Light** or **Dark**. If closing the window keeps the app in the tray, open it again from the tray or relaunch the same application. If the indicator is enabled, closing the editor can leave its helper running even without a tray icon.
+
+The tray menu follows the app language. Choose **Quit AK Configurator** from the tray or press **Ctrl+Q** in the editor (**⌘Q** on macOS). This stops the helper as well. Quit before using [MCP](MCP.md) to change saved preferences or take control of the same keyboard.

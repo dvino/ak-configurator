@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_opens_and_quits_entropy_in_its_language() {
+    fn the_menu_opens_and_quits_ak_configurator_in_its_language() {
         for language in [Language::English, Language::Russian] {
             let labels: Vec<String> = standard_items(&tray(language))
                 .into_iter()

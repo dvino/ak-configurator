@@ -1020,6 +1020,25 @@ impl EntropyApp {
         }
     }
 
+    // Native menus cache their labels. Only rebuild a tray that was already
+    // present. Do not clear queued Quit/Restore requests when relabelling it.
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    pub(super) fn refresh_tray_language(&mut self, ctx: &egui::Context) {
+        if !self.native_tray_available() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let old = LINUX_TRAY.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(old);
+        }
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        {
+            self.tray_icon = None;
+        }
+        self.ensure_tray_icon(ctx);
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn ensure_tray_icon(&mut self, ctx: &egui::Context) {
         #[cfg(not(test))]
@@ -1035,7 +1054,7 @@ impl EntropyApp {
                 *tray = None;
             }
             if tray.is_none() {
-                match create_linux_tray() {
+                match create_linux_tray(self.app_settings.language) {
                     Ok(connection) => *tray = Some(connection),
                     Err(error) => log::warn!("failed to create Linux tray icon: {error}"),
                 }
@@ -1168,7 +1187,7 @@ impl EntropyApp {
             let tray_menu = tray_icon::menu::Menu::new();
             let quit_item = tray_icon::menu::MenuItem::with_id(
                 "entropy_tray_quit",
-                "Quit AK Configurator",
+                crate::i18n::tr_catalog(self.app_settings.language, "tray.quit"),
                 true,
                 None,
             );
@@ -2158,11 +2177,11 @@ impl LinuxTrayItem {
 }
 
 #[cfg(all(target_os = "linux", not(test)))]
-fn create_linux_tray() -> anyhow::Result<LinuxTray> {
+fn create_linux_tray(language: crate::i18n::Language) -> anyhow::Result<LinuxTray> {
     let connection = zbus::blocking::connection::Builder::session()?
         .method_timeout(std::time::Duration::from_millis(750))
         .serve_at("/StatusNotifierItem", LinuxTrayItem)?
-        .serve_at("/MenuBar", LinuxTrayMenu)?
+        .serve_at("/MenuBar", LinuxTrayMenu(language))?
         .build()?;
     let watcher = zbus::blocking::Proxy::new(
         &connection,
@@ -2271,7 +2290,7 @@ fn linux_tray_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-struct LinuxTrayMenu;
+struct LinuxTrayMenu(crate::i18n::Language);
 
 #[cfg(target_os = "linux")]
 type LinuxMenuProperties = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
@@ -2279,57 +2298,58 @@ type LinuxMenuProperties = std::collections::HashMap<String, zbus::zvariant::Own
 type LinuxMenuLayout = (i32, LinuxMenuProperties, Vec<zbus::zvariant::OwnedValue>);
 
 #[cfg(target_os = "linux")]
-const LINUX_TRAY_MENU_ITEMS: [(i32, &str); 2] =
-    [(1, "Show AK Configurator"), (2, "Quit AK Configurator")];
+const LINUX_TRAY_MENU_ITEMS: [(i32, &str); 2] = [(1, "tray.open"), (2, "tray.quit")];
 
 #[cfg(target_os = "linux")]
-fn linux_menu_properties(id: i32, names: &[String]) -> zbus::fdo::Result<LinuxMenuProperties> {
-    use zbus::zvariant::{OwnedValue, Value};
-    let mut properties = LinuxMenuProperties::new();
-    if id == 0 {
-        properties.insert(
-            "children-display".into(),
-            OwnedValue::try_from(Value::from("submenu")).expect("static menu property"),
-        );
-    } else {
-        let (_, label) = LINUX_TRAY_MENU_ITEMS
-            .iter()
-            .find(|(item, _)| *item == id)
-            .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("Unknown menu item {id}")))?;
-        properties.insert(
-            "label".into(),
-            OwnedValue::try_from(Value::from(*label)).expect("static menu property"),
-        );
-        properties.insert("enabled".into(), true.into());
-        properties.insert("visible".into(), true.into());
-    }
-    if !names.is_empty() {
-        properties.retain(|name, _| names.contains(name));
-    }
-    Ok(properties)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_menu_event(id: i32, event_id: &str) -> zbus::fdo::Result<()> {
-    linux_menu_properties(id, &[])?;
-    if event_id != "clicked" {
-        return Ok(());
-    }
-    if id == 1 {
-        request_linux_tray_restore();
-    }
-    if id == 2 {
-        let context = TRAY_GUI
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|gui| gui.context.clone());
-        if let Some(context) = context {
-            TRAY_QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
-            context.request_repaint();
+impl LinuxTrayMenu {
+    fn properties(&self, id: i32, names: &[String]) -> zbus::fdo::Result<LinuxMenuProperties> {
+        use zbus::zvariant::{OwnedValue, Value};
+        let mut properties = LinuxMenuProperties::new();
+        if id == 0 {
+            properties.insert(
+                "children-display".into(),
+                OwnedValue::try_from(Value::from("submenu")).expect("static menu property"),
+            );
+        } else {
+            let (_, label) = LINUX_TRAY_MENU_ITEMS
+                .iter()
+                .find(|(item, _)| *item == id)
+                .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("Unknown menu item {id}")))?;
+            properties.insert(
+                "label".into(),
+                OwnedValue::try_from(Value::from(crate::i18n::tr_catalog(self.0, label)))
+                    .expect("static menu property"),
+            );
+            properties.insert("enabled".into(), true.into());
+            properties.insert("visible".into(), true.into());
         }
+        if !names.is_empty() {
+            properties.retain(|name, _| names.contains(name));
+        }
+        Ok(properties)
     }
-    Ok(())
+
+    fn dispatch(&self, id: i32, event_id: &str) -> zbus::fdo::Result<()> {
+        self.properties(id, &[])?;
+        if event_id != "clicked" {
+            return Ok(());
+        }
+        if id == 1 {
+            request_linux_tray_restore();
+        }
+        if id == 2 {
+            let context = TRAY_GUI
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|gui| gui.context.clone());
+            if let Some(context) = context {
+                TRAY_QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                context.request_repaint();
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2363,11 +2383,11 @@ impl LinuxTrayMenu {
                 "Invalid recursion depth".into(),
             ));
         }
-        let properties = linux_menu_properties(parent_id, &property_names)?;
+        let properties = self.properties(parent_id, &property_names)?;
         let mut children = Vec::new();
         if parent_id == 0 && recursion_depth != 0 {
             for (id, _) in LINUX_TRAY_MENU_ITEMS {
-                let properties = linux_menu_properties(id, &property_names)?;
+                let properties = self.properties(id, &property_names)?;
                 children.push(
                     OwnedValue::try_from(Value::new((id, properties, Vec::<OwnedValue>::new())))
                         .expect("static menu layout"),
@@ -2389,22 +2409,22 @@ impl LinuxTrayMenu {
             ids
         };
         ids.into_iter()
-            .map(|id| Ok((id, linux_menu_properties(id, &property_names)?)))
+            .map(|id| Ok((id, self.properties(id, &property_names)?)))
             .collect()
     }
     fn get_property(&self, id: i32, name: &str) -> zbus::fdo::Result<zbus::zvariant::OwnedValue> {
-        linux_menu_properties(id, &[])?
+        self.properties(id, &[])?
             .remove(name)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("Unknown menu property {name}")))
     }
     fn about_to_show(&self, id: i32) -> zbus::fdo::Result<bool> {
-        linux_menu_properties(id, &[])?;
+        self.properties(id, &[])?;
         Ok(false)
     }
     fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
         let errors = ids
             .into_iter()
-            .filter(|id| linux_menu_properties(*id, &[]).is_err())
+            .filter(|id| self.properties(*id, &[]).is_err())
             .collect();
         (Vec::new(), errors)
     }
@@ -2415,12 +2435,12 @@ impl LinuxTrayMenu {
         _data: zbus::zvariant::Value<'_>,
         _timestamp: u32,
     ) -> zbus::fdo::Result<()> {
-        linux_menu_event(id, event_id)
+        self.dispatch(id, event_id)
     }
     fn event_group(&self, events: Vec<(i32, String, zbus::zvariant::OwnedValue, u32)>) -> Vec<i32> {
         events
             .into_iter()
-            .filter_map(|(id, event_id, _, _)| linux_menu_event(id, &event_id).err().map(|_| id))
+            .filter_map(|(id, event_id, _, _)| self.dispatch(id, &event_id).err().map(|_| id))
             .collect()
     }
 }
@@ -2430,8 +2450,33 @@ mod linux_menu_tests {
     use super::*;
 
     #[test]
+    fn tray_labels_follow_the_editor_for_single_and_grouped_reads() {
+        use crate::i18n::Language::{English, Russian};
+        for (language, open, quit) in [
+            (English, "Show AK Configurator", "Quit AK Configurator"),
+            (
+                Russian,
+                "Открыть AK Configurator",
+                "Выйти из AK Configurator",
+            ),
+            (English, "Show AK Configurator", "Quit AK Configurator"),
+        ] {
+            let menu = LinuxTrayMenu(language);
+            let labels = menu
+                .get_group_properties(vec![1, 2], vec!["label".into()])
+                .unwrap();
+            for ((id, properties), expected) in labels.iter().zip([open, quit]) {
+                let single = menu.get_property(*id, "label").unwrap();
+                assert_eq!(<&str>::try_from(&single).unwrap(), expected);
+                assert_eq!(<&str>::try_from(&properties["label"]).unwrap(), expected);
+            }
+            assert_eq!(labels.len(), 2);
+        }
+    }
+
+    #[test]
     fn layout_obeys_parent_depth_and_property_filter() {
-        let menu = LinuxTrayMenu;
+        let menu = LinuxTrayMenu(crate::i18n::Language::English);
         let (_, (id, properties, children)) = menu.get_layout(0, 0, vec![]).unwrap();
         assert_eq!(id, 0);
         assert!(properties.contains_key("children-display"));
@@ -2449,7 +2494,7 @@ mod linux_menu_tests {
 
     #[test]
     fn grouped_menu_reads_and_invalid_ids_follow_contract() {
-        let menu = LinuxTrayMenu;
+        let menu = LinuxTrayMenu(crate::i18n::Language::English);
         let properties = menu
             .get_group_properties(vec![1, 2], vec!["enabled".into()])
             .unwrap();

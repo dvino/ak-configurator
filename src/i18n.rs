@@ -1989,3 +1989,31 @@ pub fn tr_text(language: Language, text: &str) -> String {
         other => other.to_owned(),
     }
 }
+
+#[cfg(test)]
+mod ak820_desktop_language_tests {
+    use super::{tr_catalog, Language};
+
+    #[test]
+    fn tray_and_linux_access_labels_use_the_selected_language() {
+        for (language, open, quit, setup) in [
+            (
+                Language::Russian,
+                "Открыть AK Configurator",
+                "Выйти из AK Configurator",
+                "Настроить доступ",
+            ),
+            (
+                Language::English,
+                "Show AK Configurator",
+                "Quit AK Configurator",
+                "Set up access",
+            ),
+        ] {
+            assert_eq!(tr_catalog(language, "tray.open"), open);
+            assert_eq!(tr_catalog(language, "tray.quit"), quit);
+            assert_eq!(tr_catalog(language, "ui.install_vial_udev_rules"), setup);
+            assert_eq!(tr_catalog(language, "ui.install_device_udev_rules"), setup);
+        }
+    }
+}

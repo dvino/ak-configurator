@@ -693,6 +693,8 @@ impl EntropyApp {
             test_connect_requests: None,
             #[cfg(not(target_arch = "wasm32"))]
             connect_hid: None,
+            #[cfg(target_os = "linux")]
+            linux_usb_setup_issue: None,
             #[cfg(all(test, target_os = "linux"))]
             test_device_scan_udev_access: None,
             #[cfg(not(target_arch = "wasm32"))]
