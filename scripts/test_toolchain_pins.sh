@@ -25,6 +25,11 @@ if [[ -n $asdf_rust && -n $image_rust && $asdf_rust != "$image_rust"* ]]; then
 	fail "rust is $asdf_rust in .tool-versions but $image_rust in the Dockerfile"
 fi
 
+desktop_rust="$(sed -n 's/^ *toolchain: *\([0-9.]*\) *$/\1/p' "$ROOT/.github/workflows/desktop-dev.yml")"
+if [[ $desktop_rust != "$asdf_rust" ]]; then
+	fail "desktop-dev uses Rust $desktop_rust, want the .tool-versions pin $asdf_rust"
+fi
+
 # То же для go-task: CI ставит его экшеном, и «3.x» там означало бы другой Task,
 # чем в образе.
 # shellcheck disable=SC2016  # это литерал sed-скрипта, а не подстановка шелла

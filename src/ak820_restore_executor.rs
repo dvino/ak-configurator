@@ -168,6 +168,13 @@ impl HidDevice {
         );
         progress.store(0, Ordering::Release);
         capture_check_cancel(cancel)?;
+        ensure!(
+            crate::ak820_current::RESTORE_AUTHORIZED
+                && self.ak820_image().is_some_and(
+                    |image| image.backup_authorized() && saved_writes_authorized(image)
+                ),
+            "No approved restore for this image"
+        );
         let scratch_progress = AtomicU32::new(0);
         let captured = self.ak820_capture_backup(cancel, &scratch_progress)?;
         ensure!(
@@ -508,56 +515,25 @@ mod tests {
         assert_eq!(macro_reads.get(), 1);
     }
     #[test]
-    fn planner_to_wire_keeps_both_encoder_directions_distinct() {
-        use crate::ak820_settings_backup::{
-            rgb_wire_for_profile, sha256, ImageIdentity, ValidatedArchive,
-        };
-        use crate::app::ak820_beta1_profiles::{matrix_profile, ProfileId};
-        let profile = ProfileId::Main;
-        let id = matrix_profile(profile).settings_identity.as_ref().unwrap();
-        let identity = ImageIdentity {
-            ihx_sha256: id.ihx_sha256.clone(),
-            code_sha256: id.code_sha256.clone(),
-            definition_sha256: id.definition_sha256.clone(),
-            schema: id.nvm_schema,
-        };
-        let mut before = vec![0; 0x2800];
-        before[..2].copy_from_slice(&[0xe6, 0xfe]);
-        before[37..40].copy_from_slice(&id.nvm_schema.to_le_bytes()[..3]);
-        before[24] = 5;
-        before[27] = 80;
-        before[0x7f1] = 16;
-        for i in 0..8 {
-            before[0x658 + i * 10 + 4..0x658 + i * 10 + 8].copy_from_slice(&[0x20, 8, 1, 0]);
+    fn unapproved_restore_neither_reads_nor_unlocks_a_loaded_keyboard() {
+        let plan = RestorePlan::untrusted_ui_fixture();
+        for image in [
+            ImageContract::Beta6,
+            ImageContract::Beta5(crate::app::ak820_profile::ProfileId::Main),
+        ] {
+            let (hid, recorder) = HidDevice::test_loaded_ak820_image(image);
+            let progress = AtomicU32::new(99);
+            assert!(hid
+                .ak820_restore_backup(
+                    &plan,
+                    &AtomicBool::new(false),
+                    &progress,
+                    || panic!("source callback"),
+                    |_| panic!("backup callback")
+                )
+                .is_err());
+            assert_eq!(progress.load(Ordering::Acquire), 0);
+            assert!(recorder.requests().is_empty());
         }
-        before[0x6a8..0x6c0]
-            .copy_from_slice(&crate::ak820_typed_storage::QmkSettings::default().encode());
-        let mut wanted = before.clone();
-        wanted[0x640..0x644].copy_from_slice(&[0, 4, 0, 5]);
-        let mut settings = crate::ak820_settings_model::settings_from_nvm(
-            &wanted,
-            &rgb_wire_for_profile(&wanted[24..32], false, profile).unwrap(),
-            true,
-        )
-        .unwrap();
-        crate::ak820_settings_model::apply_image_limitations(&mut settings, &identity);
-        let archive = ValidatedArchive {
-            source: identity.clone(),
-            manifest_sha256: "synthetic-host-model".into(),
-            manifest: serde_json::json!({"files":{"saved-nvm.bin":{"size":wanted.len(),"sha256":sha256(&wanted)}}}),
-            settings,
-        };
-        let plan =
-            crate::ak820_restore_plan::plan_restore(&archive, &wanted, profile, &identity, &before)
-                .unwrap();
-        let packets: Vec<_> = plan
-            .steps()
-            .iter()
-            .map(|step| compile(step, ImageContract::Beta3(profile)).unwrap())
-            .collect();
-        assert_eq!(packets.len(), 2);
-        assert_eq!(packets[0][..7], [0xfe, 4, 0, 0, 0, 0, 5]);
-        assert_eq!(packets[1][..7], [0xfe, 4, 0, 0, 1, 0, 4]);
-        assert_eq!(&plan.expected_nvm()[0x640..0x644], &[0, 4, 0, 5]);
     }
 }

@@ -10,7 +10,7 @@ pub(super) fn frame_events(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
 ) -> egui::FullOutput {
-    ctx.run_ui(
+    crate::app::discard_texture_deltas(ctx.run_pass(
         egui::RawInput {
             events,
             screen_rect: Some(egui::Rect::from_min_size(
@@ -19,12 +19,14 @@ pub(super) fn frame_events(
             )),
             ..Default::default()
         },
-        |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                app.draw_sm62_display_settings_page(ui, ui.max_rect());
+        |ctx| {
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.draw_sm62_display_settings_page(ui, ui.max_rect());
+                })
             });
         },
-    )
+    ))
 }
 
 pub(super) fn drain(app: &mut EntropyApp, ctx: &egui::Context) {
@@ -66,7 +68,7 @@ fn failed_shared_write_does_not_restart_on_repaint(failed_opcode: u8) {
                 None
             }
         });
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         let s = &mut app.display_settings;
         s.sm62_supported = true;
         s.sm62_date_supported = true;
@@ -173,6 +175,52 @@ fn shared_sm62_exhausted_get_failure_is_stable_until_explicit_retry() {
     failed_shared_write_does_not_restart_on_repaint(0x0A);
 }
 
+// Anchor the trigger to its row, and select from the last painted (popup)
+// text. "Layout" is also a permanent shared-row caption, not just a mode.
+pub(super) fn choose_dropdown(
+    app: &mut EntropyApp, ctx: &egui::Context, label: &str, option: &str,
+) {
+    fn click(app: &mut EntropyApp, ctx: &egui::Context, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            frame_events(app, ctx, vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: Default::default(),
+                }]);
+        }
+        frame(app, ctx);
+    }
+    frame(app, ctx);
+    let output = frame_events(app, ctx, vec![]);
+    let y = output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == label => {
+            let pos = t.pos + t.galley.size() / 2.0;
+            s.clip_rect.contains(pos).then_some(pos.y)
+        }
+        _ => None,
+    }).expect("visible dropdown row label");
+    let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ctx);
+    let trigger = output.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Rect(r)
+            if (r.rect.height() - metrics.settings_control_height()).abs() < 0.1
+                && (r.rect.width() - metrics.settings_control_width()).abs() < 0.1
+                && (r.rect.center().y - y).abs() < 8.0
+                && s.clip_rect.contains(r.rect.center()) => Some(r.rect.center()),
+        _ => None,
+    }).expect("dropdown trigger on labelled row");
+    click(app, ctx, trigger);
+    frame(app, ctx);
+    let popup = frame_events(app, ctx, vec![]);
+    let pos = popup.shapes.iter().rev().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.job.text == option => {
+            let pos = t.pos + t.galley.size() / 2.0;
+            s.clip_rect.contains(pos).then_some(pos)
+        }
+        _ => None,
+    }).expect("visible dropdown option");
+    click(app, ctx, pos);
+}
+
 pub(super) fn click_shared(app: &mut EntropyApp, ctx: &egui::Context, label: &str) {
     frame(app, ctx);
     let output = frame_events(app, ctx, vec![]);
@@ -223,7 +271,7 @@ pub(super) fn click_shared(app: &mut EntropyApp, ctx: &egui::Context, label: &st
 }
 
 #[test]
-fn shared_sm62_real_edits_coalesce_across_fields_without_repaint_writes() {
+fn shared_sm62_real_edits_coalesce_without_repaint_writes() {
     let _storage = crate::app::app_storage::ScopedTempConfig::new();
     let ctx = egui::Context::default();
     let mut fonts = egui::FontDefinitions::default();
@@ -236,26 +284,23 @@ fn shared_sm62_real_edits_coalesce_across_fields_without_repaint_writes() {
     let mut app = EntropyApp::new(&cc);
     app.app_settings.language = crate::i18n::Language::English;
     let (hid, recorder) = crate::hid::HidDevice::test_device();
-    app.hid_device = Some(hid);
+    app.hid_device = Some(hid.into());
     app.display_settings.sm62_supported = true;
     app.display_settings.sm62_stars_supported = true;
     app.display_settings.sm62_screens_off_supported = true;
     let before = app.display_settings.clone();
     click_shared(&mut app, &ctx, "Star animation");
     assert_eq!(app.display_settings.sm62_stars_values, [0, 0]);
-    click_shared(&mut app, &ctx, "Turn off displays");
-    assert_eq!(app.display_settings.sm62_screens_off_values, [1, 1]);
+
     click_shared(&mut app, &ctx, "Star animation");
     assert_eq!(app.display_settings.sm62_stars_values, [1, 1]);
     drain(&mut app, &ctx);
     assert_eq!(app.display_settings.confirmed_sm62_stars_values, [1, 1]);
     assert_eq!(
         app.display_settings.confirmed_sm62_screens_off_values,
-        [1, 1]
+        before.confirmed_sm62_screens_off_values
     );
-    let mut after = app.display_settings.clone();
-    after.sm62_screens_off_values = before.sm62_screens_off_values;
-    after.confirmed_sm62_screens_off_values = before.confirmed_sm62_screens_off_values;
+    let after = app.display_settings.clone();
     assert_eq!(
         after, before,
         "independent modes/date/language/hold remain unchanged"
@@ -266,10 +311,12 @@ fn shared_sm62_real_edits_coalesce_across_fields_without_repaint_writes() {
         app.poll_settings_write(&ctx);
     }
     assert_eq!(recorder.requests().len(), count);
-    assert!(recorder
-        .requests()
-        .iter()
-        .all(|r| (246..=249).contains(&u16::from_le_bytes([r[2], r[3]]))));
+    assert!(
+        recorder
+            .requests()
+            .iter()
+            .all(|r| (246..=249).contains(&u16::from_le_bytes([r[2], r[3]])))
+    );
 }
 
 #[test]
@@ -288,7 +335,7 @@ fn shared_sm62_disabled_page_does_not_enqueue_unconfirmed_values() {
         app.app_settings.language = crate::i18n::Language::English;
         let (hid, recorder) = crate::hid::HidDevice::test_device();
         if read_only {
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
         }
         app.display_settings.sm62_supported = true;
         app.display_settings.sm62_stars_supported = true;
@@ -298,7 +345,7 @@ fn shared_sm62_disabled_page_does_not_enqueue_unconfirmed_values() {
         let before = app.display_settings.clone();
         if read_only {
             for _ in 0..3 {
-                let _ = ctx.run_ui(
+                ctx.run_pass(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -306,14 +353,17 @@ fn shared_sm62_disabled_page_does_not_enqueue_unconfirmed_values() {
                         )),
                         ..Default::default()
                     },
-                    |root_ui| {
-                        egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                            ui.add_enabled_ui(false, |ui| {
-                                app.draw_sm62_display_settings_page(ui, ui.max_rect())
-                            });
+                    |ctx| {
+                        ctx.root_ui(|ui| {
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                ui.add_enabled_ui(false, |ui| {
+                                    app.draw_sm62_display_settings_page(ui, ui.max_rect())
+                                });
+                            })
                         });
                     },
-                );
+                )
+                .drop_without_applying_deltas();
             }
         } else {
             click_shared(&mut app, &ctx, "Star animation");

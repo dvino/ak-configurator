@@ -159,7 +159,7 @@ impl EntropyApp {
             return;
         }
         self.main_menu_tab = MainMenuTab::Keyboard;
-        self.keycode_picker.open = false;
+        self.keycode_picker.reset_picker_session();
         self.selected_key = None;
         self.selected_encoder = None;
         self.hover_layer = None;
@@ -257,7 +257,7 @@ mod tests {
         app.jump_back_stack.push(2);
         let ctx = egui::Context::default();
         let mut handled = false;
-        let _ = ctx.run_ui(
+        ctx.run_ui(
             egui::RawInput {
                 events: vec![egui::Event::Key {
                     key: egui::Key::Escape,
@@ -272,7 +272,8 @@ mod tests {
                 app.editing_layout_visibility = true;
                 handled = app.finish_layout_visibility_edit_on_input(ui.ctx());
             },
-        );
+        )
+        .drop_without_applying_deltas();
         assert!(handled);
         assert!(!app.editing_layout_visibility);
         assert_eq!(app.selected_layer, 4);
@@ -282,7 +283,7 @@ mod tests {
         let pos = egui::pos2(15.0, 15.0);
         app.editing_layout_visibility = true;
         for pressed in [true, false] {
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     events: vec![
                         egui::Event::PointerMoved(pos),
@@ -296,7 +297,8 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| handled = app.finish_layout_visibility_edit_on_input(ui.ctx()),
-            );
+            )
+            .drop_without_applying_deltas();
         }
         assert!(handled);
         assert!(!app.editing_layout_visibility);
@@ -312,11 +314,11 @@ mod tests {
         ).unwrap());
         app.current_encoder_visibility_id = "vial_1111_test".to_owned();
         app.main_menu_tab = MainMenuTab::Settings;
-        app.keycode_picker.open = true;
+        app.keycode_picker.open_full_key_picker(app.keycode_picker.selected_tab);
         app.start_layout_visibility_edit();
         assert!(app.main_menu_tab == MainMenuTab::Keyboard);
         assert!(app.editing_layout_visibility);
-        assert!(!app.keycode_picker.open);
+        assert!(!app.keycode_picker.is_open());
         assert!(app.selected_key.is_none());
     }
 
@@ -376,7 +378,7 @@ mod tests {
         app.start_layout_visibility_edit();
         let ctx = egui::Context::default();
         let frame = |app: &mut EntropyApp, events| {
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -400,7 +402,8 @@ mod tests {
                         },
                     );
                 },
-            );
+            )
+            .drop_without_applying_deltas();
         };
         let click = |app: &mut EntropyApp, pos| {
             frame(app, vec![egui::Event::PointerMoved(pos)]);
@@ -448,7 +451,7 @@ mod tests {
         app.editing_layout_visibility = false;
         assert!(!app.main_layout_key_visible(&layout, &layout.keys[0]));
         assert!(!app.main_layout_encoder_visible(&layout, &layout.encoders[0]));
-        assert!(!app.keycode_picker.open);
+        assert!(!app.keycode_picker.is_open());
         assert_eq!(layout.layers[0][0].vial_keycode(), 4);
         assert_eq!(layout.encoder_layers[0][0], 2);
 
@@ -468,7 +471,7 @@ mod tests {
         let ctx = egui::Context::default();
         let pos = egui::pos2(300.0, 140.0);
         for pressed in [true, false] {
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -500,9 +503,10 @@ mod tests {
                         },
                     );
                 },
-            );
+            )
+            .drop_without_applying_deltas();
         }
-        assert!(!app.keycode_picker.open);
+        assert!(!app.keycode_picker.is_open());
     }
 
     #[test]
@@ -534,21 +538,31 @@ mod tests {
             .toggle_encoder(1);
         let reloaded: AppSettings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-        assert!(reloaded.layout_element_visibility["vial_1111_keyboard-a"]
-            .hidden_keys
-            .contains(&(2, 4)));
-        assert!(reloaded.layout_element_visibility["vial_2222_keyboard-b"]
-            .hidden_encoders
-            .contains(&1));
-        assert!(reloaded.layout_element_visibility["vial_1111_keyboard-a"]
-            .hidden_encoders
-            .is_empty());
-        assert!(reloaded.layout_element_visibility["vial_2222_keyboard-b"]
-            .hidden_keys
-            .is_empty());
-        assert!(serde_json::from_str::<AppSettings>("{}")
-            .unwrap()
-            .layout_element_visibility
-            .is_empty());
+        assert!(
+            reloaded.layout_element_visibility["vial_1111_keyboard-a"]
+                .hidden_keys
+                .contains(&(2, 4))
+        );
+        assert!(
+            reloaded.layout_element_visibility["vial_2222_keyboard-b"]
+                .hidden_encoders
+                .contains(&1)
+        );
+        assert!(
+            reloaded.layout_element_visibility["vial_1111_keyboard-a"]
+                .hidden_encoders
+                .is_empty()
+        );
+        assert!(
+            reloaded.layout_element_visibility["vial_2222_keyboard-b"]
+                .hidden_keys
+                .is_empty()
+        );
+        assert!(
+            serde_json::from_str::<AppSettings>("{}")
+                .unwrap()
+                .layout_element_visibility
+                .is_empty()
+        );
     }
 }

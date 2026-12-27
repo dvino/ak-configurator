@@ -58,9 +58,18 @@ impl Recorder {
             return;
         }
         let family = match data.first() {
+            Some(0x07 | 0x09) => "lighting_command",
+            Some(0x05 | 0x0f) => "settings_command",
+            Some(0xfe)
+                if matches!(data.get(1), Some(4 | 6..=8 | 11))
+                    || (data.get(1) == Some(&13) && matches!(data.get(2), Some(2 | 4 | 6))) =>
+            {
+                "vial_command"
+            }
             Some(0xfd) => match data.get(1) {
                 Some(0) => "code_or_nvm_read",
                 Some(1) => "diagnostic_status",
+                Some(2) => "indicator_command",
                 _ => "extension",
             },
             Some(0xfe) => "vial_identity_or_getter",

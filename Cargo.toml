@@ -1,6 +1,6 @@
 [package]
 name = "ak-configurator"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2-dev"
 edition = "2021"
 description = "Native configurator for supported AK820 firmware, based on Entropy"
 authors = ["Ergohaven"]
@@ -20,6 +20,7 @@ include = [
     "assets/**",
     "build.rs",
     "i18n/**",
+    "key_legends/**",
     "linux/**",
     "src/**",
 ]
@@ -30,6 +31,8 @@ path = "src/main.rs"
 
 [build-dependencies]
 winresource = "0.1"
+serde = { version = "1", features = ["derive"] }
+toml = "=0.8.2"
 
 [features]
 default = []
@@ -38,8 +41,8 @@ mcp = ["dep:rmcp", "dep:tokio", "dep:schemars"]
 mcp-mock = ["mcp"]
 
 [dependencies]
-eframe = { version = "0.34.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "web_screen_reader", "x11"] }
-egui = "0.34.3"
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "wayland", "web_screen_reader", "x11"] }
+egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "=0.10.9"
@@ -58,6 +61,8 @@ ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 postcard = "1"
 rmk-types = { git = "https://github.com/ergohaven/rmk.git", rev = "99cdcd542600eb1a439675455997fe7cf3928600", default-features = false }
+# Rynk boards: the ergohaven Rynk firmware revision, moves with every firmware sync.
+rmk-types-rynk = { package = "rmk-types", git = "https://github.com/ergohaven/rmk.git", rev = "8e23bda13a780c92b8bd63e46a8310af02300750", default-features = false, features = ["host", "ergohaven"] }
 semver = "1"
 url = "2"
 rmcp = { version = "=3.8.0", optional = true, default-features = false, features = ["server", "macros", "transport-io"] }
@@ -65,6 +70,10 @@ tokio = { version = "1", optional = true, features = ["rt", "io-std", "time", "s
 schemars = { version = "1", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Blocks on nusb's hotplug stream in the Rynk board watcher.
+futures-lite = "2"
+# Rynk boards over USB: the vendor bulk interface, claimed without libusb.
+nusb = "0.2"
 rfd = "0.15"
 tempfile = "3"
 ureq = { version = "2", features = ["json"] }
@@ -77,7 +86,7 @@ hidapi = "2.6"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.22"
-windows-sys = { version = "0.60", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Devices_HumanInterfaceDevice", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Globalization", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.60", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Devices_HumanInterfaceDevice", "Win32_Storage_FileSystem", "Win32_Security", "Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Com", "Win32_Globalization", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.56", features = ["Foundation", "Foundation_Collections", "Media_Control", "Win32_Media_Audio_Endpoints", "Win32_System_Com_StructuredStorage"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -85,17 +94,21 @@ windows = { version = "0.56", features = ["Foundation", "Foundation_Collections"
 # prevents hidapi from trying to seize the whole keyboard, which macOS rejects.
 hidapi = { version = "2.6", features = ["macos-shared-device"] }
 dispatch2 = "0.3.1"
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 objc = "0.2"
 tray-icon = "0.22"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-channel = "2"
 dbus = { version = "0.9", features = ["vendored"] }
-futures-lite = "2"
 hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev"] }
 kdotool = { version = "0.3", default-features = false }
+ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"] }
 x11-dl = "2"
-zbus = "5.16"
+zbus = "5.19"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -117,4 +130,8 @@ strip = true
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.34", default-features = false }
+egui_kittest = { version = "0.37", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Peer-to-peer connections let D-Bus tests run a peer without a session bus.
+zbus = { version = "5.19", features = ["p2p"] }

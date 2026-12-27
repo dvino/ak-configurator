@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(feature = "mcp")]
+#[path = "ak820_connection/snapshot.rs"]
+pub(crate) mod snapshot;
+
 const EXPECTED_LAYERS: usize = 6;
 const EXPECTED_ROWS: usize = 16;
 const EXPECTED_COLS: usize = 8;
@@ -77,6 +81,9 @@ fn load_verified_ak820(
     let image = dev_conn
         .ak820_image()
         .ok_or("AK820 image has not been verified")?;
+    if image != crate::ak820::ImageContract::Beta6 {
+        return Err("Unsupported AK820 build. Connect the matching beta.6 keyboard.".into());
+    }
     progress("Reading AK820 protocol identity…")?;
     let via_protocol = dev_conn
         .get_protocol_version()
@@ -172,7 +179,7 @@ fn load_verified_ak820(
             let index = layer * layout.rows * layout.cols
                 + key.row as usize * layout.cols
                 + key.col as usize;
-            if !image.supports_keycode(keymap[index], ak820_beta1_profiles::KeycodeSource::Matrix) {
+            if !image.supports_keycode(keymap[index], ak820_profile::KeycodeSource::Matrix) {
                 return Err("AK820 keymap contains an action unavailable in this profile".into());
             }
             layout.layers[layer][key_index] = keymap[index].into();
@@ -185,9 +192,10 @@ fn load_verified_ak820(
         let (ccw, cw) = dev_conn
             .get_encoder(layer as u8, 0)
             .map_err(|e| format!("Encoder read failed for layer {layer}: {e:#}"))?;
-        if [ccw, cw].iter().any(|&code| {
-            !image.supports_keycode(code, ak820_beta1_profiles::KeycodeSource::Encoder)
-        }) {
+        if [ccw, cw]
+            .iter()
+            .any(|&code| !image.supports_keycode(code, ak820_profile::KeycodeSource::Encoder))
+        {
             return Err(
                 "AK820 encoder contains an action unavailable for this source/profile".into(),
             );
@@ -220,11 +228,7 @@ fn load_verified_ak820(
                 "AK820 combo {index} is invalid; settings remain read-only."
             ));
         }
-        combo_entries.push(ComboEntry {
-            keys,
-            output: output.into(),
-            layer: None,
-        });
+        combo_entries.push(ComboEntry::from_vial(keys, output, None));
     }
 
     progress("Reading AK820 RGB state…")?;
@@ -258,6 +262,7 @@ fn load_verified_ak820(
             .map_err(|e| format!("AK820 LED mapping: {e:#}"))?;
     }
     let rgb_settings = RgbSettingsState {
+        loaded: true,
         supported: true,
         kind: RgbSupportKind::VialRgb,
         effect,
@@ -295,25 +300,15 @@ fn load_verified_ak820(
     let mut tap_hold_settings = TapHoldSettingsState::default();
     let mut grave_escape_settings = GraveEscapeSettingsState::default();
     let mut supported_qmk_settings = Vec::new();
+    let mut ak820_key_behavior = None;
     if image.profile().is_some() {
         progress("Reading and reconciling AK820 module storage…")?;
         let nvm = dev_conn
             .ak820_read_rom(0xC700, 0x2800)
             .map_err(|e| format!("Complete NVM read failed: {e:#}"))?;
-        let metadata = if matches!(
-            image,
-            crate::ak820::ImageContract::Beta4(_) | crate::ak820::ImageContract::Beta5(_)
-        ) {
-            let layout = crate::ak820_settings_model::validate_nvm_structure(&nvm, image.schema())?;
-            crate::ak820_qs_versioned_offline::SettingsRecord::decode_for_formats(
-                &nvm[0x6a8..0x6c0],
-                crate::ak820_settings_model::exact_qs_format(image)?,
-                crate::ak820_settings_model::exact_qs_format(image)?,
-            )?;
-            layout.validate_macros(&nvm)?
-        } else {
-            crate::ak820_settings_model::validate_nvm(&nvm, image.schema())?
-        };
+        let storage = crate::ak820_settings_model::validate_nvm_structure(&nvm, image.schema())?;
+        let qs = crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])?;
+        let metadata = storage.validate_macros(&nvm)?;
         if nvm[..40] != saved_header
             || nvm[0x40..0x640]
                 != keymap
@@ -340,31 +335,12 @@ fn load_verified_ak820(
         }
         // Derivation checks the saved Combo marker/version before comparing
         // its exposed wire fields. Reserved storage bytes remain untouched.
-        if matches!(
-            image,
-            crate::ak820::ImageContract::Beta4(_) | crate::ak820::ImageContract::Beta5(_)
-        ) {
-            crate::ak820_settings_model::settings_from_nvm_for_formats_offline(
-                &nvm,
-                &[effect as u8, 0, speed, hue, saturation, brightness],
-                true,
-                crate::ak820_settings_model::exact_qs_format(image)?,
-                crate::ak820_settings_model::exact_qs_format(image)?,
-                crate::ak820_settings_model::OfflineSettingsCapabilities {
-                    combo_media: image
-                        .matrix_profile()
-                        .and_then(|profile| profile.settings_identity.as_ref())
-                        .ok_or("Missing exact settings identity")?
-                        .combo_media,
-                },
-            )?;
-        } else {
-            crate::ak820_settings_model::settings_from_nvm(
-                &nvm,
-                &[effect as u8, 0, speed, hue, saturation, brightness],
-                true,
-            )?;
-        }
+        crate::ak820_settings_model::settings_from_nvm_for_contract(
+            &nvm,
+            &[effect as u8, 0, speed, hue, saturation, brightness],
+            true,
+            Some(image),
+        )?;
         for (index, combo) in combo_entries.iter().enumerate() {
             let raw = &nvm[0x658 + index * 10..0x662 + index * 10];
             let keys = [
@@ -373,37 +349,15 @@ fn load_verified_ak820(
                 0,
                 0,
             ];
-            if keys != combo.keys
-                || u16::from_le_bytes([raw[8], raw[9]]) != combo.output.vial_keycode()
-            {
+            let output = u16::from_le_bytes([raw[8], raw[9]]);
+            if combo != &ComboEntry::from_vial(keys, output, None) {
                 return Err("AK820 Combo getter differs from NVM".into());
             }
         }
-        let (settings, tap_dance_extensions, key_override_extensions) = if matches!(
-            image,
-            crate::ak820::ImageContract::Beta4(_) | crate::ak820::ImageContract::Beta5(_)
-        ) {
-            let settings = crate::ak820_qs_versioned_offline::SettingsRecord::decode_for_formats(
-                &nvm[0x6a8..0x6c0],
-                crate::ak820_settings_model::exact_qs_format(image)?,
-                crate::ak820_settings_model::exact_qs_format(image)?,
-            )?;
-            let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(&nvm)?;
-            let settings = image
-                .qsid_ids()
-                .iter()
-                .map(|&id| Ok((id, settings.get(id)?)))
-                .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
-            (settings, extensions.tap_dance, extensions.key_overrides)
-        } else {
-            let extensions = crate::ak820_typed_storage::Extensions::decode_nvm(&nvm)?;
-            let settings = image
-                .qsid_ids()
-                .iter()
-                .map(|&id| Ok((id, extensions.settings.get(id)?)))
-                .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
-            (settings, extensions.tap_dance, extensions.key_overrides)
-        };
+        ak820_key_behavior = Some(qs.clone());
+        let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(&nvm)?;
+        let tap_dance_extensions = extensions.tap_dance;
+        let key_override_extensions = extensions.key_overrides;
         supported_qmk_settings = dev_conn
             .query_qmk_settings()
             .map_err(|e| format!("QMK Settings query failed: {e:#}"))?;
@@ -417,7 +371,7 @@ fn load_verified_ak820(
                 dev_conn.get_qmk_setting_u16(id)
             }
             .map_err(|e| format!("QSID {id} read failed: {e:#}"))?;
-            if settings.get(&id) != Some(&actual) {
+            if qs.get(id)? != actual {
                 return Err(format!(
                     "AK820 QSID {id} getter differs from stored settings"
                 ));
@@ -498,8 +452,9 @@ fn load_verified_ak820(
                 ));
             }
             key_override_entries.push(KeyOverrideEntry {
-                trigger: row.trigger,
-                replacement: row.replacement,
+                trigger: row.trigger.into(),
+                replacement: row.replacement.into(),
+                native: None,
                 layers: row.layers,
                 trigger_mods: row.mods,
                 negative_mod_mask: row.negative,
@@ -531,14 +486,17 @@ fn load_verified_ak820(
     let about_info = DeviceAboutInfo {
         manufacturer: dev.manufacturer.clone(),
         product: dev.name.clone(),
+        definition_product_name: None,
         vendor_id: dev.vendor_id,
         product_id: dev.product_id,
         path: dev.path.clone(),
         firmware_version: Some(image.label()),
         supports_application_layouts: false,
+        application_layout_geometry: None,
         application_layout_probe_failed: false,
         firmware_update_target: None,
         supports_battery_halves: false,
+        battery_refresh_mode: BatteryRefreshMode::Legacy,
         battery_halves: None,
         via_protocol,
         vial_protocol,
@@ -556,23 +514,28 @@ fn load_verified_ak820(
         caps_word_ruleset,
         layer_lock: false,
         qmk_settings: !supported_qmk_settings.is_empty(),
+        rynk: None,
     };
     let layer_names_from_firmware = vec![false; layer_count];
     Ok(ConnectResult {
+        ak820_key_behavior,
         device_name: dev.name.clone(),
         keyboard_id,
         vial_unlock_status: Some(vial_unlock_status),
-        hid_device: Some(dev_conn),
+        hid_device: Some(dev_conn.into()),
         layout,
         layer_count,
         about_info,
         macro_texts,
         supports_macro_ext_keycodes: true,
         supports_rmk_native_key_actions: false,
+        supports_universal_numero: false,
         supports_universal_symbols: false,
         supports_universal_russian_letters: false,
+        supports_extended_russian_letters: false,
         supports_rmk_native_combo_output: false,
         supports_rmk_native_tap_dance_actions: false,
+        magic_keycodes: crate::keycode::QMK_MAGIC_KEYCODE_ALL_MASK,
         supports_rmk_combo_layers: false,
         macro_ext_keycodes_disabled_reason: None,
         tap_dance_entries,
@@ -595,6 +558,9 @@ fn load_verified_ak820(
         key_override_entries,
         alt_repeat_entries: Vec::new(),
         vial_features: VialFeatureSupport {
+            action_firmware: crate::action_support::FirmwareFamily::Qmk,
+            action_evidence: Default::default(),
+            universal_macros: false,
             caps_word: true,
             layer_lock: false,
             persistent_default_layer: false,
@@ -604,16 +570,13 @@ fn load_verified_ak820(
         layer_names_from_firmware,
         supported_qmk_settings,
         deferred_load: DeferredDeviceLoadState::complete(layer_count),
+        rynk_read_losses: Vec::new(),
     })
 }
 
 #[cfg(test)]
 #[path = "ak820_connection_tests.rs"]
 mod protocol_tests;
-
-#[cfg(test)]
-#[path = "ak820_beta2_connection_tests.rs"]
-mod beta2_protocol_tests;
 
 #[cfg(test)]
 mod tests {

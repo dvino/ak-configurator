@@ -22,9 +22,9 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
 
-      # Read version from Cargo.toml so the flake never drifts from the crate.
+      # Share the public package label with the other release formats.
       cargoToml = fromTOML (builtins.readFile ./Cargo.toml);
-      version = cargoToml.package.version;
+      version = cargoToml.package.metadata.entropy.public-version or cargoToml.package.version;
 
       # Compile-time native deps, resolved through pkg-config.
       #   gtk3/glib  - rfd 0.15 uses the GTK3 backend for file dialogs
@@ -60,11 +60,19 @@
           libxcb
         ];
 
-      # Upstream ships no icon for Linux (only assets/entropy.ico for Windows);
-      # scripts/build_linux_appimage.sh generates this SVG inline. Same artwork.
+      # Programs the host-data media lane runs on Linux: playerctl, and gdbus
+      # (glib's bin output) when playerctl finds nothing. A plain NixOS desktop
+      # has neither on PATH. nix/checks.nix greps the wrapper for both.
+      runtimeTools =
+        pkgs: with pkgs; [
+          playerctl
+          glib
+        ];
+
+      # Keep the flake's icon artwork under the shared launcher identity.
       iconSvg =
         pkgs:
-        pkgs.writeText "entropy.svg" ''
+        pkgs.writeText "entropy-eh.svg" ''
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
             <rect width="256" height="256" rx="48" fill="#101828"/>
             <path d="M63 68h130v34H103v35h80v34h-80v-23H63V68z" fill="#5EEAD4"/>
@@ -81,7 +89,7 @@
         in
         rec {
           entropy = pkgs.rustPlatform.buildRustPackage {
-            pname = "entropy";
+            pname = "entropy-eh";
             inherit version;
             src = self;
 
@@ -89,6 +97,7 @@
               lockFile = ./Cargo.lock;
               outputHashes = {
                 "rmk-config-0.6.1" = "sha256-hTmYQ5aPdrSOBok4AbzLzW/qCX17gjVC80wMsvZlT88=";
+                "rmk-config-0.8.0" = "sha256-jgZOYE3L064VVMugEbJ58Od0Pjkq8ksIt5jpwzbHOi4=";
               };
             };
 
@@ -96,7 +105,6 @@
               pkg-config
               # rfd pops GTK dialogs: needs GSettings schemas and pixbuf loaders.
               wrapGAppsHook3
-              copyDesktopItems
             ];
 
             buildInputs = commonNativeDeps pkgs;
@@ -104,6 +112,8 @@
             # Unit tests are pure (i18n catalogs, layout parsing, bundled script
             # contents) — no keyboard, X server or network needed.
             doCheck = true;
+            # Runs the KWin script in tests.
+            nativeCheckInputs = [ pkgs.nodejs ];
             # Sandboxed builders have a non-writable HOME. Keep all test outputs
             # local to this check, without disabling persistence tests.
             preCheck = ''
@@ -114,41 +124,27 @@
               mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
             '';
 
-            desktopItems = [
-              (pkgs.makeDesktopItem {
-                name = "entropy";
-                exec = "entropy";
-                icon = "entropy";
-                desktopName = "Entropy";
-                comment = cargoToml.package.description;
-                categories = [
-                  "Utility"
-                  "Settings"
-                ];
-                keywords = [
-                  "keyboard"
-                  "vial"
-                  "qmk"
-                  "rmk"
-                ];
-              })
-            ];
-
             postInstall = ''
+              mv "$out/bin/entropy" "$out/bin/entropy-eh"
+              install -Dm644 packaging/linux/entropy-eh.desktop \
+                "$out/share/applications/entropy-eh.desktop"
+              install -Dm644 packaging/linux/com.ergohaven.entropy.metainfo.xml \
+                "$out/share/metainfo/com.ergohaven.entropy.metainfo.xml"
               install -Dm644 ${iconSvg pkgs} \
-                $out/share/icons/hicolor/scalable/apps/entropy.svg
+                "$out/share/icons/hicolor/scalable/apps/entropy-eh.svg"
             '';
 
             preFixup = ''
               gappsWrapperArgs+=(
                 --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath (runtimeLibs pkgs)}"
+                --prefix PATH : "${lib.makeBinPath (runtimeTools pkgs)}"
               )
             '';
 
             meta = {
               inherit (cargoToml.package) description homepage;
               license = lib.licenses.gpl3Plus;
-              mainProgram = "entropy";
+              mainProgram = "entropy-eh";
               platforms = supportedSystems;
             };
           };
@@ -258,6 +254,8 @@
               pkg-config
               # scripts/check_i18n.py
               python3
+              # Runs the KWin script in tests.
+              nodejs
             ];
 
             buildInputs = commonNativeDeps pkgs;

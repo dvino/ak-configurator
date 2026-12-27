@@ -1,8 +1,61 @@
 //! Inline browser for callers that own the selection and subsequent validation.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+pub(super) fn read_sized_file(path: &Path, max_bytes:u64) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Path is not a regular file".into());
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|e| e.to_string())?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let opened_metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !opened_metadata.is_file() {
+        return Err("Path is not a regular file".into());
+    }
+    if opened_metadata.len() > max_bytes {
+        return Err("File exceeds size limit".into());
+    }
+    // Also bound a growing file after metadata was read. Never allocate using
+    // untrusted metadata; take permits at most one extra byte for overflow.
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("File exceeds size limit".into());
+    }
+    Ok(bytes)
+}
+
+pub(super) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    temporary.write_all(bytes).map_err(|e| e.to_string())?;
+    temporary.flush().map_err(|e| e.to_string())?;
+    temporary.as_file().sync_all().map_err(|e| e.to_string())?;
+    // Persist errors may contain the private destination path. Return only
+    // the underlying OS error; local UI is the sole consumer of these errors.
+    temporary
+        .persist_noclobber(path)
+        .map_err(|e| e.error.to_string())?;
+    Ok(())
+}
 
 const MAX_ENTRIES: usize = 500;
 static LISTING_BUSY: AtomicBool = AtomicBool::new(false);
@@ -173,6 +226,7 @@ fn load_directory(path: &Path) -> std::io::Result<Page> {
 /// Own one instance per active picker. `show` returns a result only once.
 /// Callers must validate the returned path and their own operation/device generation.
 pub(crate) struct FileBrowser {
+    native: Option<egui::Id>,
     directory: PathBuf,
     mode: BrowserMode,
     listing: Option<Listing>,
@@ -188,9 +242,69 @@ pub(crate) enum BrowserResult {
 }
 
 impl FileBrowser {
+    pub(super) fn native_available(app: &super::EntropyApp) -> bool {
+        let desktop = !cfg!(target_os = "linux")
+            || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+        !cfg!(test) && !app.headless && desktop && app.pending_file_dialog.is_none()
+    }
+
+    /// Use the same nonblocking platform picker as layout import. The local
+    /// browser remains available without a desktop portal and in offline tests.
+    pub(super) fn pick(
+        app: &mut super::EntropyApp,
+        directory: PathBuf,
+        mode: BrowserMode,
+        ctx: &egui::Context,
+    ) -> Self {
+        if Self::native_available(app) && mode != BrowserMode::FileAndDirectory
+        {
+            Self::native(app, directory, mode, None)
+        } else {
+            Self::new(directory, mode, ctx)
+        }
+    }
+
+    /// Saving a new file needs a destination, not an already existing file.
+    /// The local browser selects the parent for the caller's filename field.
+    pub(super) fn save(app: &mut super::EntropyApp, directory: PathBuf, suggested_name: &str, ctx: &egui::Context) -> Self {
+        if Self::native_available(app) {
+            Self::native(app, directory, BrowserMode::File, Some(suggested_name))
+        } else {
+            Self::new(directory, BrowserMode::Directory, ctx)
+        }
+    }
+
+    fn native(app: &mut super::EntropyApp, directory: PathBuf, mode: BrowserMode, save_name: Option<&str>) -> Self {
+        use super::file_dialog::FileDialogAction;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let token = egui::Id::unique(("ak820_file_browser", NEXT.fetch_add(1, Ordering::Relaxed)));
+        let mut dialog = rfd::FileDialog::new();
+        if directory.is_absolute() {
+            dialog = dialog.set_directory(&directory);
+        }
+        if let Some(name) = save_name {
+            dialog = dialog.set_file_name(name);
+        }
+        app.spawn_file_dialog(
+            FileDialogAction::Ak820Path { token, directory: mode == BrowserMode::Directory },
+            dialog,
+            save_name.is_some(),
+        );
+        Self {
+            native: Some(token),
+            directory,
+            mode,
+            listing: None,
+            error: None,
+            pending: None,
+            cursor: None,
+        }
+    }
+
     /// `initial_directory` is supplied by the caller without filesystem access on the UI thread.
     pub(crate) fn new(initial_directory: PathBuf, mode: BrowserMode, ctx: &egui::Context) -> Self {
         let mut browser = Self {
+            native: None,
             directory: initial_directory,
             mode,
             listing: None,
@@ -244,6 +358,18 @@ impl FileBrowser {
 
     /// Render inside the caller's existing page; remove the instance after a result.
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, russian: bool) -> Option<BrowserResult> {
+        if let Some(token) = self.native {
+            let result = ui.ctx().data_mut(|d| d.remove_temp::<Option<PathBuf>>(token));
+            return match result {
+                Some(Some(path)) if self.mode == BrowserMode::Directory => Some(BrowserResult::Directory(path)),
+                Some(Some(path)) => Some(BrowserResult::Selected(path)),
+                Some(None) => Some(BrowserResult::Cancelled),
+                None => {
+                    ui.spinner();
+                    None
+                }
+            };
+        }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(result) => {
@@ -391,9 +517,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_browser_delivers_only_to_its_owner_and_drops_stale_device_paths() {
+        let ctx = egui::Context::default();
+        let mut app = super::super::EntropyApp::new_inert_for_test();
+        for (mode, stale, cancel, save_name) in [
+            (BrowserMode::File, false, false, None),
+            (BrowserMode::Directory, false, false, None),
+            (BrowserMode::Directory, true, false, None),
+            (BrowserMode::File, false, true, None),
+            (BrowserMode::File, false, false, Some("копия.json")),
+            (BrowserMode::File, false, true, Some("test.json")),
+            (BrowserMode::File, true, false, Some("test.json")),
+        ] {
+            let path = PathBuf::from("non-ascii/копия");
+            super::super::file_dialog::set_test_dialog_result((!cancel).then(|| path.clone()));
+            let mut browser = FileBrowser::native(&mut app, PathBuf::new(), mode, save_name);
+            assert!(app.pending_file_dialog.is_some());
+            if stale {
+                app.connection_generation = app.connection_generation.wrapping_add(1);
+            }
+            app.poll_file_dialog(&ctx);
+            assert!(app.pending_file_dialog.is_none());
+            let mut delivered = None;
+            let _ = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+                if delivered.is_none() {
+                    delivered = browser.show(ui, false);
+                }
+            }));
+            match delivered.expect("terminal result") {
+                BrowserResult::Cancelled => assert!(cancel || stale),
+                BrowserResult::Directory(got) => assert!(!cancel && !stale && mode == BrowserMode::Directory && got == path),
+                BrowserResult::Selected(got) => assert!(!cancel && !stale && mode == BrowserMode::File && got == path),
+            }
+        }
+        assert!(app.hid_device.is_none());
+    }
+
+    #[test]
     fn busy_navigation_does_not_keep_previous_directory_entries() {
         let permit = acquire_listing(&LISTING_BUSY).expect("listing permit");
         let mut browser = FileBrowser {
+            native: None,
             directory: PathBuf::from("new"),
             mode: BrowserMode::Directory,
             listing: Some(Listing {

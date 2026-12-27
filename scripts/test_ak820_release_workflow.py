@@ -305,7 +305,7 @@ class ReleaseVerificationTests(unittest.TestCase):
             binary.write_bytes(executable(platform))
             runtime = self.directory / f"runtime-{platform}.json"
             runtime.write_text(json.dumps({
-                "format": "ak-configurator-self-check-1", "application_version": VERSION,
+                "format": "ak-configurator-self-check-2", "application_version": VERSION,
                 "platform": platform, **expected_runtime_identity(platform),
                 "hardware_access": False, "network_access": False, "status": "passed",
             }), encoding="utf-8")
@@ -335,7 +335,6 @@ class ReleaseVerificationTests(unittest.TestCase):
                 "installed_self_check": json.loads(runtime.read_text(encoding="utf-8")),
                 "user_data_preserved": True, "upgrade_verified": True, "uninstalled": True,
             }
-            report["installed_self_check"]["profiles"].reverse()
             (self.directory / f"install-smoke-{platform}.json").write_text(json.dumps(report), encoding="utf-8")
             if platform.startswith(("linux-", "windows-", "macos-")):
                 os_name, arch, _ = {
@@ -600,7 +599,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         archive = self.directory / f"ak-configurator-{VERSION}-windows-x86_64.zip"
         def mutate(files):
             runtime = json.loads(files["runtime-self-check.json"])
-            runtime["profiles"][0]["ihx_sha256"] = "0" * 64
+            runtime["candidate_ihx_sha256"] = "0" * 64
             files["runtime-self-check.json"] = json.dumps(runtime).encode()
         replace_archive(archive, mutate)
         with self.assertRaisesRegex(ValueError, "Runner self-check identity"):

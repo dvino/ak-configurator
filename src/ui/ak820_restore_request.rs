@@ -18,23 +18,23 @@ enum RestoreSource {
         data: LoadedBackup,
         location: BackupLocation,
     },
-    Defaults(crate::app::ak820_beta1_profiles::ProfileId),
+    Defaults(crate::app::ak820_profile::ProfileId),
 }
 #[derive(Clone)]
-pub(super) struct PreparedRestore {
+pub(crate) struct PreparedRestore {
     plan: Arc<RestorePlan>,
     source: RestoreSource,
     safety_path: PathBuf,
     saved: Arc<std::sync::Mutex<Option<BackupLocation>>>,
 }
 
-pub(super) struct RestoreCompleted {
+pub(crate) struct RestoreCompleted {
     pub(super) snapshot: CapturedBackup,
     pub(super) safety: Option<BackupLocation>,
 }
 
 impl PreparedRestore {
-    pub(super) fn new(
+    pub(crate) fn new(
         plan: Arc<RestorePlan>,
         source: LoadedBackup,
         source_path: PathBuf,
@@ -64,7 +64,7 @@ impl PreparedRestore {
 
     pub(super) fn factory_defaults(
         plan: Arc<RestorePlan>,
-        profile: crate::app::ak820_beta1_profiles::ProfileId,
+        profile: crate::app::ak820_profile::ProfileId,
         backup_root: &std::path::Path,
     ) -> Result<Self, String> {
         let checked = crate::ak820_restore_plan::plan_factory_reset(
@@ -94,7 +94,7 @@ impl PreparedRestore {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn run(
+    pub(crate) fn run(
         &self,
         hid: &crate::hid::HidDevice,
         cancel: &AtomicBool,
@@ -136,6 +136,11 @@ impl PreparedRestore {
                 Ok(())
             },
             |captured| {
+                let root = self
+                    .safety_path
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("Missing backup directory"))?;
+                super::ensure_ak820_backup_folder(root)?;
                 let archive = files::publish_validated_archive(
                     &self.safety_path,
                     captured.profile(),

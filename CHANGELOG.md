@@ -3,7 +3,22 @@
 AK Configurator changes are recorded here. The inherited Entropy release history
 is retained below. Russian candidate notes: [Изменения](docs/ru/CHANGELOG.md).
 
-## v0.1.0-alpha.1 — Windows preview
+## 0.1.0-alpha.2-dev · desktop trial
+
+- MCP can also manage desktop appearance, launch preferences and keyboard selection. App updates use a separate tool with explicit checks and downloads.
+- Follow the system theme or select Light or Dark. The editor uses Entropy 0.10.0.
+- Open the wired AK820 example without USB. Edit the base layer, Fn, four additional layers, the knob and advanced actions in Entropy's menus. Search for actions in English or Russian.
+- Save and reopen a version 3 offline project. Change timing, Auto Shift, Caps Word and Grave Escape together. The Combo interval stays in sync across editors.
+- See the active input language and set the OS light independently for English and Russian. Language checks no longer refresh the entire editor.
+- Try built-in effects on the keyboard diagram, paint keys or groups, edit scenes, follow the active application, use the WASD preset, visualize playback audio or receive local OpenRGB colors.
+- A supported update has one **Update** action and a fresh three-second Esc and left Ctrl hold. There is no profile picker or preparation screen.
+- [MCP](docs/MCP.md) adds local editing, previews, preferences, help and typed device operations with the same permissions as the app.
+
+This unsigned trial targets a single exact **beta.6** build. Earlier versions, projects and backups are unsupported. Device saves, backups, restore and update are unavailable. Physical behavior is unverified. See [installation](docs/INSTALL.md) and [status](docs/STATUS.md).
+
+## Earlier releases
+
+### v0.1.0-alpha.1 — Windows preview
 
 The first public preview targets Windows x86_64 and ARM64. Non-Windows packages, if offered, are experimental and unqualified; native macOS acceptance is outside this alpha's scope. Interactive ARM64 use and physical keyboard behavior are not qualified.
 
@@ -59,6 +74,127 @@ Historical note for the 2026-10-26 development checkpoint: this local candidate 
 - Firmware admission is pinned to beta2 with explicit prerelease opt-in and persistent known withdrawal blocks. Offline metadata can miss a later withdrawal; latest-stable/history browsing and arbitrary custom-build support remain outside this path. OEM rollback requires locally pinned first-capture ownership evidence; missing usable serial/provenance blocks it.
 - Existing Entropy release history below is retained unchanged
 
+## v0.10
+
+- Added release information and pinned screenshot links for the Linux software catalog. Keyboard configuration and Flatpak device access are unchanged from 0.9.
+
+[Full changelog](https://github.com/ergohaven/entropy/compare/v0.9...v0.10)
+
+## v0.9
+
+### What's new
+- Entropy can be packaged as a Flatpak. The Flatpak build relies on its package manager for app updates and keeps firmware update notifications.
+- Host features such as layout sync and automatic layer switching can run on multiple connected devices without switching the device being edited.
+- The Auto theme follows the system appearance. Layer Mod keys in the layout editor now show their modifiers and support separate mouse actions.
+- The editor limits available actions to those supported by the firmware. Compatible Phenom devices share display settings, and Entropy remembers the last module view.
+- The Linux package and command are `entropy-eh` to avoid a name collision. The app still appears as Entropy, and existing settings and layouts are kept.
+
+[Full changelog](https://github.com/ergohaven/entropy/compare/v0.8...v0.9)
+
+## v0.8
+
+Set up advanced features step by step, transfer layouts between keyboards, and use app-specific layouts on compatible RMK firmware.
+
+### What's new
+- **Step-by-step setup in Advanced.** Configure macros, combos, Tap Dance, and Key Overrides one step at a time, or switch back to the full editor.
+- **Interactive tutorials.** See what each supported feature does through examples you can replay without changing your layout.
+- **Transfer layouts between keyboards.** Open a `.entlayout` from another model. Entropy maps the keys and shows what can and cannot transfer before you apply it. Macropad imports also handle Vial unlock more reliably.
+- **App-specific layouts on RMK/Rynk.** Entropy switches key and encoder assignments with the active app without overwriting Default. This requires compatible firmware and Entropy running on the connected computer.
+- **A shared action picker.** The layout and feature editors use the same picker, which shows actions supported by the selected control and firmware.
+- Phenom, Phenom Mini, and Phenom Micro expose Universal Symbols settings on compatible QMK firmware. Qube display settings and Velvet's automatic mouse layer are easier to configure.
+- Entropy shows when a keyboard is reconnecting and displays saved layer names as they load. Battery updates have also been refined.
+- Linux packages are available for x86_64 and ARM64. Entropy has a new app icon.
+- **Linux package rename.** Entropy now installs as `entropy-eh`, avoiding a conflict with the unrelated `entropy` command. Existing settings and layouts are kept. Update custom scripts or pinned launchers that used the old command.
+
+### Download
+If you're upgrading from Entropy 0.6.0 or earlier, download and replace the app manually: those versions don't recognize two-component release tags.
+
+- **Linux** (glibc 2.39 or newer): choose AppImage, `.deb`, `.rpm`, or `.pkg.tar.zst`. The ARM64 ZIP contains all four formats for ARM64.
+- **Windows x86_64:** run the installer. If you previously used the portable EXE, quit it before installing and launch Entropy from the Start menu afterward.
+- **macOS:** the Universal DMG works on both Apple Silicon and Intel. Quit Entropy before replacing it in Applications. The app is self-signed and not notarized. If macOS blocks launch, use Privacy & Security → Open Anyway. If Entropy 0.7 doesn't offer the Universal download in-app, download it from the release page.
+
+Feature availability depends on your keyboard and firmware. Before updating firmware, save your current layout to a `.entlayout` file in Entropy.
+
+Thanks to @AlexBSoD, @D19ital, @IgorArkhipov and @vintoware.
+
+[Full changelog](https://github.com/ergohaven/entropy/compare/v0.7...v0.8)
+
+## v0.7
+
+Application layouts for more QMK keyboards, new display legends, and improved device settings and backups.
+
+### What's new
+- Application-aware layouts now work across more compatible QMK keyboards, not just Macropad: switching applications changes key and encoder assignments automatically.
+- Choose a preferred startup keyboard when several devices are connected. A single connected keyboard opens automatically, and connection handling better distinguishes keyboard families.
+- Phenom and K:04 module pages gain speed sliders and clearer rotation/auto-layer controls; shared encoder controls are easier to find. SM62 adds per-half Off selection and shared English/Russian display choices.
+- Choose Standard, Typewriter or Engineering Russian key legends, with consistent labels in the editor, picker and exported images. QMK Universal Symbols now use the same categories as RMK. Legend profiles change displayed labels, not the computer's input language.
+- Special adds dynamic macro recording/playback and Clear EEPROM. Supported Phenom firmware exposes Normal assignments; Magic actions and extended Russian letters appear only when the firmware supports them.
+- Layout files now include Macropad v2/v3 display settings. Phenom imports better preserve module settings, LED durations and Phenom Micro home-row Tap-Hold assignments across compatible QMK/RMK firmware.
+- Firmware downloads recognize native RMK packages and restore Phenom QMK selection. Update checks handle firmware numbering resets and two-component release labels; macOS UF2 restart guidance helps distinguish a normal restart from a failed copy.
+
+### Download
+When upgrading from Entropy 0.6.0, download and replace the application manually; its updater does not recognize this release's two-component tag.
+
+- Linux x86_64: AppImage, Debian/Ubuntu `.deb`, Fedora/openSUSE `.rpm`, or Arch `.pkg.tar.zst`. Make the AppImage executable; install native packages with your package manager. The in-app updater selects the AppImage.
+- Windows x86_64: portable `.exe`; Microsoft Visual C++ v14 x64 Redistributable may be required.
+- macOS: choose Apple Silicon (`arm64`) or Intel (`x86_64`), then drag the app into Applications. If blocked, use Privacy & Security → Open Anyway. The app is self-signed, not notarized.
+
+Feature availability depends on your keyboard and firmware. Clear EEPROM erases device settings. Before updating firmware or clearing settings, save your current layout to a `.entlayout` file in Entropy so you can restore it. When migrating from RMK 0.2.0 to the native RMK series, follow your model's reset/pairing instructions and update every component with its matching image.
+
+Thanks to @D19ital and @IgorArkhipov.
+
+[Full changelog](https://github.com/ergohaven/entropy/compare/v0.6.0...v0.7)
+
+## v0.6.0
+
+### Main Features
+
+- Added support for Ergohaven RMK keyboards using the Rynk protocol over USB and Bluetooth, alongside existing Vial devices: keymaps, encoders, macros, Tap Dance, Combos, Key Overrides, layer names, module settings, unlock, and Matrix Tester follow the capabilities reported by the firmware
+- Added Rynk `.entlayout` import/export with compatibility and loss checks before writing, read-only headless backup, and time, keyboard layout, and media integration for compatible Qube displays
+- Added SM62 resident application layouts on compatible firmware, including up to 100 stored profiles, resident inventory/readback, reconnect synchronization, and guarded complete backups before resident-layout imports
+- Added SM62 display configuration and host previews for clocks, keymaps, media players, and standby animation, with per-device/half controls, shared-setting confirmation, and firmware-matched artwork
+- Expanded macros with modifier combinations, firmware-supported RMK Tap-Hold and Universal actions, complete-slot copy/paste with Undo, and capacity checks against the active firmware storage codec
+- Added a Linux system-tray icon with Open and Quit, background startup, and a minimized-window fallback when the desktop has no tray host
+- Added a choice of stable releases or published Rynk development builds for application updates, plus separate opt-in macOS notifications for application and firmware updates
+
+### Improvements
+
+- Added persistent Universal Symbols ANSI/ISO geometry and capability-gated universal numero support for compatible Vial/RMK and Rynk firmware, with negotiated native v1/v2 compatibility rather than assuming a codec
+- Added Qube display brightness, background, and text-size controls when the firmware exposes them; retained the selected-mode workflow for pointing-module settings
+- Extended device backups to preserve confirmed layer/connection colors, LED brightness and timeout, and compatible RGBLight or VialRGB settings, while leaving omitted settings in older backups unchanged
+- Allowed `--export-layout` to borrow a running Entropy instance's connection read-only on Linux and macOS, with bounded requests, cancellation, and complete-snapshot checks; Windows still requires the other instance to be closed
+- Added desktop-specific Linux Text Expander status and setup guidance, confirmed GNOME input-source replacement/restoration, KDE input-method guidance, and declarative NixOS setup without taking over the user's input method
+- Improved USB discovery while Bluetooth devices are connected, stable device-list ordering, and reconnection to the last explicitly selected unambiguous keyboard
+- Reduced idle work with event-driven KDE focus/layout tracking, cached complete Linux USB scans, deadline-driven host bridges, and lower background repaint activity
+- Bounded preview/texture caches, decoded animation frames on demand, and deferred the Windows graphics window for minimized startup; this is not a measured process-memory saving
+- Updated the GUI integration to egui/eframe 0.37, kept module/display controls within the established compact settings layout, and improved Russian picker hints and About-value tooltips
+- Retained stable project-certificate macOS signing and the DMG Applications link, added bounded transient DMG verification retries, improved Nix media-tool availability, and hardened pinned dependency downloads and source-bound CI coverage reuse
+
+### Fixes
+
+- Preserved Macropad layer rename drafts across metadata/profile changes, wrote Default layer names through confirmed firmware SET/GET, and retained explicitly cleared or firmware-provided names across reconnect and export
+- Scoped Display settings and probes to the selected device's actual firmware, preventing unrelated K:04 settings from being interpreted as Macropad or SM62 display controls
+- Preserved background device owners and fresh desktop feedback through USB hotplug, partial inventory, keyboard takeover, and successful empty macOS USB enumeration
+- Restored and read back Vial macro bytecode during layout import, including deferred unlock/HID return, without replacing confirmed local macros after failed writes
+- Reported failed and partial layout imports with their actual errors and successfully written sections, and refused incomplete or uncertain backups instead of exporting defaults
+- Reconciled SM62 resident STORE/QUERY results with authoritative FULL readback, fenced stale owner/library results, and kept existing backups intact when export or publication fails
+- Kept pending device edits and Text Expander saves progressing while hidden, and connected keyboards during tray-only startup without requiring a visible graphics frame
+- Corrected Rynk bulk paging, USB reply draining, Bluetooth device deduplication, reconnect handling, and Rynk-specific firmware asset selection; pipelined Bluetooth reads and cached verified definitions
+- Allowed momentary-layer replacements in RMK Key Overrides, including supported K:04 Vial firmware, while retaining QMK restrictions and firmware capability gates
+- Preserved native Tap-Hold retargeting, made macro Bluetooth/layer choices available in both picker views, scrolled modifier choices with the key list, and retained the original Alt captions and side-specific encoded values
+- Explained macro text normalization and unsupported characters, rendered escapes in formatted translations, and directed macOS Text Expander setup to the missing permission before offering Restart capture
+- Retired Macropad-only application templates from SM62 without deleting device records or automatically creating new profiles
+
+### Contributors
+
+- Special thanks to @AlexBSoD for the Rynk backend, Linux tray and Text Expander integration, read-only running-instance exports, discovery/reconnect, host/KDE efficiency, macro memory accounting, Nix integration, and coauthored GUI/text fixes in #200–#215, #217–#219, #221, #222, #227, and #236, including the ported work from #216, #220, #224, #226, and #230
+- Special thanks to @D19ital for stable self-signed macOS packaging and persistent Universal Symbols/native compatibility in #195 and #223
+- Special thanks to @IgorArkhipov for modifier/macro editing and restore, lighting backups, Qube controls, layer-name handling, updater/notifications, native lifecycle and CI regressions, RMK momentary-layer overrides, and Universal Symbols/permission fixes in #193, #233, #237, the original #238 macro series, #239–#264, including the ported work from #228, #229, #231, #232, #234, and #235
+- Special thanks to @Yurii-Q for Macropad rename persistence, device-owner/hotplug and display repairs, Default layer names, SM62 display/resident-layout integration, and guarded backups in #191, #196, #199, and #265
+- Thanks to @kissetfall for release integration, final display/picker/template corrections, packaging corrections, and source-bound CI coverage reuse in #197 and #198
+
+Preparation verification is provisional: this is a local v0.6.0 source candidate, not a built or published release. Build [43601448536](https://github.com/ergohaven/entropy/actions/runs/43601448536) and Nix [43601448524](https://github.com/ergohaven/entropy/actions/runs/43601448524) passed on the pre-version-bump source `fda1c133f90ecdbcfed78e3e1e8c695632a39786`; those binaries still identify as `0.5.0-test.25` and must not be renamed or presented as v0.6.0. Fresh exact-candidate platform builds, signing, checksum/embedded-version checks, and native package/launch verification remain required before publication. No new physical-device or OS permission-retention acceptance is claimed.
+
 ## v0.5.0 - Public Beta
 
 ### Main Features
@@ -67,6 +203,7 @@ Historical note for the 2026-10-26 development checkpoint: this local candidate 
 - Added cross-tab keycode search, including localized descriptions, custom keycodes, named Macro and Tap Dance slots, and Universal Symbols
 - Added headless `--export-layout` for scripted `.entlayout` backups, with device selection and read-only keyboard access
 - Added local Show/Hide Keys editing per keyboard, preserved in layout backups and exported images
+- Extended layout backups to preserve LED brightness and timeout, Bluetooth profile colors, and RGB lighting, with compatible restore and Bluetooth loading
 - Extended layout backups to include compatible module settings and, on supported Macropads, Default and all application layouts together with their shared resources
 
 ### Improvements

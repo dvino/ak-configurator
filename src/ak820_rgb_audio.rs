@@ -17,7 +17,9 @@ const START_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) type Bars = [u8; BAR_COUNT];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Display {
     #[default]
     Spectrum,
@@ -25,13 +27,41 @@ pub(crate) enum Display {
     Bass,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Colors {
+    #[default]
+    Solid,
+    Aurora,
+    Fire,
+    Ice,
+}
+impl Colors {
+    fn at(self, base: [u8; 3], position: u8) -> [u8; 3] {
+        let stops = match self {
+            Self::Solid => return base,
+            Self::Aurora => [[128, 53, 255], [35, 159, 255], [11, 255, 162]],
+            Self::Fire => [[242, 11, 90], [255, 97, 8], [255, 245, 65]],
+            Self::Ice => [[29, 65, 191], [0, 194, 249], [210, 245, 255]],
+        };
+        let p = u32::from(position) * 2;
+        let i = usize::from(p > 255);
+        let f = p - (i as u32 * 255);
+        std::array::from_fn(|c| ((stops[i][c] * (255 - f) + stops[i + 1][c] * f) / 255) as u8)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
 pub(crate) struct Options {
     pub automatic_gain: bool,
     pub sensitivity: u16,
     pub smoothing: u8,
     pub display: Display,
     pub color: [u8; 3],
+    pub colors: Colors,
 }
 
 impl Default for Options {
@@ -42,6 +72,7 @@ impl Default for Options {
             smoothing: 77,
             display: Display::Spectrum,
             color: [50, 140, 255],
+            colors: Colors::Solid,
         }
     }
 }
@@ -330,16 +361,22 @@ pub(crate) fn render(bars: &Bars, options: &Options, brightness: u8) -> [[u8; 3]
     for (i, &(x, y)) in LED_POINTS.iter().enumerate() {
         let strength = if options.display == Display::Spectrum {
             let column = (usize::from(x) * BAR_COUNT / 225).min(BAR_COUNT - 1);
-            let threshold = u32::from(64 - y) * 255 / 65;
-            if u32::from(bars[column]) > threshold {
-                255
-            } else {
-                0
-            }
+            // Fade only the leading row. Interior keys remain stable
+            // while a bar crosses an adjacent physical row.
+            let distance = u32::from(64 - y) * 5 * 255 / 64;
+            (u32::from(bars[column]) * 6)
+                .saturating_sub(distance)
+                .min(255) as u8
         } else {
             level
         };
-        for (out, &color) in frame[i].iter_mut().zip(&options.color) {
+        let p = match options.display {
+            Display::Spectrum => (u32::from(64 - y) * 255 / 64) as u8,
+            Display::Pulse => (u32::from(x) * 255 / 224).min(255) as u8,
+            Display::Bass => level,
+        };
+        let colors = options.colors.at(options.color, p);
+        for (out, &color) in frame[i].iter_mut().zip(&colors) {
             *out = (u32::from(color)
                 * u32::from(strength)
                 * u32::from(brightness.min(RGB_MAX_BRIGHTNESS))
@@ -403,6 +440,92 @@ mod tests {
             assert_eq!(frame[led] != [0; 3], usize::from(x) * BAR_COUNT / 225 == 0);
         }
     }
+    #[test]
+    fn music_gradients_have_dark_silence_a_soft_edge_and_a_bounded_peak() {
+        for colors in [Colors::Aurora, Colors::Fire, Colors::Ice] {
+            let mut options = Options {
+                colors,
+                ..Options::default()
+            };
+            for display in [Display::Spectrum, Display::Pulse, Display::Bass] {
+                options.display = display;
+                assert_eq!(render(&[0; 16], &options, 160), [[0; 3]; 82]);
+                let frame = render(&[255; 16], &options, 255);
+                assert!(frame.iter().all(|rgb| rgb.iter().any(|v| *v > 0)));
+                assert!(frame.iter().flatten().all(|v| *v <= 160));
+                if display != Display::Bass {
+                    assert!(frame.iter().any(|rgb| rgb != &frame[0]));
+                }
+            }
+        }
+        let options = Options {
+            color: [255; 3],
+            ..Options::default()
+        };
+        let mut last = 0;
+        for bar in 0..=255 {
+            let frame = render(&[bar; 16], &options, 160);
+            assert!(frame[0][0] >= last && frame[0][0] - last <= 4);
+            last = frame[0][0];
+        }
+        assert_eq!(last, 160);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "scripts/test_ak820_lighting_pulse.py starts a private null sink and synthetic player"]
+    fn private_monitor_reaches_rendered_frames() {
+        use crate::ak820_rgb_source::Input;
+        use std::os::unix::fs::FileTypeExt;
+        // Refuse to fall back to a real default server outside the test harness.
+        let root = std::env::temp_dir();
+        assert!(root
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("ak820-pulse-"));
+        let socket = root.join("native");
+        assert!(socket.symlink_metadata().unwrap().file_type().is_socket());
+        assert_eq!(
+            std::env::var("PULSE_SERVER").unwrap(),
+            format!("unix:{}", socket.display())
+        );
+        let helper = PathBuf::from(std::env::var_os("AK820_TEST_CAVA").unwrap());
+        let options = Options::default();
+        let capture = Capture::start_at(&helper, &options).unwrap();
+        let pid = capture.child.as_ref().unwrap().id();
+        let mut input = Input::Music { capture, options };
+        let scene = crate::ak820_rgb_apps::Look::Aurora.scene();
+        let start = Instant::now();
+        let mut lit = 0;
+        let mut silent = 0;
+        while silent < 3 {
+            assert!(
+                start.elapsed() < Duration::from_secs(18),
+                "lit={lit} silent={silent}"
+            );
+            if let Some(rgb) = input
+                .frame(&scene, start.elapsed().as_millis() as u64, 0)
+                .unwrap()
+            {
+                let peak = rgb.into_iter().flatten().max().unwrap();
+                assert!(peak <= scene.brightness_at(0));
+                if peak > 0 {
+                    lit += 1;
+                    silent = 0;
+                    if lit == 8 {
+                        std::fs::write(root.join("signal-received"), []).unwrap();
+                    }
+                } else if lit >= 8 {
+                    silent += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        drop(input);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
     #[test]
     fn capture_configuration_selects_system_audio_not_microphone() {
         let options = Options::default();

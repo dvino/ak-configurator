@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct LayerSnapshot {
     pub(super) keycodes: Vec<crate::keyboard::KeyBinding>,
     pub(super) encoder_keycodes: Vec<u16>,
+    pub(super) native_encoder_bindings: Vec<crate::keyboard::KeyBinding>,
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +38,7 @@ fn capture_layer(layout: &KeyboardLayout, layer: usize) -> Option<LayerSnapshot>
         keycodes: (0..layout.keys.len())
             .map(|key_idx| layout.get_key_binding(layer, key_idx))
             .collect(),
+        native_encoder_bindings: (0..layout.encoders.len()).map(|i| layout.get_encoder_binding(layer, i)).collect(),
         encoder_keycodes: (0..layout.encoders.len())
             .map(|encoder_idx| layout.get_encoder_keycode(layer, encoder_idx))
             .collect(),
@@ -216,8 +218,13 @@ fn layer_snapshot_for_paste(
         })
         .unwrap_or(current.encoder_keycodes);
 
+    let native_encoder_bindings = geometry_mapping(&copied.encoder_geometry, &target_encoder_geometry).ok().map(|mapping| {
+        mapping.into_iter().map(|i| copied.snapshot.native_encoder_bindings.get(i).copied()
+            .unwrap_or_else(|| copied.snapshot.encoder_keycodes[i].into())).collect()
+    }).unwrap_or(current.native_encoder_bindings);
     Ok(LayerSnapshot {
         keycodes,
+        native_encoder_bindings,
         encoder_keycodes,
     })
 }
@@ -344,14 +351,21 @@ fn mirrored_layer_snapshot_with_mapping(
             crate::keyboard::KeyBinding::Vial(keycode) => {
                 toggle_handed_modifier(keycode).unwrap_or(keycode).into()
             }
+            binding @ crate::keyboard::KeyBinding::VialTapHold { .. } => {
+                crate::rmk_native::toggle_handed_vial_binding(binding)
+            }
             crate::keyboard::KeyBinding::Rmk(action) => {
                 crate::rmk_native::toggle_handed_key_action(action).into()
             }
+            crate::keyboard::KeyBinding::Rynk(action) => crate::keyboard::KeyBinding::Rynk(
+                crate::rynk::keycode::toggle_handed_key_action(action),
+            ),
         })
         .collect();
     Ok(LayerSnapshot {
         keycodes,
         encoder_keycodes: current.encoder_keycodes,
+        native_encoder_bindings: current.native_encoder_bindings,
     })
 }
 
@@ -405,7 +419,7 @@ struct LayerWriteContext {
 #[cfg(not(target_arch = "wasm32"))]
 struct DefaultLayerWriteTarget {
     device_key: String,
-    before: [u16; crate::application_layouts::APPLICATION_LAYOUT_CONTROL_COUNT],
+    before: Vec<u16>,
     key_controls: Vec<Option<usize>>,
     encoder_controls: Vec<Option<usize>>,
 }
@@ -434,7 +448,7 @@ struct LayerWriteFallback {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct LayerWriteResult {
-    hid_device: Option<crate::hid::HidDevice>,
+    hid_device: Option<crate::device_session::DeviceSession>,
     context: LayerWriteContext,
     progress: LayerWriteProgress,
 }
@@ -557,7 +571,17 @@ impl EntropyApp {
         );
     }
 
-    fn paste_selected_layer(&mut self, desired: LayerSnapshot) {
+    fn paste_selected_layer(&mut self, mut desired: LayerSnapshot) {
+        // A layer copied from a board of the other firmware brings its actions.
+        for binding in desired.keycodes.iter_mut().chain(desired.native_encoder_bindings.iter_mut()) {
+            match self.board_binding(*binding) {
+                Some(taken) => *binding = taken,
+                None => {
+                    self.status_msg = self.board_refusal();
+                    return;
+                }
+            }
+        }
         self.apply_layer_snapshot(self.selected_layer, desired, "layer_actions.paste");
     }
 
@@ -651,6 +675,7 @@ impl EntropyApp {
             && !self.hid_user_action_busy();
         #[cfg(target_arch = "wasm32")]
         let layer_mutation_available = true;
+        let layer_mutation_available = layer_mutation_available && !self.ak820_persistent_edits_blocked();
         let mut requested_action = None;
 
         ui.set_min_width(menu_width);
@@ -827,15 +852,18 @@ impl EntropyApp {
                 .enumerate()
                 .filter_map(|(index, binding)| {
                     Self::application_control_for_key(layout, index)
-                        .map(|control| (control, binding.vial_keycode()))
+                        .map(|control| (control, *binding))
                 })
                 .chain(desired.encoder_keycodes.iter().enumerate().filter_map(
                     |(index, keycode)| {
                         Self::application_control_for_encoder(layout, index)
-                            .map(|control| (control, *keycode))
+                            .map(|control| (control, desired.native_encoder_bindings.get(index).copied()
+                                .unwrap_or_else(|| crate::keyboard::KeyBinding::Vial(*keycode))))
                     },
                 ))
                 .collect::<Vec<_>>();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_application_layout_edit_owners(&device_key);
         let Some(profile) = self
             .app_settings
             .application_layouts
@@ -844,12 +872,11 @@ impl EntropyApp {
         else {
             return true;
         };
-        let Some(old_keycodes) = profile.layers.get(layer).copied() else {
-            return true;
-        };
+        let Some(codes) = profile.layers.get(layer) else { return true; };
+        let old_keycodes = (0..codes.len()).filter_map(|i| profile.binding(layer, i)).collect();
         let mut count = 0;
         for (control, keycode) in updates {
-            if profile.set_keycode(layer, control, keycode) {
+            if profile.set_binding(layer, control, keycode) {
                 count += 1;
             }
         }
@@ -884,13 +911,49 @@ impl EntropyApp {
         true
     }
 
+    fn check_layer_snapshot_assignments(&self, layer: usize, desired: &LayerSnapshot, profile_editor: bool) -> Result<(), String> {
+        use crate::keycode_picker::BindingTarget;
+        let Some(layout) = self.layout.as_ref() else { return Ok(()); };
+        let profile = profile_editor.then(|| self.application_layout_settings().and_then(|s| s.active_layout())).flatten();
+        for (index, &binding) in desired.keycodes.iter().enumerate() {
+            let old = if let Some(profile) = profile {
+                Self::application_control_for_key(layout, index).and_then(|control| profile.binding(layer, control))
+            } else {
+                layout.keys.get(index).map(|_| layout.get_key_binding(layer, index))
+            };
+            self.check_action_assignment(binding, old, BindingTarget::Key)?;
+        }
+        for (index, &code) in desired.encoder_keycodes.iter().enumerate() {
+            let binding = desired.native_encoder_bindings.get(index).copied().unwrap_or_else(|| code.into());
+            let old = if let Some(profile) = profile {
+                Self::application_control_for_encoder(layout, index).and_then(|control| profile.binding(layer, control))
+            } else {
+                layout.encoders.get(index).map(|_| layout.get_encoder_binding(layer, index))
+            };
+            self.check_action_assignment(binding, old, BindingTarget::Encoder)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_layer_snapshot(
         &mut self,
         layer: usize,
         desired: LayerSnapshot,
         action_key: &'static str,
     ) {
+        if self.ak820_persistent_edits_blocked() { return; }
+        if let Err(reason) = self.check_layer_snapshot_assignments(layer, &desired, self.application_layout_editor_active && action_key != "layer_actions.save_default_to_device") {
+            self.status_msg = reason;
+            return;
+        }
         if self.apply_application_profile_layer_snapshot(layer, &desired, action_key) {
+            return;
+        }
+        if self.rynk_board_connected() && desired.native_encoder_bindings.iter().enumerate().any(|(i, &b)| {
+            !matches!(b, crate::keyboard::KeyBinding::Vial(_))
+                && self.layout.as_ref().is_some_and(|l| l.get_encoder_binding(layer, i) != b)
+        }) {
+            self.status_msg = "Native encoder actions can be copied within application profiles; Default was not changed".into();
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -932,7 +995,7 @@ impl EntropyApp {
         let layout = self.layout.as_ref()?;
         Some(DefaultLayerWriteTarget {
             device_key,
-            before: *profile.layers.get(layer)?,
+            before: profile.layers.get(layer)?.clone(),
             key_controls: (0..layout.keys.len())
                 .map(|i| Self::application_control_for_key(layout, i))
                 .collect(),
@@ -1006,6 +1069,15 @@ impl EntropyApp {
         action_key: &'static str,
         undo_behavior: LayerUndoBehavior,
     ) {
+        if self.ak820_persistent_edits_blocked() { return; }
+        // Direct/default-sync callers also preflight the complete destination.
+        // Explicit undo is a recovery path, not new authorship.
+        if matches!(undo_behavior, LayerUndoBehavior::RecordOld) {
+            if let Err(reason) = self.check_layer_snapshot_assignments(layer, &desired, false) {
+                self.status_msg = reason;
+                return;
+            }
+        }
         self.drop_queued_middle_click_assignments_for_layer(layer);
 
         if self.vial_hid_background_layer_active() {
@@ -1222,37 +1294,87 @@ impl EntropyApp {
         };
         let (sender, receiver) = std::sync::mpsc::channel();
         let layer_u8 = layer as u8;
+        let event_pause = hid_device.pause_application_event_polling();
         std::thread::spawn(move || {
+            let _event_pause = event_pause;
             #[cfg(target_os = "macos")]
             let _hid_lock = hid_device.macos_hid_operation_lock();
 
-            let mut progress = run_layer_writes(
-                &key_changes,
-                &encoder_changes,
-                |row, col, binding| match binding {
-                    crate::keyboard::KeyBinding::Vial(keycode) => {
-                        match hid_device.set_keycode(layer_u8, row, col, keycode) {
-                            Ok(()) => KeyWriteOutcome::Saved,
-                            Err(error) => match crate::hid::keycode_writeback_readback(&error) {
-                                Some(readback) => KeyWriteOutcome::Mismatch {
-                                    readback: readback.into(),
-                                    error: error.to_string(),
-                                },
-                                None => KeyWriteOutcome::Failed(error.to_string()),
-                            },
+            let preflight = match hid_device.as_vial() {
+                Some(vial) => {
+                    let key_preflight = key_changes.iter().try_for_each(|c| match c.3 {
+                        crate::keyboard::KeyBinding::Vial(keycode) => {
+                            vial.validate_vial_magic_keycode(keycode)
                         }
+                        binding if binding.is_vial_native() => {
+                            vial.encode_vial_binding(binding).map(|_| ())
+                        }
+                        _ => Ok(()),
+                    });
+                    key_preflight.and_then(|()| {
+                        encoder_changes.iter().try_for_each(|&(_, _, _, keycode)| {
+                            vial.validate_vial_magic_keycode(keycode)
+                        })
+                    })
+                }
+                None => {
+                    if let Some(rynk) = hid_device.as_rynk() {
+                        let magic_keycodes = rynk.magic_keycodes();
+                        let key_preflight = key_changes.iter().try_for_each(|c| {
+                            if let Ok(action) = crate::rynk::keycode::binding_action(c.3) {
+                                crate::rynk::keycode::check_magic_action(action, magic_keycodes)?;
+                            }
+                            Ok::<_, anyhow::Error>(())
+                        });
+                        key_preflight.and_then(|()| {
+                            encoder_changes.iter().try_for_each(|&(_, _, _, keycode)| {
+                                if let Some(action) =
+                                    crate::rynk::keycode::vial_keycode_action(keycode)
+                                {
+                                    crate::rynk::keycode::check_magic_action(
+                                        action,
+                                        magic_keycodes,
+                                    )?;
+                                }
+                                Ok::<_, anyhow::Error>(())
+                            })
+                        })
+                    } else {
+                        Ok(())
                     }
-                    crate::keyboard::KeyBinding::Rmk(action) => hid_device
-                        .set_rmk_key_action(layer_u8, row, col, action)
-                        .map(|()| KeyWriteOutcome::Saved)
-                        .unwrap_or_else(|error| KeyWriteOutcome::Failed(error.to_string())),
+                }
+            };
+            let mut progress = match preflight {
+                Ok(()) => run_layer_writes(
+                    &key_changes,
+                    &encoder_changes,
+                    |row, col, binding| match hid_device
+                        .set_key_binding(layer_u8, row, col, binding)
+                    {
+                        Ok(()) => KeyWriteOutcome::Saved,
+                        // Only a VIA keycode write reports what the keyboard holds instead.
+                        Err(error) => match crate::hid::keycode_writeback_readback(&error) {
+                            Some(readback) => KeyWriteOutcome::Mismatch {
+                                readback: readback.into(),
+                                error: error.to_string(),
+                            },
+                            None => KeyWriteOutcome::Failed(error.to_string()),
+                        },
+                    },
+                    |device_idx, direction, keycode| {
+                        hid_device
+                            .set_encoder(layer_u8, device_idx, direction, keycode)
+                            .map_err(|error| error.to_string())
+                    },
+                ),
+                Err(error) => LayerWriteProgress {
+                    key_updates: Vec::new(),
+                    encoder_updates: Vec::new(),
+                    written: 0,
+                    error: Some(error.to_string()),
+                    disconnect: false,
                 },
-                |device_idx, direction, keycode| {
-                    hid_device
-                        .set_encoder(layer_u8, device_idx, direction, keycode)
-                        .map_err(|error| error.to_string())
-                },
-            );
+            };
             if context.default_target.is_some() {
                 progress.key_updates.extend(unchanged_keys);
                 progress.encoder_updates.extend(unchanged_encoders);
@@ -1554,6 +1676,7 @@ mod tests {
                 .collect(),
             layers: vec![bindings(keycodes)],
             encoder_layers: vec![encoder_keycodes.to_vec()],
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: vec![],
             custom_keycodes: vec![],
             layout_options: vec![],
@@ -1616,8 +1739,8 @@ mod tests {
             .layouts
             .get_mut(crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID)
             .unwrap();
-        profile.layers[0] = [4; 15];
-        profile.layers[1] = [5; 15];
+        profile.layers[0] = vec![4; 15];
+        profile.layers[1] = vec![5; 15];
         for (i, _) in board.encoders.iter().enumerate() {
             let control = EntropyApp::application_control_for_encoder(&board, i).unwrap();
             profile.layers[0][control] = board.encoder_layers[0][i];
@@ -1665,7 +1788,7 @@ mod tests {
             }
             _ => None,
         });
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         (app, recorder, ctx)
     }
 
@@ -1682,7 +1805,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn click_layer_menu(app: &mut EntropyApp, ctx: &egui::Context, item: usize) {
         let draw = |app: &mut EntropyApp, events| {
-            ctx.run_ui(
+            crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1694,7 +1817,7 @@ mod tests {
                 |ui| {
                     app.draw_layer_operations_submenu(ui, 240.0);
                 },
-            )
+            ))
         };
         let _ = draw(app, vec![]);
         let output = draw(app, vec![]);
@@ -1789,7 +1912,15 @@ mod tests {
         let mut restored = app.application_layout_settings().unwrap().clone();
         let id = crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID;
         assert!(restored.layouts[id].revision > before.layouts[id].revision);
+        // Paste and explicit Undo author each changed native control. Undo
+        // restores its value, not the historical owner-intent counters.
+        let authored_changes = 2 * before.layouts[id].layers[0].iter()
+            .zip(&before.layouts[id].layers[1]).filter(|(a, b)| a != b).count() as u64;
+        assert_eq!(u64::from(restored.layouts[id].revision.wrapping_sub(before.layouts[id].revision)), authored_changes);
+        assert_eq!(restored.layouts[id].user_edit_revision,
+            before.layouts[id].user_edit_revision.wrapping_add(authored_changes));
         restored.layouts.get_mut(id).unwrap().revision = before.layouts[id].revision;
+        restored.layouts.get_mut(id).unwrap().user_edit_revision = before.layouts[id].user_edit_revision;
         assert_eq!(restored, before);
         assert_eq!(app.layout.as_ref().unwrap().get_keycode(1, 0), 5);
         assert_eq!(
@@ -1817,8 +1948,8 @@ mod tests {
                 });
                 assert!(settings.layouts.contains_key("other_app_2"));
                 for (index, profile) in settings.layouts.values_mut().enumerate() {
-                    profile.layers[0] = [40 + index as u16; 15];
-                    profile.layers[1] = [70 + index as u16; 15];
+                    profile.layers[0] = vec![40 + index as u16; 15];
+                    profile.layers[1] = vec![70 + index as u16; 15];
                 }
                 settings.active_layout_id = source.into();
                 settings.editor_layout_id = source.into();
@@ -1896,7 +2027,7 @@ mod tests {
         let (mut app, recorder, ctx) = macropad_fixture();
         let settings = app.application_layout_settings_mut().unwrap();
         let source = settings.layouts.get_mut("fixture_app_1").unwrap();
-        source.layers[0] = [42; 15];
+        source.layers[0] = vec![42; 15];
         let source = source.clone();
         settings.active_layout_id = "fixture_app_1".into();
         app.selected_layer = 0;
@@ -1924,7 +2055,7 @@ mod tests {
         let (mut app, recorder, ctx) = macropad_fixture();
         let settings = app.application_layout_settings_mut().unwrap();
         settings.active_layout_id = "fixture_app_1".into();
-        settings.layouts.get_mut("fixture_app_1").unwrap().layers[0] = [42; 15];
+        settings.layouts.get_mut("fixture_app_1").unwrap().layers[0] = vec![42; 15];
         app.selected_layer = 0;
         click_layer_menu(&mut app, &ctx, 3);
         let visible = app.application_layout_rendered_copy(app.layout.as_ref().unwrap());
@@ -2121,6 +2252,11 @@ mod tests {
     fn macropad_layer_paste_survives_native_background_reconciliation() {
         let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let (mut app, recorder, ctx) = macropad_fixture();
+        // Keep desktop foreground discovery from routing this Default paste to
+        // an installed application's profile during the native background tick.
+        let settings = app.application_layout_settings_mut().unwrap();
+        settings.automatic_switching_enabled = false;
+        settings.active_layout_id = crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID.into();
         // Make every non-target binding explicit: runtime UNSET seeding is not
         // a layer-paste mutation. Allow normal preset migration before snapshot.
         for profile in app
@@ -2141,8 +2277,13 @@ mod tests {
         let before = app.application_layout_settings().unwrap().clone();
         app.selected_layer = 0;
         click_layer_menu(&mut app, &ctx, 0);
+        assert!(app.layer_clipboard.is_some(), "Copy menu action did not run");
         app.selected_layer = 1;
         click_layer_menu(&mut app, &ctx, 1);
+        assert!(
+            app.layer_write_task.is_some(),
+            "Paste must start a firmware write"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while app.layer_write_task.is_some() {
             app.tick_layout_import_lifecycle_for_test(&ctx, 0.2);
@@ -2193,7 +2334,7 @@ mod tests {
             .layouts
             .get_mut(crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID)
             .unwrap();
-        profile.layers[1] = profile.layers[0];
+        profile.layers[1] = profile.layers[0].clone();
         let before = profile.clone();
         recorder.respond_by(|request| match request[0] {
             5 => Some(Ok(*request)),
@@ -2217,6 +2358,40 @@ mod tests {
     }
 
     #[test]
+    fn version_compat_layer_paste_preflights_all_changes_before_write() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let (mut app, recorder, ctx) = macropad_fixture();
+        let mut device = app.device_manager.devices()[0].clone();
+        device.product_id = 0x0074;
+        device.name = "K:04".into();
+        app.device_manager.replace_devices(vec![device]);
+        app.keycode_picker.supports_rmk_native_key_actions = true;
+        *app.hid_device
+            .as_ref()
+            .unwrap()
+            .as_vial()
+            .unwrap()
+            .native_capabilities
+            .lock()
+            .unwrap() = Some(crate::rmk_native::RmkNativeCapabilities {
+            version: 1,
+            key_actions: true,
+            universal_symbols: true,
+            ..Default::default()
+        });
+        let mut desired = capture_layer(app.layout.as_ref().unwrap(), 1).unwrap();
+        desired.keycodes[0] = 4.into();
+        desired.keycodes[1] = crate::universal_symbols::binding(180);
+        app.apply_layer_snapshot(1, desired, "layer_actions.paste");
+        drain_layer_write(&mut app, &ctx);
+        assert!(
+            recorder.requests().is_empty(),
+            "partial layer write before unsupported-action preflight"
+        );
+        assert!(app.hid_device.is_some());
+    }
+
+    #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn k04_native_layer_paste_keeps_rmk_actions_and_profiles_unchanged() {
         let _storage = crate::app::app_storage::ScopedTempConfig::new();
@@ -2225,10 +2400,28 @@ mod tests {
         device.product_id = 0x0074;
         device.name = "K:04".into();
         app.device_manager.replace_devices(vec![device]);
+        *app.hid_device
+            .as_ref()
+            .unwrap()
+            .as_vial()
+            .unwrap()
+            .native_capabilities
+            .lock()
+            .unwrap() = Some(crate::rmk_native::RmkNativeCapabilities {
+            version: 1,
+            key_actions: true,
+            ..Default::default()
+        });
         let action = rmk_types::action::KeyAction::Single(rmk_types::action::Action::LayerOn(2));
+        app.keycode_picker.supports_rmk_native_key_actions = true;
         let board = app.layout.as_mut().unwrap();
         board.layers[0] = vec![KeyBinding::Rmk(action); 13];
         board.encoder_layers[1] = board.encoder_layers[0].clone();
+        // The native action targets layer 2, which must exist on the board.
+        board.layers.push(bindings(&[0; 13]));
+        board.encoder_layers.push(vec![0; 2]);
+        app.layer_count = board.layers.len();
+        app.keycode_picker.layer_count = app.layer_count;
         let before = app.app_settings.application_layouts.clone();
         let mut native_codes = std::collections::BTreeMap::new();
         recorder.respond_by(move |request| {
@@ -2265,7 +2458,9 @@ mod tests {
         assert!(app.hid_device.is_some());
         assert_eq!(
             app.layout.as_ref().unwrap().layers[1],
-            vec![KeyBinding::Rmk(action); 13]
+            vec![KeyBinding::Rmk(action); 13],
+            "{}",
+            app.status_msg,
         );
         assert_eq!(recorder.requests().iter().filter(|r| r[0] == 7).count(), 13);
         assert_eq!(recorder.requests().iter().filter(|r| r[0] == 8).count(), 13);
@@ -2602,10 +2797,12 @@ mod tests {
         let old = LayerSnapshot {
             keycodes: bindings(&[1, 2]),
             encoder_keycodes: vec![],
+            native_encoder_bindings: Vec::new(),
         };
         let desired = LayerSnapshot {
             keycodes: bindings(&[3, 4]),
             encoder_keycodes: vec![],
+            native_encoder_bindings: Vec::new(),
         };
         let context = LayerWriteContext {
             layer: 0,
@@ -2633,6 +2830,7 @@ mod tests {
         let old = LayerSnapshot {
             keycodes: bindings(&[1, 2]),
             encoder_keycodes: vec![],
+            native_encoder_bindings: Vec::new(),
         };
         let context = LayerWriteContext {
             layer: 0,
@@ -2640,6 +2838,7 @@ mod tests {
             desired: LayerSnapshot {
                 keycodes: bindings(&[3, 4]),
                 encoder_keycodes: vec![],
+                native_encoder_bindings: Vec::new(),
             },
             action: "Paste".into(),
             total: 2,
@@ -2653,5 +2852,109 @@ mod tests {
             Some((old, true))
         );
         assert_eq!(undo_after_layer_write(&context, false, true), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_layer_from_a_vial_board_pastes_onto_a_rynk_board_as_rynk_actions() {
+        use crate::rynk::session::testing::{board, link, Stored};
+        use rmk_types_rynk::action::{Action, KeyAction};
+        use rmk_types_rynk::protocol::rynk::ergohaven::caps;
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        let positions = [(0.0, 0.0), (1.0, 0.0)];
+        let mut target = layout(&positions, &[0x04, 0x05], &[]);
+        target.firmware = FirmwareProtocol::Rynk;
+        app.layout = Some(target);
+        let mut stored = Stored::new(8, 8, 1);
+        stored.caps |= caps::UNIVERSAL_SYMBOLS;
+        let (board, state) = board(stored);
+        let session = crate::rynk::session::RynkSession::new(link("layer-paste", &board));
+        app.firmware = FirmwareProtocol::Rynk;
+        app.keycode_picker.rynk_board = true;
+        app.keycode_picker.supports_rmk_native_key_actions = true;
+        app.keycode_picker.supports_universal_symbols =
+            session.info().caps & caps::UNIVERSAL_SYMBOLS != 0;
+        app.hid_device = Some(session.into());
+
+        // A tap-hold with its own timing changes on the way: nothing is pasted.
+        let mut source = layout(&positions, &[0x06, 0x07], &[]);
+        source.layers[0][0] = KeyBinding::Rmk(rmk_types::action::KeyAction::TapHold(
+            rmk_types::action::Action::Key(rmk_types::keycode::KeyCode::Hid(
+                rmk_types::keycode::HidKeyCode::A,
+            )),
+            rmk_types::action::Action::Modifier(rmk_types::modifier::ModifierCombination::LCTRL),
+            rmk_types::morse::MorseProfile::from(0x4000_00C8),
+        ));
+        app.layer_clipboard = capture_clipboard(&source, 0);
+        app.paste_selected_layer(app.layer_paste_snapshot().unwrap());
+        assert_eq!(
+            app.layout.as_ref().unwrap().layers[0],
+            bindings(&[0x04, 0x05])
+        );
+        assert!(app.layer_write_task.is_none() && app.pending_layer_write.is_none());
+        assert_eq!(
+            app.status_msg,
+            crate::i18n::tr_catalog(app.app_settings.language, "rynk_import.not_on_rynk")
+        );
+        assert!(state.lock().unwrap().writes().is_empty());
+
+        let user_id = crate::universal_symbols::USER_SYMBOL_START;
+        source.layers[0][0] = crate::universal_symbols::binding(user_id);
+        app.layer_clipboard = capture_clipboard(&source, 0);
+        app.paste_selected_layer(app.layer_paste_snapshot().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.layer_write_task.is_some() || app.pending_layer_write.is_some() {
+            app.maybe_start_pending_layer_write();
+            app.poll_layer_write(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        let expected = KeyAction::Single(Action::User(user_id));
+        let held = app.layout.as_ref().unwrap().layers[0][0];
+        assert_eq!(
+            crate::rynk::keycode::binding_action(held),
+            Ok(expected),
+            "{}",
+            app.status_msg,
+        );
+        assert_eq!(state.lock().unwrap().keymap[0], expected);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_layer_from_a_rynk_board_pastes_onto_a_vial_board_only_unchanged() {
+        use rmk_types_rynk::action::{Action, KeyAction};
+        let ctx = egui::Context::default();
+        let creation_context = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = EntropyApp::new(&creation_context);
+        let positions = [(0.0, 0.0), (1.0, 0.0)];
+        app.layout = Some(layout(&positions, &[0x04, 0x05], &[]));
+        let user = KeyBinding::Rynk(KeyAction::Single(Action::User(0x90)));
+
+        // A board without native v1 cannot hold the action: nothing is pasted.
+        let mut source = layout(&positions, &[0x06, 0x07], &[]);
+        source.layers[0][0] = user;
+        app.layer_clipboard = capture_clipboard(&source, 0);
+        app.paste_selected_layer(app.layer_paste_snapshot().unwrap());
+        assert_eq!(
+            app.layout.as_ref().unwrap().layers[0],
+            bindings(&[0x04, 0x05])
+        );
+        assert!(app.layer_write_task.is_none() && app.pending_layer_write.is_none());
+        assert_eq!(
+            app.status_msg,
+            crate::i18n::tr_catalog(app.app_settings.language, "rynk_import.not_on_vial")
+        );
+
+        // With native v1 the action crosses as the one it upgrades back to.
+        app.keycode_picker.supports_rmk_native_key_actions = true;
+        assert_eq!(
+            app.board_binding(user),
+            Some(KeyBinding::Rmk(rmk_types::action::KeyAction::Single(
+                rmk_types::action::Action::User(0x90)
+            )))
+        );
     }
 }

@@ -2,7 +2,7 @@
 //! session serializes a setter with its storage check and exact readback.
 use super::{padded_request, HidDevice, MSG_LEN};
 use crate::ak820::ImageContract;
-use crate::app::ak820_beta1_profiles::KeycodeSource;
+use crate::app::ak820_profile::KeycodeSource;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +20,10 @@ pub(crate) struct Ak820RgbStream {
 }
 
 impl Ak820RgbStream {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn mode_values(&self) -> [u8; 6] {
+        self.mode[2..8].try_into().expect("fixed RGB mode")
+    }
     pub(crate) fn can_restore_builtin(&self) -> bool {
         self.previous.is_some() || self.direct_previous.is_some()
     }
@@ -44,10 +48,43 @@ pub(crate) enum Ak820RgbStreamResult {
 pub(super) struct Ak820Session {
     image: Option<ImageContract>,
     loaded: bool,
-    #[cfg(feature = "mcp")]
-    diagnostic_verified: bool,
     failure: Option<String>,
     rgb_owner: Option<std::sync::Arc<()>>,
+    #[cfg(test)]
+    scripted_setters: bool,
+}
+impl Ak820Session {
+    fn permits_settings(&self) -> bool {
+        // Only the in-memory recorder constructor can exercise the dormant
+        // setter/readback machinery. Production has no fixture capability.
+        #[cfg(test)]
+        if self.scripted_setters && self.image == Some(ImageContract::Beta6) {
+            return true;
+        }
+        self.image.is_some_and(saved_writes_authorized)
+    }
+}
+
+/// Only the current keyboard uses this exact key pair and 30-tick countdown.
+/// Keep the generic Vial/RMK response formats out of the beta.6 control path.
+fn validate_unlock_reply(op: u8, reply: &[u8; MSG_LEN]) -> Result<()> {
+    match op {
+        5 => ensure!(
+            matches!(&reply[..2], [0, 0] | [0, 1] | [1, 0])
+                && reply[2..6] == [0, 0, 0, 5]
+                && reply[6..].iter().all(|&b| b == 0xff),
+            "Unexpected physical unlock state or key combination"
+        ),
+        6 | 8 => ensure!(
+            *reply == padded_request(&[0xfe, op]),
+            "Physical hold command rejected"
+        ),
+        7 => {
+            crate::ak820_update::hold_ticks(reply).map_err(anyhow::Error::msg)?;
+        }
+        _ => bail!("Unexpected unlock command"),
+    }
+    Ok(())
 }
 
 fn storage_ready(response: &[u8; MSG_LEN]) -> Result<()> {
@@ -149,6 +186,9 @@ fn validate_macro_actions(stream: &[u8], image: ImageContract, assignment: bool)
 /// Whitelist the application's existing settings protocol. No reset, loader,
 /// factory erase, unknown extensions or speculative QMK setters reach HID.
 fn allowed_request(p: &[u8; MSG_LEN], image: Option<ImageContract>) -> Result<bool> {
+    validate_request(p, image, image.is_some_and(saved_writes_authorized))
+}
+fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool) -> Result<bool> {
     let tail = |at: usize| p[at..].iter().all(|&b| b == 0);
     let be = |at| u16::from_be_bytes([p[at], p[at + 1]]) as usize;
     let matrix = || p[1] < 6 && p[2] < 16 && p[3] < 8;
@@ -223,9 +263,10 @@ fn allowed_request(p: &[u8; MSG_LEN], image: Option<ImageContract>) -> Result<bo
                 let id = u16::from_le_bytes([p[2], p[3]]);
                 let value = u16::from_le_bytes([p[4], p[5]]);
                 let valid = image.is_some_and(|i| i.qsid_ids().contains(&id))
-                    && tail(if id == 1 { 5 } else { 6 })
-                    && crate::ak820_typed_storage::QmkSettings::default()
-                        .set(id, value)
+                    && image == Some(ImageContract::Beta6)
+                    && tail(if matches!(id, 1 | 3 | 22) { 5 } else { 6 })
+                    && crate::ak820_current::decode_settings(&[0; 24])
+                        .and_then(|mut qs| qs.set(id, value))
                         .is_ok();
                 (valid, true)
             }
@@ -288,18 +329,18 @@ fn allowed_request(p: &[u8; MSG_LEN], image: Option<ImageContract>) -> Result<bo
         valid,
         "This command or value is unavailable in the verified AK820 image"
     );
-    let beta4_write_authorized = match image {
-        Some(ImageContract::Beta4(profile)) => {
-            crate::app::ak820_beta1_profiles::beta4_settings_writes_authorized(profile)
-        }
-        Some(ImageContract::Beta5(_)) => false,
-        _ => true,
-    };
+    // Vial unlock transitions change session state, not saved settings.
+    let session_control = p[0] == 0xFE && (6..=8).contains(&p[1]);
+    let volatile_rgb = p[..2] == [7, 0x41] && image.is_some_and(ImageContract::volatile_rgb);
     ensure!(
-        !write || beta4_write_authorized,
-        "AK820 beta.4 release metadata does not authorize device writes"
+        !write || session_control || volatile_rgb || saved,
+        "AK820 release metadata does not authorize saved settings writes"
     );
     Ok(write)
+}
+
+fn saved_writes_authorized(image: ImageContract) -> bool {
+    image == ImageContract::Beta6 && crate::ak820_current::SAVED_WRITES_AUTHORIZED
 }
 
 fn typed_setter(p: &[u8; MSG_LEN]) -> bool {
@@ -307,34 +348,41 @@ fn typed_setter(p: &[u8; MSG_LEN]) -> bool {
 }
 
 fn typed_candidate(p: &[u8; MSG_LEN], image: ImageContract, before: &[u8]) -> Result<Vec<u8>> {
-    use crate::ak820_typed_storage::{Extensions, KeyOverride, TapDance};
-    let contract = image
-        .matrix_profile()
-        .context("Typed settings require an exact matrix image contract")?;
-    crate::ak820_settings_model::validate_nvm(before, image.schema())
+    use crate::ak820_typed_storage::{slot_offset, KeyOverride, NonQsExtensions, TapDance};
+    ensure!(
+        image == ImageContract::Beta6,
+        "Only beta.6 settings may be edited"
+    );
+    crate::ak820_settings_model::validate_nvm_structure(before, image.schema())
+        .and_then(|layout| layout.validate_macros(before))
         .map_err(anyhow::Error::msg)?;
-    let mut model = Extensions::decode_nvm(before).map_err(anyhow::Error::msg)?;
+    NonQsExtensions::decode_nvm(before).map_err(anyhow::Error::msg)?;
+    let mut qs =
+        crate::ak820_current::decode_settings(&before[0x6a8..0x6c0]).map_err(anyhow::Error::msg)?;
+    let mut after = before.to_vec();
     match (p[1], p[2]) {
-        (11, _) => model
-            .settings
-            .set(
-                u16::from_le_bytes([p[2], p[3]]),
-                u16::from_le_bytes([p[4], p[5]]),
-            )
-            .map_err(anyhow::Error::msg)?,
-        (13, 2) => {
-            model.tap_dance[p[3] as usize] =
-                TapDance::decode(&p[4..14]).map_err(anyhow::Error::msg)?
+        (11, _) => {
+            let id = u16::from_le_bytes([p[2], p[3]]);
+            let value = u16::from_le_bytes([p[4], p[5]]);
+            if qs.get(id).map_err(anyhow::Error::msg)? != value {
+                qs.set(id, value).map_err(anyhow::Error::msg)?;
+                after[0x6a8..0x6c0].copy_from_slice(&qs.encode());
+            }
         }
-        (13, 6) => {
-            model.key_overrides[p[3] as usize] =
-                KeyOverride::decode(&p[4..14]).map_err(anyhow::Error::msg)?
+        (13, 2 | 6) => {
+            let tap = p[2] == 2;
+            let at = slot_offset(tap, usize::from(p[3])).map_err(anyhow::Error::msg)?;
+            let raw = if tap {
+                TapDance::decode(&p[4..14]).and_then(|r| r.encode())
+            } else {
+                KeyOverride::decode(&p[4..14]).and_then(|r| r.encode())
+            }
+            .map_err(anyhow::Error::msg)?;
+            after[at..at + 10].copy_from_slice(&raw);
         }
         _ => bail!("Unknown typed setting"),
     }
-    model
-        .apply_to_nvm_for_contract(before, contract)
-        .map_err(anyhow::Error::msg)
+    Ok(after)
 }
 
 #[derive(Debug)]
@@ -372,7 +420,7 @@ fn capture_decode_rom(image: ImageContract, rom: &[u8], nvm: &[u8]) -> Result<se
 // Private reconciliation seam: tests model getters without manufacturing a
 // trusted full ROM. Production always validates the exact ROM first.
 fn capture_reconcile_getters(
-    profile: crate::app::ak820_beta1_profiles::ProfileId,
+    profile: crate::app::ak820_profile::ProfileId,
     image: ImageContract,
     nvm: &[u8],
     settings: &serde_json::Value,
@@ -453,33 +501,29 @@ fn capture_reconcile_getters(
             "Captured macro getter differs"
         );
     }
-    let (qs_values, tap_dance, key_overrides) =
-        if matches!(image, ImageContract::Beta4(_) | ImageContract::Beta5(_)) {
-            use crate::ak820_qs_versioned_offline::SettingsRecord;
-            let format =
-                crate::ak820_settings_model::exact_qs_format(image).map_err(anyhow::Error::msg)?;
-            let qs = SettingsRecord::decode_for_formats(&nvm[0x6a8..0x6c0], format, format)
-                .map_err(anyhow::Error::msg)?;
-            let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(nvm)
-                .map_err(anyhow::Error::msg)?;
-            let values = image
-                .qsid_ids()
-                .iter()
-                .map(|&id| qs.get(id).map(|value| (id, value)))
-                .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
-                .map_err(anyhow::Error::msg)?;
-            (values, extensions.tap_dance, extensions.key_overrides)
-        } else {
-            let extensions = crate::ak820_typed_storage::Extensions::decode_nvm(nvm)
-                .map_err(anyhow::Error::msg)?;
-            let values = image
-                .qsid_ids()
-                .iter()
-                .map(|&id| extensions.settings.get(id).map(|value| (id, value)))
-                .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
-                .map_err(anyhow::Error::msg)?;
-            (values, extensions.tap_dance, extensions.key_overrides)
-        };
+    let (qs_values, tap_dance, key_overrides) = if matches!(image, ImageContract::Beta6) {
+        let qs = crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])
+            .map_err(anyhow::Error::msg)?;
+        let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(nvm)
+            .map_err(anyhow::Error::msg)?;
+        let values = image
+            .qsid_ids()
+            .iter()
+            .map(|&id| qs.get(id).map(|value| (id, value)))
+            .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
+            .map_err(anyhow::Error::msg)?;
+        (values, extensions.tap_dance, extensions.key_overrides)
+    } else {
+        let extensions =
+            crate::ak820_typed_storage::Extensions::decode_nvm(nvm).map_err(anyhow::Error::msg)?;
+        let values = image
+            .qsid_ids()
+            .iter()
+            .map(|&id| extensions.settings.get(id).map(|value| (id, value)))
+            .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
+            .map_err(anyhow::Error::msg)?;
+        (values, extensions.tap_dance, extensions.key_overrides)
+    };
     for &id in &contract.capabilities.runtime_qmk_settings_ids {
         let reply = send(&[0xfe, 10, id as u8, (id >> 8) as u8])?;
         let actual = if matches!(id, 1 | 3 | 22) {
@@ -555,11 +599,7 @@ impl HidDevice {
             .image
             .context("Exact image required for OS indication")?;
         ensure!(
-            !matches!(image, ImageContract::Beta5(_)),
-            "Beta.5 writes are not authorized"
-        );
-        ensure!(
-            image.has_feature("os-indicators"),
+            image == ImageContract::Beta6 && image.has_feature("os-indicators"),
             "Image has no OS indicator module"
         );
         let result = self.usb_send_traced(&request).and_then(|reply| {
@@ -577,43 +617,21 @@ impl HidDevice {
         cancel: &AtomicBool,
         progress: &std::sync::atomic::AtomicU32,
     ) -> Result<crate::ak820_backup_capture::CapturedBackup> {
-        self.ak820_capture_backup_inner(cancel, progress, false)
-    }
-
-    #[cfg(feature = "mcp")]
-    pub(crate) fn ak820_capture_diagnostic_backup(
-        &self,
-        cancel: &AtomicBool,
-        progress: &std::sync::atomic::AtomicU32,
-    ) -> Result<crate::ak820_backup_capture::CapturedBackup> {
-        self.ak820_capture_backup_inner(cancel, progress, true)
-    }
-
-    fn ak820_capture_backup_inner(
-        &self,
-        cancel: &AtomicBool,
-        progress: &std::sync::atomic::AtomicU32,
-        diagnostic: bool,
-    ) -> Result<crate::ak820_backup_capture::CapturedBackup> {
         progress.store(0, Ordering::Release);
         let state = self.ak820.as_ref().context("Not an AK820 session")?;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "mcp")]
-        let diagnostic_admitted =
-            diagnostic && self.read_only.is_some() && state.diagnostic_verified;
-        #[cfg(not(feature = "mcp"))]
-        let diagnostic_admitted = {
-            let _ = diagnostic;
-            false
-        };
         ensure!(
-            (state.loaded || diagnostic_admitted) && state.failure.is_none(),
+            state.loaded && state.failure.is_none() && self.read_only.is_none(),
             "Read complete AK820 settings before backup"
         );
         let image = state.image.context("AK820 image is not verified")?;
+        ensure!(
+            image.backup_authorized(),
+            "Backup is unavailable for this image"
+        );
         let profile = image
             .profile()
-            .context("Complete backup requires an exact beta2 profile")?;
+            .context("Backup requires an exact supported image")?;
         let result = (|| {
             let mut packets = 0u32;
             let mut send = |request: &[u8]| -> Result<[u8; MSG_LEN]> {
@@ -712,7 +730,7 @@ impl HidDevice {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let image = state.image.context("AK820 image is not verified")?;
         ensure!(
-            image.direct_protocol() == Some(1),
+            image.volatile_rgb(),
             "This exact image has no Direct v1 palette getter"
         );
         ensure!(
@@ -760,8 +778,8 @@ impl HidDevice {
         let state = self.ak820.as_ref().context("Not an AK820 session")?;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
-            !matches!(state.image, Some(ImageContract::Beta5(_))),
-            "Beta.5 writes are not authorized"
+            state.image.is_some_and(ImageContract::volatile_rgb),
+            "This exact image does not authorize writes"
         );
         ensure!(
             state.image.is_some_and(|i| i.direct_protocol() == Some(1))
@@ -796,13 +814,12 @@ impl HidDevice {
     }
 
     /// Confirm the pinned matrix-to-LED mapping using read-only VialRGB metadata.
-    /// This is available only on the four beta.2 profiles with Direct support.
     pub(crate) fn ak820_validate_led_map(&self) -> Result<()> {
         use crate::ak820_rgb::{LED_COUNT, SLOT_MAP};
         let image = self.ak820_image().context("AK820 image is not verified")?;
         ensure!(
             image.profile().is_some() && image.rgb_modes().contains(&1),
-            "This image has no beta.2 Direct RGB contract"
+            "This image has no Direct RGB contract"
         );
         let count = self.usb_send(&[8, 0x43])?;
         ensure!(
@@ -843,24 +860,16 @@ impl HidDevice {
         owned: Option<&Ak820RgbStream>,
         cancel: &AtomicBool,
     ) -> Result<Ak820RgbStreamResult> {
-        let packets = crate::ak820_rgb::frame_packets(frame).map_err(anyhow::Error::msg)?;
+        crate::ak820_rgb::validate_frame(frame).map_err(anyhow::Error::msg)?;
         if let Some(read_only) = &self.read_only {
-            return Err(read_only.refuse(&packets[0]));
+            return Err(read_only.refuse(&[7, 0x43]));
         }
         let state = self.ak820.as_ref().context("Not an AK820 session")?;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         let image = state.image.context("AK820 image is not verified")?;
         ensure!(
-            !matches!(image, ImageContract::Beta5(_)),
-            "Beta.5 writes are not authorized"
-        );
-        ensure!(
-            image.profile().is_some() && image.rgb_modes().contains(&1),
-            "Direct RGB is unavailable in this exact image"
-        );
-        ensure!(
-            image.direct_protocol() == Some(1) || matches!(image, ImageContract::Beta2(_)),
-            "This image has neither the exact Direct v1 contract nor the legacy beta.2 contract"
+            image.volatile_rgb(),
+            "This exact image does not authorize writes"
         );
         ensure!(
             state.loaded && state.failure.is_none(),
@@ -896,8 +905,8 @@ impl HidDevice {
                 return Ok(Ak820RgbStreamResult::OwnershipLost);
             }
             let mut direct_previous = owned.and_then(|stream| stream.direct_previous.clone());
-            let mut direct_generation = None;
-            if image.direct_protocol() == Some(1) {
+            let direct_generation;
+            {
                 use crate::ak820_rgb::direct;
                 let mut send = |p: &[u8]| {
                     direct::check_cancel(cancel)?;
@@ -918,17 +927,6 @@ impl HidDevice {
                 let frame_id = (generation as u16).wrapping_add(1).max(1);
                 let accepted = direct::commit(&mut send, &hsv, frame_id, generation, cancel)?;
                 direct_generation = Some(accepted.generation);
-            } else {
-                for packet in packets {
-                    if cancel.load(Ordering::Acquire) {
-                        return Ok(Ak820RgbStreamResult::Cancelled);
-                    }
-                    let reply = self.usb_send_traced(&packet)?;
-                    ensure!(
-                        reply == padded_request(&packet),
-                        "AK820 Direct RGB packet was not acknowledged"
-                    );
-                }
             }
             let mut mode = previous;
             mode[2] = 1;
@@ -987,8 +985,7 @@ impl HidDevice {
     }
 
     /// Explicit, single-attempt volatile restore. Direct v1 restores the captured
-    /// palette even when playback began in Direct. Legacy images can restore
-    /// built-in modes only. Errors never trigger a retry or automatic restore.
+    /// palette even when playback began in Direct. Failures are terminal.
     pub(crate) fn ak820_restore_rgb_stream(
         &self,
         stream: &Ak820RgbStream,
@@ -1002,7 +999,7 @@ impl HidDevice {
             return Ok(OwnershipLost);
         };
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(state.image, Some(ImageContract::Beta5(_))) {
+        if !state.image.is_some_and(ImageContract::volatile_rgb) {
             return Ok(OwnershipLost);
         }
         if !state.loaded
@@ -1103,8 +1100,8 @@ impl HidDevice {
     pub(super) fn ak820_set_macro_buffer(&self, data: &[u8]) -> Result<()> {
         let image = self.ak820_image().context("AK820 image is not verified")?;
         ensure!(
-            !matches!(image, ImageContract::Beta5(_)),
-            "Beta.5 writes are not authorized"
+            self.ak820_saved_writes_allowed(),
+            "This exact image does not authorize writes"
         );
         let logical = validate_macro_upload(data, image)?;
         // Only the complete logical stream is published. No padding can cause
@@ -1152,11 +1149,36 @@ impl HidDevice {
             .and_then(|state| state.lock().unwrap_or_else(|e| e.into_inner()).image)
     }
 
+    pub(crate) fn ak820_control_session(&self) -> bool {
+        self.read_only.is_none() && self.ak820_editing_ready()
+    }
+
     pub(crate) fn ak820_editing_ready(&self) -> bool {
         self.ak820.as_ref().is_some_and(|state| {
             let state = state.lock().unwrap_or_else(|e| e.into_inner());
             state.loaded && state.failure.is_none()
         })
+    }
+
+    pub(crate) fn ak820_os_indicator_available(&self) -> bool {
+        self.read_only.is_none()
+            && self.ak820.as_ref().is_some_and(|state| {
+                let state = state.lock().unwrap_or_else(|e| e.into_inner());
+                state.loaded
+                    && state.failure.is_none()
+                    && state.image.is_some_and(|image| {
+                        image == ImageContract::Beta6 && image.has_feature("os-indicators")
+                    })
+            })
+    }
+
+    /// Saved settings require both a healthy verified owner and release authorization.
+    pub(crate) fn ak820_saved_writes_allowed(&self) -> bool {
+        self.read_only.is_none()
+            && self.ak820.as_ref().is_some_and(|state| {
+                let state = state.lock().unwrap_or_else(|e| e.into_inner());
+                state.loaded && state.failure.is_none() && state.permits_settings()
+            })
     }
 
     pub(crate) fn ak820_failure(&self) -> Option<String> {
@@ -1267,7 +1289,7 @@ impl HidDevice {
             .collect();
         ensure!(
             crate::ak820::contract_for_hash(parsed.schema, &expected).is_some(),
-            "This AK820 build has no reviewed capability entry; settings remain read-only"
+            "Unsupported AK820 build. Connect the matching beta.6 keyboard."
         );
         let mut hash = Sha256::new();
         for start in (0x2800..0xC700).step_by(27 * 32) {
@@ -1300,15 +1322,6 @@ impl HidDevice {
             self.ak820_failure().is_none(),
             "AK820 diagnostic session is stopped"
         );
-        #[cfg(feature = "mcp")]
-        {
-            self.ak820
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .diagnostic_verified = false;
-        }
         let started = std::time::Instant::now();
         let boundary = || -> Result<(), String> {
             if cancel.load(Ordering::Acquire) {
@@ -1322,7 +1335,7 @@ impl HidDevice {
         let result = (|| {
             let image = self.ak820_identify_code(|_| boundary())?;
             ensure!(
-                matches!(image, ImageContract::Beta3(_) | ImageContract::Beta5(_)),
+                matches!(image, ImageContract::Beta6),
                 "Diagnostic bootstrap requires an exact image with a reviewed FD01 contract"
             );
             self.ak820
@@ -1358,27 +1371,13 @@ impl HidDevice {
         if let Err(error) = &result {
             self.ak820_fail(error);
         }
-        #[cfg(feature = "mcp")]
-        if let Ok((_, status)) = &result {
-            if status.ensure_ready().is_ok() {
-                self.ak820
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .diagnostic_verified = true;
-            }
-        }
         result
     }
 
     #[cfg(any(feature = "mcp", test))]
     pub(crate) fn ak820_diagnostic_status(&self) -> Result<crate::ak820_diagnostics::Status> {
         ensure!(
-            matches!(
-                self.ak820_image(),
-                Some(ImageContract::Beta3(_) | ImageContract::Beta5(_))
-            ),
+            matches!(self.ak820_image(), Some(ImageContract::Beta6)),
             "FD01 diagnostics require an exact image with a reviewed contract"
         );
         ensure!(
@@ -1451,15 +1450,17 @@ impl HidDevice {
             state.loaded,
             "AK820 settings remain read-only until the complete device state is read"
         );
-        Self::ak820_validate_rgb_image(
-            state.image.context("AK820 image is not verified")?,
-            mode,
-            speed,
-            hue,
-            saturation,
-            brightness,
-            save,
-        )
+        let image = state.image.context("AK820 image is not verified")?;
+        let allowed = state.permits_settings();
+        validate_request(
+            &Self::rgb_packet(mode, speed, hue, saturation, brightness),
+            Some(image),
+            allowed,
+        )?;
+        if save {
+            validate_request(&padded_request(&[9]), Some(image), allowed)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1507,7 +1508,7 @@ impl HidDevice {
         if let Some(reason) = &state.failure {
             bail!("AK820 operation stopped: {reason}. Select Read settings again before editing");
         }
-        let write = allowed_request(&p, state.image)?;
+        let write = validate_request(&p, state.image, state.permits_settings())?;
         if write {
             state.rgb_owner = None;
             ensure!(
@@ -1545,6 +1546,10 @@ impl HidDevice {
             let reply = send(data)?;
             if !super::response_matches_command(data, &reply) {
                 bail!("AK820 reply does not match the request");
+            }
+            if state.image == Some(ImageContract::Beta6) && p[0] == 0xfe && (5..=8).contains(&p[1])
+            {
+                validate_unlock_reply(p[1], &reply)?;
             }
             if write {
                 self.ak820_verify_write_cancellable(&p, &reply, state.image.unwrap(), cancel)?;
@@ -1642,7 +1647,11 @@ impl HidDevice {
             (0xFE, 11) => {
                 ensure!(reply[0] == 0, "AK820 QMK setting was rejected");
                 let actual = self.usb_send_traced(&[0xFE, 10, p[2], p[3]])?;
-                let width = if p[2..4] == [1, 0] { 1 } else { 2 };
+                let width = if matches!(u16::from_le_bytes([p[2], p[3]]), 1 | 3 | 22) {
+                    1
+                } else {
+                    2
+                };
                 ensure!(
                     actual[0] == 0 && actual[1..1 + width] == p[4..4 + width],
                     "AK820 QMK setting readback differs"
@@ -1703,10 +1712,9 @@ impl HidDevice {
         hid.ak820 = Some(Box::new(std::sync::Mutex::new(Ak820Session {
             image: ready.then_some(ImageContract::Alpha3),
             loaded: ready,
-            #[cfg(feature = "mcp")]
-            diagnostic_verified: false,
             failure: None,
             rgb_owner: None,
+            scripted_setters: false,
         })));
         (hid, recorder)
     }
@@ -1719,6 +1727,13 @@ impl HidDevice {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_scripted_settings_transport() -> (Self, super::TestHidRecorder) {
+        let (hid, recorder) = Self::test_loaded_ak820_image(ImageContract::Beta6);
+        hid.ak820.as_ref().unwrap().lock().unwrap().scripted_setters = true;
+        (hid, recorder)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_verified_ak820_device() -> (Self, super::TestHidRecorder) {
         let (hid, recorder) = Self::test_ak820_device(false);
         hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(ImageContract::Alpha3);
@@ -1727,7 +1742,7 @@ impl HidDevice {
 
     #[cfg(test)]
     pub(crate) fn test_beta2_ak820_device(
-        profile: crate::app::ak820_beta1_profiles::ProfileId,
+        profile: crate::app::ak820_profile::ProfileId,
         ready: bool,
     ) -> (Self, super::TestHidRecorder) {
         let (hid, recorder) = Self::test_ak820_device(ready);
@@ -1736,8 +1751,24 @@ impl HidDevice {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_preverified_ak820_image(
+        image: ImageContract,
+    ) -> (Self, super::TestHidRecorder) {
+        let (hid, recorder) = Self::test_ak820_device(false);
+        hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(image);
+        (hid, recorder)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_loaded_ak820_image(image: ImageContract) -> (Self, super::TestHidRecorder) {
+        let (hid, recorder) = Self::test_ak820_device(true);
+        hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(image);
+        (hid, recorder)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_beta3_ak820_device(
-        profile: crate::app::ak820_beta1_profiles::ProfileId,
+        profile: crate::app::ak820_profile::ProfileId,
         ready: bool,
     ) -> (Self, super::TestHidRecorder) {
         let (hid, recorder) = Self::test_ak820_device(ready);
@@ -1758,7 +1789,7 @@ mod beta4_write_policy_tests {
     fn beta5_stale_rgb_restore_never_sends_packets() {
         let (hid, log) = HidDevice::test_ak820_device(true);
         let owner = std::sync::Arc::new(());
-        let image = ImageContract::Beta5(crate::app::ak820_beta1_profiles::ProfileId::Main);
+        let image = ImageContract::Beta5(crate::app::ak820_profile::ProfileId::Main);
         {
             let mut state = hid.ak820.as_ref().unwrap().lock().unwrap();
             state.image = Some(image);
@@ -1782,11 +1813,10 @@ mod beta4_write_policy_tests {
 
     #[test]
     fn beta4_release_metadata_never_authorizes_hid_writes() {
-        let image = ImageContract::Beta4(crate::app::ak820_beta1_profiles::ProfileId::Main);
+        let image = ImageContract::Beta4(crate::app::ak820_profile::ProfileId::Main);
         for packet in [
             [0xFE, 11, 1, 0, 2, 0], // persisted setting write
             [0x05, 0, 0, 0, 0, 4],  // keymap write
-            [0xFE, 6, 0, 0, 0, 0],  // unlock transition
         ] {
             let mut request = [0; MSG_LEN];
             request[..packet.len()].copy_from_slice(&packet);
@@ -1799,13 +1829,9 @@ mod beta4_write_policy_tests {
 
     #[test]
     fn beta5_write_requests_are_blocked_for_every_profile() {
-        for row in &crate::app::ak820_beta1_profiles::beta5_firmware_matrix().profiles {
+        for row in &crate::app::ak820_profile::beta5_firmware_matrix().profiles {
             let image = ImageContract::Beta5(row.profile);
-            for packet in [
-                [0xFE, 11, 1, 0, 2, 0],
-                [0x05, 0, 0, 0, 0, 4],
-                [0xFE, 6, 0, 0, 0, 0],
-            ] {
+            for packet in [[0xFE, 11, 1, 0, 2, 0], [0x05, 0, 0, 0, 0, 4]] {
                 let mut request = [0; MSG_LEN];
                 request[..packet.len()].copy_from_slice(&packet);
                 assert!(allowed_request(&request, Some(image)).is_err());
@@ -1818,11 +1844,73 @@ mod beta4_write_policy_tests {
 mod os_indicator_tests {
     use super::*;
     use crate::ak820_os_indicator::Mode;
-    use crate::app::ak820_beta1_profiles::ProfileId;
+    use crate::app::ak820_profile::ProfileId;
+
+    #[test]
+    fn beta5_transient_commands_do_not_authorize_saved_writes() {
+        let profiles = &crate::app::ak820_profile::beta5_firmware_matrix().profiles;
+        assert_eq!(profiles.len(), 10);
+        for row in profiles {
+            let (hid, log) = HidDevice::test_ak820_device(true);
+            let image = ImageContract::Beta5(row.profile);
+            hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(image);
+            assert!(!hid.ak820_saved_writes_allowed());
+            log.respond_by(|p| {
+                let mut reply = [0; MSG_LEN];
+                if p[0] == 0xfd {
+                    reply[..10].copy_from_slice(&[0xfd, 2, 1, 0, p[4], 0xa8, 0xb8, 0x0b, 0, 0x10]);
+                }
+                Some(Ok(reply))
+            });
+            hid.unlock_start().unwrap();
+            hid.unlock_poll_guarded(|| Ok(())).unwrap();
+            hid.lock().unwrap();
+            if image == ImageContract::Beta6 && image.has_feature("os-indicators") {
+                hid.ak820_os_indicator_set(Mode::On).unwrap();
+            } else {
+                assert!(hid.ak820_os_indicator_set(Mode::On).is_err());
+            }
+            assert!(hid.set_keycode(0, 0, 0, 4).is_err());
+            let requests = log.requests();
+            assert_eq!(
+                requests.len(),
+                3 + usize::from(
+                    image == ImageContract::Beta6 && image.has_feature("os-indicators")
+                )
+            );
+            assert_eq!(&requests[0][..2], &[0xfe, 6]);
+            assert_eq!(&requests[1][..2], &[0xfe, 7]);
+            assert_eq!(&requests[2][..2], &[0xfe, 8]);
+        }
+    }
+
+    #[test]
+    fn transient_commands_require_healthy_verified_owner() {
+        for variant in 0..4 {
+            let (mut hid, log) = HidDevice::test_ak820_device(true);
+            {
+                let mut state = hid.ak820.as_ref().unwrap().lock().unwrap();
+                state.image = Some(ImageContract::Beta5(ProfileId::Main));
+                match variant {
+                    0 => state.image = None,
+                    1 => state.loaded = false,
+                    2 => state.failure = Some("failed".into()),
+                    _ => {}
+                }
+            }
+            if variant == 3 {
+                hid.read_only = Some(super::super::ReadOnlyHidSession::default());
+            }
+            assert!(hid.unlock_start().is_err());
+            assert!(hid.ak820_os_indicator_set(Mode::On).is_err());
+            assert!(!hid.ak820_saved_writes_allowed());
+            assert!(log.requests().is_empty());
+        }
+    }
 
     #[test]
     fn fd02_has_one_exchange_and_never_touches_nvm() {
-        let (hid, log) = HidDevice::test_beta2_ak820_device(ProfileId::Main, true);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
         log.respond_by(|p| {
             let mut reply = [0; 32];
             reply[..10].copy_from_slice(&[0xfd, 2, 1, 0, p[4], 0xa8, 0xb8, 0x0b, 0, 0x10]);
@@ -1839,7 +1927,7 @@ mod os_indicator_tests {
 
     #[test]
     fn fd02_bad_reply_latches_without_retry_or_next_refresh() {
-        let (hid, log) = HidDevice::test_beta2_ak820_device(ProfileId::Main, true);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
         log.respond_by(|_| Some(Ok([0; 32])));
         assert!(hid.ak820_os_indicator_set(Mode::On).is_err());
         assert!(hid.ak820_os_indicator_set(Mode::Normal).is_err());
@@ -1866,6 +1954,33 @@ mod beta2_transaction_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn current_unlock_rejects_bad_keys_counters_and_acknowledgements_until_reread() {
+        let mut locked = [0xff; MSG_LEN];
+        locked[..6].copy_from_slice(&[0, 0, 0, 0, 0, 5]);
+        for (op, valid) in [
+            (5, locked),
+            (6, padded_request(&[0xfe, 6])),
+            (7, padded_request(&[0, 1, 30])),
+            (7, padded_request(&[1, 0, 0])),
+            (8, padded_request(&[0xfe, 8])),
+        ] {
+            let request = [0xfe, op];
+            let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+            log.respond_by(move |_| Some(Ok(valid)));
+            assert_eq!(hid.usb_send(&request).unwrap(), valid);
+            for offset in [2, 5, 31] {
+                let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+                let mut bad = valid;
+                bad[offset] ^= 0x80;
+                log.respond_by(move |_| Some(Ok(bad)));
+                assert!(hid.usb_send(&request).is_err());
+                assert!(hid.usb_send(&request).is_err());
+                assert_eq!(log.requests().len(), 1);
+            }
+        }
+    }
+
     fn ready() -> [u8; 32] {
         let mut r = [0; 32];
         r[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]);
@@ -1876,20 +1991,28 @@ mod tests {
     fn capture_decoder_uses_exact_release_and_rejects_untrusted_rom() {
         let rom = vec![0; 65536];
         let nvm = &rom[0xc700..0xef00];
-        for row in crate::app::ak820_beta1_profiles::profiles() {
+        for row in crate::app::ak820_profile::profiles() {
             for image in [
                 ImageContract::Beta2(row.profile),
                 ImageContract::Beta3(row.profile),
                 ImageContract::Beta4(row.profile),
+                ImageContract::Beta5(row.profile),
             ] {
                 let error = capture_decode_rom(image, &rom, nvm)
                     .unwrap_err()
                     .to_string();
-                assert!(error.contains("protected"), "{image:?}: {error}");
+                assert!(
+                    error.contains("Unknown settings image"),
+                    "{image:?}: {error}"
+                );
                 assert!(capture_decode_rom(image, &rom[..100], nvm).is_err());
             }
         }
         assert!(capture_decode_rom(ImageContract::Alpha3, &rom, nvm).is_err());
+        assert!(capture_decode_rom(ImageContract::Beta6, &rom, nvm)
+            .unwrap_err()
+            .to_string()
+            .contains("protected"));
     }
 
     #[test]
@@ -1925,7 +2048,7 @@ mod tests {
 
     #[test]
     fn mismatch_latches_and_never_retries_or_writes_next_key() {
-        let (hid, log) = HidDevice::test_ak820_device(true);
+        let (hid, log) = HidDevice::test_scripted_settings_transport();
         log.respond_by(|p| {
             Some(Ok(if p[0] == 0xFD {
                 ready()
@@ -1947,7 +2070,7 @@ mod tests {
 
     #[test]
     fn failed_storage_blocks_the_first_setter() {
-        let (hid, log) = HidDevice::test_ak820_device(true);
+        let (hid, log) = HidDevice::test_scripted_settings_transport();
         let mut failed = ready();
         failed[4] = 1;
         log.respond_by(move |_| Some(Ok(failed)));

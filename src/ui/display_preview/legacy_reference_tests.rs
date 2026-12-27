@@ -8,10 +8,10 @@ mod legacy_reference_tests {
         ctx.set_fonts(egui::FontDefinitions::default());
         let clip = egui::Rect::from_min_max(egui::pos2(-500.0, -500.0), egui::pos2(500.0, 500.0));
         let mut paint = Some(paint);
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_clip_rect(clip);
             paint.take().unwrap()(ui);
-        });
+        }));
         output
             .shapes
             .into_iter()

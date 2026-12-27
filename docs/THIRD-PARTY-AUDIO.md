@@ -16,23 +16,29 @@ consent. Windows uses WASAPI loopback on the default playback endpoint.
 A missing helper, unavailable service or denied permission is a visible failure.
 
 The helper build statically links FFTW (GPL 2 or later) and iniparser (MIT) on
-Unix; Windows uses vcpkg static FFTW, pthreads; unused SDL2 and GLEW are omitted. Dependency licenses
+Unix. Windows CI uses static FFTW and pthreads from vcpkg. SDL2 and GLEW are omitted. Dependency licenses
 and corresponding source must accompany redistribution as required by their
 licenses. Unsigned CI packages and synthetic tests do not establish OS consent,
 loopback capture, CPU use or physical keyboard behavior on any platform.
 
 Local source changes suppress terminal title escapes on nonterminal stdout,
 remove private macOS TCC calls and automatic Settings launch, and fix Windows
-multichannel downmix bounds before reading the sixth/eighth channel. No custom
-FFT or replacement signal analysis is introduced.
+multichannel downmix bounds before reading the sixth/eighth channel.
+Raw-only builds require a bounded path to an explicit configuration file.
+They skip creation of per-user CAVA settings, themes and shaders. The FFT
+and signal analysis are unchanged.
+
+The unsigned local Windows GNU trial uses the same raw-only sources with
+MinGW-w64 and static FFTW. Its build scripts, dependency sources and license
+notices are in `audio-sources/windows-built-dependencies.tar.gz`. The vcpkg
+instructions below apply to the native Windows CI build.
 
 Windows tooling, the manifest baseline and the explicit dependency registry all
 use immutable vcpkg commit `64810c6bf2bdc91ebcd75f140aec77580113f219`.
 FFTW is pinned to 3.3.10 port revision 10 and PThreads4W to 3.0.0 port revision 14.
 The unused moving artifact registry is removed. The builder rejects inconsistent
 registry/tool/version pins and verifies that the archived port recipes match the
-resolved versions. This registry correction is the seventh modified upstream
-source file; all seven paths are listed in `vendor/cava-provenance.json`.
+resolved versions. All modified upstream files are listed in `vendor/cava-provenance.json`.
 
 Windows CI separately prepares native pkgconf 3.0.10 from its official x64 or
 arm64 MSI. The build script checks the pinned size and SHA256 before administrative

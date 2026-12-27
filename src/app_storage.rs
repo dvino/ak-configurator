@@ -1,8 +1,16 @@
 use super::*;
+use anyhow::Context;
 use crate::app::typing_trainer_symbols::TypingTrainerCharacterStatsMap;
 
 const TYPING_TRAINER_SYMBOL_STATS_VERSION: u8 = 1;
-static APP_SETTINGS_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(super) static APP_SETTINGS_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(all(test,not(target_arch="wasm32")))]
+mod resident_save_regression {
+    use super::*;
+    include!("app_storage_resident_save_tests.inc");
+    include!("host_managed_migration_tests.inc");
+}
 
 #[cfg(test)]
 mod scoped_config_tests {
@@ -78,6 +86,29 @@ mod scoped_config_tests {
             .join("settings.json");
         assert!(record_ak820_recovery_manifest(&absent, &"b".repeat(64)).is_err());
         assert!(!absent.exists());
+    }
+
+    #[test]
+    fn default_backup_directory_is_lazy_and_private_and_missing_custom_paths_stay_missing() {
+        let _scope = ScopedTempConfig::new();
+        let base = app_settings_path();
+        let dir = ak820_default_backup_folder().unwrap();
+        assert_eq!(dir.parent(), base.parent());
+        assert!(!dir.exists());
+        ensure_ak820_backup_folder(&dir).unwrap();
+        ensure_ak820_backup_folder(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let missing = dir.join("custom");
+        assert!(ensure_ak820_backup_folder(&missing).is_err());
+        assert!(!missing.exists());
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, b"preserve").unwrap();
+        assert!(ensure_ak820_backup_folder(&dir).is_err());
+        assert_eq!(std::fs::read(&dir).unwrap(), b"preserve");
     }
 
     #[test]
@@ -193,6 +224,18 @@ fn test_process_config_dir() -> std::path::PathBuf {
         .to_path_buf()
 }
 
+/// The calling thread's test root, for a worker that keeps the test's
+/// isolated configuration with `adopt_test_config_root`.
+#[cfg(test)]
+pub(crate) fn test_config_root() -> Option<std::path::PathBuf> {
+    TEST_CONFIG_DIR.with(|root| root.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) fn adopt_test_config_root(root: Option<std::path::PathBuf>) {
+    TEST_CONFIG_DIR.with(|current| current.replace(root));
+}
+
 #[cfg(test)]
 pub(super) fn storage_config_dir() -> Option<std::path::PathBuf> {
     Some(
@@ -210,7 +253,6 @@ pub(super) fn storage_config_dir() -> Option<std::path::PathBuf> {
 /// Read the persisted block-only release observation without loading the GUI
 /// settings or triggering its migrations. Missing settings mean unknown status;
 /// unreadable or malformed existing settings fail closed.
-#[cfg(all(feature = "mcp", not(test)))]
 pub(crate) fn read_release_observation(
 ) -> Result<Option<crate::ak820_release::ReleaseObservation>, String> {
     let path = storage_config_dir()
@@ -220,7 +262,6 @@ pub(crate) fn read_release_observation(
     read_release_observation_at(&path)
 }
 
-#[cfg(feature = "mcp")]
 fn read_release_observation_at(
     path: &std::path::Path,
 ) -> Result<Option<crate::ak820_release::ReleaseObservation>, String> {
@@ -344,6 +385,38 @@ pub(super) fn read_single_instance_signal() -> String {
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+/// Resolving the default must not create files just because a page was opened.
+pub(crate) fn ak820_default_backup_folder() -> Option<std::path::PathBuf> {
+    let dir = storage_config_dir()?;
+    dir.is_absolute().then(|| dir.join(crate::APP_ID).join("backups"))
+}
+
+/// Called from the archive worker. Never create a missing user-selected folder
+/// (it may be on a disconnected drive), or chmod an existing one.
+pub(crate) fn ensure_ak820_backup_folder(root: &std::path::Path) -> std::io::Result<()> {
+    use std::{fs, io};
+    if ak820_default_backup_folder().as_deref() == Some(root) {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // The application directory was created on startup. A missing parent
+        // is an error, as is a symlink posing as the backup directory.
+        if let Err(error) = builder.create(root) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+    }
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.file_type().is_dir() {
+        return Err(io::Error::other("The backup folder is not a directory"));
+    }
+    Ok(())
 }
 
 pub(super) fn app_settings_path() -> std::path::PathBuf {
@@ -640,7 +713,7 @@ fn parse_app_settings_fields(
     })
 }
 
-fn apply_app_settings_migrations(settings: &mut AppSettings, settings_data: Option<&str>) {
+pub(super) fn apply_app_settings_migrations(settings: &mut AppSettings, settings_data: Option<&str>) {
     let settings_fields = parse_app_settings_fields(settings_data);
     let has_close_behavior = settings_fields
         .as_ref()
@@ -783,6 +856,14 @@ pub(super) fn load_app_settings() -> AppSettings {
             log::warn!("Pictogram migration failed: {error}");
         }
     }
+    // Resolve ancillary libraries before migration persistence: the external
+    // pictogram file is authoritative and must not be replaced by stale JSON.
+    #[cfg(not(target_arch = "wasm32"))]
+    if settings.application_layouts.values().any(|s|s.resident_mapping_version==0 && s.layouts.get("default").is_some_and(|p|p.layers[0].len()==62)) {
+        let original=settings.clone();
+        for layouts in settings.application_layouts.values_mut() {layouts.normalize();}
+        if let Err(e)=try_save_app_settings(&settings) {log::error!("Resident100 migration blocked: {e:#}");settings=original;}
+    }
     apply_app_settings_migrations(&mut settings, settings_data.as_deref());
     // Standby artwork now always uses the aspect-preserving fill algorithm.
     settings.standby_background_scale = StandbyBackgroundScale::Fill;
@@ -794,6 +875,75 @@ pub(super) fn load_app_settings() -> AppSettings {
 
 pub(super) fn save_app_settings(settings: &AppSettings) {
     #[cfg(not(target_arch = "wasm32"))]
+    {if let Err(e)=try_save_app_settings(settings){log::warn!("save_app_settings failed: {e:#}");}return;}
+    #[cfg(target_arch = "wasm32")]
+    match serde_json::to_string_pretty(settings) {
+        Ok(json)=>{if let Err(e)=std::fs::write(app_settings_path(),json){log::warn!("save_app_settings failed: {e}");}},
+        Err(e)=>log::warn!("save_app_settings serialize failed: {e}"),
+    }
+}
+
+#[cfg(test)]
+thread_local! { static SETTINGS_SERIALIZATION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(super) fn take_settings_serialization_count()->usize {
+    SETTINGS_SERIALIZATION_COUNT.with(|n|n.replace(0))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn try_save_app_settings(settings: &AppSettings)->anyhow::Result<()> {
+    #[cfg(test)]
+    SETTINGS_SERIALIZATION_COUNT.with(|n|n.set(n.get()+1));
+    let _guard = APP_SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path=app_settings_path();
+    let parent=path.parent().context("settings parent")?;
+    // A previous, inactive SM62 library must not leave the saved document in
+    // migration version zero and retrigger its backup on every profile change.
+    let canonical=if settings.application_layouts.values().any(|s|s.resident_mapping_version==0
+        && s.layouts.get("default").is_some_and(|p|p.layers.first().is_some_and(|l|l.len()==62))) {
+        let mut value=settings.clone();
+        for s in value.application_layouts.values_mut() {
+            if s.resident_mapping_version==0 && s.layouts.get("default").is_some_and(|p|p.layers.first().is_some_and(|l|l.len()==62)) {s.normalize();}
+        }
+        Some(value)
+    } else {None};
+    let settings=canonical.as_ref().unwrap_or(settings);
+    // A worker can record a recovery receipt after the GUI last read preferences.
+    let mut merged;
+    let settings = if let Some(previous) = read_settings_for_save(&path)? {
+        merged = settings.clone();
+        merged.ak820_recovery_manifests.extend(previous.ak820_recovery_manifests);
+        &merged
+    } else {
+        settings
+    };
+    let bytes=serde_json::to_vec_pretty(settings)?;
+    let original=match std::fs::read(&path) {Ok(bytes)=>Some(bytes),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(e.into())};
+    if let Some(old_bytes)=original {
+        if old_bytes==bytes {
+            std::fs::OpenOptions::new().read(true).write(true).open(&path)?.sync_all()?;
+            sync_settings_parent(parent)?;
+            let pic=pictogram_library_path();if !pic.exists(){write_pictogram_file(&pic,&settings.saved_pictograms)?;}return Ok(());
+        }
+        let old:AppSettings=serde_json::from_slice(&old_bytes).context("refuse to overwrite invalid existing settings")?;
+        if old.application_layouts.values().any(|s|s.resident_mapping_version==0 && s.layouts.get("default").is_some_and(|p|p.layers[0].len()==62)) {
+            let mut backup=path.with_extension("resident100-backup.json");
+            if backup.exists() && std::fs::read(&backup)?!=old_bytes {
+                // Keep a valid earlier migration image intact. The intermediate
+                // version-zero document gets its own exact, no-clobber backup.
+                let previous=std::fs::read(&backup)?;
+                let _:AppSettings=serde_json::from_slice(&previous).context("existing migration backup is invalid; refusing replacement")?;
+                use std::hash::{Hash,Hasher};
+                let mut hash=std::collections::hash_map::DefaultHasher::new();old_bytes.hash(&mut hash);
+                backup=path.with_extension(format!("resident100-backup-{:016x}.json",hash.finish()));
+            }
+            if backup.exists() {anyhow::ensure!(std::fs::read(&backup)?==old_bytes,"existing migration backup does not match source");}
+            else {let mut tmp=tempfile::NamedTempFile::new_in(parent)?;std::io::Write::write_all(&mut tmp,&old_bytes)?;tmp.as_file().sync_all()?;tmp.persist_noclobber(&backup).map_err(|e|e.error)?;sync_settings_parent(parent)?;}
+        }
+    }
+    let mut tmp=tempfile::NamedTempFile::new_in(parent)?;std::io::Write::write_all(&mut tmp,&bytes)?;tmp.as_file().sync_all()?;
+    tmp.persist(&path).map_err(|e|e.error)?;sync_settings_parent(parent)?;
+    #[cfg(not(target_arch = "wasm32"))]
     {
         let path = pictogram_library_path();
         if !path.exists() || read_pictogram_file(&path).is_ok() {
@@ -802,12 +952,53 @@ pub(super) fn save_app_settings(settings: &AppSettings) {
             }
         }
     }
-    let _guard = APP_SETTINGS_SAVE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Err(error) = save_app_settings_durable(&app_settings_path(), settings) {
-        log::warn!("save_app_settings failed: {error}");
-    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sync_settings_parent(parent:&std::path::Path)->anyhow::Result<()> {
+    #[cfg(unix)] for ancestor in parent.ancestors() { if !ancestor.as_os_str().is_empty() {std::fs::File::open(ancestor)?.sync_all()?;} }
+    #[cfg(not(unix))] let _=parent;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn preserve_resident_recovery(value:&serde_json::Value)->anyhow::Result<std::path::PathBuf> {
+    use std::hash::{Hash,Hasher};
+    let bytes=serde_json::to_vec_pretty(value)?;let mut hash=std::collections::hash_map::DefaultHasher::new();bytes.hash(&mut hash);
+    let dir=app_settings_path().with_file_name("resident100-recovery");std::fs::create_dir_all(&dir)?;
+    let path=dir.join(format!("{:016x}.json",hash.finish()));
+    if path.exists(){anyhow::ensure!(std::fs::read(&path)?==bytes,"recovery filename collision; refusing overwrite");std::fs::OpenOptions::new().read(true).write(true).open(&path)?.sync_all()?;sync_settings_parent(&dir)?;return Ok(path);}
+    let mut tmp=tempfile::NamedTempFile::new_in(&dir)?;std::io::Write::write_all(&mut tmp,&bytes)?;tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(&path).map_err(|e|e.error)?;sync_settings_parent(&dir)?;Ok(path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn migrate_legacy_archive(settings: &mut AppSettings, device_key: &str,
+    device: &crate::device::Device, records: &[crate::qmk_hid_host::RecoveredRecord], rule_key: Option<&str>) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let archive_key = crate::application_layouts::DeviceApplicationLayouts::legacy_archive_key(device, records)?;
+    if settings.application_layouts.get(device_key).is_some_and(|s| s.host_archive_migrations.contains_key(&archive_key)) { return Ok(None); }
+    let path = app_settings_path();
+    let disk_before = match std::fs::read(&path) { Ok(b) => Some(b), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e.into()) };
+    let backup = preserve_resident_recovery(&serde_json::json!({
+        "version": 2, "kind": "host-managed-complete-legacy-archive", "archive_key": archive_key,
+        "device_library": device_key, "vendor_id": device.vendor_id, "product_id": device.product_id,
+        "owner_path": device.path, "owner_serial": device.serial_number,
+        "records": records, "previous_host_settings": settings, "previous_settings_file_bytes": disk_before
+    }))?;
+    let mut adopted = settings.clone();
+    let rules = rule_key.and_then(|k| settings.sm62_host_rules.get(k));
+    let library = adopted.application_layouts.entry(device_key.to_owned()).or_insert_with(|| {
+        let mut library = crate::application_layouts::DeviceApplicationLayouts::default();
+        library.layouts.get_mut("default").unwrap().layers = vec![vec![crate::application_layouts::APPLICATION_LAYOUT_UNSET_KEYCODE; 62]; 16];
+        library
+    });
+    library.merge_legacy_archive(records, rules)?;
+    library.host_archive_migrations.insert(archive_key, backup.to_string_lossy().into_owned());
+    // No normalization or publication may discard a host draft on save failure.
+    try_save_app_settings(&adopted)?;
+    *settings = adopted;
+    Ok(Some(backup))
 }
 
 /// Publication of first-capture ownership must be durable before the installer
@@ -841,7 +1032,7 @@ pub(super) fn record_ak820_recovery_manifest(
     Ok(())
 }
 
-fn read_settings_for_save(path: &std::path::Path) -> std::io::Result<Option<AppSettings>> {
+pub(super) fn read_settings_for_save(path: &std::path::Path) -> std::io::Result<Option<AppSettings>> {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -1010,6 +1201,28 @@ pub(super) fn save_tap_dance_names(names: &[String], device_name: &str) {
     }
 }
 
+fn tap_dance_descriptions_path(device_name: &str) -> std::path::PathBuf {
+    tap_dance_names_path(device_name).with_file_name(format!(
+        "tap_dance_descriptions_{}.json",
+        device_id_slug(device_name)
+    ))
+}
+
+pub(super) fn load_tap_dance_descriptions(device_name: &str) -> Vec<String> {
+    std::fs::read(tap_dance_descriptions_path(device_name))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn save_tap_dance_descriptions(descriptions: &[String], device_name: &str) {
+    if let Ok(data) = serde_json::to_string(descriptions) {
+        if let Err(error) = std::fs::write(tap_dance_descriptions_path(device_name), data) {
+            log::warn!("save_tap_dance_descriptions failed: {error}");
+        }
+    }
+}
+
 pub(super) fn combo_names_path(device_name: &str) -> std::path::PathBuf {
     let dir = storage_config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -1036,6 +1249,131 @@ pub(super) fn save_combo_names(names: &[String], device_name: &str) {
             log::warn!("save_combo_names failed at {:?}: {e}", path);
         } else {
             log::info!("save_combo_names ok → {:?}", path);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash)]
+pub(super) enum RuleMetadataFeature {
+    Combo,
+    KeyOverride,
+    AltRepeat,
+}
+
+impl RuleMetadataFeature {
+    pub(super) fn action_slot(self, slot: usize) -> crate::action_description::ActionSlot {
+        use crate::action_description::ActionSlot;
+        match self {
+            Self::Combo => ActionSlot::Combo(slot),
+            Self::KeyOverride => ActionSlot::KeyOverride(slot),
+            Self::AltRepeat => ActionSlot::AltRepeat(slot),
+        }
+    }
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Combo => "combo",
+            Self::KeyOverride => "key_override",
+            Self::AltRepeat => "alt_repeat",
+        }
+    }
+}
+
+fn rule_descriptions_path(feature: RuleMetadataFeature, device_name: &str) -> std::path::PathBuf {
+    let slug = device_id_slug(device_name);
+    // Use the same device scope and directory as the legacy name files, but
+    // leave their on-disk format readable by older versions of Entropy.
+    layer_names_path(device_name).with_file_name(format!("{}_descriptions_{slug}.json", feature.prefix()))
+}
+
+pub(super) fn load_rule_descriptions(feature: RuleMetadataFeature, device_name: &str) -> Vec<String> {
+    std::fs::read(rule_descriptions_path(feature, device_name))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+impl EntropyApp {
+    pub(super) fn rule_metadata_value(
+        &self, feature: RuleMetadataFeature, slot: usize, description: bool,
+    ) -> &str {
+        let values = match (feature, description) {
+            (RuleMetadataFeature::Combo, false) => &self.combo_names,
+            (RuleMetadataFeature::Combo, true) => &self.combo_descriptions,
+            (RuleMetadataFeature::KeyOverride, false) => &self.key_override_names,
+            (RuleMetadataFeature::KeyOverride, true) => &self.key_override_descriptions,
+            (RuleMetadataFeature::AltRepeat, false) => &self.alt_repeat_names,
+            (RuleMetadataFeature::AltRepeat, true) => &self.alt_repeat_descriptions,
+        };
+        values.get(slot).map(String::as_str).unwrap_or_default()
+    }
+
+    pub(super) fn rule_metadata_undo(
+        &self, feature: RuleMetadataFeature, slot: usize, whole_slot: bool,
+    ) -> RuleMetadataUndo {
+        RuleMetadataUndo {
+            slot,
+            name: self.rule_metadata_value(feature, slot, false).to_owned(),
+            description: whole_slot.then(|| self.rule_metadata_value(feature, slot, true).to_owned()),
+        }
+    }
+
+    pub(super) fn rule_metadata_present(&self, feature: RuleMetadataFeature, slot: usize) -> bool {
+        !self.rule_metadata_value(feature, slot, false).is_empty()
+            || !self.rule_metadata_value(feature, slot, true).is_empty()
+    }
+
+    pub(super) fn clear_rule_metadata(&mut self, feature: RuleMetadataFeature, slot: usize) {
+        self.set_rule_metadata(feature, slot, false, String::new());
+        self.set_rule_metadata(feature, slot, true, String::new());
+    }
+
+    pub(super) fn restore_rule_metadata(&mut self, feature: RuleMetadataFeature, undo: Option<RuleMetadataUndo>) {
+        if let Some(undo) = undo {
+            self.set_rule_metadata(feature, undo.slot, false, undo.name);
+            if let Some(description) = undo.description {
+                self.set_rule_metadata(feature, undo.slot, true, description);
+            }
+        }
+    }
+
+    pub(super) fn set_rule_metadata(
+        &mut self, feature: RuleMetadataFeature, slot: usize, description: bool, value: String,
+    ) {
+        if self.rule_metadata_value(feature, slot, description) == value {
+            return;
+        }
+        let values = match (feature, description) {
+            (RuleMetadataFeature::Combo, false) => &mut self.combo_names,
+            (RuleMetadataFeature::Combo, true) => &mut self.combo_descriptions,
+            (RuleMetadataFeature::KeyOverride, false) => &mut self.key_override_names,
+            (RuleMetadataFeature::KeyOverride, true) => &mut self.key_override_descriptions,
+            (RuleMetadataFeature::AltRepeat, false) => &mut self.alt_repeat_names,
+            (RuleMetadataFeature::AltRepeat, true) => &mut self.alt_repeat_descriptions,
+        };
+        if values.len() <= slot {
+            values.resize(slot + 1, String::new());
+        }
+        values[slot] = value;
+        if self.ak820_demo {
+            return;
+        }
+        let device = &self.current_device_name;
+        if description {
+            let path = rule_descriptions_path(feature, device);
+            let saved = serde_json::to_vec(values)
+                .map_err(std::io::Error::other)
+                .and_then(|data| std::fs::write(&path, data));
+            if let Err(error) = saved {
+                log::warn!("Saving rule descriptions at {path:?} failed: {error}");
+                self.status_msg = error.to_string();
+            }
+        } else {
+            match feature {
+                RuleMetadataFeature::Combo => save_combo_names(values, device),
+                RuleMetadataFeature::KeyOverride => save_key_override_names(values, device),
+                RuleMetadataFeature::AltRepeat => save_alt_repeat_names(values, device),
+            }
         }
     }
 }
@@ -1213,14 +1551,6 @@ pub(super) fn macro_display_name(macro_names: &[String], idx: usize) -> String {
     macro_custom_name(macro_names, idx).unwrap_or_else(|| format!("M{}", idx))
 }
 
-pub(super) fn macro_description(macro_descriptions: &[String], idx: usize) -> Option<String> {
-    macro_descriptions
-        .get(idx)
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-}
-
 pub(super) fn tap_dance_custom_name(tap_dance_names: &[String], idx: usize) -> Option<String> {
     tap_dance_names
         .get(idx)
@@ -1253,6 +1583,74 @@ mod tests {
         }
         assert_eq!(combo_display_name(&[], 0), "C0");
         assert_eq!(key_override_display_name(&[], 0), "KO0");
+    }
+
+    #[test]
+    fn resident100_migration_preserves_authoritative_external_pictograms() {
+        for stale_embedded in [false, true] {
+            let _scope = ScopedTempConfig::new();
+            let mut settings = AppSettings::default();
+            let mut layouts = crate::application_layouts::DeviceApplicationLayouts::default();
+            layouts.layouts.get_mut("default").unwrap().layers = vec![vec![42; 62]; 16];
+            layouts.resident_mapping_version = 0;
+            settings.application_layouts.insert("sm62".into(), layouts);
+            let icon = SavedPictogram {
+                origin: PictogramOrigin::Legacy,
+                name: "External authoritative artwork".into(),
+                color: [11, 22, 33],
+                bitmap: vec![0xA5; PICTOGRAM_BYTES],
+            };
+            if stale_embedded {
+                let mut stale = icon.clone();
+                stale.name = "Stale embedded artwork".into();
+                stale.bitmap.fill(0x81);
+                settings.saved_pictograms = vec![stale];
+            }
+            let original = serde_json::to_vec_pretty(&settings).unwrap();
+            std::fs::write(app_settings_path(), &original).unwrap();
+            let pictograms = pictogram_library_path();
+            write_pictogram_file(&pictograms, &[icon.clone()]).unwrap();
+            let external_bytes = std::fs::read(&pictograms).unwrap();
+            for _ in 0..2 {
+                let loaded = load_app_settings();
+                assert_eq!(loaded.saved_pictograms.len(), 1, "external-only artwork lost during migration");
+                assert_eq!(loaded.saved_pictograms[0].name, icon.name);
+                assert_eq!(loaded.saved_pictograms[0].bitmap, icon.bitmap);
+                assert_eq!(std::fs::read(&pictograms).unwrap(), external_bytes);
+                assert_eq!(loaded.application_layouts["sm62"].resident_mapping_version, 1);
+            }
+            assert_eq!(std::fs::read(app_settings_path().with_extension("resident100-backup.json")).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn resident100_settings_migration_backup_atomic_reload_and_backup_failure() {
+        let _scope=ScopedTempConfig::new();
+        let mut settings=AppSettings::default();
+        let mut layouts=crate::application_layouts::DeviceApplicationLayouts::default();
+        layouts.layouts.get_mut("default").unwrap().layers=vec![vec![42;62];16];
+        for i in 0..101 {layouts.create_for_application(&crate::application_layouts::DetectedApplication{executable:format!("persist-{i}"),..Default::default()});}
+        let mut value=serde_json::to_value(&layouts).unwrap();value.as_object_mut().unwrap().remove("resident_mapping_version");value.as_object_mut().unwrap().remove("resident_slots");
+        settings.application_layouts.insert("sm62".into(),serde_json::from_value(value).unwrap());
+        let path=app_settings_path();let original=serde_json::to_vec(&settings).unwrap();std::fs::write(&path,&original).unwrap();
+        let migrated=load_app_settings();
+        assert_eq!(migrated.application_layouts["sm62"].resident_slots.len(),100,"ordinary load must migrate all applications");
+        let backup=path.with_extension("resident100-backup.json");assert_eq!(std::fs::read(&backup).unwrap(),original);
+        assert_eq!(load_app_settings().application_layouts,migrated.application_layouts);
+        std::fs::remove_file(&backup).unwrap();std::fs::create_dir(&backup).unwrap();std::fs::write(&path,&original).unwrap();
+        let blocked=load_app_settings();assert_eq!(blocked.application_layouts["sm62"].resident_mapping_version,0);
+        save_app_settings(&migrated);assert_eq!(std::fs::read(&path).unwrap(),original,"backup failure must prevent destructive migration");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resident100_unreadable_existing_settings_refuses_atomic_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let _scope=ScopedTempConfig::new();let settings=AppSettings::default();let path=app_settings_path();
+        let original=serde_json::to_vec(&settings).unwrap();std::fs::write(&path,&original).unwrap();
+        let original_mode=std::fs::metadata(&path).unwrap().permissions();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut changed=settings;changed.application_layouts.insert("new".into(),Default::default());save_app_settings(&changed);
+        std::fs::set_permissions(&path,original_mode).unwrap();assert_eq!(std::fs::read(path).unwrap(),original,"read failure is not evidence that no old settings exist");
     }
 
     fn temp_macro_metadata_path(test_name: &str) -> std::path::PathBuf {

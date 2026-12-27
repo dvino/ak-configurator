@@ -68,17 +68,6 @@ def expected_runtime_identity(platform):
     return runtime_identity()
 
 
-def normalize_runtime_profiles(report):
-    normalized = dict(report)
-    profiles = normalized.get("profiles")
-    if isinstance(profiles, list):
-        normalized["profiles"] = sorted(
-            profiles,
-            key=lambda item: item.get("profile", "") if isinstance(item, dict) else "",
-        )
-    return normalized
-
-
 def verify_gui_runtime_smoke(directory, platform, version, binary):
     path = directory / f"runtime-smoke-{platform}.json"
     try:
@@ -258,13 +247,10 @@ def verify(directory: Path, version: str, commit: str, require_windows_signing=F
         if not isinstance(runtime, dict):
             raise ValueError(f"Runner self-check is not a JSON object for {platform}")
         expected_runtime = expected_runtime_identity(platform)
-        normalized_runtime = normalize_runtime_profiles(runtime)
-        if (runtime.get("format") != "ak-configurator-self-check-1" or runtime.get("platform") != platform
+        if (runtime.get("format") != "ak-configurator-self-check-2" or runtime.get("platform") != platform
                 or runtime.get("application_version") != version or runtime.get("status") != "passed"
                 or runtime.get("hardware_access") is not False or runtime.get("network_access") is not False
-                or runtime.get("firmware_release") != expected_runtime["firmware_release"]
-                or runtime.get("catalog_sha256") != expected_runtime["catalog_sha256"]
-                or normalized_runtime.get("profiles") != expected_runtime["profiles"]):
+                or any(runtime.get(k) != v for k, v in expected_runtime.items())):
             raise ValueError(f"Runner self-check identity or result is invalid for {platform}")
         smoke_path = directory / f"install-smoke-{platform}.json"
         try:
@@ -278,7 +264,7 @@ def verify(directory: Path, version: str, commit: str, require_windows_signing=F
                 or smoke.get("archive_sha256") != archive_hash
                 or smoke.get("audio_helper_version") != "cava 1.0.0"
                 or smoke.get("upgrade_verified") is not True
-                or normalize_runtime_profiles(smoke.get("installed_self_check", {})) != normalized_runtime):
+                or smoke.get("installed_self_check", {}) != runtime):
             raise ValueError(f"Native installed-package smoke result is invalid for {platform}")
         try:
             manifest = json.loads(contents["manifest.json"])
@@ -296,10 +282,6 @@ def verify(directory: Path, version: str, commit: str, require_windows_signing=F
             raise ValueError(f"Wrong source repository in manifest for {platform}")
         if manifest.get("firmware_release") != firmware.get("release"):
             raise ValueError(f"Wrong firmware release provenance for {platform}")
-        if manifest.get("firmware_commit") != firmware.get("tag_commit"):
-            raise ValueError(f"Wrong firmware commit provenance for {platform}")
-        if manifest.get("firmware_tag_object") != firmware.get("tag_object"):
-            raise ValueError(f"Wrong firmware tag provenance for {platform}")
         if manifest.get("firmware_provenance_sha256") != sha256(expected_static["firmware-provenance.json"]):
             raise ValueError(f"Firmware provenance digest mismatch for {platform}")
         binary = contents[app_binary if platform.startswith("macos-") else binary_name]
@@ -352,7 +334,7 @@ def verify(directory: Path, version: str, commit: str, require_windows_signing=F
                               'uninstaller_signature_verified': True, 'signer_thumbprint': CERT_THUMBPRINT}
             if (not isinstance(smoke, dict) or any(smoke.get(k) != v for k, v in expected_smoke.items())
                     or not isinstance(smoke.get('installed_self_check'), dict)
-                    or normalize_runtime_profiles(smoke['installed_self_check']) != normalize_runtime_profiles(result['platforms'][platform]['runtime_self_check'])):
+                    or smoke['installed_self_check'] != result['platforms'][platform]['runtime_self_check']):
                 raise ValueError(f'Invalid installer runtime smoke: {platform}')
             result['platforms'][platform]['windows_installer_smoke'] = smoke
     index = {

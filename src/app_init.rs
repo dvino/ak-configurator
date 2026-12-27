@@ -1,8 +1,33 @@
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+fn capture_import_backup_namespace() -> Result<entlayout::backup_durability::BackupNamespace, String> {
+    // Shipping startup captures this before single-instance/diagnostic storage
+    // can mkdir. Tests intentionally resolve their thread-local scoped root.
+    #[cfg(not(test))]
+    {
+        static NAMESPACE: std::sync::OnceLock<
+            Result<entlayout::backup_durability::BackupNamespace, String>,
+        > = std::sync::OnceLock::new();
+        NAMESPACE.get_or_init(resolve_import_backup_namespace).clone()
+    }
+    #[cfg(test)]
+    resolve_import_backup_namespace()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_import_backup_namespace() -> Result<entlayout::backup_durability::BackupNamespace, String> {
+    let root = storage_config_dir().ok_or_else(|| "No backup storage directory".to_owned())?;
+    let namespace = entlayout::backup_durability::BackupNamespace::resolve(&root)
+        .map_err(|error| error.to_string())?;
+    Ok(namespace)
+}
+
 // Bootstrap effects are resolved once by `new`; both real and inert callers
 // then use the same application-state initializer.
 struct AppBootstrap {
+    #[cfg(not(target_arch = "wasm32"))]
+    import_backup_namespace: Result<entlayout::backup_durability::BackupNamespace, String>,
     app_settings: AppSettings,
     device_manager: DeviceManager,
     typing_trainer: TypingTrainerState,
@@ -13,47 +38,9 @@ struct AppBootstrap {
 }
 
 impl EntropyApp {
-    pub(crate) fn assign_offline_tap_dance(
-        &mut self,
-        layer: usize,
-        key_index: usize,
-        slot: usize,
-    ) -> bool {
-        use crate::app::ak820_beta1_profiles as beta1;
-        let Some(profile) = self.ak820_demo_profile else {
-            return false;
-        };
-        let matrix = beta1::matrix_profile(profile);
-        let count = matrix.capabilities.dynamic_entries.tap_dance as usize;
-        let Ok(slot_code) = u16::try_from(slot).map(|n| 0x5700 | n) else {
-            return false;
-        };
-        if slot >= count
-            || !beta1::supports_keycode(profile, slot_code, beta1::KeycodeSource::Matrix)
-        {
-            return false;
-        }
-        let Some(layout) = self.layout.as_ref() else {
-            return false;
-        };
-        if layer >= layout.layers.len() || key_index >= layout.keys.len() {
-            return false;
-        }
-        let old_binding = layout.get_key_binding(layer, key_index);
-        self.undo_stack.push(UndoAction::Key {
-            layer,
-            key_idx: key_index,
-            old_binding,
-        });
-        if let Some(layout) = self.layout.as_mut() {
-            layout.set_key_binding(
-                layer,
-                key_index,
-                crate::keyboard::KeyBinding::Vial(slot_code),
-            );
-        }
-        self.refresh_layer_picker_content_flags();
-        true
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn initialize_import_backup_namespace() {
+        let _ = capture_import_backup_namespace();
     }
 
     /// Offline preview: no discovery, HID handle, typing hook or update worker.
@@ -63,12 +50,22 @@ impl EntropyApp {
     }
 
     pub(crate) fn new_ak820_demo_for_context(ctx: &egui::Context) -> Self {
-        let settings = AppSettings {
+        let mut settings = AppSettings {
             onboarding_tour_seen_version: ONBOARDING_TOUR_VERSION,
             ..load_app_settings()
         };
+        // The separate demo process uses fresh storage. Only the UI language is
+        // inherited when launched explicitly from the empty device screen.
+        if let Ok(language) = std::env::var("AK820_DEMO_LANGUAGE") {
+            match language.as_str() {
+                "ru" => settings.language = crate::i18n::Language::Russian,
+                "en" => settings.language = crate::i18n::Language::English,
+                _ => {}
+            }
+        }
         ctx.set_zoom_factor(settings.ui_scale);
         let mut app = Self::from_bootstrap(AppBootstrap {
+            import_backup_namespace: capture_import_backup_namespace(),
             typing_trainer: TypingTrainerState::from_settings(settings.typing_trainer),
             app_settings: settings,
             device_manager: DeviceManager::empty(),
@@ -77,25 +74,11 @@ impl EntropyApp {
             layer_names: Vec::new(),
             update_check: UpdateCheckState::Idle,
         });
-        let definition = serde_json::from_str(include_str!("../assets/ak820/layout.json"))
-            .expect("bundled AK820 layout");
-        let mut layout =
-            KeyboardLayout::from_vial_json(&definition).expect("bundled AK820 layout contract");
-        let demo: serde_json::Value =
-            serde_json::from_str(include_str!("../assets/ak820/demo-keymap.json"))
-                .expect("bundled demo keymap");
-        layout.layers = vec![vec![1u16.into(); layout.keys.len()]; 6];
-        for (index, key) in layout.keys.iter().enumerate() {
-            let slot = key.row as usize * 8 + key.col as usize;
-            layout.layers[0][index] =
-                (demo["base_layer"][slot].as_u64().expect("demo keycode") as u16).into();
-        }
-        layout.encoder_layers = vec![vec![1; layout.encoders.len()]; 6];
-        for (index, encoder) in layout.encoders.iter().enumerate() {
-            layout.encoder_layers[0][index] = if encoder.direction == 0 { 0xAA } else { 0xA9 };
-        }
         app.ak820_demo = true;
-        app.current_device_name = "AK820 · demo".to_owned();
+        app.current_device_name = match app.app_settings.language {
+            crate::i18n::Language::Russian => "AK820 · пример",
+            crate::i18n::Language::English => "AK820 · demo",
+        }.to_owned();
         app.device_manager.replace_devices(vec![Device {
             name: app.current_device_name.clone(),
             vendor_id: crate::ak820::VID,
@@ -108,27 +91,10 @@ impl EntropyApp {
             firmware: FirmwareProtocol::Vial,
         }]);
         app.selected_device = Some(0);
-        app.layer_count = 6;
-        app.layer_names = (0..6).map(|i| i.to_string()).collect();
-        app.keycode_picker.ak820_profile = true;
-        app.keycode_picker.layer_count = 6;
-        app.keycode_picker.layer_names = app.layer_names.clone();
-        app.keycode_picker.supports_mouse_keys = false;
-        app.keycode_picker.supports_auto_shift = false;
-        app.keycode_picker.supports_tap_dance = false;
         app.keycode_picker.supports_layer_lock = false;
         app.keycode_picker.supports_persistent_default_layer = false;
-        app.keycode_picker.macro_count = 16;
-        app.keycode_picker.macro_texts = vec![vec![]; 16];
-        app.keycode_picker.macro_actions = vec![vec![]; 16];
-        app.combo_entries = vec![ComboEntry::default(); 8];
-        app.combo_synced_entries = app.combo_entries.clone();
-        app.combo_term = Some(40);
         app.encoder_visibility = vec![true];
-        app.ak820_demo_seed = Some(layout.clone());
-        app.layout = Some(layout);
-        app.status_msg = "Демонстрационный режим. Настройки устройства не считывались.".to_owned();
-        app.configure_ak820_offline_profile(crate::app::ak820_beta1_profiles::ProfileId::Main);
+        app.configure_ak820_offline_profile(crate::app::ak820_profile::ProfileId::Main);
         app
     }
 
@@ -151,161 +117,29 @@ impl EntropyApp {
 
     pub(crate) fn configure_ak820_offline_profile(
         &mut self,
-        profile: crate::app::ak820_beta1_profiles::ProfileId,
+        profile: crate::app::ak820_profile::ProfileId,
     ) {
         if !self.ak820_demo {
             return;
         }
 
-        use crate::app::ak820_beta1_profiles as beta1;
-        use crate::keycode_picker::Ak820Beta1KeycodeSource as PickerSource;
+        use crate::app::ak820_profile::ProfileId;
+        use crate::keycode_picker::Ak820KeycodeSource as PickerSource;
 
-        let image = beta1::profile(profile);
-        let limits = &image.fixed_limits;
-        let matrix = beta1::matrix_profile(profile);
-        let source_pairs = [
-            (beta1::KeycodeSource::Matrix, PickerSource::Matrix),
-            (beta1::KeycodeSource::Encoder, PickerSource::Encoder),
-            (beta1::KeycodeSource::Macro, PickerSource::Macro),
-            (beta1::KeycodeSource::MacroTap, PickerSource::MacroTap),
-            (beta1::KeycodeSource::MacroDown, PickerSource::MacroDown),
-            (beta1::KeycodeSource::MacroUp, PickerSource::MacroUp),
-        ];
-        let allowed: std::collections::BTreeMap<PickerSource, std::collections::BTreeSet<u16>> =
-            source_pairs
-                .into_iter()
-                .map(|(contract_source, picker_source)| {
-                    let codes = (u16::MIN..=u16::MAX)
-                        .filter(|code| beta1::supports_keycode(profile, *code, contract_source))
-                        .collect();
-                    (picker_source, codes)
-                })
-                .collect();
-
-        if self.ak820_demo_profile == Some(profile) {
+        if profile != ProfileId::Main || self.ak820_demo_profile.is_some() {
             return;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        self.ak820_rgb_scene_stop();
-        if let (Some(current_profile), Some(layout)) =
-            (self.ak820_demo_profile, self.layout.as_ref())
-        {
-            let snapshot = Ak820OfflineProfileProject {
-                profile: current_profile,
-                layout: layout.clone(),
-                macro_texts: self.keycode_picker.macro_texts.clone(),
-                macro_actions: self.keycode_picker.macro_actions.clone(),
-                macro_names: self.keycode_picker.macro_names.clone(),
-                macro_descriptions: self.keycode_picker.macro_descriptions.clone(),
-                combo_entries: self.combo_entries.clone(),
-                combo_names: self.combo_names.clone(),
-                combo_colors: self.combo_colors.clone(),
-                combo_term: self.combo_term,
-                layer_names: self.layer_names.clone(),
-                rgb_settings: self.rgb_settings.clone(),
-                extensions: self.ak820_offline_extensions.clone(),
-            };
-            if let Some(existing) = self
-                .ak820_demo_projects
-                .iter_mut()
-                .find(|project| project.profile == current_profile)
-            {
-                *existing = snapshot;
-            } else {
-                self.ak820_demo_projects.push(snapshot);
-            }
-        }
-
-        if let Some(project) = self
-            .ak820_demo_projects
-            .iter()
-            .find(|project| project.profile == profile)
-            .cloned()
-        {
-            self.layout = Some(project.layout);
-            self.keycode_picker.macro_texts = project.macro_texts;
-            self.keycode_picker.macro_actions = project.macro_actions;
-            self.keycode_picker.macro_names = project.macro_names;
-            self.keycode_picker.macro_descriptions = project.macro_descriptions;
-            self.combo_entries = project.combo_entries;
-            self.combo_names = project.combo_names;
-            self.combo_colors = project.combo_colors;
-            self.combo_term = project.combo_term;
-            self.layer_names = project.layer_names;
-            self.rgb_settings = project.rgb_settings;
-            self.ak820_offline_extensions = project.extensions;
-        } else {
-            self.layout = self.ak820_demo_seed.clone();
-            self.keycode_picker.macro_texts = vec![Vec::new(); limits.macros as usize];
-            self.keycode_picker.macro_actions = vec![Vec::new(); limits.macros as usize];
-            self.keycode_picker.macro_names = vec![String::new(); limits.macros as usize];
-            self.keycode_picker.macro_descriptions = vec![String::new(); limits.macros as usize];
-            self.combo_entries = vec![ComboEntry::default(); limits.combos as usize];
-            self.combo_names = vec![String::new(); limits.combos as usize];
-            self.combo_colors = vec![0; limits.combos as usize];
-            self.combo_term = Some(40);
-            self.layer_names = (0..limits.layers).map(|index| index.to_string()).collect();
-            self.ak820_offline_extensions =
-                empty_schema03_offline_extensions(image.settings_schema);
-            self.rgb_settings = RgbSettingsState {
-                supported: limits.rgb_leds > 0,
-                kind: if limits.rgb_leds > 0 {
-                    RgbSupportKind::VialRgb
-                } else {
-                    RgbSupportKind::None
-                },
-                effect: 0,
-                brightness: 0,
-                speed: 0,
-                hue: 0,
-                saturation: 0,
-                max_brightness: limits.rgb_maximum_brightness,
-                supported_effects: beta1::rgb_modes(profile)
-                    .iter()
-                    .map(|(_, wire)| *wire)
-                    .chain(std::iter::once(0))
-                    .collect(),
-                last_enabled_effect: 2,
-            };
-        }
-
-        if let Some(layout) = self.layout.as_mut() {
-            let layers = limits.layers as usize;
-            layout.layers.resize_with(layers, Vec::new);
-            let matrix_codes = allowed
-                .get(&PickerSource::Matrix)
-                .expect("matrix allowlist");
-            for layer in &mut layout.layers {
-                layer.resize(layout.keys.len(), 0u16.into());
-                for binding in layer {
-                    let code = binding.vial_keycode();
-                    if !matrix_codes.contains(&code) {
-                        *binding = 0u16.into();
-                    }
-                }
-            }
-            layout.encoder_layers.resize_with(layers, Vec::new);
-            let encoder_codes = allowed
-                .get(&PickerSource::Encoder)
-                .expect("encoder allowlist");
-            for layer in &mut layout.encoder_layers {
-                layer.resize(layout.encoders.len(), 0);
-                for code in layer {
-                    if !encoder_codes.contains(code) {
-                        *code = 0;
-                    }
-                }
-            }
-        }
-
+        let limits = crate::ak820_current::limits();
+        let matrix = crate::ak820_current::matrix();
+        self.apply_ak820_project(ak820_local_project_template().expect("bundled AK820 example"));
         self.layer_count = limits.layers as usize;
         self.keycode_picker.layer_count = self.layer_count;
         self.keycode_picker.layer_names = self.layer_names.clone();
         self.keycode_picker.ak820_profile = true;
-        self.keycode_picker.open = false;
+        self.keycode_picker.reset_picker_session();
         self.keycode_picker.result = None;
         self.keycode_picker
-            .set_ak820_beta1_source(PickerSource::Matrix);
+            .set_ak820_source(PickerSource::Matrix);
         let enabled = |name: &str| matrix.capabilities.optional_modules.get(name) == Some(&true);
         self.keycode_picker.supports_compact_leader = enabled("leader");
         self.keycode_picker.supports_compact_dynamic_macros = enabled("dynamic-macros");
@@ -313,6 +147,7 @@ impl EntropyApp {
         self.keycode_picker.supports_auto_shift = enabled("auto-shift");
         self.keycode_picker.supports_rgb = limits.rgb_leds > 0;
         self.keycode_picker.supports_macro = limits.macros > 0;
+        self.keycode_picker.supports_macro_ext_keycodes = limits.macros > 0;
         self.keycode_picker.macro_count = limits.macros as usize;
         self.keycode_picker
             .macro_texts
@@ -327,10 +162,6 @@ impl EntropyApp {
             .macro_descriptions
             .resize(limits.macros as usize, String::new());
 
-        // These schema03 editors need AK820-specific typed codecs and remain closed.
-        self.keycode_picker.supports_tap_dance = false;
-        self.keycode_picker.tap_dance_entries.clear();
-        self.keycode_picker.tap_dance_names.clear();
         self.combo_entries
             .resize(limits.combos as usize, ComboEntry::default());
         self.combo_names
@@ -343,10 +174,10 @@ impl EntropyApp {
             .settings_identity
             .as_ref()
             .is_some_and(|i| i.combo_actions.iter().any(|a| a == "caps-word-toggle"));
-        self.keycode_picker.ak820_beta1_keycodes = Some(allowed);
-        self.keycode_picker.ak820_beta1_profile_revision = self
+        self.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::Beta6);
+        self.keycode_picker.ak820_contract_revision = self
             .keycode_picker
-            .ak820_beta1_profile_revision
+            .ak820_contract_revision
             .wrapping_add(1);
         self.undo_stack.clear();
         self.layer_clipboard = None;
@@ -395,15 +226,16 @@ impl EntropyApp {
             },
             parse_text_expander_blacklist(&app_settings.text_expander_app_blacklist),
         );
-        // The AK820 editor does not start the inherited global typing hooks.
-        // A firmware-aware OS helper is a separate, opt-in future module.
+        // Input-language detection is opt-in. Do not start global typing hooks.
 
         let text_expander_rules_signature =
             text_expander_rules_signature(&app_settings.text_expander_rule_files);
         let mut typing_trainer = TypingTrainerState::from_settings(app_settings.typing_trainer);
         typing_trainer.set_symbol_stats(load_typing_trainer_symbol_stats());
         crate::startup::mark("local_editor_data_loaded");
-        Self::from_bootstrap(AppBootstrap {
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut app = Self::from_bootstrap(AppBootstrap {
+            import_backup_namespace: capture_import_backup_namespace(),
             app_settings,
             // The existing lifecycle worker starts cold discovery after the UI
             // becomes ready. HID enumeration must not block first paint.
@@ -413,36 +245,50 @@ impl EntropyApp {
             last_single_instance_signal: read_single_instance_signal(),
             layer_names: load_layer_names("default"),
             update_check: UpdateCheckState::Idle,
-        })
+        });
+        #[cfg(target_os = "linux")]
+        if !crate::isolated_runtime() {
+            app.portal_theme = Some(portal_theme::watch(ctx.clone()));
+        }
+        app
     }
 
     /// The app without a window, for `--export-layout`. Reads the same
     /// settings as `new` (language, diagnostics) but starts none of the
-    /// desktop machinery: no text expander, no update check, no zoom.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// desktop machinery: no text expander, no update check, no zoom, no
+    /// device scan of its own.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn new_headless() -> Self {
+        let import_backup_namespace = capture_import_backup_namespace();
         let app_settings = load_app_settings();
         crate::diagnostics::set_enabled(app_settings.diagnostics_enabled);
         let mut app = Self::from_bootstrap(AppBootstrap {
+            #[cfg(not(target_arch = "wasm32"))]
+            import_backup_namespace,
             typing_trainer: TypingTrainerState::from_settings(app_settings.typing_trainer),
             app_settings,
-            device_manager: DeviceManager::new(),
+            device_manager: DeviceManager::empty(),
             text_expander_rules_signature: Vec::new(),
             last_single_instance_signal: String::new(),
             layer_names: Vec::new(),
             update_check: UpdateCheckState::Idle,
         });
         app.headless = true;
+        app.startup_device = None;
         app
     }
 
     #[cfg(test)]
     pub(crate) fn new_inert_for_test() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let import_backup_namespace = capture_import_backup_namespace();
         let app_settings = AppSettings::default();
         Self::from_bootstrap(AppBootstrap {
+            #[cfg(not(target_arch = "wasm32"))]
+            import_backup_namespace,
             typing_trainer: TypingTrainerState::from_settings(app_settings.typing_trainer),
             app_settings,
-            device_manager: DeviceManager::empty_for_test(),
+            device_manager: DeviceManager::empty(),
             text_expander_rules_signature: Vec::new(),
             last_single_instance_signal: String::new(),
             layer_names: Vec::new(),
@@ -450,8 +296,33 @@ impl EntropyApp {
         })
     }
 
+    /// Logic/HID fixtures opt out of desktop bootstrap and route discovery to
+    /// the existing scan channel. Keep the receiver alive while ticking; tests
+    /// can assert that discovery was attempted without opening native HID.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn new_isolated_hid_for_test() -> (
+        Self,
+        mpsc::Receiver<(bool, mpsc::Sender<Result<Vec<Device>, String>>)>,
+    ) {
+        let mut app = Self::new_inert_for_test();
+        let (requests, scans) = mpsc::channel();
+        app.test_device_scan_requests = Some(requests);
+        assert!(
+            matches!(app.update_check, UpdateCheckState::Idle),
+            "HID fixtures must not start network/bootstrap services"
+        );
+        assert!(app.device_manager.devices().is_empty());
+        assert!(
+            app.test_device_scan_requests.is_some(),
+            "HID fixtures must intercept platform discovery"
+        );
+        (app, scans)
+    }
+
     fn from_bootstrap(bootstrap: AppBootstrap) -> Self {
         let AppBootstrap {
+            #[cfg(not(target_arch = "wasm32"))]
+            import_backup_namespace,
             app_settings,
             device_manager,
             typing_trainer,
@@ -460,11 +331,15 @@ impl EntropyApp {
             layer_names,
             update_check,
         } = bootstrap;
-        let dark_mode = app_settings.dark_mode;
+        let dark_mode = app_settings.theme_preference == egui::ThemePreference::Dark;
         let mut keycode_picker = KeycodePicker::default();
         keycode_picker.language = app_settings.language;
 
         Self {
+            #[cfg(target_os = "linux")]
+            portal_theme: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            import_backup_namespace,
             #[cfg(not(target_arch = "wasm32"))]
             hid_device: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -492,15 +367,25 @@ impl EntropyApp {
             #[cfg(not(target_arch = "wasm32"))]
             rgb_request_id: 0,
             #[cfg(not(target_arch = "wasm32"))]
+            sm62_fps: None,
+            #[cfg(not(target_arch = "wasm32"))]
             pending_layout_undo: false,
             #[cfg(not(target_arch = "wasm32"))]
             deferred_device_load: DeferredDeviceLoadState::default(),
             #[cfg(not(target_arch = "wasm32"))]
             deferred_full_layout_action: None,
+            #[cfg(all(test, unix))]
+            console_export_server: None,
+            #[cfg(all(test, unix))]
+            pending_console_export: None,
             settings_write_queue: SettingsWriteQueueState::default(),
             settings_write_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
             qmk_hid_hosts: std::collections::HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            rynk_hosts: std::collections::HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            rynk_host_opens: std::collections::HashMap::new(),
             application_layout_editor_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             application_discovery: Default::default(),
@@ -509,7 +394,19 @@ impl EntropyApp {
             #[cfg(target_os = "linux")]
             gnome_integration_install_result: None,
             #[cfg(not(target_arch = "wasm32"))]
+            foreground_repaint_subscription: None,
+            #[cfg(not(target_arch = "wasm32"))]
             application_layout_foreground: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            persisted_application_libraries: std::collections::HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            application_layout_edit_owners: std::collections::BTreeMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            application_layout_observed_edits: app_settings.application_layouts.iter()
+                .flat_map(|(key, settings)| settings.layouts.values()
+                    .map(move |p| ((key.clone(), p.id.clone()), p.user_edit_revision))).collect(),
+            #[cfg(not(target_arch = "wasm32"))]
+            application_layout_owner_intents: std::collections::BTreeMap::new(),
             #[cfg(not(target_arch = "wasm32"))]
             application_layout_manual_override: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -532,12 +429,20 @@ impl EntropyApp {
             application_categories_selected_id: None,
             application_categories_name: String::new(),
             pending_device_connect: None,
+            remembered_device: None,
+            startup_device: Some(
+                app_settings
+                    .preferred_startup_device
+                    .clone()
+                    .map_or(StartupDeviceTarget::Screen, StartupDeviceTarget::Preferred),
+            ),
+            pending_takeover: None,
             #[cfg(not(target_arch = "wasm32"))]
             headless: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            ak820_connected_image: None,
             ak820_demo: false,
             ak820_demo_profile: None,
-            ak820_demo_seed: None,
-            ak820_demo_projects: Vec::new(),
             ak820_offline_import_undo: None,
             ak820_offline_extensions: None,
             firmware: FirmwareProtocol::Vial,
@@ -550,6 +455,8 @@ impl EntropyApp {
             last_full_device_scan_at: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             next_battery_refresh_at: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            battery_view_visible: false,
             hover_layer: None,
             last_layout_geometry: None,
             prev_hovered_key: None,
@@ -573,7 +480,13 @@ impl EntropyApp {
             import_report_title: String::new(),
             import_report_body: String::new(),
             pending_entlayout_import_path: None,
+            cross_keyboard_import: None,
+            entlayout_losses_prompt: None,
+            entlayout_losses_accepted: None,
             pending_file_dialog: None,
+            pending_entlayout_dialog_target: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gui_entlayout_preparation: None,
             connection_generation: 0,
             #[cfg(not(target_arch = "wasm32"))]
             connection_failure: None,
@@ -584,6 +497,12 @@ impl EntropyApp {
             ibus_registration: Default::default(),
             #[cfg(target_os = "linux")]
             pending_ibus_reload: None,
+            #[cfg(target_os = "linux")]
+            text_expander_probe: None,
+            #[cfg(target_os = "linux")]
+            pending_text_expander_probe: None,
+            #[cfg(target_os = "linux")]
+            text_expander_ibus_modal: None,
             import_progress_started_at: None,
             import_progress_title: String::new(),
             import_progress_body: String::new(),
@@ -591,7 +510,11 @@ impl EntropyApp {
             linux_setup_task: None,
             dark_mode,
             last_applied_theme: None,
+            native_time_offset: 0.0,
             app_settings,
+            app_clock: std::time::Instant::now(),
+            #[cfg(test)]
+            test_app_clock: None,
             text_expander_rules_signature,
             text_expander_rules_last_check_at: 0.0,
             text_expander_settings_save_pending: false,
@@ -616,6 +539,16 @@ impl EntropyApp {
             macos_app_was_hidden: false,
             #[cfg(target_os = "macos")]
             macos_hidden_to_menu_bar_at: None,
+            #[cfg(target_os = "linux")]
+            linux_background_since: None,
+            #[cfg(target_os = "linux")]
+            linux_background_focus_left: false,
+            #[cfg(target_os = "linux")]
+            linux_tray: None,
+            #[cfg(target_os = "linux")]
+            linux_hidden_to_tray: false,
+            #[cfg(target_os = "linux")]
+            linux_start_hidden_to_tray_pending: false,
             close_to_tray_prompt_open: false,
             close_to_tray_prompt_remember: false,
             force_close_requested: false,
@@ -630,10 +563,12 @@ impl EntropyApp {
             combo_synced_entries: vec![],
             supports_rmk_combo_layers: false,
             combo_names: vec![],
+            combo_descriptions: vec![],
             combo_colors: vec![],
             selected_combo: 0,
             combo_dirty: false,
             combo_edit_revision: 0,
+            combo_undo_recovery: None,
             combo_attempted_revision: None,
             combo_names_dirty: false,
             combo_colors_dirty: false,
@@ -654,6 +589,7 @@ impl EntropyApp {
             layer_led_settings: LayerLedSettingsState::default(),
             alt_repeat_entries: vec![],
             alt_repeat_names: vec![],
+            alt_repeat_descriptions: vec![],
             alt_repeat_undo_stack: Vec::new(),
             selected_alt_repeat: 0,
             alt_repeat_visible_count: 1,
@@ -669,7 +605,9 @@ impl EntropyApp {
             combo_pick_target: None,
             key_override_entries: Vec::new(),
             key_override_names: vec![],
+            key_override_descriptions: vec![],
             key_override_dirty: false,
+            key_override_pending_slots: Default::default(),
             key_override_visible_count: 1,
             key_override_undo_stack: Vec::new(),
             text_expander_deleted_rules: Vec::new(),
@@ -704,7 +642,9 @@ impl EntropyApp {
             macro_auto_unlock_cancelled: false,
             settings_tab: SettingsTab::MatrixTester,
             layer_names,
+            confirmed_firmware_layer_names: 0,
             editing_layer: None,
+            layer_names_from_firmware: Vec::new(),
             editing_layer_text: String::new(),
             editing_layer_focus_requested: false,
             editing_layer_layout_id: None,
@@ -713,6 +653,8 @@ impl EntropyApp {
             editing_layer_generation: None,
             #[cfg(not(target_arch = "wasm32"))]
             pending_layer_name_writes: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_universal_geometry: None,
             #[cfg(not(target_arch = "wasm32"))]
             uncertain_layer_names: Vec::new(),
             current_device_name: String::new(),
@@ -725,12 +667,16 @@ impl EntropyApp {
             #[cfg(not(target_arch = "wasm32"))]
             app_update_runtime: Default::default(),
             firmware_update_check: FirmwareUpdateCheckState::Unsupported,
+            #[cfg(not(target_arch = "wasm32"))]
+            update_notifications: Default::default(),
             tour_state: TourState::default(),
             tour_target_rects: Vec::new(),
             unlock_open: false,
             vial_unlocked: None,
             vial_unlock_keys: vec![],
             vial_unlock_session_started: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            vial_unlock_event_pause: None,
             vial_unlock_polling: false,
             vial_unlock_counter: 0,
             vial_unlock_best: 50,
@@ -745,8 +691,10 @@ impl EntropyApp {
             test_device_scan_requests: None,
             #[cfg(all(test, not(target_arch = "wasm32")))]
             test_connect_requests: None,
-            #[cfg(all(test, not(target_arch = "wasm32")))]
-            test_connect_hid: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            connect_hid: None,
+            #[cfg(all(test, target_os = "linux"))]
+            test_device_scan_udev_access: None,
             #[cfg(not(target_arch = "wasm32"))]
             device_scan_state: DeviceScanState::Idle,
         }
@@ -762,7 +710,7 @@ impl EntropyApp {
                 .map(|keys| {
                     keys.iter().any(|binding| {
                         let kc = binding.vial_keycode();
-                        binding.rmk_action().is_some() || (kc != 0x0000 && kc != 0x0001)
+                        binding.is_vial_native() || (kc != 0x0000 && kc != 0x0001)
                     })
                 })
                 .collect();
@@ -778,10 +726,103 @@ impl EntropyApp {
             && self.vial_unlocked != Some(true)
     }
 
+    /// A loaded layout alone does not grant durable writes.
+    pub(super) fn ak820_persistent_edits_blocked(&self) -> bool {
+        if self.ak820_demo || !self.keycode_picker.ak820_profile {
+            return false;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            !self.hid_device.as_ref().is_some_and(|session| session.ak820_saved_writes_allowed())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
+    }
+
+    pub(crate) fn has_keyboard_lock(&self) -> bool {
+        !self.ak820_demo && matches!(
+            self.firmware,
+            FirmwareProtocol::Vial | FirmwareProtocol::Rynk
+        )
+    }
+
+    /// Whether reading the key matrix waits for an unlock. A Rynk board serves
+    /// its matrix only unlocked, as a Vial board does, but takes writes while
+    /// locked, so [`Self::is_vial_locked`] stays Vial's.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_matrix_locked(&self) -> bool {
+        self.has_keyboard_lock()
+            && self.layout.is_some()
+            && !self.vial_unlock_polling
+            && self.vial_unlocked != Some(true)
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn is_vial_locked(&self) -> bool {
         false
     }
+}
+
+/// Pure in-memory template shared by the GUI demo and the local MCP editor.
+/// No settings directory, system language, HID or window system is consulted.
+pub(crate) fn ak820_local_project_template() -> Result<Ak820OfflineProfileProject, String> {
+    let definition = serde_json::from_str(include_str!("../assets/ak820/layout.json"))
+        .expect("bundled AK820 layout");
+    let mut layout =
+        KeyboardLayout::from_vial_json(&definition).expect("bundled AK820 layout contract");
+    let limits = crate::ak820_current::limits();
+    layout.layers = vec![vec![1u16.into(); layout.keys.len()]; limits.layers as usize];
+    for (layer, values) in crate::ak820_current::default_layers().iter().enumerate() {
+        for (index, key) in layout.keys.iter().enumerate() {
+            let slot = key.row as usize * 8 + key.col as usize;
+            layout.layers[layer][index] = values[slot].into();
+        }
+    }
+    layout.encoder_layers = vec![vec![1; layout.encoders.len()]; limits.layers as usize];
+    for (layer, values) in crate::ak820_current::default_encoders().iter().enumerate() {
+        for (index, encoder) in layout.encoders.iter().enumerate() {
+            layout.encoder_layers[layer][index] = values[encoder.direction as usize];
+        }
+    }
+    let blank = || vec![String::new(); 8];
+    let layer_names: Vec<_> = (0..limits.layers).map(|i| i.to_string()).collect();
+    layout.layer_names = layer_names.clone();
+    let extensions = empty_schema03_offline_extensions(crate::ak820_typed_storage::SCHEMA)
+        .ok_or("Invalid default AK820 settings")?;
+    Ok(Ak820OfflineProfileProject {
+        profile: crate::app::ak820_profile::ProfileId::Main,
+        layout,
+        macro_texts: vec![Vec::new(); limits.macros as usize],
+        macro_actions: vec![Vec::new(); limits.macros as usize],
+        macro_names: vec![String::new(); limits.macros as usize],
+        macro_descriptions: vec![String::new(); limits.macros as usize],
+        combo_entries: vec![ComboEntry::default(); 8],
+        combo_names: blank(),
+        combo_colors: vec![0; 8],
+        combo_term: Some(extensions.combo_term()),
+        combo_descriptions: blank(),
+        tap_dance_names: blank(),
+        tap_dance_descriptions: blank(),
+        key_override_names: blank(),
+        key_override_descriptions: blank(),
+        layer_names,
+        rgb_settings: RgbSettingsState {
+            loaded: true,
+            supported: true,
+            kind: RgbSupportKind::VialRgb,
+            effect: 14,
+            brightness: 120,
+            speed: 94,
+            hue: 127,
+            saturation: 212,
+            max_brightness: limits.rgb_maximum_brightness,
+            supported_effects: crate::ak820_current::RGB_MODES.to_vec(),
+            last_enabled_effect: 14,
+        },
+        extensions: Some(extensions),
+    })
 }
 
 fn empty_schema03_offline_extensions(
@@ -792,8 +833,7 @@ fn empty_schema03_offline_extensions(
     }
     let mut nvm = vec![0xA5; 0x2800];
     nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
-    let settings = crate::ak820_typed_storage::QmkSettings::default().encode();
-    nvm[0x6A8..0x6A8 + settings.len()].copy_from_slice(&settings);
+    nvm[0x6A8..0x6A8 + 24].fill(0);
     for index in 0..8 {
         for tap_dance in [true, false] {
             let offset = crate::ak820_typed_storage::slot_offset(tap_dance, index)
@@ -802,4 +842,110 @@ fn empty_schema03_offline_extensions(
         }
     }
     crate::app::ak820_offline_extensions::OfflineExtensions::from_nvm(&nvm).ok()
+}
+
+#[cfg(test)]
+mod startup_device_bootstrap_tests {
+    use super::*;
+
+    #[test]
+    fn startup_device_saved_missing_device_opens_the_only_other_keyboard_after_restart() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let saved_device = Device {
+            name: "Phenom Mini".into(),
+            vendor_id: 0xe126,
+            product_id: 0x71,
+            manufacturer: "Test".into(),
+            serial_number: "saved-board".into(),
+            bus_type: "Usb".into(),
+            path: "/test/saved".into(),
+            instance_token: "saved".into(),
+            firmware: FirmwareProtocol::Vial,
+        };
+        let preference = StartupDevicePreference::from_device(&saved_device);
+        let mut settings = AppSettings::default();
+        settings.preferred_startup_device = Some(preference.clone());
+        save_app_settings(&settings);
+        let app_settings = load_app_settings();
+        let mut app = EntropyApp::from_bootstrap(AppBootstrap {
+            import_backup_namespace: capture_import_backup_namespace(),
+            typing_trainer: TypingTrainerState::from_settings(app_settings.typing_trainer),
+            app_settings,
+            device_manager: DeviceManager::empty(),
+            text_expander_rules_signature: Vec::new(),
+            last_single_instance_signal: String::new(),
+            layer_names: Vec::new(),
+            update_check: UpdateCheckState::Idle,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.test_connect_requests = Some(tx);
+        #[cfg(target_os = "linux")]
+        {
+            app.test_device_scan_udev_access = Some(crate::app::app_settings_ui::UdevAccess {
+                vial: true,
+                rynk: true,
+            });
+        }
+        let mut only_connected = saved_device.clone();
+        only_connected.name = "Macropad".into();
+        only_connected.serial_number = "only-other-board".into();
+        only_connected.path = "/test/other".into();
+        only_connected.instance_token = "other".into();
+        app.apply_device_scan_result(vec![]);
+        assert!(requests.try_recv().is_err());
+        app.apply_device_scan_result(vec![only_connected.clone()]);
+        let opened = requests
+            .try_recv()
+            .expect("the sole connected keyboard must open even when the saved device is absent")
+            .0;
+        assert_eq!(opened.stable_identity(), only_connected.stable_identity());
+        assert_eq!(app.selected_device, Some(0));
+        assert!(app.startup_device.is_none());
+        assert_eq!(
+            load_app_settings().preferred_startup_device,
+            Some(preference)
+        );
+    }
+
+    #[test]
+    fn startup_device_saved_preference_is_loaded_and_connects_after_discovery() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let target = Device {
+            name: "Phenom Mini".into(),
+            vendor_id: 0xe126,
+            product_id: 0x71,
+            manufacturer: "Test".into(),
+            serial_number: "123".into(),
+            bus_type: "Usb".into(),
+            path: "/test/phenom".into(),
+            instance_token: "one".into(),
+            firmware: FirmwareProtocol::Vial,
+        };
+        let mut settings = AppSettings::default();
+        settings.preferred_startup_device = Some(StartupDevicePreference::from_device(&target));
+        save_app_settings(&settings);
+        let app_settings = load_app_settings();
+        let mut app = EntropyApp::from_bootstrap(AppBootstrap {
+            import_backup_namespace: capture_import_backup_namespace(),
+            typing_trainer: TypingTrainerState::from_settings(app_settings.typing_trainer),
+            app_settings,
+            device_manager: DeviceManager::empty(),
+            text_expander_rules_signature: Vec::new(),
+            last_single_instance_signal: String::new(),
+            layer_names: Vec::new(),
+            update_check: UpdateCheckState::Idle,
+        });
+        let (tx, requests) = mpsc::channel();
+        app.test_connect_requests = Some(tx);
+        #[cfg(target_os = "linux")]
+        {
+            app.test_device_scan_udev_access = Some(crate::app::app_settings_ui::UdevAccess {
+                vial: true,
+                rynk: true,
+            });
+        }
+        app.apply_device_scan_result(vec![]);
+        app.apply_device_scan_result(vec![target.clone()]);
+        assert_eq!(requests.try_recv().unwrap().0.path, target.path);
+    }
 }

@@ -20,6 +20,12 @@ pub(super) enum EncoderSettingsRow {
     Field(usize, usize),
 }
 
+#[derive(Clone, Copy)]
+enum EncoderPageRow {
+    Group(&'static str),
+    Setting(EncoderSettingsRow),
+}
+
 // The legacy file is model-wide. Keep it unchanged so every serial can
 // inherit the same default; the per-device marker makes imports one-shot.
 fn migrate_hidden_encoders(
@@ -108,7 +114,16 @@ impl EntropyApp {
         &self,
         layout: &KeyboardLayout,
     ) -> bool {
-        separate_encoder_visibility_settings_available(layout)
+        (self.global_encoder_settings_group().is_some() && layout.encoder_count() > 0)
+            || separate_encoder_visibility_settings_available(layout)
+    }
+
+    // Visibility belongs to Show/Hide Keys even on a mixed encoder/touchpad
+    // page. Keep module-page routing independent so its controls remain intact.
+    pub(super) fn encoder_visibility_in_layout(&self, layout: &KeyboardLayout) -> bool {
+        layout.encoder_count() > 0
+            && (self.global_encoder_settings_group().is_some()
+                || self.encoder_only_module_settings(layout))
     }
 
     pub(super) fn encoder_visibility_allows(
@@ -138,7 +153,12 @@ impl EntropyApp {
 
     pub(super) fn encoder_settings_rows(&self, layout: &KeyboardLayout) -> Vec<EncoderSettingsRow> {
         let mut rows = Vec::new();
-        if self.encoder_only_module_settings(layout) {
+        if let Some(group_idx) = self.global_encoder_settings_group() {
+            rows.extend(
+                (0..self.module_settings.groups[group_idx].fields.len())
+                    .map(|field_idx| EncoderSettingsRow::Field(group_idx, field_idx)),
+            );
+        } else if self.encoder_only_module_settings(layout) {
             // One pair of controls applies to every physical encoder, independently
             // of which encoder visibility switches are enabled in the layout.
             if let Some((group_idx, group)) = self
@@ -150,19 +170,21 @@ impl EntropyApp {
             {
                 for (field_idx, field) in group.fields.iter().enumerate() {
                     let name = group.kind.field_base_title(&field.title);
-                    if (name.to_ascii_lowercase().ends_with(" interval")
-                        || name.to_ascii_lowercase().ends_with(" steps"))
-                        && fixed_encoder_field_number(
+                    if name.to_ascii_lowercase().ends_with(" interval")
+                        || name.to_ascii_lowercase().ends_with(" steps")
+                    {
+                        if fixed_encoder_field_number(
                             name,
                             fixed_encoder_side_size(layout).unwrap_or(0),
                         ) == Some(1)
-                    {
-                        rows.push(EncoderSettingsRow::Field(group_idx, field_idx));
+                        {
+                            rows.push(EncoderSettingsRow::Field(group_idx, field_idx));
+                        }
                     }
                 }
             }
         }
-        if !self.encoder_only_module_settings(layout) {
+        if !self.encoder_visibility_in_layout(layout) {
             rows.extend(
                 Self::encoder_visibility_entries(layout)
                     .into_iter()
@@ -227,7 +249,7 @@ impl EntropyApp {
     }
 
     pub(super) fn migrate_fixed_encoder_visibility_to_layout(&mut self, layout: &KeyboardLayout) {
-        if !self.encoder_only_module_settings(layout) {
+        if !self.encoder_visibility_in_layout(layout) {
             return;
         }
         let Some(device_key) = self.layout_element_visibility_device_key() else {
@@ -329,7 +351,8 @@ impl EntropyApp {
         let mut switch_enabled = self.encoder_visibility[encoder_idx];
         crate::ui_style::settings_list_row_with_tooltip(
             ui,
-            egui::vec2(row.content_width, row.height),
+            row.content_width,
+            row.height,
             &label,
             true,
             (!row.suppress_tooltips).then_some(tooltip.as_str()),
@@ -352,7 +375,7 @@ impl EntropyApp {
         &mut self,
         ui: &mut egui::Ui,
         content_rect: egui::Rect,
-        dark: bool,
+        _dark: bool,
     ) {
         let lang = self.app_settings.language;
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
@@ -369,32 +392,24 @@ impl EntropyApp {
             .map_or(0, KeyboardLayout::encoder_count);
         self.ensure_encoder_visibility_len(visibility_len);
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(lang, crate::i18n::Key::EncodersTitle))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        if self
-                            .layout
-                            .as_ref()
-                            .is_some_and(|layout| self.encoder_only_module_settings(layout))
-                        {
-                            crate::i18n::tr_catalog(lang, "encoder_settings.controls_description")
-                        } else {
-                            crate::i18n::tr(lang, crate::i18n::Key::EncodersDescription)
-                        },
-                    )
-                    .size(13.0)
-                    .color(app_muted_text(dark)),
-                );
-                ui.add_space(24.0);
-
+        settings_page(
+            ui,
+            content_rect,
+            crate::i18n::tr(lang, crate::i18n::Key::EncodersTitle),
+            if self.global_encoder_settings_group().is_some_and(|index| {
+                self.module_settings.groups[index].is_k03_global_encoder_step()
+            }) {
+                crate::i18n::tr_catalog(lang, "encoder_settings.global_step_description")
+            } else if self
+                .layout
+                .as_ref()
+                .is_some_and(|layout| self.encoder_visibility_in_layout(layout))
+            {
+                crate::i18n::tr_catalog(lang, "encoder_settings.controls_description")
+            } else {
+                crate::i18n::tr(lang, crate::i18n::Key::EncodersDescription)
+            },
+            |ui| {
                 if rows.is_empty() {
                     crate::ui_style::modal_empty_state(
                         ui,
@@ -404,18 +419,45 @@ impl EntropyApp {
                     return;
                 }
 
+                let mut page_rows: Vec<_> =
+                    rows.iter().copied().map(EncoderPageRow::Setting).collect();
+                if let Some(first_visibility) = rows
+                    .iter()
+                    .position(|row| matches!(row, EncoderSettingsRow::Visibility(..)))
+                {
+                    if first_visibility > 0 {
+                        page_rows.insert(
+                            first_visibility,
+                            EncoderPageRow::Group("device_sections.encoder_visibility"),
+                        );
+                        page_rows
+                            .insert(0, EncoderPageRow::Group("device_sections.encoder_behavior"));
+                    }
+                }
                 let list = allocate_adaptive_settings_list_viewport(
                     ui,
                     "encoder_settings",
                     metrics,
-                    rows.len(),
+                    page_rows.len(),
                     0.0,
                 );
                 crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
                     ui.set_clip_rect(list.viewport);
                     ui.set_min_size(list.content_rect.size());
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for &row in &rows[list.first_visible_row..list.last_visible_row] {
+                    for row_idx in list.first_visible_row..list.last_visible_row {
+                        let row = match page_rows[row_idx] {
+                            EncoderPageRow::Group(key) => {
+                                crate::ui_style::settings_list_group_heading(
+                                    ui,
+                                    list.row_content_width,
+                                    list.row_height,
+                                    crate::i18n::tr_catalog(lang, key),
+                                );
+                                continue;
+                            }
+                            EncoderPageRow::Setting(row) => row,
+                        };
                         match row {
                             EncoderSettingsRow::Visibility(encoder_idx, option_idx) => {
                                 self.draw_encoder_visibility_setting_row(
@@ -450,8 +492,8 @@ impl EntropyApp {
                         list.track_hovered,
                     );
                 }
-            });
-        });
+            },
+        );
     }
 }
 
@@ -493,6 +535,7 @@ mod tests {
             }],
             layers: Vec::new(),
             encoder_layers: Vec::new(),
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: Vec::new(),
             custom_keycodes: Vec::new(),
             layout_options: vec![LayoutOption {
@@ -557,6 +600,57 @@ mod tests {
             })
             .collect();
         layout
+    }
+
+    #[test]
+    fn mixed_global_encoder_controls_use_layout_visibility_without_hiding_touchpad_settings() {
+        let definition = serde_json::json!({
+            "settings": [
+                {"name": "Encoders", "fields": [
+                    {"type": "select", "title": "Encoder interval", "qsid": 325, "variants": ["0 ms", "5 ms"]},
+                    {"type": "select", "title": "Encoder steps", "qsid": 332, "variants": ["1", "2"]}
+                ]},
+                {"name": "Touchpad settings", "fields": [
+                    {"type": "select", "title": "DPI", "qsid": 120, "variants": ["100", "200"]}
+                ]}
+            ]
+        });
+        let mut app = EntropyApp::new_inert_for_test();
+        app.module_settings =
+            EntropyApp::module_settings_from_definition(&definition, &[325, 332, 120]);
+        let layout = fixed_test_layout(3, "Ergohaven K:03 Pro");
+        assert!(app.encoder_visibility_in_layout(&layout));
+        assert!(!app.encoder_only_module_settings(&layout));
+        let rows = app.encoder_settings_rows(&layout);
+        let qsids = rows
+            .iter()
+            .map(|row| match *row {
+                EncoderSettingsRow::Field(group, field) => {
+                    app.module_settings.groups[group].fields[field].qsid
+                }
+                EncoderSettingsRow::Visibility(..) => {
+                    panic!("visibility belongs to Show/Hide Keys")
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(qsids, [325, 332]);
+        assert!(app
+            .module_settings
+            .groups
+            .iter()
+            .any(|group| group.fields.iter().any(|field| field.qsid == 120)));
+        let mut legacy = vec![true, false, true, false, true, true];
+        let mut settings = AppSettings::default();
+        assert!(migrate_hidden_encoders(
+            &mut settings,
+            "k03pro-serial",
+            &mut legacy
+        ));
+        assert_eq!(
+            settings.layout_element_visibility["k03pro-serial"].hidden_encoders,
+            [1, 3].into_iter().collect()
+        );
+        assert!(legacy.iter().all(|visible| *visible));
     }
 
     #[test]
@@ -628,7 +722,10 @@ mod tests {
                 assert!(settings.layout_element_visibility[device_key]
                     .hidden_encoders
                     .contains(&(side_size as u8)));
-                assert!(!legacy[side_size], "shared legacy default must survive");
+                assert_eq!(
+                    legacy[side_size], false,
+                    "shared legacy default must survive"
+                );
             }
             assert!(settings.layout_element_visibility[&first]
                 .hidden_encoders

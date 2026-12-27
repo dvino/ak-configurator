@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,15 @@ const USB_COMMAND_TIMEOUT: Duration = Duration::from_secs(4);
 // The helper deadline must outlive the 6 s SM62 display-setting read window.
 const SM62_DISPLAY_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
 const BLE_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+// Supervision cadence while a retired owner is still being killed, reaped or
+// joined. Retirement wakes the reaper, so healthy owners never need this tick.
 const REAPER_INTERVAL: Duration = Duration::from_millis(10);
+// Healthy owners are rechecked only to notice a helper that exited on its own.
+// Tests use a long interval so every retirement path must prove its own wake.
+#[cfg(not(test))]
+const REAPER_IDLE_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const REAPER_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_FRAME: usize = 4_096;
 // Limit unproven/incomplete work, NOT the number of usable attached devices.
 // Healthy established owners do not consume this budget. Existing owners can
@@ -33,6 +41,10 @@ const MAX_UNSETTLED_HELPERS: usize = 2;
 const OUTPUT_PREFIX: &str = "output:";
 #[cfg(not(test))]
 const INSTALL_PREFIX: &str = "ak820-install:";
+// Rynk helpers only: wait up to the given milliseconds for one input report.
+const READ_PREFIX: &str = "read:";
+/// How much longer than its own wait a raw read may take to come back.
+const READ_REPLY_MARGIN: Duration = Duration::from_secs(2);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,6 +135,20 @@ struct Slot {
     helper_job: HelperJob,
     reaped: AtomicBool,
     worker_joined: AtomicBool,
+    // Same queue as requests: an empty message wakes an idle IPC owner.
+    wake: mpsc::SyncSender<Option<Job>>,
+    #[cfg(test)]
+    owner_wakeups: std::sync::atomic::AtomicUsize,
+}
+
+impl Slot {
+    /// Retirement is monotonic. Neither wake can block: try_send never waits for
+    /// queue capacity, and a full queue already holds a job the owner will see.
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        let _ = self.wake.try_send(None);
+        wake_reaper();
+    }
 }
 
 struct Entry {
@@ -152,6 +178,15 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
     reaper_started: false,
     entries: Vec::new(),
 });
+static REAPER: OnceLock<std::thread::Thread> = OnceLock::new();
+#[cfg(test)]
+static REAPER_PASSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn wake_reaper() {
+    if let Some(reaper) = REAPER.get() {
+        reaper.unpark();
+    }
+}
 
 struct Job {
     request: String,
@@ -162,7 +197,7 @@ struct Job {
 pub(super) struct HidProxy {
     pub(super) host_output: Arc<crate::qmk_hid_host::HostOutputOwner>,
     slot: Arc<Slot>,
-    requests: mpsc::SyncSender<Job>,
+    requests: mpsc::SyncSender<Option<Job>>,
     transport: HidTransport,
     #[cfg(test)]
     timeout: Option<Duration>,
@@ -177,7 +212,7 @@ pub(crate) struct HidRetirement(std::sync::Weak<Slot>);
 impl HidRetirement {
     pub(crate) fn retire(&self) {
         if let Some(slot) = self.0.upgrade() {
-            slot.retired.store(true, Ordering::Release);
+            slot.retire();
         }
     }
 }
@@ -186,7 +221,7 @@ impl Drop for HidProxy {
     fn drop(&mut self) {
         // Do not kill/wait/join or acquire ANY mutex in Drop. The reaper owns
         // cleanup, and retains the physical reservation throughout retirement.
-        self.slot.retired.store(true, Ordering::Release);
+        self.slot.retire();
     }
 }
 
@@ -206,7 +241,7 @@ impl HidProxy {
         command
             .arg("--entropy-hid-proxy")
             .arg(serde_json::to_string(device)?);
-        Self::start(
+        let result = Self::start(
             device,
             HelperCommand {
                 command,
@@ -216,26 +251,8 @@ impl HidProxy {
                 exit_gate: None,
             },
             STARTUP_TIMEOUT,
-        )
-    }
-
-    #[cfg(not(test))]
-    pub(super) fn open_install(device: &Device) -> Result<Self> {
-        let mut command = Command::new(std::env::current_exe()?);
-        command
-            .arg("--ak820-install-proxy")
-            .arg(serde_json::to_string(device)?);
-        Self::start(
-            device,
-            HelperCommand {
-                command,
-                #[cfg(test)]
-                fake: false,
-                #[cfg(test)]
-                exit_gate: None,
-            },
-            STARTUP_TIMEOUT,
-        )
+        );
+        result
     }
 
     fn start(device: &Device, spec: HelperCommand, timeout: Duration) -> Result<Self> {
@@ -276,12 +293,15 @@ impl HidProxy {
             );
         };
         if !registry.reaper_started {
-            std::thread::Builder::new()
+            let reaper = std::thread::Builder::new()
                 .name("entropy-hid-reaper".into())
                 .spawn(reaper)
                 .context("Failed to start HID helper reaper")?;
+            // Published before any slot exists, so no retirement can miss it.
+            let _ = REAPER.set(reaper.thread().clone());
             registry.reaper_started = true;
         }
+        let (requests, rx) = mpsc::sync_channel(1);
         let slot = Arc::new(Slot {
             #[cfg(test)]
             submitted: Default::default(),
@@ -295,8 +315,10 @@ impl HidProxy {
             helper_job: HelperJob::new()?,
             reaped: AtomicBool::new(false),
             worker_joined: AtomicBool::new(false),
+            wake: requests.clone(),
+            #[cfg(test)]
+            owner_wakeups: Default::default(),
         });
-        let (requests, rx) = mpsc::sync_channel(1);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker_slot = slot.clone();
         let worker = std::thread::Builder::new()
@@ -305,7 +327,7 @@ impl HidProxy {
                 #[cfg(test)]
                 let exit_gate = spec.exit_gate.clone();
                 let result = ipc_owner(&worker_slot, spec, rx, &ready_tx);
-                worker_slot.retired.store(true, Ordering::Release);
+                worker_slot.retire();
                 if let Err(error) = result {
                     let _ = ready_tx.try_send(Err(error));
                 }
@@ -325,6 +347,8 @@ impl HidProxy {
             targets: vec![device.clone()],
         });
         drop(registry);
+        // An empty registry parks the reaper without a timeout.
+        wake_reaper();
         let proxy = Self {
             host_output: Default::default(),
             slot,
@@ -398,21 +422,21 @@ impl HidProxy {
         // Bounded queue, no waiting for the IPC writer or another caller. Both
         // shared output and queries traverse this SAME owner and response stream.
         self.requests
-            .try_send(Job {
+            .try_send(Some(Job {
                 request,
                 deadline,
                 reply,
-            })
+            }))
             .map_err(|_| anyhow::anyhow!("HID helper disconnected or request queue busy"))?;
         let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         match result {
             Ok(Ok(line)) if self.is_available() && Instant::now() < deadline => Ok(line),
             Ok(Err(error)) => {
-                self.slot.retired.store(true, Ordering::Release);
+                self.slot.retire();
                 bail!(error)
             }
             _ => {
-                self.slot.retired.store(true, Ordering::Release);
+                self.slot.retire();
                 bail!("HID helper timed out or disconnected during command")
             }
         }
@@ -453,6 +477,18 @@ impl HidProxy {
         let mut out = [0; 32];
         out.copy_from_slice(&bytes);
         Ok(out)
+    }
+
+    /// One input report of a Rynk helper, empty when none came within
+    /// `timeout`. A quiet board is no failure, so this never retires the helper.
+    pub(super) fn read_raw_report(&self, timeout: Duration) -> Result<Vec<u8>> {
+        let millis = timeout.as_millis().min(u32::MAX as u128);
+        let line = self.request(
+            format!("{READ_PREFIX}{millis}"),
+            timeout + READ_REPLY_MARGIN,
+        )?;
+        let response: ProxyResponse = serde_json::from_str(&line)?;
+        hex_to_bytes(response.data.as_deref().unwrap_or_default())
     }
 
     pub(super) fn write_output_report(&self, data: &[u8]) -> Result<()> {
@@ -571,7 +607,8 @@ fn reaper() {
                         let _ = child.kill();
                     }
                     if matches!(child.try_wait(), Ok(Some(_))) {
-                        slot.retired.store(true, Ordering::Release);
+                        // Wakes an IPC owner that is idle waiting for requests.
+                        slot.retire();
                         slot.reaped.store(true, Ordering::Release);
                         *guard = None;
                     }
@@ -589,13 +626,32 @@ fn reaper() {
             let _ = worker.join();
             slot.worker_joined.store(true, Ordering::Release);
         }
-        if let Ok(mut registry) = REGISTRY.try_lock() {
-            registry.entries.retain(|entry| {
-                !(entry.slot.reaped.load(Ordering::Acquire)
-                    && entry.slot.worker_joined.load(Ordering::Acquire))
-            });
+        // None: nothing to supervise; Some(true): a retired owner is still
+        // being torn down, or the registry was busy and must be revisited.
+        let teardown = match REGISTRY.try_lock() {
+            Ok(mut registry) => {
+                registry.entries.retain(|entry| {
+                    !(entry.slot.reaped.load(Ordering::Acquire)
+                        && entry.slot.worker_joined.load(Ordering::Acquire))
+                });
+                (!registry.entries.is_empty()).then(|| {
+                    registry
+                        .entries
+                        .iter()
+                        .any(|entry| entry.slot.retired.load(Ordering::Acquire))
+                })
+            }
+            Err(_) => Some(true),
+        };
+        #[cfg(test)]
+        REAPER_PASSES.fetch_add(1, Ordering::Relaxed);
+        // Retirement and new entries unpark this thread; an unpark that lands
+        // before the park makes it return at once, so no wake is lost.
+        match teardown {
+            None => std::thread::park(),
+            Some(false) => std::thread::park_timeout(REAPER_IDLE_INTERVAL),
+            Some(true) => std::thread::park_timeout(REAPER_INTERVAL),
         }
-        std::thread::sleep(REAPER_INTERVAL);
     }
 }
 
@@ -646,10 +702,31 @@ fn validate_response(line: &str, output: bool, startup: bool) -> Result<()> {
     Ok(())
 }
 
+/// A raw read answers with up to one report, or none when the board was quiet.
+fn validate_read_response(line: &str) -> Result<()> {
+    let response: ProxyResponse =
+        serde_json::from_str(line).context("HID helper returned malformed response")?;
+    if !response.ok {
+        if response.error.is_none() || response.data.is_some() {
+            bail!("HID helper returned malformed error response");
+        }
+    } else if response.error.is_some() {
+        bail!("HID helper returned contradictory response");
+    } else {
+        hex_to_bytes(
+            response
+                .data
+                .as_deref()
+                .context("HID helper response missing data")?,
+        )?;
+    }
+    Ok(())
+}
+
 fn ipc_owner(
     slot: &Arc<Slot>,
     mut spec: HelperCommand,
-    rx: mpsc::Receiver<Job>,
+    rx: mpsc::Receiver<Option<Job>>,
     ready: &mpsc::SyncSender<std::result::Result<(), anyhow::Error>>,
 ) -> Result<()> {
     if slot.retired.load(Ordering::Acquire) {
@@ -736,9 +813,13 @@ fn ipc_owner(
         .try_send(Ok(()))
         .map_err(|_| anyhow::anyhow!("HID helper startup receiver disappeared"))?;
     while !slot.retired.load(Ordering::Acquire) {
-        let job = match rx.recv_timeout(REAPER_INTERVAL) {
-            Ok(job) => job,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        // Sleeps until a request arrives; retirement queues an empty wake.
+        let message = rx.recv();
+        #[cfg(test)]
+        slot.owner_wakeups.fetch_add(1, Ordering::Relaxed);
+        let job = match message {
+            Ok(Some(job)) => job,
+            Ok(None) => continue,
             Err(_) => break,
         };
         if slot.retired.load(Ordering::Acquire) || Instant::now() >= job.deadline {
@@ -754,7 +835,11 @@ fn ipc_owner(
             #[cfg(test)]
             slot.submitted.lock().unwrap().push(job.request.clone());
             let line = read_frame(&mut reader)?;
-            validate_response(&line, job.request.starts_with(OUTPUT_PREFIX), false)?;
+            if job.request.starts_with(READ_PREFIX) {
+                validate_read_response(&line)?;
+            } else {
+                validate_response(&line, job.request.starts_with(OUTPUT_PREFIX), false)?;
+            }
             let response: ProxyResponse = serde_json::from_str(&line)?;
             // These are raw transport operations: genuine firmware rejection
             // is carried in the successful data bytes, NOT as an IPC error.
@@ -860,6 +945,10 @@ fn run_hid_proxy(_device: Device, install_only: bool) -> Result<()> {
 
 #[cfg(not(test))]
 fn run_hid_proxy(device: Device, install_only: bool) -> Result<()> {
+    anyhow::ensure!(!install_only,"Standalone installation is unavailable");
+    if !device.is_ak820() || crate::isolated_runtime() {
+        bail!("Live HID is restricted to the wired AK820 outside isolated modes");
+    }
     // The actual transport owner holds this across every request and its final
     // handle drop. A GUI crash cannot release it while its helper is still alive.
     let _device_lease = if device.is_ak820() {
@@ -867,24 +956,14 @@ fn run_hid_proxy(device: Device, install_only: bool) -> Result<()> {
     } else {
         None
     };
-    let hid = if install_only {
-        None
-    } else {
-        Some(HidDevice::open_in_helper(&device)?)
-    };
+    let hid=Some(HidDevice::open_in_helper(&device)?);
     emit_response(&ProxyResponse {
         startup_failure: None,
         ok: true,
         data: None,
         error: None,
     })?;
-    let install: Option<super::hid_ak820::InstallUsb> = if install_only {
-        Some(super::hid_ak820::InstallUsb::open(&device)?)
-    } else {
-        None
-    };
-    #[cfg(not(test))]
-    let mut install = install;
+    let mut install:Option<super::hid_ak820::InstallUsb>=None;
     let mut reader = BufReader::new(std::io::stdin());
     loop {
         let line = read_frame(&mut reader)?;
@@ -942,6 +1021,95 @@ fn run_hid_proxy(device: Device, install_only: bool) -> Result<()> {
                 error: Some(bounded_error(&error)),
             },
         };
+        emit_response(&response)?;
+        if !response.ok {
+            return Ok(());
+        }
+    }
+}
+
+/// Raw reports of an endpoint, as a Rynk helper moves them.
+trait RawReports {
+    fn write(&self, data: &[u8]) -> Result<()>;
+    fn read(&self, timeout_ms: i32) -> Result<Vec<u8>>;
+}
+
+impl RawReports for hidapi::HidDevice {
+    /// The report has no ID, so it goes out behind a zero byte, padded to its size.
+    fn write(&self, data: &[u8]) -> Result<()> {
+        ensure_output_report_len(data)?;
+        let mut report = [0u8; MSG_LEN + 1];
+        report[1..=data.len()].copy_from_slice(data);
+        hidapi::HidDevice::write(self, &report).context("HID write failed")?;
+        Ok(())
+    }
+
+    fn read(&self, timeout_ms: i32) -> Result<Vec<u8>> {
+        let mut buf = [0u8; 2 * MSG_LEN];
+        let n = self
+            .read_timeout(&mut buf, timeout_ms)
+            .context("HID read failed")?;
+        Ok(report_payload(&buf[..n]).to_vec())
+    }
+}
+
+/// A report as read, less the zero report ID some stacks leave in front.
+fn report_payload(read: &[u8]) -> &[u8] {
+    let payload = match read {
+        [0, rest @ ..] if read.len() == MSG_LEN + 1 => rest,
+        _ => read,
+    };
+    &payload[..payload.len().min(MSG_LEN)]
+}
+
+/// The answer to one request of the Rynk helper's own protocol.
+fn rynk_reply(reports: &impl RawReports, line: &str) -> ProxyResponse {
+    let result = if let Some(encoded) = line.strip_prefix(OUTPUT_PREFIX) {
+        hex_to_bytes(encoded)
+            .and_then(|data| reports.write(&data))
+            .map(|()| None)
+    } else if let Some(millis) = line.strip_prefix(READ_PREFIX) {
+        millis
+            .parse::<u32>()
+            .context("Invalid HID read timeout")
+            .and_then(|millis| reports.read(millis.min(i32::MAX as u32) as i32))
+            .map(|data| Some(bytes_to_hex(&data)))
+    } else {
+        Err(anyhow::anyhow!("A Rynk HID helper moves raw reports only"))
+    };
+    match result {
+        Ok(data) => ProxyResponse {
+            startup_failure: None,
+            ok: true,
+            data,
+            error: None,
+        },
+        Err(error) => ProxyResponse {
+            startup_failure: None,
+            ok: false,
+            data: None,
+            error: Some(format!("{error:#}")),
+        },
+    }
+}
+
+/// A Rynk board's report endpoint: raw reports both ways, the protocol stays
+/// with the link in the UI process.
+#[cfg(not(test))]
+fn run_rynk_proxy(device: Device) -> Result<()> {
+    let reports = HidDevice::open_rynk_reports_in_helper(&device)?;
+    emit_response(&ProxyResponse {
+        startup_failure: None,
+        ok: true,
+        data: None,
+        error: None,
+    })?;
+    let mut reader = BufReader::new(std::io::stdin());
+    loop {
+        let line = read_frame(&mut reader)?;
+        #[cfg(target_os = "macos")]
+        let _hid_lock = super::macos_hid_operation_lock();
+        let response = rynk_reply(&reports, line.trim());
         emit_response(&response)?;
         if !response.ok {
             return Ok(());
@@ -1214,6 +1382,89 @@ pub(super) mod tests {
         await_condition(|| REGISTRY.try_lock().is_ok_and(|r| r.entries.is_empty()));
     }
 
+    /// Holds gated IPC workers from exiting. It opens however the test ends,
+    /// so a failed assertion cannot leave them to time out the tests after it.
+    struct ExitGate(Arc<AtomicBool>);
+
+    impl ExitGate {
+        fn closed() -> Self {
+            Self(Arc::new(AtomicBool::new(false)))
+        }
+
+        fn flag(&self) -> Option<Arc<AtomicBool>> {
+            Some(self.0.clone())
+        }
+
+        fn open(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    impl Drop for ExitGate {
+        fn drop(&mut self) {
+            self.open();
+        }
+    }
+
+    /// Fills the admission budget with failed startups whose workers `gate`
+    /// holds. A startup can also fail before it takes a slot, when its
+    /// deadline runs out while capacity is busy: it holds nothing, so
+    /// startups go on until every slot is held, however many that takes.
+    fn hold_failed_startups(gate: &ExitGate) {
+        let held = || {
+            REGISTRY
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .filter(|entry| !entry.slot.worker_joined.load(Ordering::Acquire))
+                .count()
+        };
+        let mut attempts = 0;
+        while held() < MAX_UNSETTLED_HELPERS {
+            assert!(
+                attempts < 20,
+                "failed startups never took the admission slots"
+            );
+            assert!(HidProxy::start(
+                &device(&format!("failed-{attempts}")),
+                spec("startup-silence", gate.flag(), None),
+                Duration::from_millis(80),
+            )
+            .is_err());
+            attempts += 1;
+        }
+        await_condition(|| {
+            let registry = REGISTRY.lock().unwrap();
+            registry.entries.len() == MAX_UNSETTLED_HELPERS
+                && registry
+                    .entries
+                    .iter()
+                    .all(|entry| entry.slot.reaped.load(Ordering::Acquire))
+        });
+    }
+
+    /// With every slot held by unreclaimed work, a fresh startup is refused
+    /// and takes no slot of its own.
+    fn assert_admission_stays_closed() {
+        for index in 0..12 {
+            let fresh_target = device(&format!("failed-retry-{index}"));
+            assert!(HidProxy::start(
+                &fresh_target,
+                spec("echo", None, None),
+                Duration::from_millis(30),
+            )
+            .is_err());
+            let registry = REGISTRY.lock().unwrap();
+            assert_eq!(registry.entries.len(), MAX_UNSETTLED_HELPERS);
+            assert_eq!(registry.unsettled_count(), MAX_UNSETTLED_HELPERS);
+            assert!(registry.entries.iter().all(|entry| {
+                !entry.slot.established.load(Ordering::Acquire)
+                    && !entry.slot.worker_joined.load(Ordering::Acquire)
+            }));
+        }
+    }
+
     pub(in crate::hid) fn serial_test() -> MutexGuard<'static, ()> {
         let guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         empty_registry();
@@ -1337,6 +1588,7 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_secs(60));
             return;
         }
+        let mut raw_reads = 0;
         loop {
             let Ok(line) = read_frame(&mut input) else {
                 std::process::exit(0);
@@ -1349,7 +1601,7 @@ pub(super) mod tests {
                         startup_failure: None,
                         ok: false,
                         data: None,
-                        error: Some("Bluetooth Vial timeout — keyboard did not respond".into()),
+                        error: Some("Bluetooth timeout — keyboard did not respond".into()),
                     })
                     .unwrap()
                 )
@@ -1387,6 +1639,31 @@ pub(super) mod tests {
             if mode == "late" {
                 std::thread::sleep(Duration::from_millis(600));
             }
+            // A Rynk board: one report, then quiet.
+            if mode == "raw-reports" && line.trim().starts_with(READ_PREFIX) {
+                raw_reads += 1;
+                let data: &[u8] = if raw_reads == 1 { &[1, 2, 3] } else { &[] };
+                let response = ProxyResponse {
+                    startup_failure: None,
+                    ok: true,
+                    data: Some(bytes_to_hex(data)),
+                    error: None,
+                };
+                writeln!(output, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                output.flush().unwrap();
+                continue;
+            }
+            if mode == "short-reply" {
+                let response = ProxyResponse {
+                    startup_failure: None,
+                    ok: true,
+                    data: Some(bytes_to_hex(&[1, 2, 3])),
+                    error: None,
+                };
+                writeln!(output, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                output.flush().unwrap();
+                continue;
+            }
             let response = if line.trim().starts_with(OUTPUT_PREFIX) {
                 ready.to_owned()
             } else {
@@ -1414,6 +1691,27 @@ pub(super) mod tests {
                         _ => panic!("unexpected bootstrap packet"),
                     }
                 }
+                if mode == "legacy-capability" {
+                    // Replay a legacy QMK unhandled response through the real
+                    // correlator before crossing the real helper IPC boundary.
+                    let request = data.clone();
+                    data.resize(MSG_LEN, 0);
+                    if request.starts_with(&[0xe6]) {
+                        data[0] = 0xff;
+                    } else if request.starts_with(&[0xfe, 1]) {
+                        data.fill(0);
+                        data[..4].copy_from_slice(&1024u32.to_le_bytes());
+                    }
+                    let packet: [u8; MSG_LEN] = data.try_into().unwrap();
+                    let response = if super::super::response_matches_command(&request, &packet) {
+                        ProxyResponse { startup_failure: None, ok: true, data: Some(bytes_to_hex(&packet)), error: None }
+                    } else {
+                        ProxyResponse { startup_failure: None, ok: false, data: None, error: Some("HID stale or unrelated report".into()) }
+                    };
+                    writeln!(output, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                    output.flush().unwrap();
+                    continue;
+                }
                 if data.starts_with(&[0xFE, 0x09]) && mode == "discovery-block" {
                     std::thread::sleep(Duration::from_secs(60));
                     return;
@@ -1425,6 +1723,28 @@ pub(super) mod tests {
                     }
                 }
                 data.resize(MSG_LEN, 0);
+                if mode == "legacy-application-layout-echo" {
+                    // Simulated firmware bytes, real native response matcher and IPC owner.
+                    // The shipped legacy Ergohaven dispatcher echoes unknown E6 probes.
+                    let command = hex_to_bytes(line.trim()).unwrap();
+                    if command.starts_with(&[0xE6]) {
+                        let response: [u8; MSG_LEN] = data.clone().try_into().unwrap();
+                        if !super::super::response_matches_command(&command, &response) {
+                            let error = ProxyResponse {
+                                startup_failure: None,
+                                ok: false,
+                                data: None,
+                                error: Some("HID timeout after rejected legacy E6 echo".into()),
+                            };
+                            writeln!(output, "{}", serde_json::to_string(&error).unwrap()).unwrap();
+                            output.flush().unwrap();
+                            return;
+                        }
+                    } else if command == [0xFE, 0x01] {
+                        data.fill(0);
+                        data[..4].copy_from_slice(&42u32.to_le_bytes());
+                    }
+                }
                 serde_json::to_string(&ProxyResponse {
                     startup_failure: None,
                     ok: true,
@@ -1483,6 +1803,36 @@ pub(super) mod tests {
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn real_helper_legacy_application_layout_echo_preserves_vial_connection() {
+        let _guard = serial_test();
+        let proxy = Arc::new(start("legacy-application-layout-echo", "legacy-phenom"));
+        let hid = HidDevice {
+            unlock_confirmation_pending: AtomicBool::new(false),
+            native_capabilities: Mutex::new(None),
+            read_only: None,
+            ak820: None,
+            backend: super::super::HidBackend::Proxy(proxy.clone()),
+        };
+        for version in [7, 8, 9] {
+            let geometry = hid.probe_application_layout_geometry(version);
+            assert!(
+                geometry.is_ok(),
+                "legacy probe must report absence, not retire transport: {geometry:?}"
+            );
+            assert!(
+                geometry.unwrap().is_none(),
+                "echo must not grant application-layout support"
+            );
+            assert!(proxy.is_available());
+            assert_eq!(hid.get_definition_size().unwrap(), 42);
+        }
+        assert_eq!(proxy.slot.submitted.lock().unwrap().len(), 6);
+        drop(hid);
+        drop(proxy);
+        empty_registry();
     }
 
     #[test]
@@ -1614,6 +1964,47 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn real_helper_unsupported_probe_keeps_definition_read_available() {
+        let _guard = serial_test();
+        let proxy = start("legacy-capability", "Phenom");
+        let rejected = proxy.usb_send(&[0xe6, 9, 0xa5, 0, 0]);
+        assert!(rejected.is_ok(), "unsupported read-only probe retired the connection: {rejected:?}");
+        assert_eq!(rejected.unwrap()[0], 0xff);
+        assert!(proxy.is_available());
+        let definition = proxy.usb_send(&[0xfe, 1]).unwrap();
+        assert_eq!(u32::from_le_bytes(definition[..4].try_into().unwrap()), 1024);
+        drop(proxy);
+        empty_registry();
+    }
+
+    #[test]
+    fn real_helper_k04_bluetooth_and_phenom_usb_have_independent_reservations() {
+        let _guard = serial_test();
+        let mut k04 = device("K04");
+        k04.vendor_id = 0xe126;
+        k04.product_id = 0x0071;
+        k04.bus_type = "Bluetooth".into();
+        k04.serial_number = "AA:BB:CC:DD:EE:FF".into();
+        let mut phenom = device("Phenom");
+        phenom.vendor_id = 0xe126;
+        phenom.product_id = 0x0052;
+        phenom.serial_number = "vial:f64c2b3c".into();
+        for (first, second) in [(&k04, &phenom), (&phenom, &k04)] {
+            let a = HidProxy::start(first, spec("echo", None, None), Duration::from_secs(3)).unwrap();
+            let b = HidProxy::start(second, spec("echo", None, None), Duration::from_secs(3));
+            assert!(b.is_ok(), "different product family was reserved: {}", b.err().unwrap());
+            let b = b.unwrap();
+            assert_eq!(a.usb_send(&[11]).unwrap()[0], 11);
+            assert_eq!(b.usb_send(&[22]).unwrap()[0], 22);
+            // The fix must not allow two owners of either endpoint.
+            assert!(HidProxy::start(first, spec("echo", None, None), TEST_TIMEOUT).is_err());
+            assert!(HidProxy::start(second, spec("echo", None, None), TEST_TIMEOUT).is_err());
+            drop((a, b));
+            empty_registry();
+        }
+    }
+
+    #[test]
     fn real_helper_four_distinct_live_devices_remain_usable() {
         let _guard = serial_test();
         let helpers: Vec<_> = ["A", "B", "C", "D"]
@@ -1627,6 +2018,26 @@ pub(super) mod tests {
         }
         drop(helpers);
         empty_registry();
+    }
+
+    #[test]
+    fn real_helper_idle_owner_and_reaper_sleep_until_retirement() {
+        let _guard = serial_test();
+        let proxy = start("echo", "A");
+        let slot = proxy.slot.clone();
+        assert_eq!(proxy.usb_send(&[7]).unwrap()[0], 7);
+        let owner_wakeups = slot.owner_wakeups.load(Ordering::Relaxed);
+        let reaper_passes = REAPER_PASSES.load(Ordering::Relaxed);
+        // 10 ms polling would wake each thread about twenty times here.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(slot.owner_wakeups.load(Ordering::Relaxed), owner_wakeups);
+        assert!(REAPER_PASSES.load(Ordering::Relaxed) <= reaper_passes + 1);
+        // The idle tick is 60 s in tests: only the retirement wake can finish
+        // this teardown inside the bounded wait.
+        proxy.retirement_handle().retire();
+        empty_registry();
+        assert!(slot.reaped.load(Ordering::Acquire));
+        assert!(!proxy.is_available());
     }
 
     #[test]
@@ -1729,6 +2140,7 @@ pub(super) mod tests {
         for name in ["A", "B", "C"] {
             let hid = HidDevice {
                 unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+                native_capabilities: std::sync::Mutex::new(None),
                 read_only: None,
                 ak820: None,
                 backend: super::super::HidBackend::Proxy(Arc::new(start("echo", name))),
@@ -1765,20 +2177,47 @@ pub(super) mod tests {
     fn real_helper_failed_startups_cannot_accumulate_unreclaimed_workers() {
         let _guard = serial_test();
         let gate = Arc::new(AtomicBool::new(false));
-        for name in ["failed-A", "failed-B"] {
-            assert!(HidProxy::start(
-                &device(name),
-                spec("startup-silence", Some(gate.clone()), None),
-                Duration::from_millis(80),
-            )
-            .is_err());
+        // A failed assertion must not strand gated workers in the shared
+        // registry and turn every subsequent lifecycle test into a timeout.
+        struct ReleaseGate(Arc<AtomicBool>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
         }
+        let _release_gate = ReleaseGate(gate.clone());
+        // Admission is part of the startup deadline. Exercise a busy registry
+        // so a pre-admission timeout cannot masquerade as a retained worker.
+        let (locked_tx, locked_rx) = mpsc::sync_channel(0);
+        let admission = std::thread::spawn(move || {
+            let _registry = REGISTRY.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        locked_rx.recv().unwrap();
+        for name in ["failed-A", "failed-B"] {
+            // Fail on an actual helper response, not elapsed scheduling time:
+            // a startup timeout may occur BEFORE admission and create no debt.
+            let error = HidProxy::start(
+                &device(name),
+                spec("startup-malformed", Some(gate.clone()), None),
+                Duration::from_secs(3),
+            )
+            .err()
+            .expect("malformed startup must fail");
+            assert!(
+                error.to_string().contains("malformed response"),
+                "{error:#}"
+            );
+        }
+        admission.join().unwrap();
         await_condition(|| {
             let registry = REGISTRY.lock().unwrap();
-            registry
-                .entries
-                .iter()
-                .all(|entry| entry.slot.reaped.load(Ordering::Acquire))
+            registry.entries.len() == MAX_UNSETTLED_HELPERS
+                && registry
+                    .entries
+                    .iter()
+                    .all(|entry| entry.slot.reaped.load(Ordering::Acquire))
         });
         for index in 0..12 {
             let fresh_target = device(&format!("failed-retry-{index}"));
@@ -1801,6 +2240,26 @@ pub(super) mod tests {
         let recovered = start("echo", "recovered");
         assert_eq!(recovered.usb_send(&[34]).unwrap()[0], 34);
         drop(recovered);
+        empty_registry();
+    }
+
+    #[test]
+    fn real_helper_a_startup_that_fails_before_its_slot_holds_none() {
+        let _guard = serial_test();
+        let gate = ExitGate::closed();
+        // Its deadline is gone before admission: the startup fails without
+        // registering anything, and both slots are still free for the
+        // startups after it, however many of them fail before theirs.
+        assert!(HidProxy::start(
+            &device("failed-early"),
+            spec("startup-silence", gate.flag(), None),
+            Duration::ZERO,
+        )
+        .is_err());
+        assert!(REGISTRY.lock().unwrap().entries.is_empty());
+        hold_failed_startups(&gate);
+        assert_admission_stays_closed();
+        gate.open();
         empty_registry();
     }
 
@@ -1831,10 +2290,10 @@ pub(super) mod tests {
     #[test]
     fn real_helper_budget_retains_reaped_child_until_io_worker_exits() {
         let _guard = serial_test();
-        let gate = Arc::new(AtomicBool::new(false));
+        let gate = ExitGate::closed();
         let a = HidProxy::start(
             &device("A"),
-            spec("echo", Some(gate.clone()), None),
+            spec("echo", gate.flag(), None),
             Duration::from_secs(3),
         )
         .unwrap();
@@ -1845,7 +2304,7 @@ pub(super) mod tests {
         let b = start("echo", "B");
         let c = HidProxy::start(
             &device("C"),
-            spec("echo", Some(gate.clone()), None),
+            spec("echo", gate.flag(), None),
             Duration::from_secs(3),
         )
         .unwrap();
@@ -1866,7 +2325,7 @@ pub(super) mod tests {
             assert_eq!(registry.unsettled_count(), MAX_UNSETTLED_HELPERS);
         }
         assert_eq!(b.usb_send(&[19]).unwrap()[0], 19);
-        gate.store(true, Ordering::Release);
+        gate.open();
         drop(b);
         empty_registry();
         drop(start("echo", "A"));
@@ -1968,7 +2427,7 @@ pub(super) mod tests {
         let held = slot.child.lock().unwrap();
         let started = Instant::now();
         let error = a.usb_send(&[11]).unwrap_err().to_string();
-        assert!(error.contains("Bluetooth Vial timeout"));
+        assert!(error.contains("Bluetooth timeout"));
         assert!(started.elapsed() < TEST_TIMEOUT);
         await_condition(|| slot.worker_joined.load(Ordering::Acquire));
         assert!(!slot.reaped.load(Ordering::Acquire));
@@ -1994,6 +2453,7 @@ pub(super) mod tests {
         let proxy = start("echo", "A");
         let hid = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(Arc::new(proxy)),
@@ -2015,6 +2475,7 @@ pub(super) mod tests {
         let slot = proxy.slot.clone();
         let hid = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(Arc::new(proxy)),
@@ -2074,6 +2535,7 @@ pub(super) mod tests {
         let first_slot = first.slot.clone();
         let hid = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(first.clone()),
@@ -2106,6 +2568,7 @@ pub(super) mod tests {
         assert!(!first.is_available());
         let keyboard = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(selected.clone()),
@@ -2156,6 +2619,7 @@ pub(super) mod tests {
         let last_slot = last.slot.clone();
         let hid = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(last.clone()),
@@ -2194,6 +2658,7 @@ pub(super) mod tests {
         let slot = proxy.slot.clone();
         let hid = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(proxy.clone()),
@@ -2241,6 +2706,7 @@ pub(super) mod tests {
         let proxy = Arc::new(start("echo", "A"));
         let hid = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(proxy.clone()),
@@ -2269,12 +2735,14 @@ pub(super) mod tests {
         // Two wrappers of the SAME physical proxy must share the ordering domain.
         let first = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(proxy.clone()),
         };
         let second = HidDevice {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: super::super::HidBackend::Proxy(proxy.clone()),
@@ -2307,7 +2775,8 @@ pub(super) mod tests {
         );
         entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let before = output_commands(&slot).len();
-        old.stop();
+        // The successor claims the owner before the old bridge is stopped: a
+        // stopped bridge shuts down at once, not on its next 20 ms pass.
         let mut next = test_start_bridge(
             host_target(),
             clock_mode(),
@@ -2316,6 +2785,7 @@ pub(super) mod tests {
             HostProtocol::Selected(true),
             || None,
         );
+        old.stop();
         await_condition(|| output_commands(&slot)[before..].contains(&0xAF));
         let reports = output_commands(&slot);
         assert_eq!(&reports[before..], &[0xAD, 0xAE, 0xBA, 0xAA, 0xAF]);
@@ -2364,5 +2834,96 @@ pub(super) mod tests {
         let registry = REGISTRY.lock().unwrap();
         assert!(registry.reaper_started);
         assert!(registry.entries.is_empty());
+    }
+
+    #[test]
+    fn real_helper_raw_reads_return_what_came_and_outlast_a_quiet_board() {
+        let _serial = serial_test();
+        let proxy = start("raw-reports", "raw-reports");
+        let wait = Duration::from_millis(10);
+        assert_eq!(proxy.read_raw_report(wait).unwrap(), [1, 2, 3]);
+        assert_eq!(proxy.read_raw_report(wait).unwrap(), Vec::<u8>::new());
+        assert!(
+            proxy.is_available(),
+            "a quiet board does not retire the helper"
+        );
+        proxy.write_output_report(&[9; 3]).unwrap();
+        assert_eq!(
+            *proxy.slot.submitted.lock().unwrap(),
+            ["read:10", "read:10", "output:090909"]
+        );
+    }
+
+    #[test]
+    fn vial_requests_keep_their_lines_and_their_full_replies() {
+        let _serial = serial_test();
+        let proxy = start("echo", "vial-lines");
+        let reply = proxy.usb_send(&[0xFE, 0x00, 1, 2]).unwrap();
+        assert_eq!(reply[..4], [0xFE, 0x00, 1, 2]);
+        proxy.write_output_report(&[7; 3]).unwrap();
+        assert_eq!(
+            *proxy.slot.submitted.lock().unwrap(),
+            ["fe000102", "output:070707"],
+            "Vial requests go out as before the raw reads"
+        );
+        drop(proxy);
+
+        // A Vial reply still has to be a whole report.
+        let short = start("short-reply", "vial-short");
+        assert!(short.usb_send(&[0xFE, 0x00]).is_err());
+        assert!(!short.is_available());
+    }
+
+    /// Reports a test scripts, for the helper's side of the Rynk channel.
+    #[derive(Default)]
+    struct ScriptedReports {
+        written: Mutex<Vec<Vec<u8>>>,
+        to_read: Mutex<Vec<u8>>,
+    }
+
+    impl RawReports for ScriptedReports {
+        fn write(&self, data: &[u8]) -> Result<()> {
+            ensure_output_report_len(data)?;
+            self.written.lock().unwrap().push(data.to_vec());
+            Ok(())
+        }
+
+        fn read(&self, timeout_ms: i32) -> Result<Vec<u8>> {
+            assert_eq!(timeout_ms, 25);
+            Ok(std::mem::take(&mut *self.to_read.lock().unwrap()))
+        }
+    }
+
+    #[test]
+    fn a_rynk_helper_moves_raw_reports_and_nothing_else() {
+        let reports = ScriptedReports::default();
+        *reports.to_read.lock().unwrap() = vec![4, 5];
+
+        let read = rynk_reply(&reports, "read:25");
+        assert!(read.ok);
+        assert_eq!(read.data.as_deref(), Some("0405"));
+        let quiet = rynk_reply(&reports, "read:25");
+        assert_eq!(quiet.data.as_deref(), Some(""));
+        let written = rynk_reply(&reports, "output:0a0b");
+        assert!(written.ok && written.data.is_none());
+        assert_eq!(*reports.written.lock().unwrap(), [vec![0x0A, 0x0B]]);
+
+        for refused in ["fe00", "read:soon", &format!("output:{}", "00".repeat(33))] {
+            let reply = rynk_reply(&reports, refused);
+            assert!(!reply.ok && reply.error.is_some(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_report_id_in_front_of_a_report_is_dropped() {
+        let mut with_id = vec![0u8; MSG_LEN + 1];
+        with_id[1] = 7;
+        assert_eq!(report_payload(&with_id), &with_id[1..]);
+        assert_eq!(
+            report_payload(&[0, 7]),
+            [0, 7],
+            "a short read is kept as is"
+        );
+        assert_eq!(report_payload(&[1; 40]).len(), MSG_LEN);
     }
 }

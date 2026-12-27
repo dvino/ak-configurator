@@ -10,7 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 assert.equal(process.argv.length, 4, 'usage: check.mjs --binary <mock-binary>');
 assert.equal(process.argv[2], '--binary');
 const binary = resolve(process.argv[3]);
-const expected = ['ak820_devices', 'ak820_session', 'ak820_read', 'ak820_tests', 'ak820_trace', 'ak820_operation', 'ak820_backup', 'ak820_prepare'].sort();
+const expected = ['ak820_devices', 'ak820_session', 'ak820_project', 'ak820_keycodes', 'ak820_preferences', 'ak820_startup', 'ak820_application', 'ak820_lighting', 'ak820_keyboard', 'ak820_update', 'ak820_backup', 'ak820_restore', 'ak820_help', 'ak820_read', 'ak820_tests', 'ak820_trace', 'ak820_operation'].sort();
 class RecordingTransport extends StdioClientTransport {
   setProtocolVersion(version) { this.negotiatedVersion = version; }
 }
@@ -33,10 +33,12 @@ try {
     assert.ok(!result.isError, JSON.stringify(result));
     const value = result.structuredContent;
     assert.equal(value.backend, 'mock');
-    assert.equal(value.evidence, 'host_model');
+    assert.equal(value.evidence, name === 'ak820_keycodes' ? 'local_catalog' : 'host_model');
     assert.equal(value.verification.setters_sent, 0);
     return value;
   }
+  const names = await call('ak820_keycodes', { target: 'key', query: 'AS_OFF' });
+  assert.equal(names.data.entries[0].keycode, 0x7c14);
   const inventory = await call('ak820_devices', { refresh: true });
   assert.equal(inventory.data.devices[0].device_id, 'mock-1');
   const opened = await call('ak820_session', { action: 'open', device_id: 'mock-1', load: 'diagnostics' });

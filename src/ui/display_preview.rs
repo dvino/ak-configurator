@@ -7,6 +7,59 @@ const DISPLAY_DIAGONAL_INCHES: f32 = 1.69;
 const DISPLAY_CORNER_RADIUS_MM: f32 = 3.0;
 const MILLIMETERS_PER_INCH: f32 = 25.4;
 
+// Matches QMK's split_display_palette.h. An unset preset selects the board default.
+#[derive(Clone, Copy)]
+struct SplitDisplayPalette {
+    background: Color32,
+    accent: Color32,
+    text: Color32,
+    secondary: Color32,
+    subdued: Color32,
+    muted: Color32,
+}
+
+fn split_display_palette(id: u16, phenom: bool) -> SplitDisplayPalette {
+    let colors = match id {
+        2 => [0x101824, 0x88BCF2, 0xEBF3FD, 0xA9BDD2, 0x748DA7, 0x9AABC0],
+        3 => [0x171A1D, 0xB9C4CF, 0xF0F2F4, 0xB1BAC3, 0x828D99, 0xA3ADB7],
+        0 if phenom => return split_display_palette(2, false),
+        _ => [0x070705, 0xF2DB95, 0xFFF8E7, 0xC1C1C0, 0x837F76, 0x929291],
+    };
+    let [background, accent, text, secondary, subdued, muted] = colors.map(|rgb: u32| {
+        Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+    });
+    SplitDisplayPalette { background, accent, text, secondary, subdued, muted }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SplitPreviewAppearance<'a> {
+    palette: SplitDisplayPalette,
+    profile: &'a str,
+    phenom: bool,
+}
+
+impl<'a> SplitPreviewAppearance<'a> {
+    pub(super) fn new(id: u16, phenom: bool, profile: &'a str) -> Self {
+        Self { palette: split_display_palette(id, phenom), profile, phenom }
+    }
+}
+
+#[cfg(test)]
+fn default_split_preview() -> SplitPreviewAppearance<'static> {
+    SplitPreviewAppearance::new(0, false, "Default")
+}
+
+impl EntropyApp {
+    pub(super) fn split_display_preview_profile(&self) -> String {
+        self.application_layout_settings()
+            .and_then(|settings| settings.active_layout())
+            .map(|layout| layout.name.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Default")
+            .to_owned()
+    }
+}
+
 // 0 = default, 1 = after idle timeout, 2 = key press.
 fn sm62_preview_mode(settings: &[u8], scene: u8) -> u8 {
     if scene == 2 && (settings[3] != 0 || settings[0] == 3) {
@@ -22,45 +75,118 @@ fn sm62_preview_mode(settings: &[u8], scene: u8) -> u8 {
     }
 }
 
-fn sm62_orbit_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::new("sm62_orbit_firmware_frames");
-    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
-        return Some(texture);
-    }
-    // Decoded from firmware anim_00..15 and flame_00..15 at 240x280.
-    let image = image::load_from_memory(include_bytes!("../../assets/sm62/orbit_frames.png"))
-        .ok()?
-        .into_rgba8();
-    if image.dimensions() != (960, 1120) {
-        return None;
-    }
-    let color_image = egui::ColorImage::from_rgba_unmultiplied([960, 1120], image.as_raw());
-    let texture = ctx.load_texture(
-        "sm62-orbit-firmware-frames",
-        color_image,
-        egui::TextureOptions::LINEAR,
-    );
-    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-    Some(texture)
-}
+include!("sm62_orbit_preview.rs");
 
 include!("sm62_keymap_preview.rs");
 include!("sm62_clock_preview.rs");
 include!("sm62_player_preview.rs");
 
-pub(super) struct Sm62PreviewState<'a> {
-    pub(super) settings: &'a [u8],
-    pub(super) scene: u8,
-    pub(super) date_enabled: bool,
-    pub(super) side: usize,
-    pub(super) language: Option<&'a str>,
-    pub(super) stars_enabled: bool,
-    pub(super) screens_off: bool,
-    pub(super) clock_live: bool,
+fn paint_sm62_screen(
+    appearance: SplitPreviewAppearance<'_>,
+    ui: &egui::Ui,
+    screen: egui::Rect,
+    settings: &[u8],
+    scene: u8,
+    date_enabled: bool,
+    side: usize,
+    language: Option<&str>,
+    stars_enabled: bool,
+    screens_off: bool,
+    clock_live: bool,
+) {
+    let painter = ui.painter();
+    let scale = screen.width() / DISPLAY_WIDTH;
+    let at = |x: f32, y: f32| screen.min + egui::vec2(x * scale, y * scale);
+    let muted = appearance.palette.subdued;
+    painter.rect_filled(screen, display_corner_radius(screen.width()), appearance.palette.background);
+    let mode = sm62_preview_mode(settings, scene);
+    let orbit = sm62_orbit_update(ui, side, mode == 2 && !screens_off && ui.is_rect_visible(screen), settings[0] == 2, screens_off || !ui.is_rect_visible(screen));
+    if screens_off { painter.rect_filled(screen, display_corner_radius(screen.width()), Color32::BLACK); return; }
+    // Advance only visible animated content, using egui's monotonic frame clock.
+    // Firmware orbit and starfield updates both use a 50 ms cadence.
+    let ticks = ui.input(|input| (input.time * 20.0).floor() as u64);
+    if ui.is_rect_visible(screen) && (mode == 2 || (stars_enabled && mode != 3)) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    if mode == 2 {
+        if let Some(texture) = orbit {
+            painter.add(egui::epaint::RectShape::filled(screen, display_corner_radius(screen.width()), Color32::WHITE)
+                .with_texture(texture.id(), egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0,1.0))));
+        }
+        return;
+    }
+    if mode == 3 {
+        paint_sm62_keymap(appearance.palette, ui, screen, settings[4] != 0, scene == 2, side);
+        return;
+    }
+    if stars_enabled {
+    for i in 0..26 {
+        let x = (((i * 83 + 29) % 226) as f32 - (ticks % 226) as f32 * (i % 3 + 1) as f32).rem_euclid(226.0) + 7.0;
+        let y = ((i * 61 + 17) % 247 + 12) as f32;
+        painter.circle_filled(at(x, y), (i % 3 + 1) as f32 * 0.55 * scale,
+            muted.gamma_multiply(0.6));
+    }
+    }
+    if mode == 1 {
+        paint_sm62_player(appearance, ui, screen, language);
+        return;
+    }
+    paint_sm62_layer_header(appearance, ui, screen);
+    if clock_live {
+        paint_sm62_clock_time(
+            appearance, ui,
+            screen,
+            &chrono::Local::now().format("%H:%M").to_string(),
+        );
+        if date_enabled {
+            use chrono::Datelike;
+            let now = chrono::Local::now();
+            paint_sm62_date(
+                appearance, ui,
+                screen,
+                &format!("{:02}.{:02}.{:04}", now.day(), now.month(), now.year()),
+            );
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(30));
+    } else {
+        paint_sm62_clock_fallback(appearance, ui, screen);
+    }
+    paint_sm62_language(appearance, ui, screen, language);
 }
 
-fn paint_sm62_screen(ui: &egui::Ui, screen: egui::Rect, state: Sm62PreviewState<'_>) {
-    let Sm62PreviewState {
+pub(super) fn draw_sm62_preview(
+    appearance: SplitPreviewAppearance<'_>,
+    ui: &mut egui::Ui,
+    settings: &[u8],
+    scene: u8,
+    date_enabled: bool,
+    max_height: f32,
+    side: usize,
+    language: Option<&str>,
+    stars_enabled: bool,
+    screens_off: bool,
+    clock_live: bool,
+) {
+    let size = fitted_display_size((ui.available_width() - 14.0).min(240.0), max_height - 14.0);
+    let (outer, _) = ui.allocate_exact_size(size + egui::vec2(14.0, 14.0), Sense::hover());
+    // Extend the display background through the former bezel without changing
+    // the firmware-pixel content rectangle, outer dimensions or rounded outline.
+    ui.painter().rect(
+        outer,
+        display_corner_radius(size.x) + 7.0,
+        if screens_off {
+            Color32::BLACK
+        } else {
+            appearance.palette.background
+        },
+        Stroke::new(1.0_f32, Color32::from_gray(75)),
+        egui::StrokeKind::Inside,
+    );
+    let screen = egui::Rect::from_center_size(outer.center(), size);
+    paint_sm62_screen(
+        appearance, ui,
+        screen,
         settings,
         scene,
         date_enabled,
@@ -69,107 +195,7 @@ fn paint_sm62_screen(ui: &egui::Ui, screen: egui::Rect, state: Sm62PreviewState<
         stars_enabled,
         screens_off,
         clock_live,
-    } = state;
-    let painter = ui.painter();
-    let scale = screen.width() / DISPLAY_WIDTH;
-    let at = |x: f32, y: f32| screen.min + egui::vec2(x * scale, y * scale);
-    let muted = Color32::from_rgb(131, 127, 118);
-    painter.rect_filled(
-        screen,
-        display_corner_radius(screen.width()),
-        Color32::from_rgb(7, 7, 5),
     );
-    if screens_off {
-        painter.rect_filled(
-            screen,
-            display_corner_radius(screen.width()),
-            Color32::BLACK,
-        );
-        return;
-    }
-    let mode = sm62_preview_mode(settings, scene);
-    if mode == 2 {
-        if let Some(texture) = sm62_orbit_texture(ui.ctx()) {
-            // One representative firmware frame; this is a static preview.
-            let frame = 13;
-            let col = frame % 4;
-            let row = frame / 4;
-            let uv = egui::Rect::from_min_max(
-                egui::pos2(col as f32 / 4.0, row as f32 / 4.0),
-                egui::pos2((col + 1) as f32 / 4.0, (row + 1) as f32 / 4.0),
-            );
-            painter.add(
-                egui::epaint::RectShape::filled(
-                    screen,
-                    display_corner_radius(screen.width()),
-                    Color32::WHITE,
-                )
-                .with_texture(texture.id(), uv),
-            );
-        }
-        return;
-    }
-    if mode == 3 {
-        paint_sm62_keymap(ui, screen, settings[4] != 0, scene == 2, side);
-        return;
-    }
-    if stars_enabled {
-        for i in 0..26 {
-            let x = ((i * 83 + 29) % 226 + 7) as f32;
-            let y = ((i * 61 + 17) % 247 + 12) as f32;
-            painter.circle_filled(
-                at(x, y),
-                (i % 3 + 1) as f32 * 0.55 * scale,
-                muted.gamma_multiply(0.6),
-            );
-        }
-    }
-    if mode == 1 {
-        paint_sm62_player(ui, screen, language);
-        return;
-    }
-    paint_sm62_layer_header(ui, screen);
-    if clock_live {
-        paint_sm62_clock_time(
-            ui,
-            screen,
-            &chrono::Local::now().format("%H:%M").to_string(),
-        );
-        if date_enabled {
-            use chrono::Datelike;
-            let now = chrono::Local::now();
-            paint_sm62_date(
-                ui,
-                screen,
-                &format!("{:02}.{:02}.{:04}", now.day(), now.month(), now.year()),
-            );
-        }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(30));
-    } else {
-        paint_sm62_clock_fallback(ui, screen);
-    }
-    paint_sm62_language(ui, screen, language);
-}
-
-pub(super) fn draw_sm62_preview(ui: &mut egui::Ui, state: Sm62PreviewState<'_>, max_height: f32) {
-    let size = fitted_display_size((ui.available_width() - 14.0).min(240.0), max_height - 14.0);
-    let (outer, _) = ui.allocate_exact_size(size + egui::vec2(14.0, 14.0), Sense::hover());
-    // Extend the display background through the former bezel without changing
-    // the firmware-pixel content rectangle, outer dimensions or rounded outline.
-    ui.painter().rect(
-        outer,
-        display_corner_radius(size.x) + 7.0,
-        if state.screens_off {
-            Color32::BLACK
-        } else {
-            Color32::from_rgb(7, 7, 5)
-        },
-        Stroke::new(1.0_f32, Color32::from_gray(75)),
-        egui::StrokeKind::Inside,
-    );
-    let screen = egui::Rect::from_center_size(outer.center(), size);
-    paint_sm62_screen(ui, screen, state);
 }
 
 // Mirrors keyboards/ergohaven/macropad/screen_layout.c in 240×280 source pixels.
@@ -307,7 +333,6 @@ fn paint_layer_icon(ui: &egui::Ui, center: egui::Pos2, size: f32, color: Color32
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
-#[cfg(test)]
 fn paint_chevrons(
     ui: &egui::Ui,
     center: egui::Pos2,
@@ -490,10 +515,10 @@ fn pattern_points_up(variant: u8, index: usize) -> bool {
     let row = index / 3;
     let col = index % 3;
     match variant {
-        0 => row.is_multiple_of(2),
-        1 => !row.is_multiple_of(2),
-        2 => col.is_multiple_of(2),
-        3 => !col.is_multiple_of(2),
+        0 => row % 2 == 0,
+        1 => row % 2 != 0,
+        2 => col % 2 == 0,
+        3 => col % 2 != 0,
         4 => true,
         _ => false,
     }
@@ -570,22 +595,22 @@ fn paint_button_shape(ui: &egui::Ui, style: u8, index: usize, rect: egui::Rect, 
             let row = index / 3;
             let col = index % 3;
             let narrow_top = match style {
-                7 => row.is_multiple_of(2),
-                8 => !row.is_multiple_of(2),
+                7 => row % 2 == 0,
+                8 => row % 2 != 0,
                 9 => true,
                 10 => false,
-                13 => col.is_multiple_of(2),
-                _ => !col.is_multiple_of(2),
+                13 => col % 2 == 0,
+                _ => col % 2 != 0,
             };
             paint_trapezoid_icon(ui, wide, narrow_top, color);
         }
         11..=12 | 15..=18 => {
-            let phase = matches!(style, 12 | 16 | 18) && !(index / 3 + index % 3).is_multiple_of(2);
+            let phase = matches!(style, 12 | 16 | 18) && (index / 3 + index % 3) % 2 != 0;
             paint_wave_icon(
                 ui,
                 wide,
                 matches!(style, 11 | 12 | 17 | 18),
-                matches!(style, 15..=18),
+                matches!(style, 15 | 16 | 17 | 18),
                 phase,
                 color,
             );
@@ -619,12 +644,10 @@ fn paint_button_shape(ui: &egui::Ui, style: u8, index: usize, rect: egui::Rect, 
     }
 }
 
-#[cfg(test)]
 fn digit_mask(digit: u8) -> u8 {
     [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f][digit.min(9) as usize]
 }
 
-#[cfg(test)]
 fn paint_segment_digit(
     ui: &egui::Ui,
     digit: u8,
@@ -665,7 +688,6 @@ fn paint_segment_digit(
     }
 }
 
-#[cfg(test)]
 fn paint_hex_segment(
     ui: &egui::Ui,
     start: egui::Pos2,
@@ -698,7 +720,6 @@ fn paint_hex_segment(
         .add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
-#[cfg(test)]
 fn paint_hex_segment_digit(
     ui: &egui::Ui,
     digit: u8,
@@ -765,7 +786,6 @@ fn paint_hex_segment_digit(
     }
 }
 
-#[cfg(test)]
 fn paint_dot_digit(ui: &egui::Ui, digit: u8, rect: egui::Rect, color: Color32) {
     let patterns = [
         0b111101101101111u16,
@@ -797,7 +817,6 @@ fn paint_dot_digit(ui: &egui::Ui, digit: u8, rect: egui::Rect, color: Color32) {
     }
 }
 
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_clock(
     ui: &egui::Ui,
@@ -809,7 +828,7 @@ fn paint_clock(
     background_color: Color32,
     colon_visible: bool,
     digits: [u8; 4],
-    _center_y: f32,
+    center_y: f32,
 ) {
     let scale = screen.width() / DISPLAY_WIDTH;
     let height = [28.0, 40.0, 48.0, 64.0][size.min(3) as usize] * scale;
@@ -933,27 +952,17 @@ fn paint_clock(
     }
 }
 
-struct ClockFontStyle {
+fn paint_clock_font(
+    ui: &egui::Ui,
+    screen: egui::Rect,
     font_choice: u8,
     size: u8,
     alignment: u8,
     text_color: Color32,
-}
-
-fn paint_clock_font(
-    ui: &egui::Ui,
-    screen: egui::Rect,
-    style: ClockFontStyle,
     colon_visible: bool,
     digits: [u8; 4],
     center_y: f32,
 ) {
-    let ClockFontStyle {
-        font_choice,
-        size,
-        alignment,
-        text_color,
-    } = style;
     let scale = screen.width() / DISPLAY_WIDTH;
     let height = [28.0, 40.0, 48.0, 64.0][size.min(3) as usize] * scale;
     let family_name = [
@@ -1053,8 +1062,8 @@ impl EntropyApp {
         let keycode = layout.get_encoder_keycode(layer, index);
         (
             keycode,
-            compact_label(crate::app::keycode_label_with_macro_names(
-                keycode,
+            compact_label(crate::app::key_binding_label_with_macro_names(
+                layout.get_encoder_binding(layer, index),
                 &layout.custom_keycodes,
                 &self.layer_names,
                 &self.keycode_picker.macro_names,
@@ -1065,43 +1074,39 @@ impl EntropyApp {
     }
 
     fn standby_preview_texture(&self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
-        let frames = &self.display_settings.clock_background_preview_frames_rgba;
-        let frame_index = if frames.is_empty() {
-            0
-        } else {
-            animation_frame_index(
-                &self.display_settings.clock_background_preview_delays_ms,
-                frames.len(),
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let preview = self.display_settings.clock_background_preview.as_ref()?;
+            let frame_index = animation_frame_index(
+                &preview.delays_ms(),
+                preview.frame_count(),
                 (ctx.input(|input| input.time) * 1000.0).max(0.0) as u64,
                 self.display_settings.clock_background_speed_percent,
+            );
+            if preview.frame_count() > 1 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            }
+            crate::ui_textures::texture(
+                ctx,
+                "standby_background_preview",
+                (
+                    self.connection_generation,
+                    self.display_settings.clock_background_preview_revision,
+                    frame_index,
+                ),
+                || {
+                    Some(egui::ColorImage::from_rgba_unmultiplied(
+                        [240, 280],
+                        &preview.frame_rgba(frame_index)?,
+                    ))
+                },
             )
-        };
-        let rgba = frames
-            .get(frame_index)
-            .unwrap_or(&self.display_settings.clock_background_preview_rgba);
-        if rgba.len() != 240usize * 280usize * 4 {
-            return None;
         }
-        if frames.len() > 1 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(20));
-        }
-        let id = egui::Id::new((
-            "standby_background_preview",
-            self.connection_generation,
-            self.display_settings.clock_background_preview_revision,
-            frame_index,
-        ));
-        if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
-            return Some(texture);
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied([240, 280], rgba);
-        let texture = ctx.load_texture(
-            format!("standby-background-preview-{frame_index}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        );
-        ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-        Some(texture)
     }
 
     fn startup_preview_texture(&self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
@@ -1109,42 +1114,32 @@ impl EntropyApp {
         if rgba.len() != 240usize * 280usize * 4 {
             return None;
         }
-        let id = egui::Id::new((
+        crate::ui_textures::texture(
+            ctx,
             "startup_image_preview",
-            self.connection_generation,
-            self.display_settings.startup_image_preview_revision,
-        ));
-        if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
-            return Some(texture);
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied([240, 280], rgba);
-        let texture =
-            ctx.load_texture("startup-image-preview", image, egui::TextureOptions::LINEAR);
-        ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-        Some(texture)
+            (
+                self.connection_generation,
+                self.display_settings.startup_image_preview_revision,
+            ),
+            || Some(egui::ColorImage::from_rgba_unmultiplied([240, 280], rgba)),
+        )
     }
 
     fn builtin_startup_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-        let id = egui::Id::new("m4cr0pad_builtin_startup_logo");
-        if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
-            return Some(texture);
-        }
-        let image = image::load_from_memory(include_bytes!(
-            "../../assets/ergohaven-macropad-startup-logo.png"
-        ))
-        .ok()?
-        .into_rgba8();
-        if image.dimensions() != (240, 72) {
-            return None;
-        }
-        let color_image = egui::ColorImage::from_rgba_unmultiplied([240, 72], image.as_raw());
-        let texture = ctx.load_texture(
-            "m4cr0pad-builtin-startup-logo",
-            color_image,
-            egui::TextureOptions::LINEAR,
-        );
-        ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
-        Some(texture)
+        crate::ui_textures::texture(ctx, "m4cr0pad_builtin_startup_logo", 0, || {
+            let image = image::load_from_memory(include_bytes!(
+                "../../assets/ergohaven-macropad-startup-logo.png"
+            ))
+            .ok()?
+            .into_rgba8();
+            if image.dimensions() != (240, 72) {
+                return None;
+            }
+            Some(egui::ColorImage::from_rgba_unmultiplied(
+                [240, 72],
+                image.as_raw(),
+            ))
+        })
     }
 
     fn paint_startup_display_preview(&self, ui: &mut egui::Ui, screen: egui::Rect) {
@@ -1244,7 +1239,7 @@ impl EntropyApp {
             let scroll_gap = 24.0 * scale;
             let cycle = name_galley.size().x + scroll_gap;
             let now = ui.ctx().input(|input| input.time.max(0.0));
-            let scroll_id = egui::Id::new((
+            let scroll_id = egui::Id::unique((
                 "display_preview_layer_scroll",
                 self.selected_layer,
                 layer_name,
@@ -1389,8 +1384,16 @@ impl EntropyApp {
         if let Some(language) = self
             .selected_device
             .and_then(|index| self.device_manager.devices().get(index))
-            .and_then(|device| self.qmk_hid_hosts.get(&device.path))
-            .and_then(|bridge| bridge.layout_label())
+            .and_then(|device| {
+                self.qmk_hid_hosts
+                    .get(&device.path)
+                    .and_then(|bridge| bridge.layout_label())
+                    .or_else(|| {
+                        self.rynk_hosts
+                            .get(&device.path)
+                            .and_then(|bridge| bridge.layout_label())
+                    })
+            })
         {
             return language;
         }
@@ -1577,12 +1580,10 @@ impl EntropyApp {
             paint_clock_font(
                 ui,
                 screen,
-                ClockFontStyle {
-                    font_choice: self.display_settings.clock_style,
-                    size: self.display_settings.clock_size,
-                    alignment: self.display_settings.clock_alignment,
-                    text_color,
-                },
+                self.display_settings.clock_style,
+                self.display_settings.clock_size,
+                self.display_settings.clock_alignment,
+                text_color,
                 colon_visible,
                 digits,
                 (header_bottom + date_top) / 2.0,
@@ -1686,38 +1687,20 @@ mod tests {
             include_bytes!("../../tools/artwork/backspace-delete/backspace-approved.bin"),
             include_bytes!("../../tools/artwork/backspace-delete/delete-right.bin"),
         ];
-        let rect = egui::Rect::from_center_size(egui::pos2(60.0, 80.0), egui::vec2(74.0, 42.0));
-        for (code, bits) in [0x002A, 0x004C].into_iter().zip(expected) {
-            let icon = super::preview_key_icon(code)
-                .expect("Backspace/Delete must be native bitmap icons, not font captions");
-            let ctx = egui::Context::default();
-            let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                    super::paint_preview_key_icon(ui, rect, icon, egui::Color32::WHITE)
-                });
-            });
-            let meshes: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Mesh(m) => Some(m),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(meshes.len(), 1);
-            let expected_positions: Vec<_> = (0..1225)
-                .filter(|i| bits[i / 8] & (0x80 >> (i % 8)) != 0)
-                .map(|i| egui::pos2(42.5 + (i % 35) as f32, 62.5 + (i / 35) as f32))
-                .collect();
-            assert_eq!(meshes[0].vertices.len(), expected_positions.len() * 4);
-            for (quad, pos) in meshes[0]
-                .vertices
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(expected_positions)
-            {
-                assert_eq!(quad[0].pos, pos);
+        let rect=egui::Rect::from_center_size(egui::pos2(60.0,80.0),egui::vec2(74.0,42.0));
+        for (code,bits) in [0x002A,0x004C].into_iter().zip(expected) {
+            let icon=super::preview_key_icon(code).expect("Backspace/Delete must be native bitmap icons, not font captions");
+            let ctx=egui::Context::default();
+            let output=crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(),|ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| super::paint_preview_key_icon(ui,rect,icon,egui::Color32::WHITE)));
+            }));
+            let meshes:Vec<_>=output.shapes.iter().filter_map(|s| match &s.shape {egui::Shape::Mesh(m)=>Some(m),_=>None}).collect();
+            assert_eq!(meshes.len(),1);
+            let expected_positions:Vec<_>=(0..1225).filter(|i|bits[i/8]&(0x80>>(i%8))!=0)
+                .map(|i|egui::pos2(42.5+(i%35) as f32,62.5+(i/35) as f32)).collect();
+            assert_eq!(meshes[0].vertices.len(),expected_positions.len()*4);
+            for (quad,pos) in meshes[0].vertices.chunks_exact(4).zip(expected_positions) {
+                assert_eq!(quad[0].pos,pos);
             }
         }
         assert_ne!(expected[0], expected[1]);
@@ -1725,67 +1708,22 @@ mod tests {
 
     #[test]
     fn v8_unsynced_clock_uses_original_font_not_svg_or_local_time() {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.families.insert(
-            egui::FontFamily::Name("display_preview".into()),
-            fonts.families[&egui::FontFamily::Proportional].clone(),
-        );
-        ctx.set_fonts(fonts);
-        let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                super::draw_sm62_preview(
-                    ui,
-                    super::Sm62PreviewState {
-                        settings: &[0, 0, 20, 1, 1],
-                        scene: 0,
-                        date_enabled: false,
-                        side: 0,
-                        language: None,
-                        stars_enabled: false,
-                        screens_off: false,
-                        clock_live: false,
-                    },
-                    245.0,
-                );
-            });
-        });
-        let meshes: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| {
-                if let egui::Shape::Mesh(m) = &s.shape {
-                    Some(m)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let ctx=egui::Context::default();
+        let mut fonts=egui::FontDefinitions::default();
+        fonts.families.insert(egui::FontFamily::Name("display_preview".into()),fonts.families[&egui::FontFamily::Proportional].clone()); ctx.set_fonts(fonts);
+        let output=crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(),|ctx| {ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {
+            super::draw_sm62_preview(super::default_split_preview(), ui,&[0,0,20,1,1],0,false,245.0,0,None,false,false,false);
+        }));}));
+        let meshes:Vec<_>=output.shapes.iter().filter_map(|s| if let egui::Shape::Mesh(m)=&s.shape {Some(m)} else {None}).collect();
         assert_eq!(meshes.len(),16,"11 actual Zen header glyphs plus original S M : 6 2, never SVG, local time or fabricated date");
-        assert!(
-            !output
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, egui::Shape::Text(_))),
-            "the clock header must also use actual C bitmaps"
-        );
-        let outer = output
-            .shapes
-            .iter()
-            .find_map(|s| {
-                if let egui::Shape::Rect(r) = &s.shape {
-                    (r.stroke.color == egui::Color32::from_gray(75)).then_some(r.rect)
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-        let screen = outer.shrink(7.0);
-        let scale = screen.width() / 240.0;
-        // Shared Regular20 LAYER and Medium20 MAIN retain actual firmware bounds.
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(_))),
+            "the clock header must also use actual C bitmaps");
+        let outer=output.shapes.iter().find_map(|s| if let egui::Shape::Rect(r)=&s.shape { (r.stroke.color==egui::Color32::from_gray(75)).then_some(r.rect) } else {None}).unwrap();
+        let screen=outer.shrink(7.0); let scale=screen.width()/240.0;
+        // Shared Regular20 profile and Medium20 MAIN retain actual firmware bounds.
         assert_eq!(
             meshes[0].calc_bounds(),
-            screen_rect(screen, 75.0, 20.0, 10.0, 14.0)
+            screen_rect(screen, 89.0, 20.0, 12.0, 14.0)
         );
         assert_eq!(
             meshes[7].calc_bounds(),
@@ -1823,102 +1761,57 @@ mod tests {
             ([2, 1, 20, 1, 1], 0, true, false),
             ([0, 0, 20, 1, 1], 0, false, false),
         ] {
-            let ctx = egui::Context::default();
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.families.insert(
-                egui::FontFamily::Name("display_preview".into()),
-                fonts.families[&egui::FontFamily::Proportional].clone(),
-            );
-            ctx.set_fonts(fonts);
-            let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                    super::draw_sm62_preview(
-                        ui,
-                        super::Sm62PreviewState {
-                            settings: &settings,
-                            scene,
-                            date_enabled: false,
-                            side: 0,
-                            language: None,
-                            stars_enabled: false,
-                            screens_off: off,
-                            clock_live: false,
-                        },
-                        245.0,
-                    );
-                });
-            });
-            let rects: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|s| {
-                    if let egui::Shape::Rect(r) = &s.shape {
-                        Some(r)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let outer = rects
-                .iter()
-                .find(|r| r.stroke.color == egui::Color32::from_gray(75))
-                .unwrap();
-            assert_eq!(
-                outer.fill,
-                if off {
-                    egui::Color32::BLACK
-                } else {
-                    egui::Color32::from_rgb(7, 7, 5)
-                },
-                "approved edge fill follows the display background in every mode"
-            );
-            let seams = rects
-                .iter()
-                .filter(|r| r.stroke.color == egui::Color32::from_gray(8))
-                .count();
-            assert_eq!(seams, 0, "no mode has an inset outline seam");
+            let ctx=egui::Context::default();
+            let mut fonts=egui::FontDefinitions::default();
+            fonts.families.insert(egui::FontFamily::Name("display_preview".into()),fonts.families[&egui::FontFamily::Proportional].clone()); ctx.set_fonts(fonts);
+            let output=crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(),|ctx| {ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {
+                super::draw_sm62_preview(super::default_split_preview(), ui,&settings,scene,false,245.0,0,None,false,off,false);
+            }));}));
+            let rects:Vec<_>=output.shapes.iter().filter_map(|s| if let egui::Shape::Rect(r)=&s.shape {Some(r)} else {None}).collect();
+            let outer=rects.iter().find(|r| r.stroke.color==egui::Color32::from_gray(75)).unwrap();
+            assert_eq!(outer.fill,if off {egui::Color32::BLACK} else {egui::Color32::from_rgb(7,7,5)},"approved edge fill follows the display background in every mode");
+            let seams=rects.iter().filter(|r| r.stroke.color==egui::Color32::from_gray(8)).count();
+            assert_eq!(seams,0,"no mode has an inset outline seam");
             if ship {
-                let texture = rects.iter().find(|r| r.brush.is_some()).unwrap();
-                assert_eq!(
-                    texture.rect,
-                    outer.rect.shrink(7.0),
-                    "ship asset rectangle/scale/position must not change"
-                );
-                assert_eq!(
-                    texture.brush.as_ref().unwrap().uv,
-                    egui::Rect::from_min_max(egui::pos2(0.25, 0.75), egui::pos2(0.5, 1.0))
-                );
+                let texture=rects.iter().find(|r|r.brush.is_some()).unwrap();
+                assert_eq!(texture.rect,outer.rect.shrink(7.0),"ship asset rectangle/scale/position must not change");
+                assert_eq!(texture.brush.as_ref().unwrap().uv,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),"the production compositor uses one 240x280 texture, not a full-scene atlas cell");
             }
         }
     }
 
     #[test]
     fn v7_ship_texture_is_clipped_to_rounded_panel() {
-        let ctx = egui::Context::default();
-        let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                super::draw_sm62_preview(
-                    ui,
-                    super::Sm62PreviewState {
-                        settings: &[2, 1, 20, 1, 1],
-                        scene: 0,
-                        date_enabled: true,
-                        side: 0,
-                        language: None,
-                        stars_enabled: true,
-                        screens_off: false,
-                        clock_live: false,
-                    },
-                    245.0,
-                );
-            });
-        });
+        let ctx=egui::Context::default();
+        let output=crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(),|ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {
+                super::draw_sm62_preview(super::default_split_preview(), ui,&[2,1,20,1,1],0,true,245.0,0,None,true,false,false);
+            }));
+        }));
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.brush.is_some() && r.corner_radius.nw>0)),"ship image must be a rounded textured panel, not an unclipped rectangular mesh");
     }
 
     use image::GenericImageView;
 
     use super::*;
+
+    #[test]
+    fn startup_preview_reuses_one_texture_across_revisions() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        let before = ctx.tex_manager().read().num_allocated();
+        app.display_settings.startup_image_preview_rgba = vec![255; 240 * 280 * 4];
+        for revision in 0..20 {
+            app.connection_generation = revision;
+            app.display_settings.startup_image_preview_revision = revision;
+            drop(app.startup_preview_texture(&ctx).unwrap());
+        }
+        assert_eq!(
+            ctx.tex_manager().read().num_allocated(),
+            before + 1,
+            "obsolete preview revisions must release their textures"
+        );
+    }
 
     #[test]
     fn sm62_preview_reflects_each_configured_scene() {
@@ -1966,6 +1859,7 @@ mod tests {
             encoders: vec![],
             layers: vec![vec![keycode.into()]],
             encoder_layers: vec![vec![]],
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: vec!["Layer 0".into()],
             custom_keycodes: vec![],
             layout_options: vec![],
@@ -2022,41 +1916,16 @@ mod tests {
             fonts.families[&egui::FontFamily::Proportional].clone(),
         );
         ctx.set_fonts(fonts);
-        let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                paint_sm62_screen(
-                    ui,
-                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 280.0)),
-                    Sm62PreviewState {
-                        settings: &[3, 0, 20, 1, 1],
-                        scene: 2,
-                        date_enabled: false,
-                        side: 0,
-                        language: Some("RU"),
-                        stars_enabled: true,
-                        screens_off: false,
-                        clock_live: true,
-                    },
-                );
-            });
-        });
-        let images = output
-            .shapes
-            .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::Mesh(_)))
-            .count();
-        assert_eq!(
-            images, 22,
-            "nine Latin + nine Cyrillic glyphs + four firmware junctions"
-        );
-        let rectangles: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) => Some(r),
-                _ => None,
-            })
-            .collect();
+        let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                paint_sm62_screen(default_split_preview(), ui, egui::Rect::from_min_size(egui::Pos2::ZERO,
+                    egui::vec2(240.0, 280.0)), &[3, 0, 20, 1, 1], 2, false, 0, Some("RU"), true, false,true);
+            }));
+        }));
+        let images = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Mesh(_))).count();
+        assert_eq!(images, 22, "nine Latin + nine Cyrillic glyphs + four firmware junctions");
+        let rectangles: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) => Some(r), _ => None }).collect();
         let active = egui::Rect::from_min_size(egui::pos2(85.0, 105.0), egui::vec2(69.0, 69.0));
         assert!(rectangles
             .iter()
@@ -2084,37 +1953,14 @@ mod tests {
             fonts.families[&egui::FontFamily::Proportional].clone(),
         );
         ctx.set_fonts(fonts);
-        let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                paint_sm62_screen(
-                    ui,
-                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 280.0)),
-                    Sm62PreviewState {
-                        settings: &[0, 0, 20, 1, 1],
-                        scene: 0,
-                        date_enabled: true,
-                        side: 0,
-                        language: None,
-                        stars_enabled: true,
-                        screens_off: false,
-                        clock_live: true,
-                    },
-                );
-            });
-        });
-        let images = output
-            .shapes
-            .iter()
-            .filter(|s| matches!(&s.shape, egui::Shape::Mesh(_)))
-            .count();
-        assert!(
-            images >= 15,
-            "actual 48px time and 16px date must use firmware glyphs; got {images}"
-        );
-        assert!(!output
-            .shapes
-            .iter()
-            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains(':'))));
+        let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                paint_sm62_screen(default_split_preview(), ui, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0,280.0)), &[0,0,20,1,1],0,true,0,None,true,false,true);
+            }));
+        }));
+        let images = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Mesh(_))).count();
+        assert!(images >= 15, "actual 48px time and 16px date must use firmware glyphs; got {images}");
+        assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains(':'))));
     }
 
     #[test]
@@ -2128,55 +1974,21 @@ mod tests {
             fonts.families[&egui::FontFamily::Proportional].clone(),
         );
         ctx.set_fonts(fonts);
-        let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                paint_sm62_screen(
-                    ui,
-                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 280.0)),
-                    Sm62PreviewState {
-                        settings: &[1, 0, 20, 1, 1],
-                        scene: 0,
-                        date_enabled: false,
-                        side: 0,
-                        language: Some("RU"),
-                        stars_enabled: true,
-                        screens_off: false,
-                        clock_live: true,
-                    },
-                );
-            });
-        });
-        let labels: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| {
-                if let egui::Shape::Text(text) = &shape.shape {
-                    Some((
-                        text.galley.job.text.as_str(),
-                        text.pos.y + text.galley.size().y / 2.0,
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        assert!(
-            labels.is_empty(),
-            "player labels must use actual LVGL bitmaps, not host font TextShapes: {labels:?}"
-        );
-        let meshes: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Mesh(m) => Some(m),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            meshes.len(),
-            38,
-            "all non-space placeholder and language glyphs must be bitmap images"
-        );
+        let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                paint_sm62_screen(default_split_preview(), ui, egui::Rect::from_min_size(egui::Pos2::ZERO,
+                    egui::vec2(240.0, 280.0)), &[1, 0, 20, 1, 1], 0, false, 0, Some("RU"), true, false,true);
+            }));
+        }));
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape {
+                Some((text.galley.job.text.as_str(), text.pos.y + text.galley.size().y / 2.0))
+            } else { None }
+        }).collect();
+        assert!(labels.is_empty(), "player labels must use actual LVGL bitmaps, not host font TextShapes: {labels:?}");
+        let meshes: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Mesh(m) => Some(m), _ => None }).collect();
+        assert_eq!(meshes.len(), 38, "all non-space placeholder and language glyphs must be bitmap images");
         assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
             if r.rect == egui::Rect::from_min_size(egui::pos2(20.0, 121.0), egui::vec2(5.0, 17.0)))));
         assert!(!labels
@@ -2206,14 +2018,14 @@ mod tests {
         app.layout = Some(single_key_layout(0x7700));
         for color in [[255, 255, 255], [19, 137, 220]] {
             app.display_settings.color = color;
-            let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+            let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
                     app.paint_main_display_preview(
                         ui,
                         egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 280.0)),
                     );
-                });
-            });
+                }));
+            }));
             let icons: Vec<_> = output
                 .shapes
                 .iter()
@@ -2323,4 +2135,5 @@ mod tests {
 include!("sm62_preview_edge_tests.rs");
 
 #[cfg(test)]
-include!("display_preview/legacy_reference_tests.rs");
+#[path = "sm62_orbit_parity_tests.rs"]
+mod sm62_orbit_parity_tests;

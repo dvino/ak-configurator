@@ -34,6 +34,16 @@ fn truncate_qmk_string_payload(value: &str, max_decoded: usize, max_escaped: usi
 
 use anyhow::{Context, Result};
 
+/// What a string setting carries after its id, as `set_qmk_setting_string`
+/// sends it: escaped, cut to fit, NUL-terminated. A Rynk board takes the same
+/// bytes for the same id.
+pub(crate) fn qmk_setting_string_value(value: &str) -> Vec<u8> {
+    // The 28 bytes after a Vial report's id, one of them for the NUL.
+    let mut payload = truncate_qmk_string_payload(value, QMK_STRING_MAX_DECODED_BYTES, 27);
+    payload.push(0);
+    payload
+}
+
 fn decode_qmk_setting_string(response: &[u8; MSG_LEN], qsid: u16) -> Result<String> {
     if response[0] != 0 {
         anyhow::bail!("qmk setting get error or unsupported qsid: {qsid}");
@@ -59,9 +69,15 @@ fn qmk_setting_set_succeeded(command: &[u8; MSG_LEN], response: &[u8; MSG_LEN]) 
 pub(crate) struct BatteryHalves {
     pub(crate) left: Option<u8>,
     pub(crate) right: Option<u8>,
+    /// Physical left and right; unknown is distinct from battery power.
+    pub(crate) usb_powered: [Option<bool>; 2],
 }
 
 impl BatteryHalves {
+    pub(crate) fn readings(self) -> [(Option<u8>, Option<bool>); 2] {
+        [(self.left, self.usb_powered[0]), (self.right, self.usb_powered[1])]
+    }
+
     pub(crate) fn is_complete(self) -> bool {
         self.left.is_some() && self.right.is_some()
     }
@@ -86,7 +102,7 @@ fn format_via_firmware_version(value: u32) -> Option<String> {
     let major = value >> 16;
     let minor = (value >> 8) & 0xFF;
     let patch = value & 0xFF;
-    Some(format!("{major}.{minor}.{patch}"))
+    Some(crate::app::format_firmware_version(major, minor, patch))
 }
 
 fn battery_level_from_response(flags: u8, valid_bit: u8, value: u8) -> Option<u8> {
@@ -117,6 +133,7 @@ fn parse_battery_halves_response(resp: &[u8; MSG_LEN]) -> Result<Option<BatteryH
     let halves = BatteryHalves {
         left: battery_level_from_response(flags, 0x01, resp[5]),
         right: battery_level_from_response(flags, 0x02, resp[6]),
+        ..Default::default()
     };
     Ok(Some(halves))
 }
@@ -152,17 +169,27 @@ impl HidDevice {
 
     /// A missing transport reply is unknown, not an old firmware rejection.
     pub fn probe_application_layout_protocol(&self) -> Result<bool> {
-        // The zero acknowledgement cannot consume a real event: firmware event
-        // sequence numbers begin at one. This does not change the active layout.
-        let request = [
-            0xE6,
-            crate::application_layouts::APPLICATION_LAYOUT_PROTOCOL_VERSION,
-            0xA5,
-            0,
-            0,
-        ];
-        self.usb_send(&request)
-            .map(|response| application_layout_poll_supported(&response))
+        self.probe_application_layout_protocol_version(7)
+    }
+
+    pub fn probe_application_layout_protocol_version(&self, version: u8) -> Result<bool> {
+        Ok(self.probe_application_layout_geometry(version)?.is_some())
+    }
+
+    pub(crate) fn probe_application_layout_geometry(&self, version: u8) -> Result<Option<crate::application_layouts::ApplicationLayoutGeometry>> {
+        use crate::application_layouts::ApplicationLayoutGeometry as Geometry;
+        anyhow::ensure!(matches!(version, 7 | 8 | 9), "Unsupported application layout protocol");
+        // Zero acknowledgement is read-only and never consumes an event.
+        let response = self.usb_send(&[0xE6, version, 0xA5, 0, 0])?;
+        if response[..3] != [0xe6, version, 0x5a] { return Ok(None); }
+        if version != 9 { return Ok(Geometry::legacy(version)); }
+        static NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let nonce = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let reply = self.usb_send(&Geometry::request(nonce))?;
+        let Some(geometry) = Geometry::capability(&reply, nonce) else { return Ok(None); };
+        let json = self.get_layout_json()?;
+        let layout = crate::keyboard::KeyboardLayout::from_vial_json(&json)?;
+        Ok(geometry.descriptor(&layout))
     }
 
     pub fn get_firmware_version(&self) -> Result<Option<String>> {
@@ -565,6 +592,56 @@ mod tests {
         assert_eq!(decode_qmk_setting_string(&response, 201).unwrap(), "Слой");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sm62_capability_never_falls_back_to_macropad_and_read_only_stays_exact() {
+        for (reply_version, transport_error) in [(8,false),(7,false),(9,false),(8,true)] {
+            let session=crate::hid::ReadOnlyHidSession::default();
+            let (hid,recorder)=HidDevice::test_read_only_device(session);
+            recorder.respond_by(move |r| {
+                if r[0]!=0xe6 {return None;}
+                if transport_error {return Some(Err("unavailable transport".into()));}
+                let mut reply=[0;32];reply[..3].copy_from_slice(&[0xe6,reply_version,0x5a]);Some(Ok(reply))
+            });
+            let result=hid.probe_application_layout_protocol_version(8);
+            if transport_error {assert!(result.is_err());} else {assert_eq!(result.unwrap(),reply_version==8);}
+            assert_eq!(recorder.requests().len(),1);
+            assert_eq!(&recorder.requests()[0][..5],&[0xe6,8,0xa5,0,0]);
+            for denied in [[0xe6,8,0xa5,1,0],[0xe6,8,0xa5,0,1],[0xe6,10,0xa5,0,0],[0xe5,8,0,0,0]] {
+                assert!(hid.usb_send(&denied).is_err());
+            }
+            assert_eq!(recorder.requests().len(),1,"denied write reached transport");
+        }
+        // Generic matrix geometry adds valid v9 reads; it does not admit event
+        // acknowledgements, dirty padding, unknown versions or schema guesses.
+        let (hid, recorder) = HidDevice::test_read_only_device(crate::hid::ReadOnlyHidSession::default());
+        recorder.respond_by(|p| Some(Ok(*p)));
+        for version in [7, 8, 9] {
+            let poll = [0xe6, version, 0xa5, 0, 0];
+            assert_eq!(&hid.usb_send(&poll).unwrap()[..5], &poll);
+            for index in [2, 3, 4] {
+                let mut bad = poll;
+                bad[index] ^= 1;
+                assert!(hid.usb_send(&bad).is_err(), "v{version} poll byte {index}");
+            }
+            let mut padded = [0; 32];
+            padded[..5].copy_from_slice(&poll);
+            padded[31] = 1;
+            assert!(hid.usb_send(&padded).is_err(), "v{version} poll padding");
+        }
+        let query = crate::application_layouts::ApplicationLayoutGeometry::request(0x12345678);
+        assert_eq!(hid.usb_send(&query).unwrap(), query);
+        for index in [1, 2, 3, 8, 31] {
+            let mut bad = query;
+            bad[index] ^= 0x40;
+            assert!(hid.usb_send(&bad).is_err(), "v9 geometry byte {index}");
+        }
+        for version in [0, 6, 10, 255] {
+            assert!(hid.usb_send(&[0xe6, version, 0xa5, 0, 0]).is_err());
+        }
+        assert_eq!(recorder.requests().len(), 4, "malformed/unknown probe reached transport");
+    }
+
     #[test]
     fn application_layout_probe_requires_exact_live_protocol_response() {
         let mut response = [0u8; MSG_LEN];
@@ -587,6 +664,14 @@ mod tests {
         assert_eq!(
             format_via_firmware_version(0x0004_0005).as_deref(),
             Some("4.0.5")
+        );
+        assert_eq!(
+            format_via_firmware_version(0x0001_0000).as_deref(),
+            Some("1.0")
+        );
+        assert_eq!(
+            format_via_firmware_version(0x0002_0000).as_deref(),
+            Some("2.0")
         );
     }
 
@@ -611,6 +696,7 @@ mod tests {
             Some(BatteryHalves {
                 left: Some(87),
                 right: Some(64),
+                ..Default::default()
             })
         );
     }
@@ -631,6 +717,7 @@ mod tests {
             Some(BatteryHalves {
                 left: None,
                 right: None,
+                ..Default::default()
             })
         );
     }

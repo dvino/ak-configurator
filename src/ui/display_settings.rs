@@ -8,10 +8,6 @@ mod pipeline_tests;
 #[path = "display_settings/sm62_timeout_tests.rs"]
 mod sm62_timeout_tests;
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[path = "display_settings/pictogram_reference_tests.rs"]
-mod pictogram_reference_tests;
-
 const DISPLAY_BUTTON_STYLE_MAX_ID: u8 = 32;
 const DISPLAY_BUTTON_STYLE_IDS: [u8; 5] = [0, 6, 4, 2, 5];
 
@@ -163,22 +159,16 @@ fn startup_image_reset_enabled(supported: bool, present: bool, busy: bool) -> bo
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct PictogramTileColors {
-    color: [u8; 3],
-    background: [u8; 3],
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn draw_pictogram_library_tile(
     ui: &mut egui::Ui,
     dark: bool,
     scale: f32,
     bitmap: &[u8],
-    colors: PictogramTileColors,
+    color: [u8; 3],
+    background: [u8; 3],
     tooltip: &str,
     selected: bool,
 ) -> bool {
-    let PictogramTileColors { color, background } = colors;
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(48.0 * scale, 48.0 * scale), Sense::click());
     let border = if selected {
@@ -352,7 +342,11 @@ fn pictogram_sort_key(key: &str) -> String {
         .or_else(|| id.strip_prefix("pictogram_builtin_"))
         .unwrap_or(id);
     const ORDER: [&str; 22] = [
-        "layer_prev_icon layer_next_icon", "", "", "", "",
+        "layer_prev_icon layer_next_icon",
+        "",
+        "",
+        "",
+        "",
         "play pause stop",
         "files file_plus file_pen file_output folder_open folder_search download mail save printer cut copy paste copy_plus",
         "pen_tool pencil paintbrush pipette lasso crop eraser square_pen rectangle_horizontal circle frame image_plus layers layers_plus group ungroup blend eye eye_off rotate_ccw rotate_cw scaling circle_arrow_up circle_arrow_down book_open",
@@ -367,7 +361,9 @@ fn pictogram_sort_key(key: &str) -> String {
         "volume_down volume volume_2 mute volume_x headphones",
         "microphone mic_off audio_lines camera",
         "mouse_left mouse_middle mouse_right mouse_button_left mouse_button_middle mouse_button_right mouse_up mouse_down wheel_up wheel_down mouse_pointer mouse_pointer_2",
-        "", "task_new task_edit task_done task_repeat obs_record obs_stream obs_scene obs_audio obs_visible obs_studio obs_refresh", "",
+        "",
+        "task_new task_edit task_done task_repeat obs_record obs_stream obs_scene obs_audio obs_visible obs_studio obs_refresh",
+        "",
     ];
     let group = pictogram_group(key);
     let rank = ORDER[group]
@@ -540,31 +536,19 @@ fn pictogram_group(key: &str) -> usize {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct GroupedCatalogAppearance {
+fn draw_grouped_catalog(
+    ui: &mut egui::Ui,
     lang: crate::i18n::Language,
     dark: bool,
     scale: f32,
+    search: &str,
     color: [u8; 3],
     background: [u8; 3],
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn draw_grouped_catalog(
-    ui: &mut egui::Ui,
-    appearance: GroupedCatalogAppearance,
-    search: &str,
     selected: Option<&[u8]>,
     columns: usize,
     id: &str,
     catalog: &[CatalogIcon],
 ) -> Option<(usize, String, Vec<u8>)> {
-    let GroupedCatalogAppearance {
-        lang,
-        dark,
-        scale,
-        color,
-        background,
-    } = appearance;
     let mut chosen = None;
     for (group, key) in PICTOGRAM_GROUP_KEYS.iter().enumerate() {
         let entries: Vec<_> = catalog
@@ -589,7 +573,8 @@ fn draw_grouped_catalog(
                         dark,
                         scale,
                         &icon.bitmap,
-                        PictogramTileColors { color, background },
+                        color,
+                        background,
                         &icon.name,
                         selected == Some(icon.bitmap.as_slice()),
                     ) {
@@ -604,7 +589,7 @@ fn draw_grouped_catalog(
     chosen
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 enum PictogramToolbarIcon {
     Choose,
@@ -615,7 +600,7 @@ enum PictogramToolbarIcon {
     Save,
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn pictogram_toolbar_button(
     ui: &mut egui::Ui,
     dark: bool,
@@ -788,7 +773,7 @@ fn draw_no_pictogram_tile(
     response.on_hover_text(tooltip).clicked()
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn draw_assigned_pictogram_preview(
     ui: &mut egui::Ui,
     dark: bool,
@@ -840,7 +825,7 @@ fn display_settings_row(
     control_width: f32,
     control: impl FnOnce(&mut egui::Ui),
 ) {
-    let mut tooltip = None;
+    let mut tooltip = sm62_display_setting_tooltip(label);
     for lang in [
         crate::i18n::Language::Russian,
         crate::i18n::Language::English,
@@ -1004,13 +989,54 @@ fn display_settings_row(
     }
     crate::ui_style::settings_list_row_with_tooltip(
         ui,
-        egui::vec2(width, height),
+        width,
+        height,
         label,
         enabled,
         tooltip,
         control_width,
         control,
     );
+}
+
+#[derive(Clone, Copy)]
+enum StandbyGroup {
+    Information,
+    Clock,
+    Background,
+    Date,
+    Power,
+}
+
+impl StandbyGroup {
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::Information => "device_sections.standby_information",
+            Self::Clock => "device_sections.clock_appearance",
+            Self::Background => "device_sections.standby_background",
+            Self::Date => "device_sections.standby_date",
+            Self::Power => "device_sections.power",
+        }
+    }
+}
+
+fn standby_display_groups(settings: &DisplaySettingsState, mode: u8) -> Vec<StandbyGroup> {
+    if mode != 2 || !settings.clock_settings_supported {
+        return Vec::new();
+    }
+    [
+        (
+            StandbyGroup::Information,
+            settings.clock_overlay_controls_supported || settings.standby_controls_supported,
+        ),
+        (StandbyGroup::Clock, true),
+        (StandbyGroup::Background, true),
+        (StandbyGroup::Date, settings.date_supported),
+        (StandbyGroup::Power, true),
+    ]
+    .into_iter()
+    .filter_map(|(group, visible)| visible.then_some(group))
+    .collect()
 }
 
 fn display_settings_row_count(settings: &DisplaySettingsState, mode: u8) -> usize {
@@ -1465,6 +1491,41 @@ impl EntropyApp {
         ui: &mut egui::Ui,
         content_rect: egui::Rect,
     ) {
+        let qube_fields = self.qube_display_fields();
+        if !qube_fields.is_empty() {
+            let lang = self.app_settings.language;
+            let transport_ready = self.qmk_setting_transport_available();
+            let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+            settings_page(
+                ui,
+                content_rect,
+                crate::i18n::tr_catalog(lang, "display_settings.title"),
+                "",
+                |ui| {
+                    // Use the Modules viewport as well as its row renderer: row width
+                    // also determines the label font and the control-column position.
+                    let list = allocate_adaptive_settings_list_viewport(
+                        ui, "qube_display_settings", metrics, qube_fields.len(), 0.0,
+                    );
+                    crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
+                        ui.set_clip_rect(list.viewport);
+                        ui.set_min_size(list.content_rect.size());
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add_enabled_ui(transport_ready, |ui| {
+                            for &(group_idx, field_idx) in &qube_fields[list.first_visible_row..list.last_visible_row] {
+                                self.draw_module_settings_field_row(ui, group_idx, field_idx,
+                                    list.row_content_width, list.row_height, list.suppress_tooltips);
+                            }
+                        });
+                    });
+                    if list.has_scrollbar {
+                        crate::ui_style::paint_floating_scrollbar_handle(ui, list.track_rect,
+                            list.handle_height, list.scroll_ratio, list.track_hovered);
+                    }
+                },
+            );
+            return;
+        }
         let selected_sm62 = self
             .selected_device
             .and_then(|index| self.device_manager.devices().get(index))
@@ -1477,25 +1538,12 @@ impl EntropyApp {
         let dark = ui.visuals().dark_mode;
         let transport_ready = self.qmk_setting_transport_available();
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr_catalog(lang, "display_settings.title"))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr_catalog(
-                        lang,
-                        "display_settings.description",
-                    ))
-                    .size(13.0)
-                    .color(app_muted_text(dark)),
-                );
-                ui.add_space(24.0);
-
+        settings_page(
+            ui,
+            content_rect,
+            crate::i18n::tr_catalog(lang, "display_settings.title"),
+            crate::i18n::tr_catalog(lang, "display_settings.description"),
+            |ui| {
                 if !self.display_settings.supported {
                     crate::ui_style::modal_empty_state(
                         ui,
@@ -1567,10 +1615,12 @@ impl EntropyApp {
                 ui.add_space(18.0);
 
                 let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
-                let row_count = display_settings_row_count(&self.display_settings, mode);
+                let standby_groups = standby_display_groups(&self.display_settings, mode);
+                let row_count =
+                    display_settings_row_count(&self.display_settings, mode) + standby_groups.len();
                 let body = ui.available_rect_before_wrap();
                 let (preview_rect, settings_rect, _) =
-                    display_settings_panel_rects(body, metrics.settings_content_width());
+                    display_settings_panel_rects(body, crate::ui_style::settings_page_list_width(ui));
                 crate::ui_style::allocate_ui_at_rect(ui, preview_rect, |ui| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                         if mode == 3 {
@@ -1596,7 +1646,9 @@ impl EntropyApp {
                             scroll_id,
                             metrics,
                             row_count,
-                            if mode == 3 { metrics.value(60.0) } else { 0.0 },
+                            if mode == 3 {
+                                settings_action_bar_reserve(metrics, crate::ui_style::modal_action_button_size() * metrics.scale)
+                            } else { 0.0 },
                         );
                         // This page renders its rows conditionally rather than from a slice.
                         // Move the complete list by the real scroll offset; using the helper's
@@ -1712,137 +1764,7 @@ impl EntropyApp {
                                 self.draw_pictogram_library_panel(ui, &list, dark, scale);
                             }
 
-                            if mode == 2 && self.display_settings.clock_settings_supported {
-                                if self.display_settings.clock_overlay_controls_supported {
-                                    self.draw_standby_overlay_row(ui, &list, dark, scale, 1);
-                                    self.draw_standby_overlay_row(ui, &list, dark, scale, 0);
-                                }
-                                if self.display_settings.date_supported {
-                                    self.draw_date_overlay_row(ui, &list, dark, scale);
-                                }
-                                if self.display_settings.standby_controls_supported {
-                                    self.draw_standby_overlay_row(ui, &list, dark, scale, 2);
-                                }
-                                display_settings_row(
-                                    ui,
-                                    list.row_content_width,
-                                    list.row_height,
-                                    crate::i18n::tr_catalog(
-                                        lang,
-                                        "display_settings.standby_text_color",
-                                    ),
-                                    true,
-                                    64.0 * scale,
-                                    |ui| self.draw_display_color_swatch(ui, dark, scale, 2),
-                                );
-                                if self.display_settings.standby_controls_supported {
-                                    self.draw_standby_brightness_row(ui, &list, scale);
-                                }
-                                self.draw_clock_setting_row(
-                                    ui,
-                                    &list,
-                                    scale,
-                                    "display_settings.clock_font",
-                                    "clock_style",
-                                    CLOCK_STYLE_QSID,
-                                    self.display_settings.clock_style,
-                                    &[
-                                        "display_settings.clock_font_montserrat",
-                                        "display_settings.clock_font_ubuntu_sans",
-                                        "display_settings.clock_font_ubuntu_mono",
-                                        "display_settings.clock_font_liberation_mono",
-                                        "display_settings.clock_font_dejavu_sans",
-                                        "display_settings.clock_font_dejavu_serif",
-                                        "display_settings.clock_font_dejavu_mono",
-                                        "display_settings.clock_font_liberation_sans",
-                                        "display_settings.clock_font_liberation_serif",
-                                        "display_settings.clock_font_liberation_narrow",
-                                    ],
-                                    true,
-                                );
-                                if self.display_settings.clock_background_asset_supported {
-                                    display_settings_row(
-                                        ui,
-                                        list.row_content_width,
-                                        list.row_height,
-                                        crate::i18n::tr_catalog(
-                                            lang,
-                                            "display_settings.clock_background_asset",
-                                        ),
-                                        true,
-                                        230.0 * scale,
-                                        |ui| self.draw_standby_background_control(ui, dark, scale),
-                                    );
-                                }
-                                if self.display_settings.clock_background_dim_supported {
-                                    display_settings_row(
-                                        ui,
-                                        list.row_content_width,
-                                        list.row_height,
-                                        crate::i18n::tr_catalog(
-                                            lang,
-                                            "display_settings.clock_background_dim",
-                                        ),
-                                        true,
-                                        196.0 * scale,
-                                        |ui| self.draw_clock_background_dim_slider(ui, dark, scale),
-                                    );
-                                }
-                                display_settings_row(
-                                    ui,
-                                    list.row_content_width,
-                                    list.row_height,
-                                    crate::i18n::tr_catalog(
-                                        lang,
-                                        "display_settings.clock_background_color",
-                                    ),
-                                    true,
-                                    64.0 * scale,
-                                    |ui| self.draw_display_color_swatch(ui, dark, scale, 3),
-                                );
-                                self.draw_clock_setting_row(
-                                    ui,
-                                    &list,
-                                    scale,
-                                    "display_settings.clock_size",
-                                    "clock_size",
-                                    CLOCK_SIZE_QSID,
-                                    self.display_settings.clock_size,
-                                    &[
-                                        "display_settings.clock_size_compact",
-                                        "display_settings.clock_size_medium",
-                                        "display_settings.clock_size_large",
-                                        "display_settings.clock_size_extra",
-                                    ],
-                                    true,
-                                );
-                                if self.display_settings.clock_colon_blink_supported {
-                                    self.draw_clock_colon_blink_row(ui, &list, scale);
-                                }
-                                if self.display_settings.date_supported {
-                                    self.draw_date_settings(ui, &list, dark, scale);
-                                }
-                                self.draw_clock_setting_row(
-                                    ui,
-                                    &list,
-                                    scale,
-                                    "display_settings.display_timeout",
-                                    "display_timeout",
-                                    DISPLAY_TIMEOUT_QSID,
-                                    self.display_settings.display_timeout,
-                                    &[
-                                        "display_settings.never",
-                                        "display_settings.minute_1",
-                                        "display_settings.minutes_2",
-                                        "display_settings.minutes_5",
-                                        "display_settings.minutes_10",
-                                        "display_settings.minutes_15",
-                                        "display_settings.minutes_30",
-                                        "display_settings.minutes_60",
-                                    ],
-                                    false,
-                                );
-                            }
+                            self.draw_standby_groups(ui, &list, dark, scale, &standby_groups);
                         });
                         if list.has_scrollbar {
                             crate::ui_style::paint_floating_scrollbar_handle(
@@ -1860,7 +1782,9 @@ impl EntropyApp {
                     let scale = (metrics.settings_row_height() / 54.0).clamp(1.0, 1.12);
                     let footer_viewport = egui::Rect::from_min_max(
                         body.min,
-                        egui::pos2(body.right(), body.bottom() - metrics.value(60.0)),
+                        egui::pos2(body.right(), body.bottom() - settings_action_bar_reserve(
+                            metrics, crate::ui_style::modal_action_button_size() * scale,
+                        )),
                     );
                     let rect = crate::app::fixed_settings_action_bar_rect(
                         footer_viewport,
@@ -1873,8 +1797,155 @@ impl EntropyApp {
                         self.draw_pictogram_footer(ui, scale)
                     });
                 }
-            });
-        });
+            },
+        );
+    }
+
+    fn draw_standby_groups(
+        &mut self,
+        ui: &mut egui::Ui,
+        list: &AdaptiveSettingsListViewport,
+        dark: bool,
+        scale: f32,
+        groups: &[StandbyGroup],
+    ) {
+        let lang = self.app_settings.language;
+        for &group in groups {
+            crate::ui_style::settings_list_group_heading(
+                ui,
+                list.row_content_width,
+                list.row_height,
+                crate::i18n::tr_catalog(lang, group.title_key()),
+            );
+            match group {
+                StandbyGroup::Information => {
+                    if self.display_settings.clock_overlay_controls_supported {
+                        self.draw_standby_overlay_row(ui, list, dark, scale, 1);
+                        self.draw_standby_overlay_row(ui, list, dark, scale, 0);
+                    }
+                    if self.display_settings.standby_controls_supported {
+                        self.draw_standby_overlay_row(ui, list, dark, scale, 2);
+                    }
+                }
+                StandbyGroup::Clock => {
+                    display_settings_row(
+                        ui,
+                        list.row_content_width,
+                        list.row_height,
+                        crate::i18n::tr_catalog(lang, "display_settings.standby_text_color"),
+                        true,
+                        64.0 * scale,
+                        |ui| self.draw_display_color_swatch(ui, dark, scale, 2),
+                    );
+                    self.draw_clock_setting_row(
+                        ui,
+                        list,
+                        scale,
+                        "display_settings.clock_font",
+                        "clock_style",
+                        CLOCK_STYLE_QSID,
+                        self.display_settings.clock_style,
+                        &[
+                            "display_settings.clock_font_montserrat",
+                            "display_settings.clock_font_ubuntu_sans",
+                            "display_settings.clock_font_ubuntu_mono",
+                            "display_settings.clock_font_liberation_mono",
+                            "display_settings.clock_font_dejavu_sans",
+                            "display_settings.clock_font_dejavu_serif",
+                            "display_settings.clock_font_dejavu_mono",
+                            "display_settings.clock_font_liberation_sans",
+                            "display_settings.clock_font_liberation_serif",
+                            "display_settings.clock_font_liberation_narrow",
+                        ],
+                        true,
+                    );
+                    self.draw_clock_setting_row(
+                        ui,
+                        list,
+                        scale,
+                        "display_settings.clock_size",
+                        "clock_size",
+                        CLOCK_SIZE_QSID,
+                        self.display_settings.clock_size,
+                        &[
+                            "display_settings.clock_size_compact",
+                            "display_settings.clock_size_medium",
+                            "display_settings.clock_size_large",
+                            "display_settings.clock_size_extra",
+                        ],
+                        true,
+                    );
+                    if self.display_settings.clock_colon_blink_supported {
+                        self.draw_clock_colon_blink_row(ui, list, scale);
+                    }
+                }
+                StandbyGroup::Background => {
+                    if self.display_settings.clock_background_asset_supported {
+                        display_settings_row(
+                            ui,
+                            list.row_content_width,
+                            list.row_height,
+                            crate::i18n::tr_catalog(
+                                lang,
+                                "display_settings.clock_background_asset",
+                            ),
+                            true,
+                            230.0 * scale,
+                            |ui| self.draw_standby_background_control(ui, dark, scale),
+                        );
+                    }
+                    if self.display_settings.clock_background_dim_supported {
+                        display_settings_row(
+                            ui,
+                            list.row_content_width,
+                            list.row_height,
+                            crate::i18n::tr_catalog(lang, "display_settings.clock_background_dim"),
+                            true,
+                            196.0 * scale,
+                            |ui| self.draw_clock_background_dim_slider(ui, dark, scale),
+                        );
+                    }
+                    display_settings_row(
+                        ui,
+                        list.row_content_width,
+                        list.row_height,
+                        crate::i18n::tr_catalog(lang, "display_settings.clock_background_color"),
+                        true,
+                        64.0 * scale,
+                        |ui| self.draw_display_color_swatch(ui, dark, scale, 3),
+                    );
+                }
+                StandbyGroup::Date => {
+                    self.draw_date_overlay_row(ui, list, dark, scale);
+                    self.draw_date_settings(ui, list, dark, scale);
+                }
+                StandbyGroup::Power => {
+                    if self.display_settings.standby_controls_supported {
+                        self.draw_standby_brightness_row(ui, list, scale);
+                    }
+                    self.draw_clock_setting_row(
+                        ui,
+                        list,
+                        scale,
+                        "display_settings.display_timeout",
+                        "display_timeout",
+                        DISPLAY_TIMEOUT_QSID,
+                        self.display_settings.display_timeout,
+                        &[
+                            "display_settings.never",
+                            "display_settings.minute_1",
+                            "display_settings.minutes_2",
+                            "display_settings.minutes_5",
+                            "display_settings.minutes_10",
+                            "display_settings.minutes_15",
+                            "display_settings.minutes_30",
+                            "display_settings.minutes_60",
+                        ],
+                        false,
+                    );
+                }
+            }
+        }
     }
 
     fn apply_date_setting(&mut self, index: usize, value: u8) {
@@ -2121,8 +2192,8 @@ impl EntropyApp {
         pictograms.inverted = false;
         pictograms.source_file_name.clear();
         if let Some(ref bitmap) = bitmap {
-            pictograms.selected_builtin = builtin_pictogram_index(bitmap);
-            pictograms.source_levels = pictogram_bitmap_levels(bitmap);
+            pictograms.selected_builtin = builtin_pictogram_index(&bitmap);
+            pictograms.source_levels = pictogram_bitmap_levels(&bitmap);
             pictograms.editor_color = accent;
         } else {
             pictograms.selected_builtin = None;
@@ -2385,17 +2456,17 @@ impl EntropyApp {
                 let y = rect.top() + index as f32 * cell;
                 ui.painter().line_segment(
                     [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-                    Stroke::new(0.7_f32, grid_color),
+                    Stroke::new(0.7, grid_color),
                 );
                 ui.painter().line_segment(
                     [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-                    Stroke::new(0.7_f32, grid_color),
+                    Stroke::new(0.7, grid_color),
                 );
             }
             ui.painter().rect_stroke(
                 rect,
                 4.0,
-                Stroke::new(1.0_f32, crate::ui_style::border_color(dark)),
+                Stroke::new(1.0, crate::ui_style::border_color(dark)),
                 egui::StrokeKind::Inside,
             );
 
@@ -2646,18 +2717,16 @@ impl EntropyApp {
                                 }
                                 if let Some((_, _, bitmap)) = draw_grouped_catalog(
                                     ui,
-                                    GroupedCatalogAppearance {
-                                        lang,
-                                        dark,
-                                        scale,
-                                        color: picker_color,
-                                        background: picker_background,
-                                    },
+                                    lang,
+                                    dark,
+                                    scale,
                                     &search,
+                                    picker_color,
+                                    picker_background,
                                     selected_bitmap.as_deref(),
                                     6,
                                     "assignment",
-                                    picker_builtins,
+                                    &picker_builtins,
                                 ) {
                                     assignment_choice = Some(Some(bitmap));
                                 }
@@ -2688,10 +2757,8 @@ impl EntropyApp {
                                                     dark,
                                                     scale,
                                                     bitmap,
-                                                    PictogramTileColors {
-                                                        color: picker_color,
-                                                        background: picker_background,
-                                                    },
+                                                    picker_color,
+                                                    picker_background,
                                                     name,
                                                     selected_bitmap.as_deref()
                                                         == Some(bitmap.as_slice()),
@@ -2732,12 +2799,12 @@ impl EntropyApp {
         let builtin_names = pictogram_builtin_names(lang);
         let p = &self.display_settings.pictograms;
         let duplicate =
-            !pictogram_is_builtin_selection(&p.editor_name, p.selected_builtin, builtin_names)
+            !pictogram_is_builtin_selection(&p.editor_name, p.selected_builtin, &builtin_names)
                 && pictogram_name_error(
                     &p.editor_name,
                     &self.app_settings.saved_pictograms,
                     p.selected_saved_pictogram,
-                    builtin_names,
+                    &builtin_names,
                 ) == Some("display_settings.pictogram_name_duplicate_error");
         crate::ui_style::allocate_ui_at_rect(ui, field, |ui| {
             if duplicate {
@@ -2747,7 +2814,7 @@ impl EntropyApp {
                 ui,
                 ui.make_persistent_id("pictogram_editor_name"),
                 &mut self.display_settings.pictograms.editor_name,
-                egui::vec2(field.width(), field.height()),
+                field.size(),
                 "",
                 128,
                 egui::Align::LEFT,
@@ -2759,14 +2826,14 @@ impl EntropyApp {
         });
         let p = &self.display_settings.pictograms;
         let is_builtin =
-            pictogram_is_builtin_selection(&p.editor_name, p.selected_builtin, builtin_names);
+            pictogram_is_builtin_selection(&p.editor_name, p.selected_builtin, &builtin_names);
         let error = (!is_builtin && !p.editor_name.trim().is_empty())
             .then(|| {
                 pictogram_name_error(
                     &p.editor_name,
                     &self.app_settings.saved_pictograms,
                     p.selected_saved_pictogram,
-                    builtin_names,
+                    &builtin_names,
                 )
             })
             .flatten();
@@ -2811,7 +2878,7 @@ impl EntropyApp {
         ui.painter().line_segment(
             [name_row.left_bottom(), name_row.right_bottom()],
             Stroke::new(
-                1.0_f32,
+                1.0,
                 crate::ui_style::border_color(dark).gamma_multiply(if dark { 0.72 } else { 0.9 }),
             ),
         );
@@ -2848,7 +2915,7 @@ impl EntropyApp {
                 )
                 .clicked()
                 {
-                    self.spawn_file_dialog_with_default(
+                    self.spawn_file_dialog(
                         if export {
                             crate::app::file_dialog::FileDialogAction::ExportPictograms
                         } else {
@@ -2858,7 +2925,6 @@ impl EntropyApp {
                             .add_filter("Entropy pictograms", &["json"])
                             .set_file_name("entropy-pictograms.json"),
                         export,
-                        export.then_some("entropy-pictograms.json"),
                     );
                 }
             }
@@ -2875,7 +2941,7 @@ impl EntropyApp {
             &self.display_settings.pictograms.editor_name,
             &self.app_settings.saved_pictograms,
             self.display_settings.pictograms.selected_saved_pictogram,
-            names,
+            &names,
         );
         let can_delete =
             can_delete_saved_pictogram(self.display_settings.pictograms.selected_saved_pictogram);
@@ -2883,7 +2949,7 @@ impl EntropyApp {
             && !pictogram_is_builtin_selection(
                 &self.display_settings.pictograms.editor_name,
                 self.display_settings.pictograms.selected_builtin,
-                names,
+                &names,
             )
             && !self.display_settings.pictograms.source_levels.is_empty();
 
@@ -3079,8 +3145,7 @@ impl EntropyApp {
         );
         let saved = self.app_settings.saved_pictograms.clone();
         let accent = self.display_settings.color;
-        type ChosenPictogram = (Vec<u8>, [u8; 3], String, Option<usize>);
-        let mut chosen: Option<ChosenPictogram> = None;
+        let mut chosen: Option<(Vec<u8>, [u8; 3], String, Option<usize>)> = None;
         egui::ScrollArea::vertical()
             .id_salt("pictogram_library_grid")
             .max_height(190.0 * scale)
@@ -3089,24 +3154,22 @@ impl EntropyApp {
                 let catalog = pictogram_catalog(lang);
                 if let Some((index, name, bitmap)) = draw_grouped_catalog(
                     ui,
-                    GroupedCatalogAppearance {
-                        lang,
-                        dark,
-                        scale,
-                        color: accent,
-                        background: self.display_settings.background_color,
-                    },
+                    lang,
+                    dark,
+                    scale,
                     "",
+                    accent,
+                    self.display_settings.background_color,
                     None,
                     5,
                     "editor",
-                    catalog,
+                    &catalog,
                 ) {
                     if !busy {
                         chosen = Some((bitmap, accent, name, Some(index)));
                     }
                 }
-                let saved_visible = visible_saved_pictograms(&saved, catalog);
+                let saved_visible = visible_saved_pictograms(&saved, &catalog);
                 if !saved_visible.is_empty() {
                     ui.separator();
                     ui.label(
@@ -3126,10 +3189,8 @@ impl EntropyApp {
                                     dark,
                                     scale,
                                     &preset.bitmap,
-                                    PictogramTileColors {
-                                        color: preset.color,
-                                        background: self.display_settings.background_color,
-                                    },
+                                    preset.color,
+                                    self.display_settings.background_color,
                                     &preset.name,
                                     false,
                                 ) && !busy
@@ -3659,6 +3720,93 @@ impl EntropyApp {
         }
     }
 
+    fn draw_standby_background_scale_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        list: &AdaptiveSettingsListViewport,
+        scale: f32,
+    ) {
+        let lang = self.app_settings.language;
+        let labels = vec![
+            crate::i18n::tr_catalog(lang, "display_settings.background_scale_fit").to_owned(),
+            crate::i18n::tr_catalog(lang, "display_settings.background_scale_fill").to_owned(),
+            crate::i18n::tr_catalog(lang, "display_settings.background_scale_stretch").to_owned(),
+        ];
+        let selected = match self.app_settings.standby_background_scale {
+            StandbyBackgroundScale::Fit => 0,
+            StandbyBackgroundScale::Fill => 1,
+            StandbyBackgroundScale::Stretch => 2,
+        };
+        let mut picked = None;
+        display_settings_row(
+            ui,
+            list.row_content_width,
+            list.row_height,
+            crate::i18n::tr_catalog(lang, "display_settings.background_scale"),
+            true,
+            196.0 * scale,
+            |ui| {
+                let dropdown_id = ui.make_persistent_id(("display_clock", "background_scale"));
+                let (_, choice) = crate::ui_style::modern_dropdown_select_sized(
+                    ui,
+                    dropdown_id,
+                    &labels,
+                    selected,
+                    196.0 * scale,
+                    crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx())
+                        .settings_control_height(),
+                    crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx())
+                        .settings_control_font_size(),
+                );
+                picked = choice;
+            },
+        );
+        if let Some(value) = picked {
+            let value = match value {
+                0 => StandbyBackgroundScale::Fit,
+                1 => StandbyBackgroundScale::Fill,
+                _ => StandbyBackgroundScale::Stretch,
+            };
+            let old_value = self.app_settings.standby_background_scale;
+            if value != old_value {
+                self.app_settings.standby_background_scale = value;
+                let source_path = self
+                    .app_settings
+                    .standby_background_source_path
+                    .as_ref()
+                    .map(std::path::PathBuf::from);
+                if let Some(path) = source_path {
+                    let operation = super::vial_hid_task::VialHidOperation::BackgroundUpload {
+                        path,
+                        fallback: self.display_settings.clock_background_color,
+                        scale: value,
+                    };
+                    match self.start_vial_hid_operation(ui.ctx(), operation) {
+                        super::vial_hid_task::VialHidTaskStart::Started => {
+                            save_app_settings(&self.app_settings);
+                            self.status_msg = crate::i18n::tr_catalog(
+                                self.app_settings.language,
+                                "display_settings.background_rescaling",
+                            )
+                            .into();
+                        }
+                        super::vial_hid_task::VialHidTaskStart::Busy
+                        | super::vial_hid_task::VialHidTaskStart::NoDevice => {
+                            self.app_settings.standby_background_scale = old_value;
+                        }
+                    }
+                } else {
+                    save_app_settings(&self.app_settings);
+                    self.status_msg = crate::i18n::tr_catalog(
+                        self.app_settings.language,
+                        "display_settings.background_reselect_for_scale",
+                    )
+                    .into();
+                }
+            }
+        }
+    }
+
     fn draw_display_color_swatch(
         &mut self,
         ui: &mut egui::Ui,
@@ -4039,41 +4187,11 @@ impl EntropyApp {
         }
     }
 
-    fn draw_display_brightness_slider(&mut self, ui: &mut egui::Ui, dark: bool, scale: f32) {
-        let mut brightness = self.display_settings.brightness as f32;
-        let value_color = if dark {
-            Color32::from_gray(230)
-        } else {
-            Color32::from_gray(55)
-        };
-        ui.visuals_mut().selection.bg_fill = app_accent();
-        ui.visuals_mut().widgets.active.bg_fill = app_accent();
-        ui.visuals_mut().widgets.active.weak_bg_fill = app_accent();
-        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::new(1.0_f32, app_accent());
-        let mut changed = false;
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_sized(
-                [42.0 * scale, 34.0 * scale],
-                egui::Label::new(
-                    RichText::new(format!("{}%", brightness as u8))
-                        .size(12.0 * scale)
-                        .color(value_color),
-                )
-                .halign(egui::Align::RIGHT),
-            );
-            ui.spacing_mut().slider_width = 146.0 * scale;
-            changed = ui
-                .add_sized(
-                    [146.0 * scale, 34.0 * scale],
-                    egui::Slider::new(&mut brightness, 0.0..=100.0)
-                        .step_by(1.0)
-                        .show_value(false)
-                        .trailing_fill(true),
-                )
-                .changed();
-        });
-        if changed {
-            self.apply_display_brightness(brightness.round() as u8);
+    fn draw_display_brightness_slider(&mut self, ui: &mut egui::Ui, _dark: bool, scale: f32) {
+        let mut brightness = self.display_settings.brightness;
+        let response = display_brightness_slider(ui, scale, &mut brightness);
+        if response.changed() {
+            self.apply_display_brightness(brightness);
         }
     }
 
@@ -4217,7 +4335,7 @@ impl EntropyApp {
     #[cfg(target_arch = "wasm32")]
     fn draw_standby_background_control(&mut self, _ui: &mut egui::Ui, _dark: bool, _scale: f32) {}
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     fn draw_clock_background_speed_slider(&mut self, ui: &mut egui::Ui, dark: bool, scale: f32) {
         let mut speed = self.display_settings.clock_background_speed_percent as f32;
         let value_color = if dark {
@@ -4306,7 +4424,7 @@ impl EntropyApp {
         }
     }
 
-    #[cfg(all(test, target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
     fn draw_clock_background_speed_slider(&mut self, _ui: &mut egui::Ui, _dark: bool, _scale: f32) {
     }
 
@@ -4623,15 +4741,28 @@ mod tests {
     #[ignore = "requires an X11 display and ENTROPY_RENDER_OUTPUT"]
     fn sm62_render_settings_screenshot() {
         use winit::platform::x11::EventLoopBuilderExtX11;
-        struct Fixture {
-            app: EntropyApp,
-            frames: usize,
-            path: std::path::PathBuf,
-        }
+        struct Fixture { app: EntropyApp, frames: usize, path: std::path::PathBuf, recorder: Option<crate::hid::TestHidRecorder>,
+            sequence: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>, requested: Option<usize> }
         impl eframe::App for Fixture {
-            fn persist_egui_memory(&self) -> bool {
-                false
+            fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+                if self.frames==3 && std::env::var_os("ENTROPY_RENDER_HOLD_POPUP").is_some() {
+                    let rect=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::unique("sm62_hold_render_trigger"))).expect("actual native duration trigger");
+                    let pos=rect.center();input.events.extend([
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()},
+                        egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()}]);
+                }
+                if let Some(sample)=&self.sequence {
+                    input.time=Some(0.001+sample.load(std::sync::atomic::Ordering::Acquire) as f64*0.05);
+                } else if std::env::var_os("ENTROPY_RENDER_HOLD_POPUP").is_some() {
+                    // Let the actual popup fade settle; a frozen Orbit clock
+                    // otherwise leaves the native popup permanently transparent.
+                    input.time=Some(self.frames as f64*0.1);
+                } else if let Ok(time) = std::env::var("ENTROPY_RENDER_TIME") {
+                    input.time = Some(time.parse().expect("controlled render time"));
+                }
             }
+            fn persist_egui_memory(&self) -> bool { false }
             fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
                 let ctx = ui.ctx().clone();
                 // EntropyApp::new may restore its saved native window size.
@@ -4647,52 +4778,49 @@ mod tests {
                             .and_then(|v| v.parse::<f32>().ok())
                             .unwrap_or(820.0),
                     )));
-                    ctx.set_visuals(egui::Visuals::light());
+                    let dark = std::env::var("ENTROPY_RENDER_DARK").as_deref() == Ok("1");
+                    self.app.dark_mode = dark;
+                    ctx.set_visuals(crate::app::app_lifecycle::audit_app_visuals(dark));
                 }
-                for event in ctx.input(|input| input.events.clone()) {
-                    if let egui::Event::Screenshot { image, .. } = event {
-                        let rgba: Vec<u8> = image
-                            .pixels
-                            .iter()
-                            .flat_map(|pixel| pixel.to_array())
-                            .collect();
-                        image::save_buffer(
-                            &self.path,
-                            &rgba,
-                            image.size[0] as u32,
-                            image.size[1] as u32,
-                            image::ColorType::Rgba8,
-                        )
-                        .unwrap();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.label("Disconnected render fixture — no HID writes / not hardware verification");
+                    if self.frames == 0 && std::env::var("ENTROPY_RENDER_HALF").as_deref() == Ok("right") {
+                        let id = ui.make_persistent_id(("sm62_display_half", ""));
+                        ctx.data_mut(|data| data.insert_temp(id, 1usize));
                     }
-                }
-                egui::CentralPanel::default().show_inside(ui, |ui| {
-                    ui.label(
-                        "Disconnected render fixture — no HID writes / not hardware verification",
-                    );
-                    self.app
-                        .draw_sm62_display_settings_page(ui, ui.available_rect_before_wrap());
-                    if self.frames == 2 {
-                        if let Some((id, max)) = ctx.data(|data| {
-                            data.get_temp::<(egui::Id, f32)>(egui::Id::new("sm62_scroll_fixture"))
-                        }) {
-                            let mut state = egui::scroll_area::State::default();
-                            state.offset.y =
-                                if std::env::var("ENTROPY_RENDER_BOTTOM").as_deref() == Ok("1") {
-                                    max
-                                } else {
-                                    0.0
-                                };
-                            state.store(&ctx, id);
+                    self.app.draw_sm62_display_settings_page(ui,ui.available_rect_before_wrap());
+                    if self.frames==2 {
+                        if let Some((_,max))=ctx.data(|data|data.get_temp::<(egui::Id,f32)>(egui::Id::unique("sm62_scroll_fixture"))) {
+                            scroll_sm62_display_to(&ctx,if std::env::var("ENTROPY_RENDER_BOTTOM").as_deref()==Ok("1") {max} else {0.0});
                         }
                     }
                 });
+                if let Some(recorder) = &self.recorder { assert!(recorder.requests().is_empty(), "render-only audit must not send HID"); }
                 self.frames += 1;
-                if self.frames == 5 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                if let Some(counter)=&self.sequence {
+                    let sample=counter.load(std::sync::atomic::Ordering::Acquire);
+                    let final_sample=std::env::var("ENTROPY_RENDER_SEQUENCE_END").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(180).min(180);
+                    if self.frames>=5 && self.requested!=Some(sample) && sample<=final_sample {
+                        let counter=counter.clone();let close=ctx.clone();
+                        let path=self.path.parent().unwrap().join(format!("frame-{sample:03}.png"));
+                        self.requested=Some(sample);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                            let rgba:Vec<u8>=image.pixels.iter().flat_map(|p|p.to_array()).collect();
+                            image::save_buffer(&path,&rgba,image.size[0] as u32,image.size[1] as u32,image::ColorType::Rgba8).unwrap();
+                            counter.fetch_add(1,std::sync::atomic::Ordering::Release);
+                            if sample==final_sample {close.send_viewport_cmd(egui::ViewportCommand::Close);}
+                        })));
+                    }
+                } else if self.frames == 5 {
+                    let (path, close) = (self.path.clone(), ctx.clone());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
+                        let rgba: Vec<u8> = image.pixels.iter().flat_map(|pixel| pixel.to_array()).collect();
+                        image::save_buffer(&path, &rgba, image.size[0] as u32,
+                            image.size[1] as u32, image::ColorType::Rgba8).unwrap();
+                        close.send_viewport_cmd(egui::ViewportCommand::Close);
+                    })));
                 }
-                assert!(self.frames < 120, "screenshot event did not arrive");
+                assert!(self.frames < if self.sequence.is_some() {2000} else {120}, "screenshot did not arrive");
                 ctx.request_repaint();
             }
         }
@@ -4716,171 +4844,91 @@ mod tests {
             })),
             ..Default::default()
         };
-        eframe::run_native(
-            "SM62 settings render fixture (not hardware)",
-            options,
-            Box::new(move |cc| {
-                let mut fonts = egui::FontDefinitions::default();
-                for (name, data) in [
-                    (
-                        "roboto",
-                        include_bytes!("../../assets/Roboto-Regular.ttf").as_slice(),
-                    ),
-                    (
-                        "montserrat",
-                        include_bytes!("../../assets/Montserrat-Medium.ttf").as_slice(),
-                    ),
-                ] {
-                    fonts
-                        .font_data
-                        .insert(name.into(), egui::FontData::from_static(data).into());
-                }
-                fonts
-                    .families
-                    .get_mut(&egui::FontFamily::Proportional)
-                    .unwrap()
-                    .insert(0, "roboto".into());
-                fonts.families.insert(
-                    egui::FontFamily::Name("display_preview".into()),
-                    vec!["montserrat".into()],
-                );
-                cc.egui_ctx.set_fonts(fonts);
-                let mut app = EntropyApp::new(cc);
-                app.app_settings.language =
-                    if std::env::var("ENTROPY_RENDER_LANGUAGE").as_deref() == Ok("ru") {
-                        crate::i18n::Language::Russian
-                    } else {
-                        crate::i18n::Language::English
-                    };
-                app.display_settings.sm62_values =
-                    if std::env::var("ENTROPY_RENDER_SCENE").as_deref() == Ok("keymap") {
-                        [3, 0, 47, 1, 1, 3, 1, 83, 1, 1]
-                    } else if std::env::var("ENTROPY_RENDER_SCENE").as_deref() == Ok("unsynced") {
-                        [0, 0, 20, 1, 1, 0, 0, 20, 1, 1]
-                    } else if std::env::var("ENTROPY_RENDER_SCENE").as_deref() == Ok("clock") {
-                        [0, 0, 20, 1, 1, 1, 0, 20, 1, 1]
-                    } else {
-                        [1, 0, 47, 1, 1, 2, 1, 83, 1, 1]
-                    };
-                app.display_settings.sm62_language_values = [1, 0];
-                app.display_settings.sm62_language_supported = true;
-                app.display_settings.sm62_supported = true;
-                app.display_settings.sm62_stars_supported = true;
-                app.display_settings.sm62_screens_off_supported = true;
-                app.display_settings.sm62_stars_values =
-                    if std::env::var("ENTROPY_RENDER_EFFECT").as_deref() == Ok("plain") {
-                        [0, 0]
-                    } else {
-                        [1, 1]
-                    };
-                app.display_settings.sm62_screens_off_values =
-                    if std::env::var("ENTROPY_RENDER_EFFECT").as_deref() == Ok("off") {
-                        [1, 1]
-                    } else {
-                        [0, 0]
-                    };
+        eframe::run_native("SM62 settings render fixture (not hardware)", options, Box::new(move |cc| {
+            let mut fonts = egui::FontDefinitions::default();
+            for (name, data) in [("roboto", include_bytes!("../../assets/Roboto-Regular.ttf").as_slice()),
+                ("montserrat", include_bytes!("../../assets/Montserrat-Medium.ttf").as_slice())] {
+                fonts.font_data.insert(name.into(), egui::FontData::from_static(data).into());
+            }
+            fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "roboto".into());
+            fonts.families.insert(egui::FontFamily::Name("display_preview".into()), vec!["montserrat".into()]);
+            cc.egui_ctx.set_fonts(fonts);
+            let mut app = EntropyApp::new(cc);
+            app.app_settings.language = if std::env::var("ENTROPY_RENDER_LANGUAGE").as_deref() == Ok("ru") {
+                crate::i18n::Language::Russian
+            } else { crate::i18n::Language::English };
+            app.display_settings.sm62_values = if std::env::var("ENTROPY_RENDER_SCENE").as_deref() == Ok("orbit") {
+                [2,1,20,1,1,2,1,20,1,1]
+            } else if std::env::var("ENTROPY_RENDER_SCENE").as_deref() == Ok("keymap") {
+                [3, 0, 47, 1, 1, 3, 1, 83, 1, 1]
+            } else if std::env::var("ENTROPY_RENDER_SCENE").as_deref() == Ok("unsynced") {
+                [0,0,20,1,1,0,0,20,1,1]
+            } else if std::env::var("ENTROPY_RENDER_SCENE").as_deref() == Ok("clock") {
+                [0, 0, 20, 1, 1, 1, 0, 20, 1, 1]
+            } else { [1, 0, 47, 1, 1, 2, 1, 83, 1, 1] };
+            app.display_settings.sm62_language_values = [1, 0];
+            app.display_settings.sm62_language_supported = true;
+            app.display_settings.sm62_supported = true;
+            app.display_settings.sm62_stars_supported = true;
+            app.display_settings.sm62_screens_off_supported = true;
+            app.display_settings.sm62_stars_values = if std::env::var("ENTROPY_RENDER_EFFECT").as_deref()==Ok("plain") {[0,0]} else {[1,1]};
+            app.display_settings.sm62_screens_off_values = if std::env::var("ENTROPY_RENDER_EFFECT").as_deref()==Ok("off") {[1,1]} else {[0,0]};
 
-                app.display_settings.sm62_date_supported = true;
-                app.display_settings.sm62_hold_supported = true;
-                Ok(Box::new(Fixture {
-                    app,
-                    frames: 0,
-                    path,
-                }))
-            }),
-        )
-        .unwrap();
-        assert!(output.is_file());
+            app.display_settings.sm62_date_supported = true;
+            app.display_settings.sm62_hold_supported = true;
+            let recorder = if std::env::var("ENTROPY_RENDER_ACTIVE").as_deref() == Ok("1") {
+                let (hid, recorder) = crate::hid::HidDevice::test_device();
+                app.hid_device = Some(hid.into());
+                app.display_settings.display_timeout_supported = true;
+                Some(recorder)
+            } else { None };
+            let sequence=std::env::var_os("ENTROPY_RENDER_SEQUENCE").map(|_|std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+            Ok(Box::new(Fixture { app, frames: 0, path, recorder, sequence, requested:None }))
+        })).unwrap();
+        let final_sample=std::env::var("ENTROPY_RENDER_SEQUENCE_END").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(180).min(180);
+        assert!(output.is_file() || (std::env::var_os("ENTROPY_RENDER_SEQUENCE").is_some() && output.parent().unwrap().join(format!("frame-{final_sample:03}.png")).is_file()));
     }
 
     #[test]
     fn v7_sm62_async_render_does_not_requeue_or_reverse_first_star_edit() {
-        for initial in [0u8, 1] {
-            let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = EntropyApp::new(&cc);
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.families.insert(
-                egui::FontFamily::Name("display_preview".into()),
-                fonts.families[&egui::FontFamily::Proportional].clone(),
-            );
-            ctx.set_fonts(fonts);
-            let (hid, recorder) = crate::hid::HidDevice::test_device();
-            app.hid_device = Some(hid);
-            app.display_settings.sm62_supported = true;
-            app.display_settings.sm62_stars_supported = true;
-            app.display_settings.sm62_stars_values = [initial; 2];
-            app.display_settings.confirmed_sm62_stars_values = [initial; 2];
-            let render = |app: &mut EntropyApp, events: Vec<egui::Event>| {
-                ctx.run_ui(
-                    egui::RawInput {
-                        events,
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(1000.0, 1800.0),
-                        )),
-                        ..Default::default()
-                    },
-                    |root_ui| {
-                        egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                            app.draw_sm62_display_settings_page(ui, ui.max_rect());
-                        });
-                    },
-                )
-            };
-            render(&mut app, vec![]);
-            let output = render(&mut app, vec![]);
-            let pos = output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    egui::Shape::Rect(r) if r.rect.width() == 46.0 && r.rect.height() == 24.0 => {
-                        Some(r.rect.center())
-                    }
-                    _ => None,
-                })
-                .nth(5)
-                .expect("star switch after individual/layout/date controls");
-            render(
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Default::default(),
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    },
-                ],
-            );
-            assert_eq!(
-                app.display_settings.sm62_stars_values,
-                [1 - initial; 2],
-                "first actual pointer click"
-            );
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        for initial in [0u8,1] {
+            let ctx=egui::Context::default();
+            let cc=eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app=EntropyApp::new(&cc);
+            app.app_settings.language = crate::i18n::Language::English;
+            let mut fonts=egui::FontDefinitions::default();
+            fonts.families.insert(egui::FontFamily::Name("display_preview".into()),fonts.families[&egui::FontFamily::Proportional].clone()); ctx.set_fonts(fonts);
+            let (hid,recorder)=crate::hid::HidDevice::test_device(); app.hid_device=Some(hid.into());
+            app.display_settings.sm62_supported=true; app.display_settings.sm62_stars_supported=true;
+            app.display_settings.sm62_stars_values=[initial;2];
+            app.display_settings.confirmed_sm62_stars_values=[initial;2];
+            let render=|app:&mut EntropyApp,events:Vec<egui::Event>| crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,1800.0))),..Default::default()},|ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {app.draw_sm62_display_settings_page(ui,ui.max_rect());}));
+            }));
+            render(&mut app,vec![]);
+            let output=render(&mut app,vec![]);
+            let star_y = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Star animation" =>
+                    Some(t.pos.y + t.galley.size().y / 2.0),
+                _ => None,
+            }).expect("star row label");
+            let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() == 46.0 && r.rect.height() == 24.0
+                    && (r.rect.center().y - star_y).abs() < 8.0
+                    && s.clip_rect.contains(r.rect.center()) => Some(r.rect.center()),
+                _ => None,
+            }).expect("visible switch on star row");
+            render(&mut app,vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()},
+                egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()}]);
+            assert_eq!(app.display_settings.sm62_stars_values,[1-initial;2],"first actual pointer click");
             for _ in 0..80 {
                 app.poll_settings_write(&ctx);
-                let _ = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(1000.0, 1800.0),
-                        )),
-                        ..Default::default()
-                    },
-                    |root_ui| {
-                        egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                            app.draw_sm62_display_settings_page(ui, ui.max_rect());
-                        });
-                    },
-                );
-                assert_eq!(app.display_settings.sm62_stars_values, [1 - initial; 2]);
+                ctx.run_pass(egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,1800.0))),..Default::default()},|ctx| {
+                    ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {app.draw_sm62_display_settings_page(ui,ui.max_rect());}));
+                }).drop_without_applying_deltas();
+                assert_eq!(app.display_settings.sm62_stars_values,[1-initial;2]);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             assert_eq!(
@@ -4905,11 +4953,8 @@ mod tests {
     }
 
     #[test]
-    fn sm62_settings_show_both_halves_without_scene_categories() {
-        for language in [
-            crate::i18n::Language::English,
-            crate::i18n::Language::Russian,
-        ] {
+    fn sm62_settings_show_selected_half_without_scene_categories() {
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
             let ctx = egui::Context::default();
             let cc = eframe::CreationContext::_new_kittest(ctx.clone());
             let mut app = EntropyApp::new(&cc);
@@ -4922,72 +4967,28 @@ mod tests {
                 fonts.families[&egui::FontFamily::Proportional].clone(),
             );
             ctx.set_fonts(fonts);
-            let output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1000.0, 1800.0),
-                    )),
-                    ..Default::default()
-                },
-                |root_ui| {
-                    egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                        app.draw_sm62_display_settings_page(ui, ui.max_rect());
-                    });
-                },
-            );
-            let labels: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| {
-                    if let egui::Shape::Text(text) = &shape.shape {
-                        Some(text.galley.job.text.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for category in ["After timeout", "Key press", "После таймаута", "Нажатие"]
-            {
-                assert!(
-                    !labels.contains(&category),
-                    "unnecessary category {category}: {labels:?}"
-                );
+            let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1800.0))),
+                ..Default::default()
+            }, |ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                    app.draw_sm62_display_settings_page(ui, ui.max_rect());
+                }));
+            }));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape { Some(text.galley.job.text.as_str()) }
+                else { None }
+            }).collect();
+            for category in ["After timeout", "Key press", "После таймаута", "Нажатие"] {
+                assert!(!labels.contains(&category), "unnecessary category {category}: {labels:?}");
             }
             let russian = language == crate::i18n::Language::Russian;
-            assert!(labels.contains(&if russian {
-                "Режимы экранов настраиваются отдельно. Настройки сохраняются в клавиатуре."
-            } else {
-                "Display modes are configured independently. Settings are saved on the keyboard."
-            }));
-            assert!(!labels.iter().any(|l| l.starts_with("Корабль как режим")
-                || l.starts_with("Spaceship mode is continuous")));
-            let layout = labels
-                .iter()
-                .position(|l| {
-                    *l == if russian {
-                        "Показывать текущую раскладку RU/EN"
-                    } else {
-                        "Show current layout RU/EN"
-                    }
-                })
-                .unwrap();
-            let date = labels
-                .iter()
-                .position(|l| {
-                    *l == if russian {
-                        "Дата на часах"
-                    } else {
-                        "Date on clock"
-                    }
-                })
-                .unwrap();
-            assert!(layout < date);
-            for heading in if russian {
-                ["Левый экран", "Правый экран"]
-            } else {
-                ["Left display", "Right display"]
-            } {
+            assert!(labels.contains(&if russian { "Режимы экранов настраиваются отдельно; настройки сохраняются в клавиатуре" } else { "Display modes are configured independently; settings are saved on the keyboard" }));
+            assert!(!labels.iter().any(|l| l.starts_with("Корабль как режим") || l.starts_with("Spaceship mode is continuous")));
+            let layout=labels.iter().position(|l| *l==if russian {"Показывать текущую раскладку RU/EN"} else {"Show current layout RU/EN"}).unwrap();
+            let date=labels.iter().position(|l| *l==if russian {"Дата на часах"} else {"Date on clock"}).unwrap();
+            assert!(layout<date);
+            for heading in if russian { ["Дисплей", "Половинка"] } else { ["Display", "Half"] } {
                 assert!(labels.contains(&heading), "missing {heading}: {labels:?}");
             }
             for control in if russian {
@@ -4995,50 +4996,26 @@ mod tests {
                     "Режим по умолчанию",
                     "Анимация ожидания через",
                     "Показывать раскладку при нажатии",
-                    "Кириллические символы",
+                    "Раскладка",
                     "Показывать раскладку в течение",
                     "Дата на часах",
                     "Показывать текущую раскладку RU/EN",
                     "Анимация звёзд",
-                    "Выключить экраны",
                 ]
             } else {
                 [
                     "Default mode",
                     "Enable standby mode after",
                     "Show layout on key press",
-                    "Cyrillic symbols",
+                    "Layout",
                     "Show layout for",
                     "Date on clock",
                     "Show current layout RU/EN",
                     "Star animation",
-                    "Turn off displays",
                 ]
             } {
-                let shared = if russian {
-                    [
-                        "Кириллические символы",
-                        "Показывать раскладку в течение",
-                        "Дата на часах",
-                        "Показывать текущую раскладку RU/EN",
-                        "Анимация звёзд",
-                        "Выключить экраны",
-                    ]
-                } else {
-                    [
-                        "Cyrillic symbols",
-                        "Show layout for",
-                        "Date on clock",
-                        "Show current layout RU/EN",
-                        "Star animation",
-                        "Turn off displays",
-                    ]
-                };
-                assert_eq!(
-                    labels.iter().filter(|label| **label == control).count(),
-                    if shared.contains(&control) { 1 } else { 2 },
-                    "shared settings once, individual controls twice: {control}: {labels:?}"
-                );
+                assert_eq!(labels.iter().filter(|label| **label == control).count(), 1,
+                    "shared settings and selected-half controls each appear once: {control}: {labels:?}");
             }
         }
     }
@@ -5046,77 +5023,46 @@ mod tests {
     #[test]
     fn sm62_idle_dropdown_transitions_preserve_timeout_and_other_half() {
         for side in 0..2 {
-            let base = side * 5;
-            let ctx = egui::Context::default();
-            let mut values = [0, 1, 83, 1, 1, 0, 1, 83, 1, 1];
-            values[base + 1] = 0;
-            values[base + 2] = 47;
-            let initial = values;
-            let mut changed = Vec::new();
-            {
-                let mut run = |events: Vec<egui::Event>| {
-                    ctx.run_ui(
-                        egui::RawInput {
-                            screen_rect: Some(egui::Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                egui::vec2(700.0, 900.0),
-                            )),
-                            events,
-                            ..Default::default()
-                        },
-                        |root_ui| {
-                            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                                sm62_display_controls(ui, side, &mut values, &mut changed, false);
-                            });
-                        },
-                    )
-                };
-                let click = |pos| {
-                    vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed: true,
-                            modifiers: Default::default(),
-                        },
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed: false,
-                            modifiers: Default::default(),
-                        },
-                    ]
-                };
-                let position = |output: &egui::FullOutput, label: &str| {
-                    output
-                        .shapes
-                        .iter()
-                        .find_map(|s| match &s.shape {
-                            egui::Shape::Text(t) if t.galley.job.text == label => {
-                                Some(t.pos + t.galley.size() / 2.0)
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or_else(|| panic!("missing {label}"))
-                };
-                let output = run(vec![]);
-                run(click(position(&output, "No animation")));
-                // Let the animated popup become fully laid out before selecting.
-                run(vec![]);
-                let output = run(vec![]);
-                run(click(position(&output, "10 seconds")));
-                let output = run(vec![]);
-                run(click(position(&output, "10 seconds")));
-                run(vec![]);
-                let output = run(vec![]);
-                run(click(position(&output, "No animation")));
-            }
-            assert_eq!(values[base + 1], 0);
-            assert_eq!(values[base + 2], 10);
-            let other = (1 - side) * 5;
-            assert_eq!(&values[other..other + 5], &initial[other..other + 5]);
-            assert_eq!(changed, [base + 2, base + 1, base + 1]);
+        let base = side * 5;
+        let ctx = egui::Context::default();
+        let mut values = [0, 1, 83, 1, 1, 0, 1, 83, 1, 1];
+        values[base + 1] = 0;
+        values[base + 2] = 47;
+        let initial = values;
+        let mut changed = Vec::new();
+        let mut run = |events: Vec<egui::Event>| {
+            crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 900.0))),
+                events, ..Default::default()
+            }, |ctx| { ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                sm62_display_controls(ui, side, &mut values, &mut changed, false, None);
+            })); }))
+        };
+        let click = |pos| vec![egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() }];
+        let position = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() / 2.0), _ => None
+            }).unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let output = run(vec![]);
+        run(click(position(&output, "No animation")));
+        // Let the animated popup become fully laid out before selecting.
+        run(vec![]);
+        let output = run(vec![]);
+        run(click(position(&output, "10 seconds")));
+        let output = run(vec![]);
+        run(click(position(&output, "10 seconds")));
+        run(vec![]);
+        let output = run(vec![]);
+        run(click(position(&output, "No animation")));
+        drop(run);
+        assert_eq!(values[base + 1], 0);
+        assert_eq!(values[base + 2], 10);
+        let other = (1 - side) * 5;
+        assert_eq!(&values[other..other + 5], &initial[other..other + 5]);
+        assert_eq!(changed, [base + 2, base + 1, base + 1]);
         }
     }
 
@@ -5133,11 +5079,11 @@ mod tests {
             let saved = values;
             let mut changed = Vec::new();
             let mut id = egui::Id::NULL;
-            let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                    id = sm62_display_controls(ui, 0, &mut values, &mut changed, false);
-                });
-            });
+            let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                    id = sm62_display_controls(ui, 0, &mut values, &mut changed, false, None);
+                }));
+            }));
             assert_eq!(values, saved);
             assert!(changed.is_empty());
             assert!(output.shapes.iter().any(
@@ -5145,25 +5091,19 @@ mod tests {
             ));
             if mode != 2 {
                 egui::Popup::open_id(&ctx, id);
-                let draw = |root_ui: &mut egui::Ui| {
-                    egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                        sm62_display_controls(ui, 0, &mut values, &mut changed, false);
-                    });
+                let draw = |ctx: &egui::Context| {
+                    ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                        sm62_display_controls(ui, 0, &mut values, &mut changed, false, None);
+                    }));
                 };
-                let _ = ctx.run_ui(egui::RawInput::default(), draw);
-                let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                    egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                        sm62_display_controls(ui, 0, &mut values, &mut changed, false);
-                    });
-                });
-                let labels: Vec<_> = output
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
+                ctx.run_pass(egui::RawInput::default(), draw).drop_without_applying_deltas();
+                let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+                    ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                        sm62_display_controls(ui, 0, &mut values, &mut changed, false, None);
+                    }));
+                }));
+                let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()), _ => None }).collect();
                 assert!(labels.contains(&"No animation"));
                 assert!(!labels.contains(&"Never"));
                 for key in &STANDBY_DELAY_KEYS[1..] {
@@ -5188,64 +5128,41 @@ mod tests {
     fn sm62_common_language_switch_changes_both_halves() {
         for side in 0..2 {
             let ctx = egui::Context::default();
-            let mut values = [0, 0, 20, 1, 1, 0, 0, 20, 1, 1];
-            let mut language = [1, 1];
-            {
-                let mut draw = |events| {
-                    ctx.run_ui(
-                        egui::RawInput {
-                            events,
-                            ..Default::default()
-                        },
-                        |root_ui| {
-                            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                                sm62_shared_controls(
-                                    ui,
-                                    &mut values,
-                                    &mut Vec::new(),
-                                    false,
-                                    Sm62OptionalFields {
-                                        date: None,
-                                        hold: None,
-                                        language: Some(&mut language),
-                                        stars: None,
-                                        screens_off: None,
-                                    },
-                                );
-                            });
-                        },
-                    )
-                };
-                let output = draw(vec![]);
-                let pos = output
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Rect(r)
-                            if r.rect.width() == 46.0 && r.rect.height() == 24.0 =>
-                        {
-                            Some(r.rect.center())
-                        }
-                        _ => None,
-                    })
-                    .nth(1)
-                    .expect("language switch paint");
-                draw(vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Default::default(),
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    },
-                ]);
-            }
+            let mut values = [0,0,20,1,1,0,0,20,1,1];
+            let mut language = [1,1];
+            let mut draw = |events| crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput { events, ..Default::default() }, |ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                    sm62_shared_controls(ui,0,&mut values,&mut Vec::new(),false,None,None,Some(&mut language),None);
+                }));
+            }));
+            let output = draw(vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect.width() == 46.0 && r.rect.height() == 24.0 => {
+                        Some(r.rect.center())
+                    }
+                    _ => None,
+                })
+                .nth(0)
+                .expect("language switch paint");
+            draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]);
+            drop(draw);
             assert_eq!(language[side], 0);
             assert_eq!(language[1 - side], 0);
         }
@@ -5260,24 +5177,12 @@ mod tests {
         let mut language = [0, 1];
         let before = (values, date, hold, language);
         let mut changed = Vec::new();
-        let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                sm62_shared_controls(
-                    ui,
-                    &mut values,
-                    &mut changed,
-                    false,
-                    Sm62OptionalFields {
-                        date: Some(&mut date),
-                        hold: Some(&mut hold),
-                        language: Some(&mut language),
-                        stars: None,
-                        screens_off: None,
-                    },
-                );
-            });
-        });
-        assert_eq!((values, date, hold, language), before);
+        let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                sm62_shared_controls(ui,0,&mut values,&mut changed,false,Some(&mut date),Some(&mut hold),Some(&mut language),None);
+            }));
+        }));
+        assert_eq!((values,date,hold,language),before);
         assert!(changed.is_empty());
         assert!(output.shapes.iter().any(
             |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.job.text.contains("Mixed"))
@@ -5286,80 +5191,49 @@ mod tests {
 
     #[test]
     fn sm62_shared_switches_apply_both_without_changing_other_settings() {
-        for index in 0..3 {
+        for index in 0..2 {
             let ctx = egui::Context::default();
-            let mut values = [0, 0, 20, 1, 1, 2, 1, 0, 1, 1];
-            let mut date = [1, 1];
-            let mut hold = [112, 333];
-            let mut language = [1, 1];
-            let before = values;
-            let mut changed = Vec::new();
-            {
-                let mut draw = |events| {
-                    ctx.run_ui(
-                        egui::RawInput {
-                            events,
-                            ..Default::default()
-                        },
-                        |root_ui| {
-                            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                                sm62_shared_controls(
-                                    ui,
-                                    &mut values,
-                                    &mut changed,
-                                    false,
-                                    Sm62OptionalFields {
-                                        date: Some(&mut date),
-                                        hold: Some(&mut hold),
-                                        language: Some(&mut language),
-                                        stars: None,
-                                        screens_off: None,
-                                    },
-                                );
-                            });
-                        },
-                    )
-                };
-                let output = draw(vec![]);
-                let switches: Vec<_> = output
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Rect(r)
-                            if r.rect.width() == 46.0 && r.rect.height() == 24.0 =>
-                        {
-                            Some(r.rect.center())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(switches.len(), 5);
-                let pos = switches[index];
-                draw(vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Default::default(),
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    },
-                ]);
-            }
-            if index == 0 {
-                assert_eq!([values[4], values[9]], [0, 0]);
-                assert_eq!(changed, [4, 9]);
-            } else {
-                assert_eq!(values, before);
-                assert!(changed.is_empty());
-            }
-            assert_eq!(date, if index == 2 { [0, 0] } else { [1, 1] });
-            assert_eq!(language, if index == 1 { [0, 0] } else { [1, 1] });
+            let mut values = [0,0,20,1,1,2,1,0,1,1];
+            let mut date = [1,1]; let mut hold = [112,333]; let mut language = [1,1];
+            let before = values; let mut changed = Vec::new();
+            let mut draw = |events| crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput { events,..Default::default() },|ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {
+                    sm62_shared_controls(ui,0,&mut values,&mut changed,false,Some(&mut date),Some(&mut hold),Some(&mut language),None);
+                }));
+            }));
+            let output = draw(vec![]);
+            let switches: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.rect.width() == 46.0 && r.rect.height() == 24.0 => {
+                        Some(r.rect.center())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(switches.len(), 3);
+            let pos = switches[index];
+            draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]);
+            drop(draw);
+            assert_eq!(values, before);
+            assert!(changed.is_empty());
+            assert_eq!(date, if index == 1 { [0, 0] } else { [1, 1] });
+            assert_eq!(language, if index == 0 { [0, 0] } else { [1, 1] });
             assert_eq!(hold, [112, 333]);
             assert_eq!(
                 [
@@ -5374,154 +5248,90 @@ mod tests {
         }
     }
 
+    fn shared_hold_dropdown_choice(initial:[u16;2],selected:&str)->[u16;2] {
+        let ctx=egui::Context::default();let mut values=[0,0,20,1,1,0,0,20,1,1];let before=values;let mut hold=initial;
+        let mut draw=|events| crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {events,..Default::default()},|ctx| {
+            ctx.root_ui(|ui|egui::CentralPanel::default().show(ui,|ui|sm62_shared_controls(ui,0,&mut values,&mut Vec::new(),false,None,Some(&mut hold),None,None)));
+        }));
+        let position=|out:&egui::FullOutput,label:&str|out.shapes.iter().rev().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.job.text==label=>Some(t.pos+t.galley.size()/2.0),_=>None}).unwrap();
+        let output=draw(vec![]);let p=position(&output,"Mixed");
+        let events=|p|vec![egui::Event::PointerMoved(p),egui::Event::PointerButton {pos:p,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()},egui::Event::PointerButton {pos:p,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()}];
+        draw(events(p));draw(vec![]);let out=draw(vec![]);let p=position(&out,selected);draw(events(p));drop(draw);
+        assert_eq!(values,before,"duration selection preserves unrelated per-half fields");hold
+    }
     #[test]
-    fn sm62_shared_hold_drag_applies_to_both_halves() {
-        let ctx = egui::Context::default();
-        let mut values = [0, 0, 20, 1, 1, 0, 0, 20, 1, 1];
-        let mut hold = [112, 333];
-        {
-            let mut draw = |events| {
-                ctx.run_ui(
-                    egui::RawInput {
-                        events,
-                        ..Default::default()
-                    },
-                    |root_ui| {
-                        egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                            sm62_shared_controls(
-                                ui,
-                                &mut values,
-                                &mut Vec::new(),
-                                false,
-                                Sm62OptionalFields {
-                                    date: None,
-                                    hold: Some(&mut hold),
-                                    language: None,
-                                    stars: None,
-                                    screens_off: None,
-                                },
-                            );
-                        });
-                    },
-                )
-            };
-            let output = draw(vec![]);
-            let pos = output
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.job.text == "Mixed" => {
-                        Some(t.pos + t.galley.size() / 2.0)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            draw(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: Default::default(),
-                },
-            ]);
-            let moved = pos + egui::vec2(20.0, 0.0);
-            draw(vec![egui::Event::PointerMoved(moved)]);
-            draw(vec![egui::Event::PointerButton {
-                pos: moved,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            }]);
-        }
-        assert_eq!(hold[0], hold[1]);
-        assert_ne!(hold, [112, 333]);
+    fn sm62_shared_hold_dropdown_applies_to_both_halves() {
+        assert_eq!(shared_hold_dropdown_choice([112,333],"300 ms"),[300,300]);
     }
 
     #[test]
-    fn sm62_shared_hold_can_commit_the_existing_left_value_to_both() {
-        let ctx = egui::Context::default();
-        let mut values = [0, 0, 20, 1, 1, 0, 0, 20, 1, 1];
-        let mut hold = [112, 333];
-        {
-            let mut draw = |events| {
-                ctx.run_ui(
-                    egui::RawInput {
-                        events,
+    fn sm62_shared_hold_can_choose_the_existing_allowed_left_value_for_both() {
+        assert_eq!(shared_hold_dropdown_choice([300,333],"300 ms"),[300,300]);
+    }
+
+    #[test]
+    fn sm62_display_sections_use_standard_settings_row_width() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
+            for (width, height) in [(1000., 1600.), (540., 1600.), (2560., 2160.)] {
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert("roboto".into(), egui::FontData::from_static(
+                    include_bytes!("../../assets/Roboto-Regular.ttf")).into());
+                fonts.font_data.insert("montserrat".into(), egui::FontData::from_static(
+                    include_bytes!("../../assets/Montserrat-Medium.ttf")).into());
+                fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().insert(0, "roboto".into());
+                fonts.families.insert(egui::FontFamily::Name("display_preview".into()), vec!["montserrat".into()]);
+                ctx.set_fonts(fonts);
+                let mut app = EntropyApp::new_inert_for_test();
+                app.app_settings.language = language;
+                let (hid, recorder) = crate::hid::HidDevice::test_device();
+                app.hid_device = Some(hid.into());
+                app.display_settings.sm62_supported = true;
+                app.display_settings.sm62_date_supported = true;
+                app.display_settings.sm62_hold_supported = true;
+                app.display_settings.sm62_language_supported = true;
+                app.display_settings.sm62_stars_supported = true;
+                app.display_settings.sm62_screens_off_supported = true;
+                app.display_settings.display_timeout_supported = true;
+                let before = app.display_settings.clone();
+                let mut result = None;
+                for _ in 0..3 {
+                    result = Some(crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))),
                         ..Default::default()
-                    },
-                    |root_ui| {
-                        egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                            sm62_shared_controls(
-                                ui,
-                                &mut values,
-                                &mut Vec::new(),
-                                false,
-                                Sm62OptionalFields {
-                                    date: None,
-                                    hold: Some(&mut hold),
-                                    language: None,
-                                    stars: None,
-                                    screens_off: None,
-                                },
-                            );
-                        });
-                    },
-                )
-            };
-            let output = draw(vec![]);
-            let pos = output
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.job.text == "Mixed" => {
-                        Some(t.pos + t.galley.size() / 2.0)
-                    }
+                    }, |ui| app.draw_sm62_display_settings_page(ui, ui.max_rect()))));
+                }
+                let result = result.unwrap();
+                let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx);
+                let expected = metrics.settings_row_content_width_for(metrics.settings_page_content_width(width).min(width));
+                let rows: Vec<_> = result.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, .. }
+                        if (points[0].y - points[1].y).abs() < 0.1
+                            && (points[1].x - points[0].x) > 300. => Some(points[1].x - points[0].x),
                     _ => None,
-                })
-                .unwrap();
-            for _ in 0..2 {
-                draw(vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Default::default(),
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    },
-                ]);
+                }).collect();
+                assert_eq!(rows.len(), 10,
+                    "all rows render; Off belongs to per-half Default mode, not a shared row");
+                assert!(rows.iter().all(|actual| (*actual - expected).abs() < 1.),
+                    "Display sections must use standard settings width {expected}, not separate oversized widths: {rows:?}, viewport={width}, language={language:?}");
+                for shape in &result.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        if (shape.clip_rect.height() - 54.0).abs() < 0.1 {
+                            assert!(!text.galley.elided && text.galley.rows.len() <= 2,
+                                "localized row must fit without ellipsis: {}", text.galley.text());
+                            assert!(shape.clip_rect.expand(0.1).contains_rect(
+                                egui::Rect::from_min_size(text.pos, text.galley.size())),
+                                "row label must stay inside its own column: {}", text.galley.text());
+                        }
+                    }
+                }
+                assert_eq!(app.display_settings, before);
+                assert!(recorder.requests().is_empty(), "layout and repaint must not write settings");
+                assert!(!app.qmk_settings_write_busy());
+                result.drop_without_applying_deltas();
             }
-            draw(vec![]);
-            let mods = egui::Modifiers {
-                ctrl: true,
-                command: true,
-                ..Default::default()
-            };
-            draw(vec![
-                egui::Event::Key {
-                    key: egui::Key::A,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: mods,
-                },
-                egui::Event::Text("112".into()),
-            ]);
-            draw(vec![egui::Event::Key {
-                key: egui::Key::Enter,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: Default::default(),
-            }]);
         }
-        assert_eq!(hold, [112, 112]);
     }
 
     #[test]
@@ -5535,77 +5345,32 @@ mod tests {
             fonts.families[&egui::FontFamily::Proportional].clone(),
         );
         ctx.set_fonts(fonts);
-        let mut output = None;
-        for _ in 0..3 {
-            output = Some(ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1000.0, 650.0),
-                    )),
-                    ..Default::default()
-                },
-                |root_ui| {
-                    egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                        app.draw_sm62_display_settings_page(ui, ui.max_rect());
-                    });
-                },
-            ));
-        }
-        let output = output.unwrap();
-        let thumbs: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r)
-                    if r.fill == Color32::from_rgb(62, 62, 66)
-                        && (r.rect.width() - 6.0).abs() < 0.1 =>
-                {
-                    Some(r.rect)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            thumbs.len(),
-            1,
-            "common floating scrollbar handle must be painted once"
-        );
-        assert!(
-            (thumbs[0].right() - 959.0).abs() < 1.0,
-            "scrollbar belongs beside the centered 918px viewport, not at the window edge: {:?}",
-            thumbs[0]
-        );
+        let mut output=None;
+        for _ in 0..3 {output=Some(crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {
+            screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,650.0))),..Default::default()
+        },|ctx| {ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {app.draw_sm62_display_settings_page(ui,ui.max_rect());}));})));}
+        let output=output.unwrap();
+        let thumbs:Vec<_>=output.shapes.iter().filter_map(|s|match &s.shape {
+            egui::Shape::Rect(r) if r.fill==Color32::from_rgb(62,62,66) && (r.rect.width()-6.0).abs()<0.1=>Some(r.rect),_=>None}).collect();
+        assert_eq!(thumbs.len(),1,"common floating scrollbar handle must be painted once");
+        let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx);
+        let block_width = SM62_DISPLAY_PREVIEW_WIDTH + SM62_DISPLAY_PANEL_GAP + metrics.settings_page_content_width(ctx.content_rect().width());
+        assert!((thumbs[0].right() - (1000.0 + block_width) / 2.0).abs() < 1.0,
+            "scrollbar belongs beside the compact preview/settings group: {:?}", thumbs[0]);
     }
 
     #[test]
     fn sm62_effect_preview_obeys_shared_stars_and_screen_off_settings() {
-        for off in [false, true] {
-            let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = EntropyApp::new(&cc);
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.families.insert(
-                egui::FontFamily::Name("display_preview".into()),
-                fonts.families[&egui::FontFamily::Proportional].clone(),
-            );
-            ctx.set_fonts(fonts);
-            app.display_settings.sm62_stars_values = [0, 0];
-            app.display_settings.sm62_screens_off_values = if off { [1, 1] } else { [0, 0] };
-            let output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1000.0, 1800.0),
-                    )),
-                    ..Default::default()
-                },
-                |root_ui| {
-                    egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                        app.draw_sm62_display_settings_page(ui, ui.max_rect());
-                    });
-                },
-            );
+        for off in [false,true] {
+            let ctx=egui::Context::default(); let cc=eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app=EntropyApp::new(&cc);
+            let mut fonts=egui::FontDefinitions::default();
+            fonts.families.insert(egui::FontFamily::Name("display_preview".into()),fonts.families[&egui::FontFamily::Proportional].clone());ctx.set_fonts(fonts);
+            app.display_settings.sm62_stars_values=[0,0];
+            app.display_settings.sm62_screens_off_values=if off {[1,1]} else {[0,0]};
+            let output=crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,1800.0))),..Default::default()},|ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {app.draw_sm62_display_settings_page(ui,ui.max_rect());}));
+            }));
             assert!(!output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Circle(c) if c.radius<2.0 && c.fill==Color32::from_rgb(131,127,118).gamma_multiply(0.6))),"stars disabled means plain background");
             let shared_y = output
                 .shapes
@@ -5636,278 +5401,98 @@ mod tests {
 
     #[test]
     fn sm62_new_shared_effect_switches_apply_to_both_only() {
-        for index in [3, 4] {
-            let ctx = egui::Context::default();
-            let mut values = [0, 0, 20, 1, 1, 2, 1, 0, 1, 1];
-            let before = values;
-            let mut stars = [1, 1];
-            let mut off = [0, 0];
-            let mut changed = Vec::new();
-            {
-                let mut draw = |events| {
-                    ctx.run_ui(
-                        egui::RawInput {
-                            events,
-                            ..Default::default()
-                        },
-                        |root_ui| {
-                            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                                sm62_shared_controls(
-                                    ui,
-                                    &mut values,
-                                    &mut changed,
-                                    false,
-                                    Sm62OptionalFields {
-                                        date: None,
-                                        hold: None,
-                                        language: None,
-                                        stars: Some(&mut stars),
-                                        screens_off: Some(&mut off),
-                                    },
-                                );
-                            });
-                        },
-                    )
-                };
-                let output = draw(vec![]);
-                let switches: Vec<_> = output
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Rect(r)
-                            if r.rect.width() == 46.0 && r.rect.height() == 24.0 =>
-                        {
-                            Some(r.rect.center())
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let pos = switches[index];
-                draw(vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Default::default(),
-                    },
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    },
-                ]);
-            }
-            assert_eq!(values, before);
-            assert!(changed.is_empty());
-            assert_eq!(stars, if index == 3 { [0, 0] } else { [1, 1] });
-            assert_eq!(off, if index == 4 { [1, 1] } else { [0, 0] });
+        for index in [2] {
+            let ctx=egui::Context::default();
+            let mut values=[0,0,20,1,1,2,1,0,1,1];let before=values;
+            let mut stars=[1,1];let mut changed=Vec::new();
+            let mut draw=|events|crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {events,..Default::default()},|ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {sm62_shared_controls(ui,0,&mut values,&mut changed,false,None,None,None,Some(&mut stars));}));
+            }));
+            let output=draw(vec![]);let switches:Vec<_>=output.shapes.iter().filter_map(|s|match &s.shape {egui::Shape::Rect(r) if r.rect.width()==46.0&&r.rect.height()==24.0=>Some(r.rect.center()),_=>None}).collect();
+            let pos=switches[index];draw(vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()},
+                egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()}]);
+            drop(draw);assert_eq!(values,before);assert!(changed.is_empty());
+            assert_eq!(stars,[0,0]);
         }
     }
 
     #[test]
     fn sm62_right_scroll_track_reaches_last_shared_setting() {
-        let ctx = egui::Context::default();
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&cc);
-        app.app_settings.language = crate::i18n::Language::English;
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.families.insert(
-            egui::FontFamily::Name("display_preview".into()),
-            fonts.families[&egui::FontFamily::Proportional].clone(),
-        );
-        ctx.set_fonts(fonts);
-        let mut draw = |events| {
-            ctx.run_ui(
-                egui::RawInput {
-                    events,
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1000.0, 650.0),
-                    )),
-                    ..Default::default()
-                },
-                |root_ui| {
-                    egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                        app.draw_sm62_display_settings_page(ui, ui.max_rect());
-                    });
-                },
-            )
-        };
-        for _ in 0..3 {
-            draw(vec![]);
-        }
-        let pos = egui::pos2(956.0, 625.0);
-        draw(vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: Default::default(),
-            },
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: Default::default(),
-            },
-        ]);
-        let output = draw(vec![]);
-        let (id, max) = ctx
-            .data(|data| data.get_temp::<(egui::Id, f32)>(egui::Id::new("sm62_scroll_fixture")))
-            .unwrap();
-        assert!(max > 0.0);
-        assert!(egui::scroll_area::State::load(&ctx, id).unwrap().offset.y > 0.0);
-        assert!(
-            output.shapes.iter().any(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.job.text == "Turn off displays" =>
-                    s.clip_rect.contains(t.pos + t.galley.size() / 2.0),
-                _ => false,
-            }),
-            "last setting must be visible after scrolling"
-        );
+        let ctx=egui::Context::default();let cc=eframe::CreationContext::_new_kittest(ctx.clone());let mut app=EntropyApp::new(&cc);app.app_settings.language=crate::i18n::Language::English;
+        let mut fonts=egui::FontDefinitions::default();fonts.families.insert(egui::FontFamily::Name("display_preview".into()),fonts.families[&egui::FontFamily::Proportional].clone());ctx.set_fonts(fonts);
+        let mut draw=|events|crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {events,screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1000.0,650.0))),..Default::default()},|ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui| {app.draw_sm62_display_settings_page(ui,ui.max_rect());}));
+        }));
+        for _ in 0..3 {draw(vec![]);}
+        let top = draw(vec![]);
+        let thumb = top.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == Color32::from_rgb(62,62,66)
+                && (r.rect.width() - 6.0).abs() < 0.1 => Some(r.rect),
+            _ => None,
+        }).expect("visible common scrollbar handle");
+        let pos=egui::pos2(thumb.center().x,625.0);draw(vec![egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:true,modifiers:Default::default()},
+            egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:false,modifiers:Default::default()}]);
+        let output=draw(vec![]);
+        let (id,max)=ctx.data(|data|data.get_temp::<(egui::Id,f32)>(egui::Id::unique("sm62_scroll_fixture"))).unwrap();assert!(max>0.0);assert!(egui::scroll_area::State::load(&ctx,id).unwrap().unclamped_offset().y>0.0);
+        assert!(output.shapes.iter().any(|s|match &s.shape {egui::Shape::Text(t) if t.galley.job.text=="Turn display off after"=>s.clip_rect.contains(t.pos+t.galley.size()/2.0),_=>false}),"last setting must be visible after scrolling");
     }
 
     #[test]
-    fn sm62_settings_column_is_centered_bounded_and_headings_centered() {
-        for language in [
-            crate::i18n::Language::English,
-            crate::i18n::Language::Russian,
-        ] {
-            for width in [540.0, 1000.0, 1600.0, 2560.0] {
-                let ctx = egui::Context::default();
-                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-                let mut app = EntropyApp::new(&cc);
-                app.app_settings.language = language;
-                let mut fonts = egui::FontDefinitions::default();
-                fonts.families.insert(
-                    egui::FontFamily::Name("display_preview".into()),
-                    fonts.families[&egui::FontFamily::Proportional].clone(),
-                );
-                ctx.set_fonts(fonts);
-                let mut full = egui::Rect::NOTHING;
-                let russian = language == crate::i18n::Language::Russian;
-                let expected_center = width / 2.0 - 9.0;
-                let bottom = {
-                    let mut draw = || {
-                        ctx.run_ui(
-                            egui::RawInput {
-                                screen_rect: Some(egui::Rect::from_min_size(
-                                    egui::Pos2::ZERO,
-                                    egui::vec2(width, 650.0),
-                                )),
-                                ..Default::default()
-                            },
-                            |root_ui| {
-                                egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                                    full = ui.max_rect();
-                                    app.draw_sm62_display_settings_page(ui, full);
-                                });
-                            },
-                        )
-                    };
-                    draw();
-                    draw();
-                    let top = draw();
-                    let left_label = if russian {
-                        "Левый экран"
-                    } else {
-                        "Left display"
-                    };
-                    let center = top
-                        .shapes
-                        .iter()
-                        .find_map(|s| match &s.shape {
-                            egui::Shape::Text(t) if t.galley.job.text == left_label => {
-                                Some(t.pos.x + t.galley.rect.center().x)
-                            }
-                            _ => None,
-                        })
-                        .unwrap();
-                    assert!((center-expected_center).abs()<2.0,"half heading must center within the bounded column: width={width}, got={center}");
-                    if width >= 1000.0 {
-                        let frame = top
-                            .shapes
-                            .iter()
-                            .find_map(|s| match &s.shape {
-                                egui::Shape::Rect(r)
-                                    if r.fill == Color32::from_rgb(7, 7, 5)
-                                        && r.stroke.color == Color32::from_gray(75) =>
-                                {
-                                    Some(r.rect)
-                                }
-                                _ => None,
-                            })
-                            .unwrap();
-                        assert!(
-                            (frame.left() - (width - 918.0) / 2.0).abs() < 2.0,
-                            "preview must align with centered block left: {frame:?}"
-                        );
-                    }
-                    let (id, max) = ctx
-                        .data(|d| {
-                            d.get_temp::<(egui::Id, f32)>(egui::Id::new("sm62_scroll_fixture"))
-                        })
-                        .unwrap();
-                    let mut state = egui::scroll_area::State::load(&ctx, id).unwrap();
-                    state.offset.y = max;
-                    state.store(&ctx, id);
-                    draw();
-                    draw()
-                };
-                let shared = if russian {
-                    "Общие настройки экранов"
+    fn sm62_half_and_shared_settings_use_the_same_bounded_column() {
+        for language in [crate::i18n::Language::English,crate::i18n::Language::Russian] {
+            for width in [540.0,1000.0,1600.0,2560.0] {
+                let ctx=egui::Context::default();let cc=eframe::CreationContext::_new_kittest(ctx.clone());let mut app=EntropyApp::new(&cc);app.app_settings.language=language;
+                let mut fonts=egui::FontDefinitions::default();fonts.families.insert(egui::FontFamily::Name("display_preview".into()),fonts.families[&egui::FontFamily::Proportional].clone());ctx.set_fonts(fonts);
+                let mut full=egui::Rect::NOTHING;
+                let mut draw=||crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,650.0))),..Default::default()},|ctx|{
+                    ctx.root_ui(|ui| egui::CentralPanel::default().show(ui,|ui|{full=ui.max_rect();app.draw_sm62_display_settings_page(ui,full);}));
+                }));
+                draw();draw();let top=draw();
+                let russian=language==crate::i18n::Language::Russian;
+                let half_label=if russian {"Половинка"} else {"Half"};
+                let label=top.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.job.text==half_label=>Some(t.pos),_=>None}).unwrap();
+                let control_height=crate::ui_style::ResponsiveMetrics::from_ctx(&ctx).settings_control_height();
+                let selector=top.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Rect(r) if r.rect.height()==control_height && r.rect.center().y >= label.y && r.rect.center().y < label.y+26.0=>Some(r.rect),_=>None}).unwrap();
+                let center=(label.x-2.0+selector.right())/2.0;
+                let expected_center=width/2.0-9.0;
+                if width < 620.0 {
+                    assert!((center-expected_center).abs()<2.0,"stacked half selector stays centered within the bounded column: width={width}, got={center}");
                 } else {
-                    "Shared display settings"
-                };
-                let symbol = if russian {
-                    "Кириллические символы"
-                } else {
-                    "Cyrillic symbols"
-                };
-                let shared_center = bottom
-                    .shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.job.text == shared => {
-                            Some(t.pos.x + t.galley.rect.center().x)
-                        }
-                        _ => None,
-                    })
-                    .unwrap();
-                assert!(
-                    (shared_center - expected_center).abs() < 2.0,
-                    "shared heading must align with half headings, width={width}"
-                );
-                let left = bottom
-                    .shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.job.text == symbol => Some(t.pos.x - 2.0),
-                        _ => None,
-                    })
-                    .unwrap();
-                let block_width = (full.width() - 18.0).min(900.0);
-                assert!((left-(expected_center-block_width/2.0)).abs()<2.0,"shared row must not stretch to window width: width={width}, left={left}, expected_center={expected_center}, block_width={block_width}, full={full:?}");
-                let switches: Vec<_> = bottom
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Rect(r)
-                            if r.rect.width() == 46.0 && r.rect.height() == 24.0 =>
-                        {
-                            Some(r.rect)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                let right = switches.iter().map(|r| r.right()).fold(0.0_f32, f32::max);
-                assert!(
-                    (right - (left + block_width)).abs() < 2.0,
-                    "shared controls must stay in the same bounded block"
-                );
+                    let mode_label=if russian {"Режим по умолчанию"} else {"Default mode"};
+                    let mode_x=top.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.job.text==mode_label=>Some(t.pos.x),_=>None}).unwrap();
+                    assert!((label.x-mode_x).abs()<0.1,"Half shares the right-hand settings label column");
+                }
+                if width>=1000.0 {
+                    let frame=top.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Rect(r) if r.fill==Color32::from_rgb(7,7,5)&&r.stroke.color==Color32::from_gray(75)=>Some(r.rect),_=>None}).unwrap();
+                    let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx);
+                    let group_width = SM62_DISPLAY_PREVIEW_WIDTH + SM62_DISPLAY_PANEL_GAP + metrics.settings_page_content_width(ctx.content_rect().width());
+                    assert!((frame.left()-(width-group_width)/2.0).abs()<2.0,"preview must align with compact centered block left: {frame:?}");
+                }
+                let (_,max)=ctx.data(|d|d.get_temp::<(egui::Id,f32)>(egui::Id::unique("sm62_scroll_fixture"))).unwrap();
+                scroll_sm62_display_to(&ctx,max);
+                draw();let bottom=draw();drop(draw);
+                let shared=if russian {"Общие настройки экранов"} else {"Shared display settings"};
+                let symbol=if russian {"Раскладка"} else {"Layout"};
+                let shared_center=bottom.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.job.text==shared=>Some(t.pos.x+t.galley.rect.center().x),_=>None}).unwrap();
+                assert!((shared_center-center).abs()<2.0,"shared heading must be centered over the settings column, width={width}, expected={center}, actual={shared_center}");
+                let left=bottom.shapes.iter().find_map(|s|match &s.shape {egui::Shape::Text(t) if t.galley.job.text==symbol=>Some(t.pos.x-2.0),_=>None}).unwrap();
+                let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx);
+                let gutter = metrics.settings_content_width() - metrics.settings_row_content_width();
+                let block_width=(full.width()-gutter).min(metrics.settings_row_content_width_for(metrics.settings_page_content_width(width)));
+                assert!((left-(label.x-2.0)).abs()<2.0,"shared and half settings must have the same left edge: width={width}, shared={left}, half={}",label.x-2.0);
+                let symbol_top = bottom.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == symbol => Some(t.pos.y), _ => None,
+                }).unwrap();
+                let switches:Vec<_>=bottom.shapes.iter().filter_map(|s|match &s.shape {
+                    egui::Shape::Rect(r) if r.rect.width()==46.0 && r.rect.height()==24.0
+                        && r.rect.center().y >= symbol_top
+                        && s.clip_rect.contains(r.rect.center()) => Some(r.rect), _=>None
+                }).collect();
+                assert_eq!(switches.len(), 3, "all shared switches must be visible at the bottom");
+                assert!(switches.iter().all(|r| (r.right()-(left+block_width)).abs()<2.0),
+                    "shared controls must stay in the same bounded block");
             }
         }
     }
@@ -5953,11 +5538,11 @@ mod tests {
         app.display_settings.pictograms.selected_slot = 0;
         for color in [[255, 255, 255], [19, 137, 220]] {
             app.display_settings.color = color;
-            let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+            let output = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
                     app.draw_pictogram_editor_panel(ui, 400.0);
-                });
-            });
+                }));
+            }));
             let icons: Vec<_> = output
                 .shapes
                 .iter()
@@ -5968,10 +5553,12 @@ mod tests {
                 .collect();
             assert_eq!(icons.len(), 1);
             let expected = Color32::from_rgb(color[0], color[1], color[2]);
-            assert!(icons[0]
-                .vertices
-                .iter()
-                .all(|vertex| vertex.color == expected));
+            assert!(
+                icons[0]
+                    .vertices
+                    .iter()
+                    .all(|vertex| vertex.color == expected)
+            );
         }
     }
 
@@ -5987,6 +5574,34 @@ mod tests {
             &names
         ));
         assert!(pictogram_name_error("Камера копия", &[], None, &names).is_none());
+    }
+
+    #[test]
+    fn standby_sections_track_the_visible_groups() {
+        let mut settings = DisplaySettingsState::default();
+        assert!(standby_display_groups(&settings, 2).is_empty());
+        settings.clock_settings_supported = true;
+        assert!(standby_display_groups(&settings, 1).is_empty());
+        assert!(matches!(
+            standby_display_groups(&settings, 2).as_slice(),
+            [
+                StandbyGroup::Clock,
+                StandbyGroup::Background,
+                StandbyGroup::Power,
+            ]
+        ));
+        settings.date_supported = true;
+        settings.clock_overlay_controls_supported = true;
+        assert!(matches!(
+            standby_display_groups(&settings, 2).as_slice(),
+            [
+                StandbyGroup::Information,
+                StandbyGroup::Clock,
+                StandbyGroup::Background,
+                StandbyGroup::Date,
+                StandbyGroup::Power,
+            ]
+        ));
     }
 
     #[test]
@@ -6126,50 +5741,11 @@ mod pictogram_confirmation_tests {
     }
 
     #[test]
-    fn historical_speed_slider_clears_equal_due_and_rolls_back_without_device() {
-        let ctx = egui::Context::default();
-        let mut app = EntropyApp::new_inert_for_test();
-        let confirmed = 100;
-        app.display_settings
-            .confirmed_clock_background_speed_percent = confirmed;
-        for percent in [confirmed, 200] {
-            app.status_msg.clear();
-            app.display_settings.clock_background_speed_percent = percent;
-            app.display_settings.clock_background_speed_write_due =
-                Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-                app.draw_clock_background_speed_slider(ui, false, 1.0);
-            });
-            assert_eq!(
-                app.display_settings.clock_background_speed_percent,
-                confirmed
-            );
-            assert!(app
-                .display_settings
-                .clock_background_speed_write_due
-                .is_none());
-            assert!(app.hid_device.is_none());
-            assert!(app.vial_hid_task.is_none());
-            if percent == confirmed {
-                assert!(app.status_msg.is_empty());
-            } else {
-                assert_eq!(
-                    app.status_msg,
-                    crate::i18n::tr_catalog(
-                        app.app_settings.language,
-                        "display_settings.background_no_device",
-                    )
-                );
-            }
-        }
-    }
-
-    #[test]
     fn two_actual_picker_assignments_replace_the_same_slot_without_reconnect() {
         let ctx = egui::Context::default();
         let mut app = EntropyApp::new_inert_for_test();
         let (hid, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.display_settings.pictograms.supported = Some(true);
         app.display_settings.pictograms.loaded = true;
         let generation = app.connection_generation;
@@ -6217,20 +5793,20 @@ mod pictogram_confirmation_tests {
             .unwrap();
             recorder.set_pictogram_backup_directory(backup.path().join("pictogram-backups"));
             recorder.respond_with(test_pictogram_upload_responses(action != 3, 4));
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             let p = &mut app.display_settings.pictograms;
             p.supported = Some(true);
             p.loaded = true;
             p.library
-                .set(PictogramKind::Macro, 0, &[0xAA; PICTOGRAM_BYTES]);
+                .set(PictogramKind::Macro, 0, &vec![0xAA; PICTOGRAM_BYTES]);
             p.library
-                .set(PictogramKind::TapDance, 2, &[0xBB; PICTOGRAM_BYTES]);
+                .set(PictogramKind::TapDance, 2, &vec![0xBB; PICTOGRAM_BYTES]);
             let before = p.library.clone();
             let mut desired = before.clone();
-            desired.set(PictogramKind::Macro, 0, &[0xFF; PICTOGRAM_BYTES]);
+            desired.set(PictogramKind::Macro, 0, &vec![0xFF; PICTOGRAM_BYTES]);
             match action {
                 0 => {
-                    assert!(app.assign_selected_pictogram(&ctx, Some(&[0xFF; PICTOGRAM_BYTES])))
+                    assert!(app.assign_selected_pictogram(&ctx, Some(&vec![0xFF; PICTOGRAM_BYTES])))
                 }
                 1 => assert!(app.apply_current_pictogram(&ctx)),
                 2 => assert!(app.reset_current_pictogram(&ctx)),
@@ -6254,10 +5830,12 @@ mod pictogram_confirmation_tests {
                 vec![vec![17; PICTOGRAM_WIDTH * PICTOGRAM_HEIGHT]];
             poll(&mut app, &ctx);
             assert!(app.status_msg.contains("status 4"), "{}", app.status_msg);
-            assert!(recorder
-                .requests()
-                .iter()
-                .any(|request| request[0] == if action == 3 { 0xC4 } else { 0xC9 }));
+            assert!(
+                recorder
+                    .requests()
+                    .iter()
+                    .any(|request| request[0] == if action == 3 { 0xC4 } else { 0xC9 })
+            );
             let p = &app.display_settings.pictograms;
             assert!(!p.loaded);
             assert!(!p.loading);
@@ -6303,7 +5881,7 @@ mod pictogram_confirmation_tests {
             .unwrap();
             recorder.set_pictogram_backup_directory(backup.path().join("pictogram-backups"));
             recorder.respond_with(test_pictogram_upload_responses(slot_upload, 0));
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             app.display_settings.pictograms.loaded = true;
             app.display_settings.pictograms.supported = Some(true);
             let before = app.display_settings.pictograms.library.clone();
@@ -6311,11 +5889,11 @@ mod pictogram_confirmation_tests {
             desired.set_colored(
                 PictogramKind::Macro,
                 0,
-                &[0xFF; PICTOGRAM_BYTES],
+                &vec![0xFF; PICTOGRAM_BYTES],
                 app.display_settings.color,
             );
             if slot_upload {
-                assert!(app.assign_selected_pictogram(&ctx, Some(&[0xFF; PICTOGRAM_BYTES])));
+                assert!(app.assign_selected_pictogram(&ctx, Some(&vec![0xFF; PICTOGRAM_BYTES])));
             } else {
                 assert!(matches!(
                     app.start_vial_hid_operation(
@@ -6347,7 +5925,7 @@ mod pictogram_confirmation_tests {
             let mut app = EntropyApp::new_inert_for_test();
             let (hid, _) =
                 crate::hid::HidDevice::test_device_with_fault_after_requests(Some((0, fault)));
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             app.display_settings.pictograms.loaded = true;
             app.display_settings.pictograms.supported = Some(true);
             app.display_settings.pictograms.editor_name = "retain".into();
@@ -6390,7 +5968,7 @@ mod icon_catalog_tests {
                 bitmap: vec![0x5A; PICTOGRAM_BYTES],
             },
         ];
-        let visible = visible_saved_pictograms(&saved, catalog);
+        let visible = visible_saved_pictograms(&saved, &catalog);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "My drawing");
     }
@@ -6420,7 +5998,7 @@ mod icon_catalog_tests {
                 bitmap: legacy_builtin_pictogram_bitmap(0).to_vec(),
             },
         ];
-        let visible = visible_saved_pictograms(&saved, catalog);
+        let visible = visible_saved_pictograms(&saved, &catalog);
         assert_eq!(visible.len(), 3);
         let builtin_names = vec![stock_name.to_owned()];
         assert!(pictogram_name_error(stock_name, &saved[..1], Some(0), &builtin_names).is_none());
@@ -6484,9 +6062,11 @@ mod icon_catalog_tests {
                 catalog.iter().map(|icon| icon.bitmap).collect();
             assert_eq!(names.len(), catalog.len());
             assert_eq!(bitmaps.len(), catalog.len());
-            assert!(catalog
-                .iter()
-                .all(|icon| icon.bitmap.iter().any(|byte| *byte != 0)));
+            assert!(
+                catalog
+                    .iter()
+                    .all(|icon| icon.bitmap.iter().any(|byte| *byte != 0))
+            );
             let layer_prev = 38 + crate::action_icons::ACTION_ICON_COUNT + 20;
             let layer_next = layer_prev + 1;
             assert!(catalog.iter().any(|icon| icon.index == layer_prev));
@@ -6598,12 +6178,20 @@ mod icon_catalog_tests {
 
 // Shared with the macropad standby dropdown. SM62 sends seconds, not enum IDs.
 include!("sm62_shared_settings.rs");
+include!("phenom_display_settings.rs");
+#[cfg(test)]
+#[path = "display_settings/sm62_shared_write_tests.rs"]
+mod sm62_shared_write_tests;
 #[cfg(test)]
 #[path = "display_settings/sm62_review_controls_tests.rs"]
 mod sm62_review_controls_tests;
 #[cfg(test)]
-#[path = "display_settings/sm62_shared_write_tests.rs"]
-mod sm62_shared_write_tests;
+#[path = "display_settings/sm62_duration_dropdown_tests.rs"]
+mod sm62_duration_dropdown_tests;
+
+#[cfg(test)]
+#[path = "display_settings/sm62_half_selector_tests.rs"]
+mod sm62_half_selector_tests;
 include!("sm62_scroll.rs");
 
 const STANDBY_DELAY_KEYS: [&str; 8] = [
@@ -6648,20 +6236,43 @@ fn sm62_display_controls(
     values: &mut [u8; 10],
     changed: &mut Vec<usize>,
     russian: bool,
+    screens_off: Option<&mut [u8; 2]>,
+) -> egui::Id {
+    split_display_scene_controls(ui, side, values, changed, russian, screens_off, true)
+}
+
+fn split_display_scene_controls(
+    ui: &mut egui::Ui,
+    side: usize,
+    values: &mut [u8; 10],
+    changed: &mut Vec<usize>,
+    russian: bool,
+    mut screens_off: Option<&mut [u8; 2]>,
+    spaceship: bool,
 ) -> egui::Id {
     let base = side * 5;
     let width = ui.available_width();
-    let row_height = 54.0;
-    let control_width = (width * 0.34).clamp(120.0, 196.0);
-    let modes: Vec<String> = (if russian {
-        ["Часы", "Плеер", "Корабль", "Раскладка"]
+    let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+    let row_height = metrics.settings_row_height();
+    let control_width = metrics.settings_control_width().min(width.max(1.0));
+    let mut mode_ids = if spaceship { vec![0, 1, 2, 3] } else { vec![0, 1, 3] };
+    if screens_off.is_some() {
+        mode_ids.push(4);
+    }
+    let mode_labels = if russian {
+        ["Часы", "Плеер", "Корабль", "Раскладка", "Выключен"]
     } else {
-        ["Clock", "Player", "Spaceship", "Layout"]
-    })
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    let mut mode = values[base].min(3);
+        ["Clock", "Player", "Spaceship", "Layout", "Off"]
+    };
+    let modes = mode_ids.iter().map(|&id| mode_labels[id as usize].to_owned()).collect::<Vec<_>>();
+    // Off is a view of the existing per-half power setting, not a new firmware
+    // mode. Keep the saved scene intact while this display is off.
+    let mut mode = if screens_off.as_deref().is_some_and(|pair| pair[side] != 0) {
+        4
+    } else {
+        let saved = values[base].min(3);
+        if !spaceship && saved == 2 { 0 } else { saved }
+    };
     let mut mode_edited = false;
     display_settings_row(
         ui,
@@ -6679,19 +6290,29 @@ fn sm62_display_controls(
                 ui,
                 ui.make_persistent_id(("sm62_mode", side)),
                 &modes,
-                mode as usize,
+                mode_ids.iter().position(|&id| id == mode).unwrap_or_default(),
                 control_width,
-                34.0,
-                12.0,
+                metrics.settings_control_height(),
+                metrics.settings_control_font_size(),
             );
             if let Some(picked) = picked {
-                mode = picked as u8;
+                mode = mode_ids[picked];
                 mode_edited = ui.is_enabled();
             }
         },
     );
     if mode_edited {
-        sm62_apply_mode_change(values, changed, side, mode);
+        if let Some(pair) = screens_off.as_deref_mut() {
+            pair[side] = u8::from(mode == 4);
+        }
+        if mode != 4 {
+            if spaceship {
+                sm62_apply_mode_change(values, changed, side, mode);
+            } else if mode != values[base] {
+                values[base] = mode;
+                changed.push(base);
+            }
+        }
         // Couple this option only to an explicit enabled mode selection.
         // Stored Layout/keypress=0 is valid input to a read-only render.
         if mode == 3 && values[base + 3] == 0 {
@@ -6700,98 +6321,99 @@ fn sm62_display_controls(
         }
     }
 
-    let language = if russian {
-        crate::i18n::Language::Russian
-    } else {
-        crate::i18n::Language::English
-    };
-    let mut options: Vec<Option<u8>> = vec![
-        None,
-        Some(5),
-        Some(10),
-        Some(15),
-        Some(20),
-        Some(30),
-        Some(60),
-        Some(120),
-    ];
-    let mut labels: Vec<String> = STANDBY_DELAY_KEYS
-        .iter()
-        .map(|key| crate::i18n::tr_catalog(language, key).to_owned())
-        .collect();
-    // SM62 wording only; macropad's shared intervals/catalog remain unchanged.
-    labels[0] = if russian {
-        "Без анимации"
-    } else {
-        "No animation"
-    }
-    .to_owned();
-    let current = if values[base + 1] == 0 {
-        None
-    } else {
-        Some(values[base + 2])
-    };
-    let selected = options
-        .iter()
-        .position(|value| *value == current)
-        .unwrap_or_else(|| {
-            options.push(current);
-            labels.push(format!(
-                "{} {}",
-                values[base + 2],
-                if russian { "с" } else { "s" }
-            ));
-            options.len() - 1
-        });
-    let mut picked = None;
     let mut idle_dropdown_id = egui::Id::NULL;
-    display_settings_row(
-        ui,
-        width,
-        row_height,
-        if russian {
-            "Анимация ожидания через"
+    if spaceship {
+        let language = if russian {
+            crate::i18n::Language::Russian
         } else {
-            "Enable standby mode after"
-        },
-        true,
-        control_width,
-        |ui| {
-            ui.add_enabled_ui(mode != 2, |ui| {
-                idle_dropdown_id = ui.make_persistent_id(("sm62_idle_delay", side));
-                let (_, choice) = crate::ui_style::modern_dropdown_select_sized(
-                    ui,
-                    idle_dropdown_id,
-                    &labels,
-                    selected,
-                    control_width,
-                    34.0,
-                    12.0,
-                );
-                picked = choice;
+            crate::i18n::Language::English
+        };
+        let mut options: Vec<Option<u8>> = vec![
+            None,
+            Some(5),
+            Some(10),
+            Some(15),
+            Some(20),
+            Some(30),
+            Some(60),
+            Some(120),
+        ];
+        let mut labels: Vec<String> = STANDBY_DELAY_KEYS
+            .iter()
+            .map(|key| crate::i18n::tr_catalog(language, key).to_owned())
+            .collect();
+        // SM62 wording only; macropad's shared intervals/catalog remain unchanged.
+        labels[0] = if russian {
+            "Без анимации"
+        } else {
+            "No animation"
+        }
+        .to_owned();
+        let current = if values[base + 1] == 0 {
+            None
+        } else {
+            Some(values[base + 2])
+        };
+        let selected = options
+            .iter()
+            .position(|value| *value == current)
+            .unwrap_or_else(|| {
+                options.push(current);
+                labels.push(format!(
+                    "{} {}",
+                    values[base + 2],
+                    if russian { "с" } else { "s" }
+                ));
+                options.len() - 1
             });
-        },
-    );
-    if let Some(picked) = picked {
-        let timeout = options[picked];
-        if let Some(timeout) = timeout {
-            if values[base + 2] != timeout {
-                values[base + 2] = timeout;
-                changed.push(base + 2);
+        let mut picked = None;
+        display_settings_row(
+            ui,
+            width,
+            row_height,
+            if russian {
+                "Анимация ожидания через"
+            } else {
+                "Enable standby mode after"
+            },
+            true,
+            control_width,
+            |ui| {
+                ui.add_enabled_ui(mode != 2 && mode != 4, |ui| {
+                    idle_dropdown_id = ui.make_persistent_id(("sm62_idle_delay", side));
+                    let (_, choice) = crate::ui_style::modern_dropdown_select_sized(
+                        ui,
+                        idle_dropdown_id,
+                        &labels,
+                        selected,
+                        control_width,
+                        metrics.settings_control_height(),
+                        metrics.settings_control_font_size(),
+                    );
+                    picked = choice;
+                });
+            },
+        );
+        if let Some(picked) = picked {
+            let timeout = options[picked];
+            if let Some(timeout) = timeout {
+                if values[base + 2] != timeout {
+                    values[base + 2] = timeout;
+                    changed.push(base + 2);
+                }
+            }
+            let enabled = u8::from(timeout.is_some());
+            if values[base + 1] != enabled {
+                values[base + 1] = enabled;
+                changed.push(base + 1);
             }
         }
-        let enabled = u8::from(timeout.is_some());
-        if values[base + 1] != enabled {
-            values[base + 1] = enabled;
-            changed.push(base + 1);
-        }
     }
-    {
-        let (offset, label_ru, label_en) = (
-            3,
-            "Показывать раскладку при нажатии",
-            "Show layout on key press",
-        );
+    for (offset, label_ru, label_en) in [(
+        3,
+        "Показывать раскладку при нажатии",
+        "Show layout on key press",
+    )] {
         let locked_layout = offset == 3 && mode == 3;
         let locked_ship = offset == 1 && mode == 2;
         let mut enabled = values[base + offset] != 0;
@@ -6805,7 +6427,7 @@ fn sm62_display_controls(
             control_width,
             |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_enabled_ui(!locked_layout && !locked_ship, |ui| {
+                    ui.add_enabled_ui(mode != 4 && !locked_layout && !locked_ship, |ui| {
                         edited = crate::ui_style::settings_switch_sized_stable(
                             ui,
                             ("sm62_switch", side, offset),
@@ -6867,17 +6489,22 @@ impl EntropyApp {
             date_values,
         );
         let mut changed = Vec::new();
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(RichText::new(if russian { "Дисплеи SM62" } else { "SM62 displays" })
-                    .size(18.0).strong());
-                ui.add_space(6.0);
-                ui.label(RichText::new(if russian {
-                    "Режимы экранов настраиваются отдельно. Настройки сохраняются в клавиатуре."
-                } else {
-                    "Display modes are configured independently. Settings are saved on the keyboard."
-                }).size(13.0).color(app_muted_text(ui.visuals().dark_mode)));
+        // UI-only, per-device selection: never part of the settings/write queue.
+        let device_path = self.selected_device
+            .and_then(|index| self.device_manager.devices().get(index))
+            .map(|device| device.path.as_str()).unwrap_or("");
+        let half_id = ui.make_persistent_id(("sm62_display_half", device_path));
+        let mut side = ui.ctx().data(|data| data.get_temp::<usize>(half_id)).unwrap_or(0).min(1);
+        settings_page(
+            ui,
+            content_rect,
+            if russian { "Дисплей" } else { "Display" },
+            if russian {
+                "Режимы экранов настраиваются отдельно; настройки сохраняются в клавиатуре"
+            } else {
+                "Display modes are configured independently; settings are saved on the keyboard"
+            },
+            |ui| {
                 if !supported {
                     ui.add_space(8.0);
                     ui.colored_label(egui::Color32::from_rgb(220, 92, 76), if russian {
@@ -6891,81 +6518,57 @@ impl EntropyApp {
                         "Нет связи с SM62. Переподключите клавиатуру для изменения настроек."
                     } else { "SM62 is disconnected. Reconnect the keyboard to change settings." });
                 }
-                ui.add_space(16.0);
-                // Each half exposes all settings directly; preview its default mode.
-                let scene = 0;
-                let body=ui.available_rect_before_wrap();
-                sm62_display_scroll(ui,body,|ui| {
-                        ui.set_width(ui.available_width().min(900.0));
-                        for side in 0..2usize {
-                            ui.separator();
-                            ui.heading(if side == 0 {
-                                if russian { "Левый экран" } else { "Left display" }
-                            } else if russian { "Правый экран" } else { "Right display" });
-                            ui.add_space(8.0);
-                            let base = side * 5;
-                            let side_values: [u8; 5] = values[base..base + 5].try_into().unwrap();
-                            let wide = ui.available_width() >= 620.0;
-                            if wide {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(245.0);
-                                        super::display_preview::draw_sm62_preview(ui,
-                                            super::display_preview::Sm62PreviewState {
-                                                settings: &side_values,
-                                                scene,
-                                                date_enabled: date_supported && date_values[side] != 0,
-                                                side,
-                                                language: if language_values[side] != 0 { preview_language } else { None },
-                                                stars_enabled: stars_values[side] != 0,
-                                                screens_off: screens_off_values[side] != 0,
-                                                clock_live,
-                                            }, 245.0);
-                                    });
-                                    ui.add_space(20.0);
-                                    ui.vertical(|ui| {
-                                        ui.set_width(ui.available_width().min(560.0));
-                                        ui.add_enabled_ui(ready, |ui| {
-                                            sm62_display_controls(ui, side, &mut values, &mut changed, russian);
-                                        });
-                                    });
-                                });
-                            } else {
-                                ui.vertical_centered(|ui| {
-                                    super::display_preview::draw_sm62_preview(ui,
-                                        super::display_preview::Sm62PreviewState {
-                                            settings: &side_values,
-                                            scene,
-                                            date_enabled: date_supported && date_values[side] != 0,
-                                            side,
-                                            language: if language_values[side] != 0 { preview_language } else { None },
-                                            stars_enabled: stars_values[side] != 0,
-                                            screens_off: screens_off_values[side] != 0,
-                                            clock_live,
-                                        }, 210.0);
-                                });
-                                ui.add_space(10.0);
-                                ui.add_enabled_ui(ready, |ui| {
-                                    sm62_display_controls(ui, side, &mut values, &mut changed, russian);
-                                });
-                            }
-                            ui.add_space(16.0);
-                        }
-                        ui.separator();
-                        ui.add_space(12.0);
-                        ui.add_enabled_ui(ready, |ui| {
-                            sm62_shared_controls(ui, &mut values, &mut changed, russian,
-                                Sm62OptionalFields {
-                                    date: date_supported.then_some(&mut date_values),
-                                    hold: hold_supported.then_some(&mut hold_values),
-                                    language: language_supported.then_some(&mut language_values),
-                                    stars: stars_supported.then_some(&mut stars_values),
-                                    screens_off: screens_off_supported.then_some(&mut screens_off_values),
-                                });
-                            self.draw_sm62_timeout_control(ui);
+                let preview_side = side;
+                let base = preview_side * 5;
+                let side_values: [u8; 5] = values[base..base + 5].try_into().unwrap();
+                let date = date_supported && date_values[preview_side] != 0;
+                let language = (language_values[preview_side] != 0).then_some(preview_language).flatten();
+                let stars = stars_values[preview_side] != 0;
+                let off = screens_off_values[preview_side] != 0;
+                let scheme = self.pending_settings_write_value(SM62_DISPLAY_SCHEME_QSID)
+                    .or_else(|| self.display_settings.sm62_color_scheme.map(u16::from)).unwrap_or(0);
+                let profile = self.split_display_preview_profile();
+                let appearance = super::display_preview::SplitPreviewAppearance::new(scheme, false, &profile);
+                split_display_body(ui, |ui, height| {
+                    super::display_preview::draw_sm62_preview(appearance, ui, &side_values, 0, date, height,
+                        preview_side, language, stars, off, clock_live);
+                }, |ui| {
+                    let width = ui.available_width();
+                    let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+                    let control_width = metrics.settings_control_width().min(width.max(1.0));
+                    let halves = if russian { ["Левая", "Правая"] } else { ["Left", "Right"] }.map(str::to_owned);
+                    display_settings_row(ui, width, metrics.settings_row_height(),
+                        if russian { "Половинка" } else { "Half" }, true, control_width, |ui| {
+                            let (_, picked) = crate::ui_style::modern_dropdown_select_sized(
+                                ui, half_id, &halves, side, control_width,
+                                metrics.settings_control_height(), metrics.settings_control_font_size());
+                            if let Some(picked) = picked { side = picked; }
                         });
+                    ui.ctx().data_mut(|data| data.insert_temp(half_id, side));
+                    ui.add_enabled_ui(ready, |ui| {
+                        split_display_group(ui, russian, "Режим экрана", "Screen mode");
+                        sm62_display_controls(ui, side, &mut values, &mut changed, russian,
+                            screens_off_supported.then_some(&mut screens_off_values));
+                        ui.add_space(metrics.value(24.0));
+                        sm62_shared_controls(ui, side, &mut values, &mut changed, russian,
+                            date_supported.then_some(&mut date_values),
+                            hold_supported.then_some(&mut hold_values),
+                            language_supported.then_some(&mut language_values),
+                            stars_supported.then_some(&mut stars_values));
+                        if self.display_settings.sm62_color_scheme.is_some() {
+                            split_display_group(ui, russian, "Внешний вид", "Appearance");
+                            self.draw_sm62_color_scheme(ui);
+                        }
+                        split_display_group(ui, russian, "Подсветка и питание", "Backlight and power");
+                        self.draw_sm62_brightness_control(ui);
+                        self.draw_sm62_timeout_control(ui);
                     });
-            });
+                });
+            },
+        ).header_response.on_hover_text(if russian {
+            "Выберите половинку, чтобы настроить её экран отдельно от другого"
+        } else {
+            "Choose a half to configure its display independently"
         });
         self.display_settings.sm62_values = values;
         self.display_settings.sm62_date_values = date_values;

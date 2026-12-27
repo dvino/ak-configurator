@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! QS record model for explicit image-version contracts.
-//!
-//! Beta.4's exact image identity and profile capability are verified before the
-//! production connection path uses this model to reconcile settings read-only.
-//! This codec does not admit images or authorize transport writes, backup,
-//! restore or installation. Existing typed non-QS storage stays separate.
-#![allow(dead_code)]
+//! Bounds and canonical encoding for the ten current settings. The caller
+//! chooses the exact image defaults for erased storage. Historical codecs
+//! are confined to tests and cannot admit an image or migrate a project.
 
 type CodecResult<T> = Result<T, String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecordVersion {
+    #[cfg(test)]
     V1,
+    #[cfg(test)]
     V2,
     V3,
 }
+#[cfg(test)]
 impl TryFrom<u8> for RecordVersion {
     type Error = String;
     fn try_from(value: u8) -> CodecResult<Self> {
@@ -26,6 +25,7 @@ impl TryFrom<u8> for RecordVersion {
         }
     }
 }
+#[cfg(test)]
 /// Offline image contract version, distinct from the persisted record header.
 /// The provisional v2 image reads both v1 and v2 records; v1 reads only v1.
 /// Callers must supply this explicitly; no image identity is admitted here.
@@ -35,6 +35,7 @@ pub(crate) enum ImageVersion {
     V2,
     V3,
 }
+#[cfg(test)]
 impl TryFrom<u8> for ImageVersion {
     type Error = String;
     fn try_from(value: u8) -> CodecResult<Self> {
@@ -46,6 +47,7 @@ impl TryFrom<u8> for ImageVersion {
         }
     }
 }
+#[cfg(test)]
 impl ImageVersion {
     fn record_version(self) -> RecordVersion {
         match self {
@@ -62,6 +64,7 @@ impl ImageVersion {
         }
     }
 }
+#[cfg(test)]
 /// An image format assumption; this does not establish image identity.
 /// V3 requires the marker extracted from the exact target image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +72,7 @@ pub(crate) struct ImageFormat {
     version: ImageVersion,
     marker: Option<u16>,
 }
+#[cfg(test)]
 impl ImageFormat {
     pub(crate) fn version(self) -> ImageVersion {
         self.version
@@ -82,7 +86,8 @@ impl ImageFormat {
         }
     }
 }
-// QSID, offset, width, minimum, maximum, default. First six are v1.
+// QSID, offset, width, minimum, maximum, legacy fixture default.
+// The current defaults are part of the checked-in beta.6 build metadata.
 const FIELDS: [(u16, usize, usize, u16, u16, u16); 10] = [
     (1, 5, 1, 0, 15, 0),
     (2, 6, 2, 1, 1000, 40),
@@ -97,7 +102,9 @@ const FIELDS: [(u16, usize, usize, u16, u16, u16); 10] = [
 ];
 fn field_count(version: RecordVersion) -> usize {
     match version {
+        #[cfg(test)]
         RecordVersion::V1 => 6,
+        #[cfg(test)]
         RecordVersion::V2 => 9,
         RecordVersion::V3 => 10,
     }
@@ -122,6 +129,31 @@ pub(crate) struct SettingsRecord {
     values: [u16; 10],
 }
 impl SettingsRecord {
+    /// Only the version and canonical bytes for the current model are accepted.
+    /// This does not normalize or replace any recorded values.
+    pub(crate) fn decode_current_record(raw: &[u8; 24]) -> CodecResult<Self> {
+        if raw[..5] != *b"QS\x03\x11\xff" {
+            return Err("Expected AK820 settings version 3".into());
+        }
+        let mut result = Self {
+            version: RecordVersion::V3,
+            values: [0; 10],
+        };
+        for &(id, at, width, _, _, _) in &FIELDS {
+            let value = if width == 1 {
+                u16::from(raw[at])
+            } else {
+                u16::from_le_bytes([raw[at], raw[at + 1]])
+            };
+            result.set(id, value)?;
+        }
+        if *raw != result.encode() {
+            return Err("Invalid QS header, reserved bytes or CRC".into());
+        }
+        Ok(result)
+    }
+
+    #[cfg(test)]
     /// Explicit version also defines defaults for completely erased records.
     pub(crate) fn defaults(version: RecordVersion) -> CodecResult<Self> {
         if version == RecordVersion::V3 {
@@ -129,6 +161,7 @@ impl SettingsRecord {
         }
         Ok(Self::raw_defaults(version))
     }
+    #[cfg(test)]
     fn raw_defaults(version: RecordVersion) -> Self {
         Self {
             version,
@@ -138,6 +171,12 @@ impl SettingsRecord {
     pub(crate) fn version(&self) -> RecordVersion {
         self.version
     }
+    /// Bounds for clients of the v3 editor. Defaults come from the exact image.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn bounds(id: u16) -> Option<(u16, u16)> {
+        FIELDS.iter().find(|f| f.0 == id).map(|f| (f.3, f.4))
+    }
+
     pub(crate) fn get(&self, id: u16) -> CodecResult<u16> {
         FIELDS[..field_count(self.version)]
             .iter()
@@ -159,7 +198,9 @@ impl SettingsRecord {
     pub(crate) fn encode(&self) -> [u8; 24] {
         let mut raw = [0; 24];
         raw[..5].copy_from_slice(match self.version {
+            #[cfg(test)]
             RecordVersion::V1 => b"QS\x01\x0b\x3f",
+            #[cfg(test)]
             RecordVersion::V2 => b"QS\x02\x0f\x7f",
             RecordVersion::V3 => b"QS\x03\x11\xff",
         });
@@ -171,6 +212,9 @@ impl SettingsRecord {
         raw[22..].copy_from_slice(&checksum.to_le_bytes());
         raw
     }
+}
+#[cfg(test)]
+impl SettingsRecord {
     /// Decode and normalize to an explicitly chosen target. A valid v1 record
     /// can gain v2 defaults; no v2 record may be silently narrowed to v1.
     pub(crate) fn decode(raw: &[u8], target: RecordVersion) -> CodecResult<Self> {

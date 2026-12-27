@@ -2,17 +2,18 @@
 //!
 //! The 82 physical LED slot addresses below are copied from
 //! `ak820-firmware/qmk-8051-ak820/keyboards/ajazz/ak820/config.h`,
-//! `AK820_RGB_SLOT_MAP`, at firmware v0.6.0-beta.2. The encoder press key
+//! `AK820_RGB_SLOT_MAP`, checked against v0.6.0-beta.6 main. The encoder press key
 //! intentionally has no LED. Values remain an application-local preview until
 //! explicitly applied. Exact Direct v1 palette readback is separate from local
 //! RGB presets and durable settings; the RAM palette has no EEPROM persistence.
 
 use serde::{Deserialize, Serialize};
+#[path = "ak820_rgb/direct.rs"]
 pub(crate) mod direct;
 
 pub(crate) const LED_COUNT: usize = 82;
 pub(crate) const RGB_MAX_BRIGHTNESS: u8 = 160;
-pub(crate) const MAPPING_ID: &str = "ak820-beta2-slot-map-v1";
+pub(crate) const MAPPING_ID: &str = "ak820-beta6-slot-map-v1";
 const MAX_PRESET_BYTES: usize = 16 * 1024;
 pub(crate) const SLOT_MAP: [u8; LED_COUNT] = [
     0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 114, 1, 9, 17, 25, 33, 41, 49, 57, 65, 73,
@@ -20,6 +21,14 @@ pub(crate) const SLOT_MAP: [u8; LED_COUNT] = [
     27, 35, 43, 51, 59, 67, 75, 83, 91, 107, 115, 4, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 108,
     116, 123, 5, 13, 21, 45, 77, 85, 93, 109, 117, 125,
 ];
+
+pub(crate) fn slot_for_matrix(row: u8, col: u8) -> Option<usize> {
+    if row >= 16 || col >= 8 {
+        return None;
+    }
+    let slot = row.checked_mul(8)?.checked_add(col)?;
+    SLOT_MAP.iter().position(|&mapped| mapped == slot)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Rgb(pub [u8; 3]);
@@ -105,17 +114,8 @@ struct Preset {
     colors: Vec<Rgb>,
 }
 
-/// Build deterministic VialRGB Direct fast-set chunks: each payload carries at most 9 HSV triplets.
-/// HSV conversion uses integer arithmetic and brightness has already been capped by `Palette`.
-#[cfg(test)]
-pub(crate) fn direct_packets(palette: &Palette) -> Result<Vec<Vec<u8>>, &'static str> {
-    palette.validate()?;
-    let rgb = palette.rgb_frame()?;
-    frame_packets(&rgb)
-}
-
-/// Build Direct fast-set chunks from a brightness-scaled RGB frame.
-pub(crate) fn frame_packets(frame: &[[u8; 3]; LED_COUNT]) -> Result<Vec<Vec<u8>>, &'static str> {
+/// The compositor has already applied the brightness limit.
+pub(crate) fn validate_frame(frame: &[[u8; 3]; LED_COUNT]) -> Result<(), &'static str> {
     if frame
         .iter()
         .flatten()
@@ -123,16 +123,7 @@ pub(crate) fn frame_packets(frame: &[[u8; 3]; LED_COUNT]) -> Result<Vec<Vec<u8>>
     {
         return Err("RGB channel exceeds firmware limit");
     }
-    let mut packets = Vec::new();
-    for start in (0..LED_COUNT).step_by(9) {
-        let count = (LED_COUNT - start).min(9);
-        let mut packet = vec![0x07, 0x42, start as u8, 0, count as u8];
-        for color in &frame[start..start + count] {
-            packet.extend(rgb_to_hsv(*color));
-        }
-        packets.push(packet);
-    }
-    Ok(packets)
+    Ok(())
 }
 
 pub(crate) fn rgb_to_hsv([r, g, b]: [u8; 3]) -> [u8; 3] {
@@ -171,13 +162,11 @@ mod tests {
         assert!(!m.contains(&104));
     }
     #[test]
-    fn packets_cover_all_leds_with_firmware_bounds() {
-        let p = direct_packets(&Palette::default()).unwrap();
-        assert_eq!(p.len(), 10);
-        assert_eq!(p[0].len(), 32);
-        assert_eq!(p[9].len(), 8);
-        assert_eq!(&p[0][..5], &[7, 0x42, 0, 0, 9]);
-        assert_eq!(&p[9][..5], &[7, 0x42, 81, 0, 1]);
+    fn accepts_the_exact_brightness_limit() {
+        assert_eq!(
+            validate_frame(&[[RGB_MAX_BRIGHTNESS; 3]; LED_COUNT]),
+            Ok(())
+        );
     }
     #[test]
     fn strict_preset_round_trip_and_rejects_bad_brightness() {
@@ -201,10 +190,10 @@ mod tests {
         assert_eq!(p.rgb_frame().unwrap()[0], [0, 0, 0]);
     }
     #[test]
-    fn frame_packets_rejects_channels_over_limit() {
+    fn frame_rejects_channels_over_limit() {
         let mut frame = [[0; 3]; LED_COUNT];
         frame[12][1] = 161;
-        assert!(frame_packets(&frame).is_err());
+        assert!(validate_frame(&frame).is_err());
     }
     #[test]
     fn preset_schema_rejects_wrong_shape_and_extra_or_duplicate_fields() {

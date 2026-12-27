@@ -14,8 +14,7 @@ impl KeycodePicker {
             .on_hover_text(tooltip);
         set_accessible_description(ui, &response, tooltip);
         if response.clicked() && ready {
-            self.advanced_macro_layer = None;
-            self.advanced_slot_picker = Some(kind);
+            self.begin_picker_phase(PickerPhase::ResourceSlots(kind));
         }
 
         if response.hovered() {
@@ -41,22 +40,21 @@ impl KeycodePicker {
         }
     }
 
-    fn layer_macro_assignment_available(&self) -> bool {
+    pub(super) fn layer_macro_assignment_available(&self) -> bool {
         self.ak820_profile
             && self.value_policy == PickerValuePolicy::Any
-            && self.ak820_beta1_source == Ak820Beta1KeycodeSource::Matrix
-            && self.ak820_beta1_keycodes.is_some()
+            && self.ak820_source == Ak820KeycodeSource::Matrix
+            && self.ak820_image.is_some()
             && self.picker_value_supported(0x40f0)
     }
 
     pub(super) fn close_advanced_slot_picker(&mut self) {
-        self.advanced_slot_picker = None;
-        self.advanced_macro_layer = None;
-        self.popup_state.on_close(PopupKey::AdvancedSlot);
+        self.begin_picker_phase(PickerPhase::Action);
+        self.popup_state.on_close(PopupKey::AdvancedSlotWindow);
     }
 
     pub(super) fn close_advanced_slot_picker_on_escape(&mut self, escape_pressed: bool) -> bool {
-        if escape_pressed && self.advanced_slot_picker.is_some() {
+        if escape_pressed && self.advanced_slot_kind().is_some() {
             self.close_advanced_slot_picker();
             return true;
         }
@@ -64,7 +62,7 @@ impl KeycodePicker {
     }
 
     pub(super) fn show_advanced_slot_picker(&mut self, ctx: &egui::Context) {
-        let Some(kind) = self.advanced_slot_picker else {
+        let Some(kind) = self.advanced_slot_kind() else {
             return;
         };
         let mut open = true;
@@ -114,7 +112,7 @@ impl KeycodePicker {
         crate::ui_style::centered_modal_window(
             ctx,
             title,
-            self.popup_state.id(PopupKey::AdvancedSlot),
+            self.popup_state.id(PopupKey::AdvancedSlotWindow),
             &mut open,
             popup_size,
         )
@@ -243,13 +241,12 @@ mod tests {
     #[test]
     fn escape_closes_only_the_advanced_slot_window() {
         let mut picker = KeycodePicker {
-            open: true,
-            advanced_slot_picker: Some(AdvancedSlotKind::Macro),
+            session: Some(PickerSession { destination: PickerDestination::External { target: BindingTarget::Key, grammar: PickerGrammar::Full, native_endpoint: false }, phase: PickerPhase::ResourceSlots(AdvancedSlotKind::Macro), suspended: None }),
             ..Default::default()
         };
 
         assert!(picker.close_advanced_slot_picker_on_escape(true));
-        assert!(picker.open);
-        assert!(picker.advanced_slot_picker.is_none());
+        assert!(picker.is_open());
+        assert!(picker.advanced_slot_kind().is_none());
     }
 }

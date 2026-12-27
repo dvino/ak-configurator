@@ -1,8 +1,102 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+fn field_rect(output: &egui::FullOutput, value: &str) -> egui::Rect {
+    let center = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == value => {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing field {value}; text={:?}",
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(&t.galley.job.text),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            )
+        });
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.rect.contains(center)
+                    && rect.rect.width() > 150.0
+                    && rect.rect.width() < 240.0
+                    && rect.rect.height() > 24.0
+                    && rect.rect.height() < 40.0 =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("actual field background")
+}
+
+#[test]
+fn sm62_timeout_right_edge_matches_shared_hold_field() {
+    let ctx = egui::Context::default();
+    let mut app = EntropyApp::new_inert_for_test();
+    app.app_settings.language = crate::i18n::Language::English;
+    app.display_settings.display_timeout_supported = true;
+    app.display_settings.display_timeout = 4;
+    let render = |app: &mut EntropyApp| {
+        crate::app::discard_texture_deltas(ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.set_width(900.0);
+                        let mut values = [0; 10];
+                        let mut changed = Vec::new();
+                        let mut hold = [350; 2];
+                        sm62_shared_controls(
+                            ui,
+                            0,
+                            &mut values,
+                            &mut changed,
+                            false,
+                            None,
+                            Some(&mut hold),
+                            None,
+                            None,
+                        );
+                        app.draw_sm62_timeout_control(ui);
+                    })
+                });
+            },
+        ))
+    };
+    render(&mut app);
+    let output = render(&mut app);
+    let hold = field_rect(&output, "350 ms");
+    let timeout = field_rect(&output, "10 minutes");
+    assert!(
+        (hold.right() - timeout.right()).abs() < 0.5,
+        "timeout right edge {} differs from hold {}",
+        timeout.right(),
+        hold.right()
+    );
+}
+
 fn frame(app: &mut EntropyApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
-    ctx.run_ui(
+    crate::app::discard_texture_deltas(ctx.run_pass(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -11,12 +105,14 @@ fn frame(app: &mut EntropyApp, ctx: &egui::Context, events: Vec<egui::Event>) ->
             events,
             ..Default::default()
         },
-        |root_ui| {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                app.draw_display_settings_page(ui, ui.max_rect());
+        |ctx| {
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.draw_display_settings_page(ui, ui.max_rect());
+                })
             });
         },
-    )
+    ))
 }
 fn click(app: &mut EntropyApp, ctx: &egui::Context, label: &str) {
     let mut output = frame(app, ctx, vec![]);
@@ -53,6 +149,7 @@ fn click(app: &mut EntropyApp, ctx: &egui::Context, label: &str) {
                     phase: egui::TouchPhase::Move,
                     delta: egui::vec2(0.0, -160.0),
                     modifiers: Default::default(),
+                    source: egui::MouseWheelSource::Unknown,
                 },
             ],
         );
@@ -94,11 +191,17 @@ fn sm62_timeout_failed_set_get_and_mismatch_never_confirm_requested_value() {
         (1, crate::hid::TestHidFault::Disconnect),
     ] {
         let ctx = egui::Context::default();
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&cc);
+        let mut app = EntropyApp::new_inert_for_test();
+        // A disconnect must exercise recovery without enumerating real host HID.
+        let (scan_requests, scans) = std::sync::mpsc::channel();
+        app.test_device_scan_requests = Some(scan_requests);
+        let disconnect = matches!(
+            fault,
+            crate::hid::TestHidFault::Disconnect | crate::hid::TestHidFault::Timeout
+        );
         let (hid, recorder) =
             crate::hid::HidDevice::test_device_with_fault_after_requests(Some((after, fault)));
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.display_settings.sm62_supported = true;
         app.display_settings.display_timeout_supported = true;
         app.display_settings.display_timeout = 6;
@@ -117,10 +220,15 @@ fn sm62_timeout_failed_set_get_and_mismatch_never_confirm_requested_value() {
         assert_ne!(app.display_settings.confirmed_display_timeout, 6);
         let count = recorder.requests().len();
         for _ in 0..3 {
-            let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                egui::CentralPanel::default()
-                    .show_inside(root_ui, |ui| app.draw_sm62_timeout_control(ui));
-            });
+            let output = crate::app::discard_texture_deltas(ctx.run_pass(
+                egui::RawInput::default(),
+                |ctx| {
+                    ctx.root_ui(|ui| {
+                        egui::CentralPanel::default()
+                            .show(ui, |ui| app.draw_sm62_timeout_control(ui))
+                    });
+                },
+            ));
             assert!(
                 output.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.job.text == "!")),
@@ -132,6 +240,11 @@ fn sm62_timeout_failed_set_get_and_mismatch_never_confirm_requested_value() {
             count,
             "painting a failure must not retry"
         );
+        assert_eq!(
+            scans.try_iter().count(),
+            usize::from(disconnect),
+            "transport failure starts discovery once; a readback mismatch does not"
+        );
     }
 }
 
@@ -139,14 +252,16 @@ fn sm62_timeout_failed_set_get_and_mismatch_never_confirm_requested_value() {
 fn sm62_timeout_unsupported_control_never_queues_and_does_not_mutate_defaults() {
     let _storage = crate::app::app_storage::ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-    let mut app = EntropyApp::new(&cc);
+    let mut app = EntropyApp::new_inert_for_test();
     let (hid, recorder) = crate::hid::HidDevice::test_device();
-    app.hid_device = Some(hid);
+    app.hid_device = Some(hid.into());
     let before = app.display_settings.clone();
-    let _ = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-        egui::CentralPanel::default().show_inside(root_ui, |ui| app.draw_sm62_timeout_control(ui));
-    });
+    ctx.run_pass(egui::RawInput::default(), |ctx| {
+        ctx.root_ui(|ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.draw_sm62_timeout_control(ui))
+        });
+    })
+    .drop_without_applying_deltas();
     assert_eq!(app.display_settings, before);
     assert!(recorder.requests().is_empty());
     assert_eq!(
@@ -165,8 +280,7 @@ fn sm62_timeout_real_dropdown_queues_each_index_and_reloads_without_other_writes
     ] {
         for index in 0..8u8 {
             let ctx = egui::Context::default();
-            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-            let mut app = EntropyApp::new(&cc);
+            let mut app = EntropyApp::new_inert_for_test();
             app.app_settings.language = lang;
             let mut fonts = egui::FontDefinitions::default();
             fonts.families.insert(
@@ -188,7 +302,7 @@ fn sm62_timeout_real_dropdown_queues_each_index_and_reloads_without_other_writes
                 crate::app::app_state::load_display_settings(&hid, &qsids).unwrap();
             let before = app.display_settings.clone();
             let request_start = recorder.requests().len();
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             frame(&mut app, &ctx, vec![]);
             frame(&mut app, &ctx, vec![]);
             assert_eq!(
@@ -248,7 +362,7 @@ fn sm62_timeout_real_dropdown_queues_each_index_and_reloads_without_other_writes
                 .iter()
                 .any(|r| r[1] == 0x0A && u16::from_le_bytes([r[2], r[3]]) == DISPLAY_TIMEOUT_QSID));
             let loaded = crate::app::app_state::load_display_settings(
-                app.hid_device.as_ref().unwrap(),
+                app.hid_device.as_ref().unwrap().as_vial().unwrap(),
                 &qsids,
             )
             .unwrap();
@@ -265,19 +379,20 @@ fn sm62_timeout_real_dropdown_queues_each_index_and_reloads_without_other_writes
 fn sm62_timeout_saved_check_is_hidden_but_generic_saved_status_is_retained() {
     let _storage = crate::app::app_storage::ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-    let mut app = EntropyApp::new(&cc);
+    let mut app = EntropyApp::new_inert_for_test();
     let (hid, _) = crate::hid::HidDevice::test_device();
-    app.hid_device = Some(hid);
+    app.hid_device = Some(hid.into());
     app.display_settings.sm62_supported = true;
     app.display_settings.display_timeout_supported = true;
     app.queue_display_setting_write("timeout".into(), DISPLAY_TIMEOUT_QSID, 0, 1);
     // Do not poll completion yet: the real queue must still paint progress.
     for _ in 0..2 {
-        let output = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            egui::CentralPanel::default()
-                .show_inside(root_ui, |ui| app.draw_sm62_timeout_control(ui));
-        });
+        let output =
+            crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+                ctx.root_ui(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.draw_sm62_timeout_control(ui))
+                });
+            }));
         assert!(
             output.shapes.iter().any(|s| matches!(&s.shape,
             egui::Shape::Path(p) if p.stroke.width == 3.0 && p.points.len() >= 8)),
@@ -294,21 +409,22 @@ fn sm62_timeout_saved_check_is_hidden_but_generic_saved_status_is_retained() {
         Some(super::super::settings_write_queue::SettingsWriteStatus::Saved)
     ));
     let draw = |app: &mut EntropyApp, timeout: bool| {
-        ctx.run_ui(egui::RawInput::default(), |root_ui| {
-            let ctx = root_ui.ctx().clone();
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                if timeout {
-                    app.draw_sm62_timeout_control(ui);
-                } else {
-                    app.draw_settings_write_status(
-                        ui,
-                        DISPLAY_TIMEOUT_QSID,
-                        crate::ui_style::ResponsiveMetrics::from_ctx(&ctx),
-                        false,
-                    );
-                }
+        crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+            ctx.root_ui(|ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if timeout {
+                        app.draw_sm62_timeout_control(ui);
+                    } else {
+                        app.draw_settings_write_status(
+                            ui,
+                            DISPLAY_TIMEOUT_QSID,
+                            crate::ui_style::ResponsiveMetrics::from_ctx(ctx),
+                            false,
+                        );
+                    }
+                })
             });
-        })
+        }))
     };
     let checks = |out: &egui::FullOutput| {
         out.shapes

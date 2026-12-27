@@ -13,7 +13,7 @@ impl EntropyApp {
             &[("device", &device_name)],
         );
 
-        egui::Area::new(egui::Id::new("bluetooth_reconnect_status"))
+        egui::Area::new(egui::Id::unique("bluetooth_reconnect_status"))
             .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -22.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -60,7 +60,8 @@ impl EntropyApp {
         let layout = application_layout.as_ref().unwrap_or(layout);
         let viewport = ui.max_rect();
         let avail = viewport.size();
-        // Settings keep their vertical origin while the Layout-tab selector is hidden.
+        // This reserve belongs only to the Layout tab's application selector.
+        // Config/Advanced use their own shared navigation-to-content spacing.
         let application_layout_settings_reserve_h = if self.application_layout_editor_active {
             58.0
         } else {
@@ -122,7 +123,6 @@ impl EntropyApp {
         let padding = geometry.padding;
         let main_tabs_h = 32.0_f32;
         let layer_bar_h = 68.0_f32;
-        let top_reserved_h = LAYOUT_TOP_RESERVED_H + application_layout_settings_reserve_h;
         let top_base_y = viewport.top() + 6.0;
         self.last_layout_geometry = Some((offset_x, offset_y, unit, padding));
 
@@ -130,13 +130,10 @@ impl EntropyApp {
             ui,
             layout,
             ctx,
-            layout_chrome::LayoutChromeGeometry {
-                top_base_y,
-                main_tabs_h,
-                layer_bar_h,
-                top_reserved_h,
-                viewport,
-            },
+            top_base_y,
+            main_tabs_h,
+            layer_bar_h,
+            viewport,
         ) {
             return;
         }
@@ -145,7 +142,7 @@ impl EntropyApp {
         let editable = self
             .hid_device
             .as_ref()
-            .and_then(crate::hid::HidDevice::ak820_failure)
+            .and_then(|session| session.ak820_failure())
             .is_none();
         #[cfg(target_arch = "wasm32")]
         let editable = true;
@@ -154,64 +151,4 @@ impl EntropyApp {
         });
     }
 
-    pub(super) fn draw_placeholder(&mut self, ui: &mut egui::Ui) {
-        let key_w = 52.0_f32;
-        let key_h = 52.0_f32;
-        let gap = 6.0_f32;
-        let total_w = 6.0 * (key_w + gap);
-        let start_x = (ui.available_width() - total_w * 2.0 - 40.0) / 2.0;
-        let start_y = ui.min_rect().top() + 40.0;
-
-        let mut keys: Vec<(usize, egui::Rect, egui::Response)> = vec![];
-        for half in 0..2_usize {
-            let half_offset = if half == 0 { 0.0 } else { total_w + 40.0 };
-            for row in 0..4_usize {
-                for col in 0..6_usize {
-                    let key_idx = half * 24 + row * 6 + col;
-                    let rect = egui::Rect::from_min_size(
-                        egui::pos2(
-                            start_x + half_offset + col as f32 * (key_w + gap),
-                            start_y + row as f32 * (key_h + gap),
-                        ),
-                        Vec2::new(key_w, key_h),
-                    );
-                    let response = ui.allocate_rect(rect, Sense::click());
-                    keys.push((key_idx, rect, response));
-                }
-            }
-        }
-
-        for (key_idx, _, response) in &keys {
-            if response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if response.clicked() {
-                self.selected_key = Some((self.selected_layer, *key_idx));
-            }
-        }
-
-        let painter = ui.painter();
-        for (key_idx, rect, _) in &keys {
-            let is_selected = self.selected_key == Some((self.selected_layer, *key_idx));
-            let bg = if is_selected {
-                Color32::from_rgb(70, 110, 190)
-            } else {
-                Color32::from_gray(45)
-            };
-            painter.rect(
-                *rect,
-                6.0,
-                bg,
-                Stroke::new(1.0_f32, Color32::from_gray(80)),
-                egui::StrokeKind::Inside,
-            );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("K{key_idx}"),
-                FontId::proportional(11.0),
-                Color32::WHITE,
-            );
-        }
-    }
 }

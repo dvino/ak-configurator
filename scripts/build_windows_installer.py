@@ -13,7 +13,7 @@ from ak820_package_metadata import provenance_bytes
 from package_ak820_candidate import ROOT, check_architecture
 from windows_signing import CERT_THUMBPRINT, sign_report, thumbprint, validate_timestamp_url, verify_file, verify_signed_payload
 from verify_ak820_release_candidate import (expected_static_files, expected_runtime_identity,
-    normalize_runtime_profiles, sha256, verify_internal_checksums, verify_cava_source,
+    sha256, verify_internal_checksums, verify_cava_source,
     verify_windows_audio_sources)
 
 PLATFORM = "windows-x86_64"
@@ -84,8 +84,7 @@ def read_candidate(archive, version, commit, allow_dirty, platform=PLATFORM):
     required = {'format': 'ak-configurator-desktop-candidate-1', 'platform': platform,
         'application_version': version, 'source_commit': commit,
         'source_repository': 'https://github.com/dvino/ak-configurator',
-        'firmware_release': firmware['release'], 'firmware_commit': firmware['tag_commit'],
-        'firmware_tag_object': firmware['tag_object'], 'firmware_provenance_sha256': sha256(provenance_bytes()),
+        'firmware_release': firmware['release'], 'firmware_provenance_sha256': sha256(provenance_bytes()),
         'binary_sha256': sha256(binary), 'audio_helper': {**cava_identity, 'path': 'audio/cava.exe', 'sha256': sha256(cava)}}
     if any(manifest.get(k) != v for k, v in required.items()) or not isinstance(manifest.get('source_dirty'), bool):
         raise ValueError('Candidate provenance or runtime binary identity mismatch')
@@ -95,10 +94,11 @@ def read_candidate(archive, version, commit, allow_dirty, platform=PLATFORM):
     if not isinstance(runtime, dict):
         raise ValueError('Runtime identity is not an object')
     identity = expected_runtime_identity(platform)
-    expected_runtime = {'format': 'ak-configurator-self-check-1', 'platform': platform,
+    expected_runtime = {'format': 'ak-configurator-self-check-2', 'platform': platform,
         'application_version': version, 'status': 'passed', 'hardware_access': False,
         'network_access': False, **identity}
-    if any(normalize_runtime_profiles(runtime).get(k) != v for k, v in expected_runtime.items()):
+    if (any(runtime.get(k) != v for k, v in expected_runtime.items())
+            or runtime.get('hardware_access') is not False or runtime.get('network_access') is not False):
         raise ValueError('Runtime identity mismatch')
     return contents, manifest, sha256(raw)
 

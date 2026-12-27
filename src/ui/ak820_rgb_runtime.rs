@@ -1,17 +1,23 @@
 //! Native scene playback borrows the application's existing HID handle for a
 //! single frame. Settings work always gets the next opportunity to use it.
 use super::*;
-use crate::ak820_openrgb_bridge::{Bridge, Status as BridgeStatus};
-use crate::ak820_rgb_audio::{self as audio, Capture, Options as AudioOptions};
+use crate::ak820_openrgb_bridge::Bridge;
+use crate::ak820_rgb_audio::{Capture, Options as AudioOptions};
 use crate::ak820_rgb_compositor::Scene;
 use crate::ak820_rgb_scheduler::{Frame, FrameScheduler, FRAME_INTERVAL_MS, SUSPEND_GAP_MS};
-use crate::hid::{Ak820RgbRestoreResult, Ak820RgbStream, Ak820RgbStreamResult, HidDevice};
+use crate::ak820_rgb_source::Input;
+#[cfg(test)]
+use crate::hid::HidDevice;
+use crate::hid::{Ak820RgbRestoreResult, Ak820RgbStream, Ak820RgbStreamResult};
 use chrono::Timelike;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant, SystemTime};
+
+#[path = "ak820_rgb_pending.rs"]
+mod pending;
 
 struct Playback {
     scene: Scene,
@@ -20,7 +26,7 @@ struct Playback {
     last_tick: Instant,
     last_wall_tick: SystemTime,
     generation: u64,
-    demo_profile: Option<ak820_beta1_profiles::ProfileId>,
+    demo_profile: Option<ak820_profile::ProfileId>,
     demo: bool,
     owned: Option<Ak820RgbStream>,
     once: Option<SingleFrame>,
@@ -32,64 +38,8 @@ enum SingleFrame {
     Base,
 }
 
-enum Input {
-    Scene,
-    Static(Frame),
-    Music {
-        capture: Capture,
-        options: AudioOptions,
-    },
-    MusicDemo(AudioOptions),
-    OpenRgb {
-        bridge: Bridge,
-        last: Option<Frame>,
-    },
-}
-
-impl Input {
-    fn frame(&mut self, scene: &Scene, elapsed: u64, minute: u16) -> Result<Option<Frame>, String> {
-        let brightness = scene.brightness_at(minute);
-        match self {
-            Self::Static(frame) => Ok(Some(*frame)),
-            Self::Scene => scene
-                .render(elapsed, minute)
-                .map(Some)
-                .map_err(str::to_owned),
-            Self::Music { capture, options } => capture
-                .poll()
-                .map(|bars| bars.map(|bars| audio::render(&bars, options, brightness))),
-            Self::MusicDemo(options) => Ok(Some(audio::render(
-                &audio::demo_bars(elapsed),
-                options,
-                brightness,
-            ))),
-            Self::OpenRgb { bridge, last } => {
-                let snapshot = bridge.poll();
-                match snapshot.status {
-                    BridgeStatus::Listening | BridgeStatus::Connected => {
-                        if snapshot.frame.is_some() {
-                            *last = snapshot.frame;
-                        }
-                        Ok(last.map(|frame| {
-                            frame.map(|rgb| {
-                                rgb.map(|value| {
-                                    (u16::from(value) * u16::from(brightness) / 255) as u8
-                                })
-                            })
-                        }))
-                    }
-                    BridgeStatus::Fault(error) => Err(format!("OpenRGB: {error}")),
-                    BridgeStatus::Disconnected | BridgeStatus::Stopped => {
-                        Err("OpenRGB source disconnected".into())
-                    }
-                }
-            }
-        }
-    }
-}
-
 struct FrameResult {
-    hid: HidDevice,
+    hid: crate::device_session::DeviceSession,
     generation: u64,
     outcome: Result<Ak820RgbStreamResult, String>,
     elapsed_ms: u64,
@@ -116,7 +66,7 @@ struct RestoreRequest {
 }
 
 struct RestoreResult {
-    hid: HidDevice,
+    hid: crate::device_session::DeviceSession,
     generation: u64,
     outcome: Result<Ak820RgbRestoreResult, String>,
 }
@@ -128,7 +78,7 @@ struct RestoreTask {
 }
 
 struct PaletteResult {
-    hid: HidDevice,
+    hid: crate::device_session::DeviceSession,
     generation: u64,
     image: crate::ak820::ImageContract,
     restored: bool,
@@ -140,7 +90,16 @@ struct PaletteTask {
     generation: u64,
 }
 
+struct LightingNotice {
+    generation: u64,
+    shown: Instant,
+    ru: &'static str,
+    en: &'static str,
+}
+
 pub(super) struct Runtime {
+    notice: Option<LightingNotice>,
+    pending: Option<Box<pending::Click>>,
     clock: Instant,
     playback: Option<Playback>,
     scheduler: FrameScheduler,
@@ -163,6 +122,8 @@ impl Default for Runtime {
         Self {
             clock: Instant::now(),
             playback: None,
+            pending: None,
+            notice: None,
             scheduler: FrameScheduler::default(),
             task: None,
             off: None,
@@ -184,11 +145,15 @@ impl EntropyApp {
             .map(|(_, _, s)| s)
     }
 
-    pub(super) fn ak820_rgb_direct_capture_source(&self) -> Option<String> {
+    pub(super) fn ak820_rgb_current_capture(&self) -> Option<&crate::ak820_rgb::direct::Snapshot> {
         self.ak820_rgb_runtime
             .direct_capture
             .as_ref()
-            .map(|(generation, image, _)| format!("{:?}; connection {}", image, generation))
+            .filter(|(generation, image, _)| {
+                *generation == self.connection_generation
+                    && Some(*image) == self.ak820_display_image()
+            })
+            .map(|(_, _, s)| s)
     }
 
     /// Transfer the unique HID owner to one cancellable worker. A sidecar has
@@ -198,6 +163,10 @@ impl EntropyApp {
         ctx: &egui::Context,
         restore: Option<crate::ak820_rgb::direct::Snapshot>,
     ) {
+        if self.ak820_os_indicator_owns_hid() {
+            self.defer_rgb(pending::Action::Palette(restore));
+            return;
+        }
         if self.ak820_rgb_scene_running() || !self.ak820_rgb_scene_can_start() {
             return;
         }
@@ -219,13 +188,14 @@ impl EntropyApp {
         let repaint = ctx.clone();
         std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
-            let _hid_lock = hid.macos_hid_operation_lock();
+            let _hid_lock = hid.as_vial().map(|h| h.macos_hid_operation_lock());
             let restored = restore.is_some();
             let outcome = (|| -> anyhow::Result<_> {
                 if let Some(palette) = restore {
-                    hid.ak820_restore_direct_palette_with_cancel(&palette, &flag)?;
+                    hid.require_vial()?
+                        .ak820_restore_direct_palette_with_cancel(&palette, &flag)?;
                 }
-                hid.ak820_direct_snapshot_with_cancel(&flag)
+                hid.require_vial()?.ak820_direct_snapshot_with_cancel(&flag)
             })()
             .map_err(|e| format!("{e:#}"));
             let _ = sender.send(PaletteResult {
@@ -242,10 +212,7 @@ impl EntropyApp {
             cancel,
             generation,
         });
-        self.ak820_rgb_status(
-            "Операция с отдельной палитрой Direct в ОЗУ…",
-            "Direct RAM palette operation in progress…",
-        );
+        self.ak820_rgb_status("Проверяем палитру…", "Checking the palette…");
     }
 
     fn poll_ak820_rgb_palette(&mut self) {
@@ -260,8 +227,8 @@ impl EntropyApp {
                 let task = self.ak820_rgb_runtime.palette_task.take().unwrap();
                 if task.generation == self.connection_generation {
                     self.ak820_rgb_status(
-                        "Обработчик Direct завершился. Подключитесь заново.",
-                        "Direct worker exited. Connect again.",
+                        "Связь с клавиатурой потеряна. Подключитесь снова.",
+                        "Keyboard connection lost. Reconnect to continue.",
                     );
                 }
                 self.resume_pending_device_connect();
@@ -279,8 +246,8 @@ impl EntropyApp {
         self.hid_device = Some(result.hid);
         if task.cancel.load(Ordering::Acquire) {
             self.ak820_rgb_status(
-                "Операция Direct отменена. Запись не повторяется.",
-                "Direct operation cancelled. Writes are not retried.",
+                "Действие с палитрой отменено.",
+                "Palette operation cancelled.",
             );
         } else {
             match result.outcome {
@@ -288,12 +255,14 @@ impl EntropyApp {
                     self.ak820_rgb_runtime.direct_capture =
                         Some((result.generation, result.image, snapshot));
                     if result.restored {
-                        self.ak820_rgb_status("82 цвета Direct восстановлены в ОЗУ и прочитаны обратно; режим и EEPROM не изменены. Показ светодиодов не проверен.",
-                            "82 Direct colors restored in RAM and read back; mode and EEPROM unchanged. Physical LED display unverified.");
+                        self.ak820_rgb_status(
+                            "Все 82 цвета применены и проверены. Режим не менялся.",
+                            "All 82 colors were applied and verified. The mode is unchanged.",
+                        );
                     } else {
                         self.ak820_rgb_status(
-                            "82 цвета Direct прочитаны согласованно. Режим и EEPROM не изменены.",
-                            "82 Direct colors read coherently. Mode and EEPROM unchanged.",
+                            "Палитра считана. Все 82 цвета проверены.",
+                            "Palette loaded. All 82 colors verified.",
                         );
                     }
                 }
@@ -301,8 +270,8 @@ impl EntropyApp {
                     log::warn!("AK820 Direct palette operation stopped: {error}");
                     self.ak820_rgb_scene_stop();
                     self.ak820_rgb_status(
-                        "Ошибка Direct: операция остановлена. Прочитайте устройство заново.",
-                        "Direct error: operation stopped. Read the device again.",
+                        "Не удалось проверить палитру. Заново прочитайте настройки клавиатуры.",
+                        "Could not verify the palette. Read keyboard settings again.",
                     );
                 }
             }
@@ -318,6 +287,14 @@ impl EntropyApp {
 
     pub(crate) fn ak820_rgb_scene_running(&self) -> bool {
         self.ak820_rgb_runtime.playback.is_some()
+    }
+
+    /// Only a continuing scene shares the gaps between whole frames. A
+    /// one-shot palette, shutdown or restore keeps uninterrupted priority.
+    pub(super) fn ak820_rgb_continuous(&self) -> bool {
+        self.ak820_rgb_runtime.playback.as_ref().is_some_and(|p| {
+            !p.demo && p.once.is_none() && p.generation == self.connection_generation
+        })
     }
 
     fn ak820_rgb_other_work_pending(&self) -> bool {
@@ -347,20 +324,45 @@ impl EntropyApp {
             return false;
         }
         if self.ak820_demo {
-            return self
-                .ak820_demo_profile
-                .is_some_and(|p| ak820_beta1_profiles::has_feature(p, "vialrgb-direct"));
+            return self.ak820_demo_profile.is_some_and(|p| {
+                p == ak820_profile::ProfileId::Main
+                    && crate::ak820::ImageContract::Beta6.volatile_rgb()
+            });
         }
         matches!(self.connect_state, ConnectState::Idle)
+            && self.rgb_uncertain != Some(self.connection_generation)
+            && !self.rgb_exit_pending
             && !self.ak820_rgb_other_work_pending()
             && self.hid_device.as_ref().is_some_and(|h| {
-                h.ak820_editing_ready()
-                    && h.ak820_image()
-                        .is_some_and(|i| i.profile().is_some() && i.rgb_modes().contains(&1))
+                h.ak820_editing_ready() && h.ak820_image().is_some_and(|i| i.volatile_rgb())
             })
     }
 
-    fn ak820_rgb_status(&mut self, ru: &str, en: &str) {
+    pub(super) fn ak820_rgb_notice(&self, ru: bool) -> Option<&'static str> {
+        if self.rgb_uncertain == Some(self.connection_generation) {
+            return Some(if ru {
+                "Изменение не подтверждено. Снова прочитайте настройки клавиатуры."
+            } else {
+                "Lighting change unconfirmed. Read keyboard settings again."
+            });
+        }
+        let notice = self.ak820_rgb_runtime.notice.as_ref()?;
+        (notice.generation == self.connection_generation
+            && notice.shown.elapsed() < Duration::from_secs(12))
+        .then_some(if ru { notice.ru } else { notice.en })
+    }
+
+    pub(super) fn ak820_rgb_status(&mut self, ru: &'static str, en: &'static str) {
+        // The global status is hidden while an editor is on screen. Show
+        // short localized feedback here without raw audio or system errors.
+        self.ak820_rgb_runtime.notice =
+            (!self.ak820_rgb_scene_running() && !self.ak820_demo).then(|| LightingNotice {
+                generation: self.connection_generation,
+                shown: Instant::now(),
+                ru,
+                en,
+            });
+
         self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
             ru
         } else {
@@ -370,10 +372,14 @@ impl EntropyApp {
     }
 
     pub(crate) fn ak820_rgb_scene_start(&mut self, scene: Scene) {
+        if self.ak820_os_indicator_owns_hid() {
+            self.defer_rgb(pending::Action::Scene(scene));
+            return;
+        }
         if scene.validate().is_err() || !self.ak820_rgb_scene_can_start() {
             self.ak820_rgb_status(
-                "Сцену нельзя запустить: проверьте параметры и состояние подключения.",
-                "Cannot start scene: check its parameters and connection state.",
+                "Проверьте параметры сцены и подключение клавиатуры.",
+                "Check the scene settings and keyboard connection.",
             );
             return;
         }
@@ -403,15 +409,16 @@ impl EntropyApp {
     /// A base palette uses the same cancellable worker and device-priority
     /// scheduler as playback. The GUI never waits for its HID transactions.
     pub(super) fn ak820_rgb_apply_base(&mut self, frame: Frame) {
+        if self.ak820_os_indicator_owns_hid() {
+            self.defer_rgb(pending::Action::Base(frame));
+            return;
+        }
         if self.ak820_rgb_scene_running() || !self.ak820_rgb_scene_can_start() {
             return;
         }
         if self.ak820_demo {
             self.ak820_rgb_runtime.preview = Some(frame);
-            self.ak820_rgb_status(
-                "Демо: предпросмотр обновлён; устройство не затронуто.",
-                "Demo preview updated; no device was contacted.",
-            );
+            self.ak820_rgb_status("Пример обновлён на экране.", "Preview updated.");
             return;
         }
         let now = Instant::now();
@@ -430,10 +437,34 @@ impl EntropyApp {
         self.ak820_rgb_runtime
             .scheduler
             .resume(self.ak820_rgb_runtime.clock.elapsed().as_millis() as u64);
-        self.ak820_rgb_status(
-            "Применение основы RGB в ОЗУ…",
-            "Applying base RGB colors to RAM…",
-        );
+        self.ak820_rgb_status("Применяем цвета…", "Applying colors…");
+    }
+
+    pub(super) fn ak820_rgb_music_running(&self) -> bool {
+        matches!(
+            self.ak820_rgb_runtime.playback.as_ref().map(|p| &p.input),
+            Some(Input::Music { .. } | Input::MusicDemo(_))
+        )
+    }
+
+    pub(super) fn ak820_rgb_music_visuals(&mut self, source: &AudioOptions) {
+        if let Some(Input::Music { options, .. } | Input::MusicDemo(options)) = self
+            .ak820_rgb_runtime
+            .playback
+            .as_mut()
+            .map(|p| &mut p.input)
+        {
+            options.color = source.color;
+            options.colors = source.colors;
+            options.display = source.display;
+        }
+    }
+
+    pub(super) fn ak820_openrgb_status(&self) -> Option<crate::ak820_openrgb_bridge::Status> {
+        match &self.ak820_rgb_runtime.playback.as_ref()?.input {
+            Input::OpenRgb { bridge, .. } => Some(bridge.poll().status),
+            _ => None,
+        }
     }
 
     pub(super) fn ak820_rgb_music_start(
@@ -442,18 +473,21 @@ impl EntropyApp {
         options: AudioOptions,
         test: bool,
     ) {
+        if self.ak820_os_indicator_owns_hid() {
+            self.defer_rgb(pending::Action::Music(scene, options, test));
+            return;
+        }
         if scene.validate().is_err()
             || options.validate().is_err()
             || !self.ak820_rgb_scene_can_start()
         {
             self.ak820_rgb_status(
-                "Музыка недоступна: проверьте подключение и параметры.",
-                "Music is unavailable: check connection and settings.",
+                "Проверьте настройки светомузыки и подключение клавиатуры.",
+                "Check music settings and the keyboard connection.",
             );
             return;
         }
-        // Demo always remains device-free; system capture is still explicit
-        // and separate from the no-capture test spectrum.
+        let test = test || self.ak820_demo;
         let input = if test {
             Input::MusicDemo(options)
         } else {
@@ -461,8 +495,8 @@ impl EntropyApp {
                 Ok(capture) => Input::Music { capture, options },
                 Err(error) => {
                     self.ak820_rgb_status(
-                        "Не удалось включить захват системного звука.",
-                        "Could not start system audio capture.",
+                        "Нет звука. Проверьте папку audio, устройство вывода и разрешения.",
+                        "Cannot start audio. Check the audio folder, output device and permissions.",
                     );
                     self.status_msg.push_str(&format!(" {error}"));
                     return;
@@ -475,23 +509,27 @@ impl EntropyApp {
         }
         self.ak820_rgb_status(
             if test {
-                "Тестовый спектр включён; звук не захватывается."
+                "Тестовый сигнал включён. Захват звука выключен."
             } else {
-                "Музыка включена: захватывается системный звук, без записи и передачи."
+                "Светомузыка использует системный звук без записи и передачи."
             },
             if test {
-                "Test spectrum started; no audio is captured."
+                "Test signal active. Audio capture is off."
             } else {
-                "Music started: system audio capture is active, without recording or transmission."
+                "Music uses playback audio without saving or uploading it."
             },
         );
     }
 
     pub(super) fn ak820_rgb_openrgb_start(&mut self, scene: Scene, port: u16) {
-        if scene.validate().is_err() || port == 0 || !self.ak820_rgb_scene_can_start() {
+        if self.ak820_os_indicator_owns_hid() {
+            self.defer_rgb(pending::Action::OpenRgb(scene, port));
+            return;
+        }
+        if scene.validate().is_err() || port < 1024 || !self.ak820_rgb_scene_can_start() {
             self.ak820_rgb_status(
-                "OpenRGB недоступен: проверьте подключение и порт.",
-                "OpenRGB is unavailable: check connection and port.",
+                "Проверьте подключение и номер порта OpenRGB.",
+                "Check the connection and OpenRGB port number.",
             );
             return;
         }
@@ -499,8 +537,8 @@ impl EntropyApp {
             Ok(bridge) => bridge,
             Err(error) => {
                 self.ak820_rgb_status(
-                    "Не удалось открыть локальный порт OpenRGB.",
-                    "Could not open the local OpenRGB port.",
+                    "Порт OpenRGB недоступен. Выберите другой свободный порт.",
+                    "OpenRGB port unavailable. Choose a free port.",
                 );
                 self.status_msg.push_str(&format!(" {error}"));
                 return;
@@ -516,6 +554,45 @@ impl EntropyApp {
         );
     }
 
+    pub(super) fn ak820_rgb_apps_start(
+        &mut self,
+        desktop: Scene,
+        rules: crate::ak820_rgb_apps::Playback,
+        preview: Option<usize>,
+    ) {
+        if self.ak820_os_indicator_owns_hid() {
+            self.defer_rgb(pending::Action::Applications(desktop, rules, preview));
+            return;
+        }
+        if self.ak820_rgb_scene_running() || !self.ak820_rgb_scene_can_start() {
+            return;
+        }
+        self.ak820_rgb_scene_start(desktop);
+        if let Some(playback) = self.ak820_rgb_runtime.playback.as_mut() {
+            playback.input = Input::Applications {
+                rules,
+                demo: self.ak820_demo,
+                active: if self.ak820_demo { preview } else { None },
+            };
+        }
+    }
+    pub(super) fn ak820_rgb_apps_running(&self) -> bool {
+        matches!(
+            self.ak820_rgb_runtime.playback.as_ref().map(|p| &p.input),
+            Some(Input::Applications { .. })
+        )
+    }
+    pub(super) fn ak820_rgb_demo_focus(&mut self, index: Option<usize>) {
+        if let Some(Playback {
+            input: Input::Applications {
+                active, demo: true, ..
+            },
+            ..
+        }) = self.ak820_rgb_runtime.playback.as_mut()
+        {
+            *active = index;
+        }
+    }
     pub(super) fn ak820_rgb_input_label(&self, ru: bool) -> Option<String> {
         if self.ak820_rgb_runtime.restore.is_some() || self.ak820_rgb_runtime.restore_task.is_some()
         {
@@ -532,6 +609,13 @@ impl EntropyApp {
             .playback
             .as_ref()
             .map(|p| match &p.input {
+                Input::Applications { active, .. } => match (active.is_some(), ru) {
+                    (true, true) => "Сцена приложения",
+                    (true, false) => "App scene",
+                    (false, true) => "Обычная сцена",
+                    (false, false) => "Desktop scene",
+                }
+                .into(),
                 Input::Scene => if ru { "Сцена" } else { "Scene" }.into(),
                 Input::Static(_) => if ru {
                     "Основа RGB"
@@ -590,8 +674,8 @@ impl EntropyApp {
         if scene.validate().is_err() {
             self.ak820_rgb_scene_stop();
             self.ak820_rgb_status(
-                "Воспроизведение остановлено: параметры сцены недопустимы.",
-                "Playback stopped: scene parameters are invalid.",
+                "Сцена остановлена. Проверьте её настройки.",
+                "Scene stopped. Check its settings.",
             );
         } else if let Some(p) = self.ak820_rgb_runtime.playback.as_mut() {
             p.scene = scene;
@@ -599,6 +683,7 @@ impl EntropyApp {
     }
 
     pub(crate) fn ak820_rgb_scene_stop(&mut self) {
+        self.ak820_rgb_runtime.pending = None;
         self.ak820_rgb_runtime.playback = None;
         self.ak820_rgb_runtime.off = None;
         self.ak820_rgb_runtime.restore = None;
@@ -615,6 +700,10 @@ impl EntropyApp {
     }
 
     pub(crate) fn ak820_rgb_scene_off(&mut self) {
+        if self.ak820_os_indicator_owns_hid() && !self.ak820_rgb_scene_running() {
+            self.defer_rgb(pending::Action::Off);
+            return;
+        }
         let owned = self
             .ak820_rgb_runtime
             .playback
@@ -638,8 +727,8 @@ impl EntropyApp {
             });
         } else {
             self.ak820_rgb_status(
-                "RGB остановлен. Выключение недоступно, пока устройство занято или не проверено.",
-                "RGB stopped. Off is unavailable while the device is busy or unverified.",
+                "Не удалось выключить подсветку. Проверьте соединение.",
+                "Could not switch off the lights. Check the keyboard connection.",
             );
         }
     }
@@ -665,8 +754,8 @@ impl EntropyApp {
                 self.ak820_rgb_scene_stop();
                 if task.generation == self.connection_generation {
                     self.ak820_rgb_status(
-                        "RGB остановлен: обработчик устройства завершился. Подключитесь заново.",
-                        "RGB stopped: device worker exited. Connect again.",
+                        "Связь с клавиатурой потеряна. Подключитесь снова.",
+                        "Keyboard connection lost. Reconnect to continue.",
                     );
                 }
                 self.resume_pending_device_connect();
@@ -700,12 +789,12 @@ impl EntropyApp {
                         self.ak820_rgb_scene_stop();
                         match once {
                             SingleFrame::Off => self.ak820_rgb_status(
-                                "Подсветка выключена в ОЗУ; сохранённые настройки не изменены.",
-                                "Lighting is off in RAM; saved settings are unchanged.",
+                                "Подсветка выключена до отключения клавиатуры.",
+                                "Lighting is off until the keyboard is disconnected.",
                             ),
                             SingleFrame::Base => self.ak820_rgb_status(
-                                "Основа RGB применена в ОЗУ; сохранённые настройки не изменены.",
-                                "Base RGB colors applied to RAM; saved settings are unchanged.",
+                                "Основа сцены применена до отключения клавиатуры.",
+                                "Base RGB colors applied until the keyboard is disconnected.",
                             ),
                         }
                     }
@@ -723,21 +812,25 @@ impl EntropyApp {
                     off.owned = None;
                 } else {
                     self.ak820_rgb_status(
-                        "RGB остановлен при передаче управления. Запустите источник снова.",
-                        "RGB stopped while yielding control. Start the source again.",
+                        "Сцена остановлена для другой операции.",
+                        "Playback stopped for another operation.",
                     );
                 }
             }
             Ok(Ak820RgbStreamResult::OwnershipLost) => {
                 self.ak820_rgb_scene_stop();
-                self.ak820_rgb_status("RGB остановлен: режим подсветки изменён на клавиатуре. Прочитайте настройки заново.",
-                    "RGB stopped: keyboard lighting mode changed. Read settings again.");
+                self.ak820_rgb_status(
+                    "Режим на клавиатуре изменился. Заново прочитайте настройки.",
+                    "The keyboard mode changed. Read settings again.",
+                );
             }
             Err(error) => {
                 log::warn!("AK820 RGB stream stopped: {error}");
                 self.ak820_rgb_scene_stop();
-                self.ak820_rgb_status("Ошибка RGB: запись остановлена; состояние цветов неизвестно. Прочитайте устройство заново.",
-                    "RGB error: writes stopped; color state is unknown. Read the device again.");
+                self.ak820_rgb_status(
+                    "Не удалось проверить цвета. Снова прочитайте настройки клавиатуры.",
+                    "Could not verify the colors. Read keyboard settings again.",
+                );
             }
         }
         self.resume_pending_device_connect();
@@ -771,18 +864,26 @@ impl EntropyApp {
         match result.outcome {
             Ok(Ak820RgbRestoreResult::Restored(mode)) => {
                 self.rgb_settings.effect = u16::from(mode[0]);
-                if mode[0] != 0 { self.rgb_settings.last_enabled_effect = u16::from(mode[0]); }
+                if mode[0] != 0 {
+                    self.rgb_settings.last_enabled_effect = u16::from(mode[0]);
+                }
                 self.rgb_settings.speed = mode[2];
                 self.rgb_settings.hue = mode[3];
                 self.rgb_settings.saturation = mode[4];
                 self.rgb_settings.brightness = mode[5];
                 self.ak820_rgb_runtime.preview = None;
-                self.ak820_rgb_status("Прежняя подсветка восстановлена; постоянная память не перезаписывалась.", "Previous lighting restored; persistent memory was not rewritten.");
+                self.ak820_rgb_status("Прежний эффект восстановлен.", "Previous effect restored.");
             }
-            Ok(_) => self.ak820_rgb_status("RGB остановлен. Возврат отменён: состояние изменилось или прежняя палитра недоступна.", "RGB stopped. Restoration cancelled: state changed or the previous palette is unavailable."),
+            Ok(_) => self.ak820_rgb_status(
+                "Сцена остановлена. Прежний эффект недоступен.",
+                "Scene stopped. The previous effect is unavailable.",
+            ),
             Err(error) => {
                 log::warn!("AK820 RGB explicit restore failed: {error}");
-                self.ak820_rgb_status("Возврат эффекта не выполнен. Прочитайте устройство заново.", "Effect restoration failed. Read the device again.");
+                self.ak820_rgb_status(
+                    "Не удалось вернуть эффект. Снова прочитайте настройки.",
+                    "Could not restore the effect. Read settings again.",
+                );
             }
         }
         self.resume_pending_device_connect();
@@ -796,7 +897,7 @@ impl EntropyApp {
             return;
         };
         let backup_open = ctx.data(|d| {
-            d.get_temp::<bool>(egui::Id::new(super::ak820_backup_inspection::OPEN_ID))
+            d.get_temp::<bool>(egui::Id::unique(super::ak820_backup_inspection::OPEN_ID))
                 .unwrap_or(false)
         });
         if request.generation != self.connection_generation
@@ -810,8 +911,8 @@ impl EntropyApp {
             || self.modal_or_popup_open(ctx)
         {
             self.ak820_rgb_status(
-                "Возврат эффекта отменён: состояние изменилось.",
-                "Effect restoration cancelled: state changed.",
+                "Режим изменился. Возврат эффекта отменён.",
+                "Mode changed. Effect restoration cancelled.",
             );
             return;
         }
@@ -828,9 +929,10 @@ impl EntropyApp {
         let generation = request.generation;
         std::thread::spawn(move || {
             #[cfg(target_os = "macos")]
-            let _hid_lock = hid.macos_hid_operation_lock();
+            let _hid_lock = hid.as_vial().map(|h| h.macos_hid_operation_lock());
             let outcome = hid
-                .ak820_restore_rgb_stream(&owned, &flag)
+                .require_vial()
+                .and_then(|h| h.ak820_restore_rgb_stream(&owned, &flag))
                 .map_err(|e| format!("{e:#}"));
             let _ = sender.send(RestoreResult {
                 hid,
@@ -849,6 +951,11 @@ impl EntropyApp {
     /// Called after all normal native tasks. UI demo calls this too, with no
     /// HID handle or background work. Nothing starts without an explicit click.
     pub(super) fn tick_ak820_rgb_scene(&mut self, ctx: &egui::Context) {
+        // An accepted click timestamps the new source. Sample the tick
+        // clocks afterwards so its first frame cannot look like a clock rollback.
+        if !self.headless && !self.exit_after_hid_write && !self.ak820_os_indicator_owns_hid() {
+            self.resume_rgb_after_indicator(ctx);
+        }
         self.tick_ak820_rgb_scene_at(ctx, Instant::now(), SystemTime::now(), {
             let now = chrono::Local::now();
             (now.hour() * 60 + now.minute()) as u16
@@ -864,6 +971,13 @@ impl EntropyApp {
     ) {
         if self.headless || self.exit_after_hid_write {
             self.ak820_rgb_scene_stop();
+            return;
+        }
+        // The layout indicator briefly owns this exact connection. Leave
+        // stop/off/restore and the source intact until its reply is checked.
+        // On return the usual generation, sleep gap and failure gates apply.
+        if self.ak820_os_indicator_owns_hid() {
+            ctx.request_repaint_after(Duration::from_millis(20));
             return;
         }
         if let Some(task) = &self.ak820_rgb_runtime.palette_task {
@@ -903,8 +1017,8 @@ impl EntropyApp {
                 });
             } else {
                 self.ak820_rgb_status(
-                    "Выключение RGB отменено: устройство занято или состояние изменилось.",
-                    "RGB Off cancelled: device is busy or its state changed.",
+                    "Клавиатура занята или отключена. Выключение отменено.",
+                    "Keyboard busy or disconnected. Lighting change cancelled.",
                 );
             }
         }
@@ -922,8 +1036,8 @@ impl EntropyApp {
         {
             self.ak820_rgb_scene_stop();
             self.ak820_rgb_status(
-                "RGB остановлен после паузы или изменения подключения. Запустите сцену снова.",
-                "RGB stopped after a suspension or connection change. Start the scene again.",
+                "Воспроизведение остановлено после паузы или смены устройства.",
+                "Playback stopped after a pause or connection change.",
             );
             return;
         }
@@ -935,15 +1049,19 @@ impl EntropyApp {
             .last_wall_tick = wall_now;
         ctx.request_repaint_after(Duration::from_millis(FRAME_INTERVAL_MS));
         let backup_open = ctx.data(|d| {
-            d.get_temp::<bool>(egui::Id::new(super::ak820_backup_inspection::OPEN_ID))
+            d.get_temp::<bool>(egui::Id::unique(super::ak820_backup_inspection::OPEN_ID))
                 .unwrap_or(false)
         });
         if !self.ak820_demo
             && (self.ak820_rgb_other_work_pending() || backup_open || self.modal_or_popup_open(ctx))
         {
             self.ak820_rgb_runtime.scheduler.pause();
-            if let Some(task) = &self.ak820_rgb_runtime.task {
-                task.cancel.store(true, Ordering::Release);
+            // Merely opening a menu must not tear down music or leave half
+            // an RGB transaction. Complete the active frame before yielding.
+            if self.ak820_rgb_other_work_pending() || backup_open {
+                if let Some(task) = &self.ak820_rgb_runtime.task {
+                    task.cancel.store(true, Ordering::Release);
+                }
             }
             return;
         }
@@ -952,9 +1070,13 @@ impl EntropyApp {
             && !self
                 .hid_device
                 .as_ref()
-                .is_some_and(HidDevice::ak820_editing_ready)
+                .is_some_and(|h| h.ak820_editing_ready())
         {
             self.ak820_rgb_scene_stop();
+            self.ak820_rgb_status(
+                "Подсветка остановлена. Проверьте подключение и снова прочитайте настройки.",
+                "Lighting stopped. Check the connection and read settings again.",
+            );
             return;
         }
         let p = self.ak820_rgb_runtime.playback.as_mut().unwrap();
@@ -967,11 +1089,19 @@ impl EntropyApp {
         ) {
             Ok(frame) => frame,
             Err(error) => {
+                let audio = matches!(p.input, Input::Music { .. });
                 self.ak820_rgb_scene_stop();
-                self.ak820_rgb_status(
-                    "Источник RGB остановлен. Для продолжения запустите его заново.",
-                    "RGB source stopped. Start it again to continue.",
-                );
+                if audio {
+                    self.ak820_rgb_status(
+                        "Звук недоступен. Проверьте устройство вывода и разрешения.",
+                        "Audio unavailable. Check your output device and permissions.",
+                    );
+                } else {
+                    self.ak820_rgb_status(
+                        "Источник подсветки отключён. Проверьте его настройки.",
+                        "Lighting source stopped. Check the source settings.",
+                    );
+                }
                 self.status_msg.push_str(&format!(" {error}"));
                 return;
             }
@@ -1016,9 +1146,10 @@ impl EntropyApp {
         std::thread::spawn(move || {
             let started = Instant::now();
             #[cfg(target_os = "macos")]
-            let _hid_lock = hid.macos_hid_operation_lock();
+            let _hid_lock = hid.as_vial().map(|h| h.macos_hid_operation_lock());
             let outcome = hid
-                .ak820_stream_rgb_frame(&frame, owned.as_ref(), &worker_cancel)
+                .require_vial()
+                .and_then(|h| h.ak820_stream_rgb_frame(&frame, owned.as_ref(), &worker_cancel))
                 .map_err(|e| format!("{e:#}"));
             let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             let _ = sender.send(FrameResult {
@@ -1038,40 +1169,80 @@ impl EntropyApp {
 }
 
 #[cfg(test)]
+pub(super) fn script_lighting(log: &crate::hid::TestHidRecorder, fail: bool, fail_indicator: bool) {
+    let mut fake = crate::ak820_rgb::direct::tests::Fake::default();
+    if fail {
+        fake.fail_chunk = Some(0);
+    }
+    let mut mode = [2, 0, 50, 90, 255, 160];
+    log.respond_by(move |p| {
+        if p[..2] == [0xfd, 2] {
+            if fail_indicator {
+                return Some(Err("simulated FD02 failure".into()));
+            }
+            let mut r = [0; 32];
+            r[..10].copy_from_slice(&[0xfd, 2, 1, 0, p[4], 0xa8, 0xb8, 0x0b, 0, 0x10]);
+            Some(Ok(r))
+        } else if p[..2] == [0xfd, 1] {
+            let mut r = [0; 32];
+            r[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]);
+            Some(Ok(r))
+        } else if p[..2] == [8, 0x41] {
+            let mut r = *p;
+            r[2..8].copy_from_slice(&mode);
+            Some(Ok(r))
+        } else if p[..2] == [7, 0x41] {
+            mode.copy_from_slice(&p[2..8]);
+            Some(Ok(*p))
+        } else {
+            Some(fake.send(p).map_err(|e| e.to_string()))
+        }
+    });
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::ak820_beta1_profiles::ProfileId;
+    use crate::app::ak820_profile::ProfileId;
 
     fn direct_app() -> (EntropyApp, crate::hid::TestHidRecorder) {
+        live_app(false)
+    }
+    fn live_app(fail: bool) -> (EntropyApp, crate::hid::TestHidRecorder) {
         let mut app = EntropyApp::new_inert_for_test();
-        let (hid, log) = HidDevice::test_beta3_ak820_device(ProfileId::Main, true);
-        let mut fake = crate::ak820_rgb::direct::tests::Fake::default();
-        let mut mode = [2, 0, 50, 90, 255, 160];
-        log.respond_by(move |p| {
-            if p[..2] == [0xfd, 1] {
-                let mut r = [0; 32];
-                r[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]);
-                Some(Ok(r))
-            } else if p[..2] == [8, 0x41] {
-                let mut r = *p;
-                r[2..8].copy_from_slice(&mode);
-                Some(Ok(r))
-            } else if p[..2] == [7, 0x41] {
-                mode.copy_from_slice(&p[2..8]);
-                Some(Ok(*p))
-            } else {
-                Some(fake.send(p).map_err(|e| e.to_string()))
-            }
-        });
-        app.hid_device = Some(hid);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        script_lighting(&log, fail, false);
+        app.hid_device = Some(hid.into());
         app.connect_state = ConnectState::Idle;
         (app, log)
     }
 
     #[test]
+    fn notices_are_localized_private_and_bound_to_the_current_session() {
+        let (mut app, log) = direct_app();
+        app.ak820_rgb_openrgb_start(Scene::default(), 0);
+        assert!(app.ak820_rgb_notice(true).unwrap().contains("порт"));
+        assert!(app.ak820_rgb_notice(false).unwrap().contains("port"));
+        app.status_msg.push_str(" simulated raw diagnostic");
+        assert!(!app.ak820_rgb_notice(false).unwrap().contains("diagnostic"));
+        assert!(!app.ak820_rgb_scene_running());
+        assert!(log.requests().is_empty());
+        app.ak820_rgb_runtime.notice.as_mut().unwrap().shown -= Duration::from_secs(13);
+        assert!(app.ak820_rgb_notice(true).is_none());
+        app.rgb_uncertain = Some(app.connection_generation);
+        assert!(app
+            .ak820_rgb_notice(true)
+            .unwrap()
+            .contains("не подтверждено"));
+        assert!(!app.ak820_rgb_controls_ready());
+        app.connection_generation += 1;
+        assert!(app.ak820_rgb_notice(false).is_none());
+    }
+
+    #[test]
     fn base_palette_uses_one_worker_then_stops_without_nvm_or_repeated_frames() {
-        for beta3 in [false, true] {
-            let (mut app, log) = if beta3 { direct_app() } else { live_app(false) };
+        {
+            let (mut app, log) = direct_app();
             let ctx = egui::Context::default();
             app.ak820_rgb_apply_base([[40, 90, 120]; 82]);
             assert!(app.ak820_rgb_scene_running());
@@ -1088,12 +1259,8 @@ mod tests {
             let sent = log.requests();
             assert!(sent.iter().all(|p| p[0] != 9));
             assert_eq!(sent.iter().filter(|p| p[..2] == [7, 0x41]).count(), 1);
-            if beta3 {
-                assert_eq!(sent.iter().filter(|p| p[..2] == [7, 0x45]).count(), 1);
-                assert!(!sent.iter().any(|p| p[..2] == [7, 0x42]));
-            } else {
-                assert_eq!(sent.iter().filter(|p| p[..2] == [7, 0x42]).count(), 10);
-            }
+            assert_eq!(sent.iter().filter(|p| p[..2] == [7, 0x45]).count(), 1);
+            assert!(!sent.iter().any(|p| p[..2] == [7, 0x42]));
             app.tick_ak820_rgb_scene(&ctx);
             assert_eq!(log.requests().len(), sent.len());
             assert_eq!(app.rgb_settings.effect, 1);
@@ -1217,27 +1384,6 @@ mod tests {
         assert!(!app.ak820_rgb_scene_owns_hid());
     }
 
-    fn live_app(fail: bool) -> (EntropyApp, crate::hid::TestHidRecorder) {
-        let mut app = EntropyApp::new_inert_for_test();
-        let (hid, log) = HidDevice::test_beta2_ak820_device(ProfileId::Main, true);
-        let mut mode = [2, 0, 50, 90, 255, 160];
-        log.respond_by(move |p| {
-            let mut r = *p;
-            match (p[0], p[1]) {
-                (0xFD, 1) => r[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]),
-                (8, 0x41) => r[2..8].copy_from_slice(&mode),
-                (7, 0x41) => mode.copy_from_slice(&p[2..8]),
-                (7, 0x42) if fail => return Some(Err("scripted RGB timeout".into())),
-                (7, 0x42) => {}
-                _ => return Some(Err("unexpected RGB test request".into())),
-            }
-            Some(Ok(r))
-        });
-        app.hid_device = Some(hid);
-        app.connect_state = ConnectState::Idle;
-        (app, log)
-    }
-
     fn finish_frame(app: &mut EntropyApp) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while app.ak820_rgb_scene_owns_hid() && Instant::now() < deadline {
@@ -1253,21 +1399,17 @@ mod tests {
     #[test]
     fn rgb_runtime_profile_gate_and_headless_are_enforced_before_start() {
         let mut app = EntropyApp::new_inert_for_test();
-        for (profile, direct) in [
-            (ProfileId::Main, true),
-            (ProfileId::Game, true),
-            (ProfileId::Mmo, true),
-            (ProfileId::Creative, true),
-            (ProfileId::Typing, false),
-            (ProfileId::Code, false),
-            (ProfileId::Pointer, false),
-            (ProfileId::Onehand, false),
-            (ProfileId::Shortcuts, false),
-            (ProfileId::Multios, false),
+        use crate::ak820::ImageContract;
+        for (image, direct) in [
+            (ImageContract::Beta6, true),
+            (ImageContract::Beta5(ProfileId::Main), false),
+            (ImageContract::Beta3(ProfileId::Main), false),
+            (ImageContract::Beta2(ProfileId::Game), false),
+            (ImageContract::Alpha3, false),
         ] {
-            let (hid, log) = HidDevice::test_beta2_ak820_device(profile, true);
-            app.hid_device = Some(hid);
-            assert_eq!(app.ak820_rgb_scene_can_start(), direct, "{profile:?}");
+            let (hid, log) = HidDevice::test_loaded_ak820_image(image);
+            app.hid_device = Some(hid.into());
+            assert_eq!(app.ak820_rgb_scene_can_start(), direct, "{image:?}");
             app.headless = true;
             assert!(!app.ak820_rgb_scene_can_start());
             app.ak820_rgb_scene_start(Scene::default());
@@ -1336,7 +1478,7 @@ mod tests {
     fn rgb_runtime_backup_pause_discards_pending_frame_and_resumes_fresh() {
         let (mut app, log) = live_app(false);
         let ctx = egui::Context::default();
-        let key = egui::Id::new(super::super::ak820_backup_inspection::OPEN_ID);
+        let key = egui::Id::unique(super::super::ak820_backup_inspection::OPEN_ID);
         app.ak820_rgb_scene_start(Scene::default());
         ctx.data_mut(|d| d.insert_temp(key, true));
         app.tick_ak820_rgb_scene(&ctx);
@@ -1350,8 +1492,8 @@ mod tests {
         assert!(app.hid_device.is_none());
         finish_frame(&mut app);
         let requests = log.requests();
-        let packet = requests.iter().find(|p| p[..2] == [7, 0x42]).unwrap();
-        assert_eq!(&packet[5..8], &[0, 255, 160]);
+        let packet = requests.iter().find(|p| p[..2] == [7, 0x44]).unwrap();
+        assert_eq!(&packet[6..9], &[0, 255, 160]);
         app.ak820_rgb_scene_stop();
     }
 
@@ -1380,20 +1522,21 @@ mod tests {
         let (mut app, log) = live_app(false);
         let ctx = egui::Context::default();
         app.ak820_rgb_scene_start(Scene::default());
-        app.keycode_picker.open = true;
+        app.keycode_picker
+            .open_full_key_picker(crate::keycode_picker::KeycodeTab::Basic);
         app.tick_ak820_rgb_scene(&ctx);
         assert!(app.ak820_rgb_scene_running());
         assert!(!app.ak820_rgb_scene_owns_hid());
         assert!(log.requests().is_empty());
-        app.keycode_picker.open = false;
+        app.keycode_picker.close_from_backdrop();
         app.tick_ak820_rgb_scene(&ctx);
         finish_frame(&mut app);
         assert_eq!(
             log.requests()
                 .iter()
-                .filter(|p| p[..2] == [7, 0x42])
+                .filter(|p| p[..2] == [7, 0x44])
                 .count(),
-            10
+            11
         );
         app.ak820_rgb_scene_stop();
     }
@@ -1411,7 +1554,7 @@ mod tests {
         app.connection_generation = 1;
         assert!(tx
             .send(FrameResult {
-                hid: old,
+                hid: old.into(),
                 generation: 0,
                 outcome: Ok(Ak820RgbStreamResult::Cancelled),
                 elapsed_ms: 1
@@ -1446,11 +1589,11 @@ mod tests {
         app.tick_ak820_rgb_scene(&ctx);
         assert_eq!(count, log.requests().len());
         let requests = log.requests();
-        let packets: Vec<_> = requests.iter().filter(|p| p[..2] == [7, 0x42]).collect();
-        assert!(packets.len() >= 10);
-        assert!(packets[packets.len() - 10..]
+        let packets: Vec<_> = requests.iter().filter(|p| p[..2] == [7, 0x44]).collect();
+        assert!(packets.len() >= 11);
+        assert!(packets[packets.len() - 11..]
             .iter()
-            .all(|p| p[5..].iter().all(|&b| b == 0)));
+            .all(|p| p[6..].iter().all(|&b| b == 0)));
         assert!(!requests.iter().any(|p| p[0] == 9));
     }
 
@@ -1584,7 +1727,7 @@ mod tests {
         app.ak820_rgb_stop_and_restore();
         ctx.data_mut(|d| {
             d.insert_temp(
-                egui::Id::new(super::super::ak820_backup_inspection::OPEN_ID),
+                egui::Id::unique(super::super::ak820_backup_inspection::OPEN_ID),
                 true,
             )
         });

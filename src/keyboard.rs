@@ -3,11 +3,90 @@ use serde::{Deserialize, Serialize};
 
 use crate::firmware::FirmwareProtocol;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum KeyBinding {
     Vial(u16),
     Rmk(rmk_types::action::KeyAction),
+    Rynk(rmk_types_rynk::action::KeyAction),
+    /// Vial native v2 timing is a resolved packed u64, never a v1 u32.
+    /// The source index is retained for round trips, but revalidated on writes.
+    VialTapHold {
+        tap: rmk_types::action::Action,
+        hold: rmk_types::action::Action,
+        profile: VialMorseProfile,
+    },
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VialMorseProfile {
+    pub raw: u64,
+    pub index: u8,
+}
+
+#[cfg(test)]
+mod version_compat_model_tests {
+    use super::*;
+    #[test]
+    fn version_compat_v1_profile_is_part_of_binding_equality() {
+        use rmk_types::action::{Action, KeyAction};
+        let a = KeyBinding::Rmk(KeyAction::TapHold(
+            Action::User(144),
+            Action::User(145),
+            180.into(),
+        ));
+        let b = KeyBinding::Rmk(KeyAction::TapHold(
+            Action::User(144),
+            Action::User(145),
+            200.into(),
+        ));
+        assert_ne!(
+            a, b,
+            "profile change must not be skipped by preset/layer writers"
+        );
+    }
+    #[test]
+    fn version_compat_snapshot_retains_full_profile_and_index() {
+        let json = r#"{"VialTapHold":{"tap":{"User":180},"hold":{"User":144},"profile":{"raw":35184372089032,"index":0}}}"#;
+        let binding: KeyBinding = serde_json::from_str(json).expect("lossless Vial v2 tap hold");
+        assert_eq!(
+            serde_json::to_value(binding).unwrap(),
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        );
+        assert!(!binding.is_no());
+    }
+}
+
+// Firmware's KeyAction equality intentionally ignores timing for combo matching.
+// Editor/snapshot equality must retain it, otherwise a profile-only edit vanishes.
+impl PartialEq for KeyBinding {
+    fn eq(&self, other: &Self) -> bool {
+        use rmk_types::action::KeyAction;
+        match (*self, *other) {
+            (Self::Rmk(KeyAction::TapHold(a, b, p)), Self::Rmk(KeyAction::TapHold(c, d, q))) => {
+                a == c && b == d && p == q
+            }
+            (Self::Rmk(a), Self::Rmk(b)) => a == b,
+            (Self::Vial(a), Self::Vial(b)) => a == b,
+            // Firmware equality is for matching, not editor identity. Preserve
+            // every native field (including TapHold timing) in host snapshots.
+            (Self::Rynk(a), Self::Rynk(b)) => crate::rynk::keycode::identical(a, b),
+            (
+                Self::VialTapHold {
+                    tap: a,
+                    hold: b,
+                    profile: p,
+                },
+                Self::VialTapHold {
+                    tap: c,
+                    hold: d,
+                    profile: q,
+                },
+            ) => a == c && b == d && p == q,
+            _ => false,
+        }
+    }
+}
+impl Eq for KeyBinding {}
 
 impl Default for KeyBinding {
     fn default() -> Self {
@@ -31,21 +110,34 @@ impl KeyBinding {
     pub fn vial_keycode(self) -> u16 {
         match self {
             Self::Vial(value) => value,
-            Self::Rmk(_) => 0,
+            Self::Rmk(_) | Self::Rynk(_) | Self::VialTapHold { .. } => 0,
         }
+    }
+
+    pub fn is_vial_native(self) -> bool {
+        matches!(self, Self::Rmk(_) | Self::VialTapHold { .. })
     }
 
     pub fn rmk_action(self) -> Option<rmk_types::action::KeyAction> {
         match self {
-            Self::Vial(_) => None,
+            Self::Vial(_) | Self::Rynk(_) | Self::VialTapHold { .. } => None,
             Self::Rmk(action) => Some(action),
+        }
+    }
+
+    pub fn rynk_action(self) -> Option<rmk_types_rynk::action::KeyAction> {
+        match self {
+            Self::Rynk(action) => Some(action),
+            Self::Vial(_) | Self::Rmk(_) | Self::VialTapHold { .. } => None,
         }
     }
 
     pub fn is_no(self) -> bool {
         match self {
             Self::Vial(value) => value == 0,
+            Self::VialTapHold { .. } => false,
             Self::Rmk(action) => matches!(action, rmk_types::action::KeyAction::No),
+            Self::Rynk(action) => matches!(action, rmk_types_rynk::action::KeyAction::No),
         }
     }
 
@@ -122,6 +214,9 @@ pub struct LiveFeatures {
     // Runtime-only: never trust a definition/disk cache to authorize host commands.
     #[serde(skip)]
     pub extended_host_protocol: bool,
+    // A cached/failed QMK query cannot prove absence of firmware metadata.
+    #[serde(skip)]
+    pub qmk_settings_confirmed: bool,
     #[serde(default)]
     pub time: bool,
     #[serde(default)]
@@ -159,6 +254,12 @@ pub struct KeyboardLayout {
     pub encoders: Vec<PhysicalEncoder>,
     pub layers: Vec<Vec<KeyBinding>>, // layers[layer][key_idx] = key binding
     pub encoder_layers: Vec<Vec<u16>>, // encoder_layers[layer][encoder_visual_idx] = keycode (Vial)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_encoder_layers: Vec<Vec<KeyBinding>>,
+    /// Native backing for the complete matrix, including descriptor holes.
+    /// Visible keys are updated through set_key_binding and overlaid on capture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_matrix_layers: Vec<Vec<KeyBinding>>,
     /// Layer names from descriptor/firmware when available.
     #[serde(default)]
     pub layer_names: Vec<String>,
@@ -498,6 +599,18 @@ fn parse_live_features_from_json(json: &serde_json::Value) -> LiveFeatures {
 }
 
 impl KeyboardLayout {
+    pub fn get_encoder_binding(&self, layer: usize, index: usize) -> KeyBinding {
+        self.native_encoder_layers.get(layer).and_then(|l| l.get(index)).copied()
+            .unwrap_or_else(|| self.get_encoder_keycode(layer, index).into())
+    }
+
+    pub fn set_encoder_binding(&mut self, layer: usize, index: usize, binding: KeyBinding) {
+        self.set_encoder_keycode(layer, index, binding.vial_keycode());
+        if self.native_encoder_layers.len() <= layer {
+            self.native_encoder_layers.resize_with(layer + 1, || vec![KeyBinding::default(); self.encoders.len()]);
+        }
+        if let Some(slot) = self.native_encoder_layers[layer].get_mut(index) { *slot = binding; }
+    }
     pub fn get_keycode(&self, layer: usize, key_idx: usize) -> u16 {
         self.layers
             .get(layer)
@@ -557,6 +670,9 @@ impl KeyboardLayout {
     }
 
     pub fn set_encoder_keycode(&mut self, layer: usize, encoder_visual_idx: usize, keycode: u16) {
+        if let Some(slot) = self.native_encoder_layers.get_mut(layer).and_then(|l| l.get_mut(encoder_visual_idx)) {
+            *slot = keycode.into();
+        }
         if self.encoder_layers.len() <= layer {
             self.encoder_layers
                 .resize_with(layer + 1, || vec![0; self.encoders.len()]);
@@ -756,6 +872,7 @@ impl KeyboardLayout {
                         } else {
                             title
                         };
+                        let label = crate::universal_symbols::qmk_label(&name, &label);
                         CustomKeycode { name, label, title }
                     })
                     .collect()
@@ -781,6 +898,8 @@ impl KeyboardLayout {
             encoders,
             layers: vec![vec![KeyBinding::default(); num_keys]; 4],
             encoder_layers: vec![],
+            native_encoder_layers: Vec::new(),
+            native_matrix_layers: Vec::new(),
             layer_names,
             custom_keycodes,
             layout_options,
@@ -987,6 +1106,60 @@ mod tests {
 }
 
 #[cfg(test)]
+mod qmk_universal_label_tests {
+    use super::*;
+
+    #[test]
+    fn parsed_qmk_labels_reach_keycaps_without_changing_custom_slots_or_definition() {
+        let json = serde_json::json!({
+            "matrix": {"rows": 1, "cols": 1},
+            "layouts": {"keymap": [["0,0"]]},
+            "customKeycodes": [
+                {"name": "EH_RSRV", "shortName": "", "title": "Reserved"},
+                {"name": "LG_SYNC", "shortName": "RuEn\nSync", "title": "Sync language"},
+                {"name": "LG_DOT", "shortName": "RuEn\n.", "title": "Send ."},
+                {"name": "LG_SET_EN", "shortName": "RuEn\nEn", "title": "Set English language"},
+                {"name": "LG_RU_BE", "shortName": "RuEn\nБ", "title": "Send Б"},
+                {"name": "OTHER", "shortName": "RuEn\nSync", "title": "Another action"}
+            ]
+        });
+        let original = json.clone();
+        let layout = KeyboardLayout::from_vial_json(&json).unwrap();
+        assert_eq!(json, original);
+        let expected = [
+            "",
+            "Universal\nSync",
+            "Universal\n.",
+            "Universal\nEN",
+            "Universal\nб",
+            "RuEn\nSync",
+        ];
+        assert_eq!(layout.custom_keycodes.len(), expected.len());
+        for (index, (custom, label)) in layout.custom_keycodes.iter().zip(expected).enumerate() {
+            assert_eq!(
+                custom.name,
+                json["customKeycodes"][index]["name"].as_str().unwrap()
+            );
+            assert_eq!(
+                custom.title,
+                json["customKeycodes"][index]["title"].as_str().unwrap()
+            );
+            assert_eq!(custom.label, label);
+            if !label.is_empty() {
+                assert_eq!(
+                    crate::keycode::keycode_label_with_names(
+                        0x7E00 + index as u16,
+                        &layout.custom_keycodes,
+                        &[]
+                    ),
+                    label
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod live_protocol_metadata_tests {
     use super::*;
 
@@ -994,14 +1167,17 @@ mod live_protocol_metadata_tests {
     fn host_protocol_permission_is_never_restored_from_serialized_metadata() {
         let metadata = LiveFeatures {
             extended_host_protocol: true,
+            qmk_settings_confirmed: true,
             time: true,
             ..Default::default()
         };
         let serialized = serde_json::to_string(&metadata).unwrap();
         assert!(!serialized.contains("extended_host_protocol"));
+        assert!(!serialized.contains("qmk_settings_confirmed"));
         let restored: LiveFeatures =
-            serde_json::from_str(r#"{"extended_host_protocol":true,"time":true}"#).unwrap();
+            serde_json::from_str(r#"{"extended_host_protocol":true,"qmk_settings_confirmed":true,"time":true}"#).unwrap();
         assert!(!restored.extended_host_protocol);
+        assert!(!restored.qmk_settings_confirmed);
         assert!(restored.time);
     }
 }

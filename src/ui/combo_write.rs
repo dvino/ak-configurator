@@ -8,9 +8,9 @@ pub(super) enum ComboWritePlan {
 }
 
 fn combo_entry_is_writable(entry: &ComboEntry) -> bool {
-    let trigger_count = entry.keys.iter().filter(|&&keycode| keycode != 0).count();
+    let trigger_count = entry.trigger_bindings().filter(|&key| key != 0u16.into()).count();
     let is_empty = trigger_count == 0 && entry.output.is_no();
-    is_empty || ((2..=4).contains(&trigger_count) && !entry.output.is_no())
+    is_empty || (trigger_count >= 2 && !entry.output.is_no())
 }
 
 pub(super) fn next_combo_write(
@@ -58,7 +58,7 @@ pub(super) struct ComboWriteTask {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct ComboWriteResult {
-    pub(super) hid_device: Option<crate::hid::HidDevice>,
+    pub(super) hid_device: Option<crate::device_session::DeviceSession>,
     pub(super) index: usize,
     pub(super) entry: ComboEntry,
     pub(super) revision: u64,
@@ -70,6 +70,7 @@ impl EntropyApp {
         self.combo_dirty = true;
         self.combo_edit_revision = self.combo_edit_revision.wrapping_add(1);
         self.combo_attempted_revision = None;
+        self.combo_undo_recovery = None;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -93,6 +94,7 @@ impl EntropyApp {
         self.hid_write_task_active()
             || self.qmk_settings_write_pending()
             || !self.pending_layer_name_writes.is_empty()
+            || self.pending_universal_geometry.is_some()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -117,7 +119,7 @@ impl EntropyApp {
         let revision = self.combo_edit_revision;
         let Some(plan) = super::app_lifecycle::combo_write_lifecycle_plan(
             self.combo_dirty,
-            self.keycode_picker.open,
+            self.keycode_picker.is_open(),
             &self.combo_entries,
             &self.combo_synced_entries,
         ) else {
@@ -127,6 +129,7 @@ impl EntropyApp {
             ComboWritePlan::Clean => {
                 self.combo_dirty = false;
                 self.combo_attempted_revision = None;
+                self.combo_undo_recovery = None;
             }
             ComboWritePlan::Incomplete { index } => {
                 self.combo_attempted_revision = Some(revision);
@@ -138,6 +141,11 @@ impl EntropyApp {
             }
             ComboWritePlan::Write { index, entry } => {
                 self.combo_attempted_revision = Some(revision);
+                // Approve the entire dirty revision before the first SET.
+                if let Err(reason) = self.check_combo_action_assignments() {
+                    self.status_msg = reason;
+                    return;
+                }
                 let Some(hid_device) = self.hid_device.take() else {
                     self.status_msg = crate::i18n::tr_catalog_format(
                         self.app_settings.language,
@@ -154,21 +162,32 @@ impl EntropyApp {
                 };
 
                 let task_entry = entry.clone();
+                // Snapshot the whole pending revision, not just the selected
+                // slot. Every worker revalidates its own snapshot, so a newer
+                // edit while the handle is borrowed cannot reuse stale approval.
+                let pending_entries: Vec<_> = self.combo_entries.iter().enumerate()
+                    .filter(|(i, entry)| self.combo_synced_entries.get(*i) != Some(*entry) && combo_entry_is_writable(entry))
+                    .map(|(index, entry)| (index, entry.clone()))
+                    .collect();
                 let supports_rmk_combo_layers = self.supports_rmk_combo_layers;
                 let (sender, receiver) = std::sync::mpsc::channel();
+                let event_pause = hid_device.pause_application_event_polling();
                 std::thread::spawn(move || {
+                    let _event_pause = event_pause;
                     #[cfg(target_os = "macos")]
                     let _hid_lock = hid_device.macos_hid_operation_lock();
 
-                    let write_result = hid_device
-                        .set_combo_binding(index as u8, task_entry.keys, task_entry.output)
-                        .and_then(|_| {
-                            if supports_rmk_combo_layers {
-                                hid_device.set_rmk_combo_layer(index as u8, task_entry.layer)
-                            } else {
-                                Ok(())
-                            }
-                        });
+                    let write_result = (|| -> anyhow::Result<()> {
+                        for (index, entry) in &pending_entries {
+                            hid_device.preflight_combo_entry((*index).try_into()?, entry, true, supports_rmk_combo_layers)?;
+                        }
+                        hid_device.set_combo_entry(
+                            index as u8,
+                            &task_entry,
+                            true,
+                            supports_rmk_combo_layers,
+                        )
+                    })();
                     let disconnected = write_result
                         .as_ref()
                         .err()
@@ -251,6 +270,7 @@ impl EntropyApp {
                 );
                 self.combo_attempted_revision = None;
                 if !self.combo_dirty {
+                    self.combo_undo_recovery = None;
                     self.status_msg = crate::i18n::tr_catalog(
                         self.app_settings.language,
                         "status_messages.combos_saved",
@@ -278,9 +298,10 @@ mod tests {
 
     fn combo(keys: [u16; 4], output: u16) -> ComboEntry {
         ComboEntry {
-            keys,
+            keys: keys.map(crate::keyboard::KeyBinding::Vial),
             output: output.into(),
             layer: None,
+            ..Default::default()
         }
     }
 

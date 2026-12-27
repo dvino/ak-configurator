@@ -1,8 +1,5 @@
-//! Exact installed-image contracts for the wired AK820.
-//!
-//! Pinned to `ak820-firmware` alpha.3 (`8ffa3e6`, 2026-10-24),
-//! `tools/installer/settings_backup.py`,
-//! `qmk-8051-ak820/util/pack_ak820.py`, and the AK820 keyboard sources.
+//! Exact installed image recognition for the wired AK820.
+//! Legacy identities are available only in the offline test suite.
 
 pub const VID: u16 = 0x320F;
 pub const PID: u16 = 0x505B;
@@ -15,7 +12,9 @@ pub const VIAL_UID: u64 = 0xD315B90190FF7004;
 pub const MATRIX_MASK: [u8; 16] = [
     0x3F, 0x2F, 0x3F, 0x1F, 0x1F, 0x3F, 0x1F, 0x1F, 0x1F, 0x3F, 0x3F, 0x3F, 0x07, 0x3F, 0x3C, 0x2E,
 ];
+#[cfg(test)]
 pub const CODE_SHA256: &str = "01f0f7a979d8cfa8217b3bba333758ae3509cf7f3f8e35fbffb1ed034b808e5d";
+#[cfg(test)]
 pub const IHX_SHA256: &str = "d505d4f420f745dbd5e98a0e3638c8f3ae6d7719c8729dad274595b71b641f18";
 const MAGIC: &[u8; 8] = b"AKV1PKG\0";
 
@@ -69,7 +68,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
 }
 
 /// Exact image recognition requires independently extracted CODE bytes to
-/// match both the manifest and the reviewed alpha.3 image pin.
+/// match both the manifest and the current image pin.
 #[cfg(test)]
 pub fn recognize_image(manifest: &[u8], computed_code_hash: &[u8; 32]) -> bool {
     identify_image(manifest, computed_code_hash).is_some()
@@ -80,23 +79,36 @@ pub fn recognize_image(manifest: &[u8], computed_code_hash: &[u8; 32]) -> bool {
 /// complete installed CODE range and compare it with the manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageContract {
+    Beta6,
+    #[cfg(test)]
     Alpha3,
-    Beta2(crate::app::ak820_beta1_profiles::ProfileId),
-    Beta3(crate::app::ak820_beta1_profiles::ProfileId),
-    Beta4(crate::app::ak820_beta1_profiles::ProfileId),
-    Beta5(crate::app::ak820_beta1_profiles::ProfileId),
+    #[cfg(test)]
+    Beta2(crate::app::ak820_profile::ProfileId),
+    #[cfg(test)]
+    Beta3(crate::app::ak820_profile::ProfileId),
+    #[cfg(test)]
+    Beta4(crate::app::ak820_profile::ProfileId),
+    #[cfg(test)]
+    Beta5(crate::app::ak820_profile::ProfileId),
 }
 
 impl ImageContract {
     pub(crate) fn matrix_profile(
         self,
-    ) -> Option<&'static crate::app::ak820_beta1_profiles::MatrixProfile> {
-        use crate::app::ak820_beta1_profiles as beta;
+    ) -> Option<&'static crate::app::ak820_profile::MatrixProfile> {
+        #[cfg(test)]
+        use crate::app::ak820_profile as beta;
         match self {
+            Self::Beta6 => Some(crate::ak820_current::matrix()),
+            #[cfg(test)]
             Self::Alpha3 => None,
+            #[cfg(test)]
             Self::Beta2(p) => Some(beta::previous_matrix_profile(p)),
+            #[cfg(test)]
             Self::Beta3(p) => Some(beta::matrix_profile(p)),
+            #[cfg(test)]
             Self::Beta4(p) => Some(beta::beta4_1_matrix_profile(p)),
+            #[cfg(test)]
             Self::Beta5(p) => Some(
                 beta::beta5_firmware_matrix()
                     .profiles
@@ -106,6 +118,10 @@ impl ImageContract {
             ),
         }
     }
+    pub(crate) fn backup_authorized(self) -> bool {
+        self == Self::Beta6 && crate::ak820_current::BACKUP_AUTHORIZED
+    }
+
     pub(crate) fn valid_combo_record(self, record: &[u8]) -> bool {
         if record.len() != 14 || record[..3] != [0xfe, 0x0d, 0x04] || record[3] >= 8 {
             return false;
@@ -115,12 +131,21 @@ impl ImageContract {
     }
     pub(crate) fn valid_combo(self, keys: [u16; 4], output: u16) -> bool {
         valid_combo(keys, output)
+            || (self == Self::Beta6 && (0xa8..=0xc2).contains(&output) && valid_combo(keys, 4))
             || (output == 0x7c73
                 && self
                     .matrix_profile()
                     .and_then(|r| r.settings_identity.as_ref())
                     .is_some_and(|i| i.combo_actions.iter().any(|a| a == "caps-word-toggle"))
                 && valid_combo(keys, 4))
+    }
+    /// Only volatile VialRGB operations have been admitted on the pinned
+    /// beta.6 build. This does not admit VIA Save or persistent setters.
+    pub(crate) fn volatile_rgb(self) -> bool {
+        self == Self::Beta6
+            && self.direct_protocol() == Some(1)
+            && self.has_feature("vialrgb-direct")
+            && self.rgb_modes().contains(&1)
     }
     pub(crate) fn direct_protocol(self) -> Option<u8> {
         self.matrix_profile()?
@@ -134,14 +159,18 @@ impl ImageContract {
     }
     pub(crate) fn schema(self) -> u32 {
         match self {
+            #[cfg(test)]
             Self::Alpha3 => 0x082002,
-            Self::Beta2(_) | Self::Beta3(_) | Self::Beta4(_) | Self::Beta5(_) => 0x082003,
+            _ => 0x082003,
         }
     }
 
-    pub(crate) fn profile(self) -> Option<crate::app::ak820_beta1_profiles::ProfileId> {
+    pub(crate) fn profile(self) -> Option<crate::app::ak820_profile::ProfileId> {
         match self {
+            Self::Beta6 => Some(crate::app::ak820_profile::ProfileId::Main),
+            #[cfg(test)]
             Self::Alpha3 => None,
+            #[cfg(test)]
             Self::Beta2(profile)
             | Self::Beta3(profile)
             | Self::Beta4(profile)
@@ -151,17 +180,23 @@ impl ImageContract {
 
     pub(crate) fn label(self) -> String {
         match self {
+            Self::Beta6 => crate::ak820_current::RELEASE.into(),
+            #[cfg(test)]
             Self::Alpha3 => "v0.6.0-alpha.3 / full".into(),
+            #[cfg(test)]
             Self::Beta2(profile) => format!("v0.6.0-beta.2 / {}", profile.as_str()),
+            #[cfg(test)]
             Self::Beta3(profile) => format!("v0.6.0-beta.3 / {}", profile.as_str()),
+            #[cfg(test)]
             Self::Beta5(profile) => format!(
                 "{} / {}",
-                crate::app::ak820_beta1_profiles::BETA5_RELEASE,
+                crate::app::ak820_profile::BETA5_RELEASE,
                 profile.as_str()
             ),
+            #[cfg(test)]
             Self::Beta4(profile) => format!(
                 "{} / beta.4.1 (byte-identical) / {}",
-                crate::app::ak820_beta1_profiles::BETA4_RELEASE,
+                crate::app::ak820_profile::BETA4_RELEASE,
                 profile.as_str()
             ),
         }
@@ -169,8 +204,9 @@ impl ImageContract {
 
     pub(crate) fn rgb_modes(self) -> &'static [u8] {
         match self {
+            #[cfg(test)]
             Self::Alpha3 => CAPABILITIES.rgb_modes,
-            Self::Beta2(_) | Self::Beta3(_) | Self::Beta4(_) | Self::Beta5(_) => {
+            _ => {
                 let row = self.matrix_profile().unwrap();
                 if row.capabilities.optional_modules.get("vialrgb-direct") == Some(&true) {
                     &[0, 1, 2, 6, 13, 14, 31]
@@ -183,8 +219,9 @@ impl ImageContract {
 
     pub(crate) fn qsid_ids(self) -> &'static [u16] {
         match self {
+            #[cfg(test)]
             Self::Alpha3 => &[],
-            Self::Beta2(_) | Self::Beta3(_) | Self::Beta4(_) | Self::Beta5(_) => {
+            _ => {
                 &self
                     .matrix_profile()
                     .unwrap()
@@ -196,10 +233,11 @@ impl ImageContract {
 
     pub(crate) fn saved_rgb_mode(self, saved: u8) -> Option<u8> {
         let modes: &[(u8, u16)] = match self {
-            Self::Alpha3 => &[(1, 2), (2, 6), (3, 13), (4, 14), (5, 1), (6, 31)],
-            Self::Beta2(_) | Self::Beta3(_) | Self::Beta4(_) | Self::Beta5(_) => {
+            #[cfg(test)]
+            Self::Alpha3 => crate::ak820_current::SAVED_RGB_MODES,
+            _ => {
                 if self.has_feature("vialrgb-direct") {
-                    &[(1, 2), (2, 6), (3, 13), (4, 14), (5, 1), (6, 31)]
+                    crate::ak820_current::SAVED_RGB_MODES
                 } else {
                     &[(1, 2), (2, 6), (3, 13), (4, 14), (5, 31)]
                 }
@@ -212,8 +250,9 @@ impl ImageContract {
 
     pub(crate) fn dynamic_counts(self) -> (u8, u8, u8, u8, u8) {
         match self {
+            #[cfg(test)]
             Self::Alpha3 => (0, 8, 0, 0, 1),
-            Self::Beta2(_) | Self::Beta3(_) | Self::Beta4(_) | Self::Beta5(_) => {
+            _ => {
                 let counts = &self.matrix_profile().unwrap().capabilities.dynamic_entries;
                 (counts.tap_dance, counts.combos, counts.key_overrides, 0, 1)
             }
@@ -223,74 +262,32 @@ impl ImageContract {
     pub(crate) fn supports_keycode(
         self,
         code: u16,
-        source: crate::app::ak820_beta1_profiles::KeycodeSource,
+        source: crate::app::ak820_profile::KeycodeSource,
     ) -> bool {
         match self {
+            #[cfg(test)]
             Self::Alpha3 => supports_keycode(code),
-            Self::Beta2(_) | Self::Beta3(_) | Self::Beta4(_) | Self::Beta5(_) => {
-                crate::app::ak820_beta1_profiles::supports_keycode_for_row(
-                    self.matrix_profile().unwrap(),
-                    code,
-                    source,
-                )
-            }
+            _ => crate::app::ak820_profile::supports_keycode_for_row(
+                self.matrix_profile().unwrap(),
+                code,
+                source,
+            ),
         }
     }
 
     pub(crate) fn assignable(
         self,
         code: u16,
-        source: crate::app::ak820_beta1_profiles::KeycodeSource,
+        source: crate::app::ak820_profile::KeycodeSource,
     ) -> bool {
         !(0x7C00..=0x7C03).contains(&code) && self.supports_keycode(code, source)
     }
 }
 
-fn unique_contract(matches: impl IntoIterator<Item = ImageContract>) -> Option<ImageContract> {
-    let mut result = None;
-    for item in matches {
-        if result.is_some_and(|previous| previous != item) {
-            return None;
-        }
-        result = Some(item);
-    }
-    result
-}
-
 pub(crate) fn contract_for_hash(schema: u32, code_hash: &str) -> Option<ImageContract> {
-    use crate::app::ak820_beta1_profiles as beta;
-    let mut matches = Vec::new();
-    if schema == 0x082002 && code_hash == CODE_SHA256 {
-        matches.push(ImageContract::Alpha3);
-    }
-    for (matrix, make) in [
-        (
-            beta::previous_firmware_matrix(),
-            ImageContract::Beta2 as fn(_) -> _,
-        ),
-        (beta::firmware_matrix(), ImageContract::Beta3 as fn(_) -> _),
-        (
-            beta::beta4_firmware_matrix(),
-            ImageContract::Beta4 as fn(_) -> _,
-        ),
-        (
-            beta::beta4_1_firmware_matrix(),
-            ImageContract::Beta4 as fn(_) -> _,
-        ),
-        (
-            beta::beta5_firmware_matrix(),
-            ImageContract::Beta5 as fn(_) -> _,
-        ),
-    ] {
-        for row in &matrix.profiles {
-            if row.settings_identity.as_ref().is_some_and(|identity| {
-                identity.nvm_schema == schema && identity.code_sha256 == code_hash
-            }) {
-                matches.push(make(row.profile));
-            }
-        }
-    }
-    unique_contract(matches)
+    (schema == crate::ak820_typed_storage::SCHEMA
+        && Some(code_hash) == crate::ak820_current::PACKED_CODE_SHA256)
+        .then_some(ImageContract::Beta6)
 }
 
 pub(crate) fn identify_image(
@@ -316,6 +313,7 @@ pub fn is_raw_hid_usage(page: u16, usage: u16) -> bool {
     page == RAW_HID_USAGE_PAGE && usage == RAW_HID_USAGE
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     pub layers: u8,
@@ -338,6 +336,7 @@ pub struct Capabilities {
     pub rgb_leds: u8,
     pub per_led_persistent: bool,
 }
+#[cfg(test)]
 pub const CAPABILITIES: Capabilities = Capabilities {
     layers: 6,
     rows: 16,
@@ -365,6 +364,7 @@ pub const CAPABILITIES: Capabilities = Capabilities {
 /// The historical preservation helper's tap fallback comments are not used
 /// here: only encoded keycodes present in the alpha.3 feature allowlist pass.
 /// This does not imply every value is appropriate for a new assignment.
+#[cfg(test)]
 pub fn supports_keycode(code: u16) -> bool {
     let basic = |v: u16| v == 0 || v == 1 || (4..=0xC2).contains(&v) || (0xE0..=0xE7).contains(&v);
     if code < 256 {
@@ -399,6 +399,7 @@ pub fn supports_keycode(code: u16) -> bool {
 
 /// Assignment policy excludes boot/reboot/debug/EEPROM actions pending an
 /// explicit safe workflow, while `supports_keycode` preserves them on readback.
+#[cfg(test)]
 pub fn is_assignable_keycode(code: u16) -> bool {
     supports_keycode(code) && !(0x7C00..=0x7C03).contains(&code)
 }
@@ -434,13 +435,12 @@ pub fn valid_combo_record(record: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::Digest;
     fn manifest() -> [u8; 64] {
         let mut b = [0; 64];
         b[..8].copy_from_slice(MAGIC);
         b[8] = 1;
-        b[12..16].copy_from_slice(&0x082002u32.to_le_bytes());
-        b[16..48].copy_from_slice(&decode(CODE_SHA256));
+        b[12..16].copy_from_slice(&0x082003u32.to_le_bytes());
+        b[16..48].copy_from_slice(&decode(crate::ak820_current::PACKED_CODE_SHA256.unwrap()));
         b
     }
     fn decode(s: &str) -> Vec<u8> {
@@ -450,174 +450,36 @@ mod tests {
             .collect()
     }
     #[test]
-    fn beta5_exact_identity_and_capabilities() {
-        use crate::app::ak820_beta1_profiles::{beta5_firmware_matrix, ProfileId};
-        let matrix = beta5_firmware_matrix();
-        assert_eq!(matrix.profiles.len(), 10);
-        let reconstruction: serde_json::Value = serde_json::from_str(include_str!(
-            "../docs/session-evidence/B01-WINDOWS-RECONSTRUCTION.json"
-        ))
-        .unwrap();
-        let reconstructed = reconstruction["profiles"].as_array().unwrap();
-        assert_eq!(reconstructed.len(), 10);
-        let mut qsid23_count = 0;
-        for row in &matrix.profiles {
-            let identity = row.settings_identity.as_ref().unwrap();
-            let packed = reconstructed
-                .iter()
-                .find(|p| p["profile"] == row.profile.as_str())
-                .unwrap();
-            assert_eq!(
-                identity.code_sha256,
-                packed["code_sha256"].as_str().unwrap()
-            );
-            assert_eq!(identity.ihx_sha256, packed["ihx_sha256"].as_str().unwrap());
-            assert_eq!(
-                row.identity.map_sha256,
-                packed["map_sha256"].as_str().unwrap()
-            );
-            let image = ImageContract::Beta5(row.profile);
-            assert_eq!(
-                contract_for_hash(identity.nvm_schema, &identity.code_sha256),
-                Some(image)
-            );
-            assert_eq!(
-                image.qsid_ids().contains(&23),
-                !matches!(row.profile, ProfileId::Game | ProfileId::Mmo)
-            );
-            qsid23_count += usize::from(image.qsid_ids().contains(&23));
-            let counts = &row.capabilities.dynamic_entries;
-            assert_eq!(
-                image.dynamic_counts(),
-                (counts.tap_dance, counts.combos, counts.key_overrides, 0, 1)
-            );
-            let expected = match row.profile {
-                ProfileId::Main | ProfileId::Game => (0, 8, 8, 0, 1),
-                ProfileId::Mmo | ProfileId::Onehand | ProfileId::Creative => (8, 8, 0, 0, 1),
-                _ => (8, 8, 8, 0, 1),
-            };
-            assert_eq!(image.dynamic_counts(), expected);
-            assert_eq!(identity.leader_default.as_ref().unwrap().milliseconds, 300);
-            let digest = decode(&identity.code_sha256);
-            let mut manifest = manifest();
-            manifest[12..16].copy_from_slice(&identity.nvm_schema.to_le_bytes());
-            manifest[16..48].copy_from_slice(&digest);
-            let digest: [u8; 32] = digest.try_into().unwrap();
-            assert_eq!(identify_image(&manifest, &digest), Some(image));
-            let mut wrong = digest;
-            wrong[0] ^= 1;
-            assert_eq!(identify_image(&manifest, &wrong), None);
-        }
-        assert_eq!(qsid23_count, 8);
-        assert_eq!(contract_for_hash(0x082003, &"00".repeat(32)), None);
-        for row in &crate::app::ak820_beta1_profiles::beta4_1_firmware_matrix().profiles {
-            let exact = row.settings_identity.as_ref().unwrap();
-            assert_eq!(
-                contract_for_hash(exact.nvm_schema, &exact.code_sha256),
-                Some(ImageContract::Beta4(row.profile))
-            );
-        }
-        assert_eq!(
-            unique_contract([
-                ImageContract::Beta4(ProfileId::Main),
-                ImageContract::Beta4(ProfileId::Main)
-            ]),
-            Some(ImageContract::Beta4(ProfileId::Main))
-        );
-        assert_eq!(
-            unique_contract([
-                ImageContract::Beta4(ProfileId::Main),
-                ImageContract::Beta5(ProfileId::Main)
-            ]),
-            None
-        );
-    }
-    #[test]
-    fn beta3_capabilities_are_not_attributed_to_beta2() {
-        use crate::app::ak820_beta1_profiles::{KeycodeSource, ProfileId};
-        let old = ImageContract::Beta2(ProfileId::Main);
-        let new = ImageContract::Beta3(ProfileId::Main);
-        assert_eq!(old.direct_protocol(), None);
-        assert_eq!(new.direct_protocol(), Some(1));
-        assert!(!old.qsid_ids().contains(&4));
-        assert!(new.qsid_ids().contains(&4));
-        assert!(!old.valid_combo([4, 5, 0, 0], 0x7c73));
-        assert!(new.valid_combo([4, 5, 0, 0], 0x7c73));
-        assert!(!new.valid_combo([4, 4, 0, 0], 0x7c73));
-        for code in [0x40f0, 0x45ff] {
-            assert!(!old.assignable(code, KeycodeSource::Matrix));
-            assert!(new.assignable(code, KeycodeSource::Matrix));
-            for source in [
-                KeycodeSource::Encoder,
-                KeycodeSource::MacroTap,
-                KeycodeSource::MacroDown,
-                KeycodeSource::MacroUp,
-            ] {
-                assert!(!new.assignable(code, source));
+    fn rejects_every_historical_packed_identity_including_shared_schema() {
+        use crate::app::ak820_profile as previous;
+        for data in [
+            previous::previous_firmware_matrix(),
+            previous::firmware_matrix(),
+            previous::beta4_firmware_matrix(),
+            previous::beta4_1_firmware_matrix(),
+            previous::beta5_firmware_matrix(),
+        ] {
+            for row in &data.profiles {
+                let identity = row.settings_identity.as_ref().unwrap();
+                let hash: [u8; 32] = decode(&identity.code_sha256).try_into().unwrap();
+                let mut m = manifest();
+                m[12..16].copy_from_slice(&identity.nvm_schema.to_le_bytes());
+                m[16..48].copy_from_slice(&hash);
+                assert_eq!(identify_image(&m, &hash), None);
             }
         }
-        for row in &crate::app::ak820_beta1_profiles::previous_firmware_matrix().profiles {
-            let exact = row.settings_identity.as_ref().unwrap();
-            assert_eq!(
-                contract_for_hash(exact.nvm_schema, &exact.code_sha256),
-                Some(ImageContract::Beta2(row.profile))
-            );
-            assert!(
-                crate::app::ak820_beta1_profiles::settings_transition_allowed(
-                    &exact.ihx_sha256,
-                    &crate::app::ak820_beta1_profiles::matrix_profile(row.profile)
-                        .identity
-                        .ihx_sha256
-                )
-            );
-        }
-    }
-    #[test]
-    fn beta4_exact_profiles_are_recognized_with_new_settings_contract() {
-        use crate::app::ak820_beta1_profiles::{
-            beta4_firmware_matrix, ProfileId, BETA4_ARCHIVE_SHA256, BETA4_RELEASE,
-        };
-        let matrix = beta4_firmware_matrix();
-        let archive = include_bytes!("../assets/ak820/beta4-catalog.zip");
-        assert_eq!(
-            format!("{:x}", sha2::Sha256::digest(archive)),
-            BETA4_ARCHIVE_SHA256
-        );
-        let sidecar = include_str!("../assets/ak820/beta4-catalog.zip.sha256");
-        assert_eq!(
-            sidecar.split_whitespace().next(),
-            Some(BETA4_ARCHIVE_SHA256)
-        );
-        assert_eq!(matrix.profiles.len(), 10);
-        for row in &matrix.profiles {
-            let identity = row.settings_identity.as_ref().unwrap();
-            let hash: [u8; 32] = decode(&identity.code_sha256).try_into().unwrap();
-            let mut m = manifest();
-            m[12..16].copy_from_slice(&identity.nvm_schema.to_le_bytes());
-            m[16..48].copy_from_slice(&hash);
-            assert_eq!(
-                identify_image(&m, &hash),
-                Some(ImageContract::Beta4(row.profile))
-            );
-            assert_eq!(
-                ImageContract::Beta4(row.profile).qsid_ids(),
-                &row.capabilities.runtime_qmk_settings_ids
-            );
-            assert!(ImageContract::Beta4(row.profile).qsid_ids().contains(&22));
-            assert_eq!(contract_for_hash(0x082002, &identity.code_sha256), None);
-        }
-        let main = ImageContract::Beta4(ProfileId::Main);
-        assert!(main.qsid_ids().contains(&3));
-        assert!(main.qsid_ids().contains(&6));
-        assert_eq!(
-            main.label(),
-            format!("{BETA4_RELEASE} / beta.4.1 (byte-identical) / main")
-        );
+        let old: [u8; 32] = decode(CODE_SHA256).try_into().unwrap();
+        let mut m = manifest();
+        m[12..16].copy_from_slice(&0x082002u32.to_le_bytes());
+        m[16..48].copy_from_slice(&old);
+        assert_eq!(identify_image(&m, &old), None);
     }
     #[test]
     fn image_pin_requires_manifest_and_code() {
         let m = manifest();
-        let h: [u8; 32] = decode(CODE_SHA256).try_into().unwrap();
+        let h: [u8; 32] = decode(crate::ak820_current::PACKED_CODE_SHA256.unwrap())
+            .try_into()
+            .unwrap();
         assert!(recognize_image(&m, &h));
         let mut altered = h;
         altered[0] ^= 1;
@@ -625,30 +487,6 @@ mod tests {
         let mut fake = m;
         fake[16] ^= 1;
         assert!(!recognize_image(&fake, &h));
-    }
-    #[test]
-    fn beta2_contract_requires_schema_and_exact_packed_code_digest() {
-        use crate::app::ak820_beta1_profiles::{firmware_matrix, profile};
-        for row in &firmware_matrix().profiles {
-            let identity = row.settings_identity.as_ref().unwrap();
-            let hash: [u8; 32] = decode(&identity.code_sha256).try_into().unwrap();
-            let mut m = manifest();
-            m[12..16].copy_from_slice(&identity.nvm_schema.to_le_bytes());
-            m[16..48].copy_from_slice(&hash);
-            assert_eq!(
-                identify_image(&m, &hash),
-                Some(ImageContract::Beta3(row.profile))
-            );
-            // This checks admission logic with supplied digest values. It is
-            // not a successful hash of public IHX or a physical packed ROM.
-            assert_eq!(contract_for_hash(0x082002, &identity.code_sha256), None);
-            let mut mismatch = hash;
-            mismatch[0] ^= 1;
-            assert!(identify_image(&m, &mismatch).is_none());
-            let linked = &profile(row.profile).code_identity.sha256;
-            assert_ne!(linked, &identity.code_sha256);
-            assert_eq!(contract_for_hash(0x082003, linked), None);
-        }
     }
     #[test]
     fn manifest_rejects_trial_schema_and_reserved() {

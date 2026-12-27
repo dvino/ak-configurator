@@ -3,6 +3,9 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(super) enum DeferredLoadRequest {
+    // Preserve ordinary compatibility fallbacks, but never use them to certify
+    // values after a possibly accepted import mutation.
+    Recovery(Box<DeferredLoadRequest>),
     Layer {
         layer: usize,
         context: std::sync::Arc<DeferredDeviceLoadContext>,
@@ -22,6 +25,7 @@ pub(super) enum DeferredLoadRequest {
 impl DeferredLoadRequest {
     pub(super) fn layer(&self) -> Option<usize> {
         match self {
+            Self::Recovery(request) => request.layer(),
             Self::Layer { layer, .. } | Self::BackgroundLayerStep { layer, .. } => Some(*layer),
             Self::Section { .. } => None,
         }
@@ -29,13 +33,17 @@ impl DeferredLoadRequest {
 
     pub(super) fn section(&self) -> Option<DeferredLoadSection> {
         match self {
+            Self::Recovery(request) => request.section(),
             Self::Layer { .. } | Self::BackgroundLayerStep { .. } => None,
             Self::Section { section, .. } => Some(*section),
         }
     }
 
     pub(super) fn is_background_layer(&self) -> bool {
-        matches!(self, Self::BackgroundLayerStep { .. })
+        match self {
+            Self::Recovery(request) => request.is_background_layer(),
+            _ => matches!(self, Self::BackgroundLayerStep { .. }),
+        }
     }
 
     pub(super) fn blocks_keyboard(&self) -> bool {
@@ -70,14 +78,20 @@ pub(super) enum DeferredLoadPayload {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const ENTLAYOUT_EXPORT_SECTIONS: [DeferredLoadSection; 7] = [
+const ENTLAYOUT_EXPORT_SECTIONS: [DeferredLoadSection; 10] = [
     DeferredLoadSection::Macros,
     DeferredLoadSection::Combos,
     DeferredLoadSection::TapDance,
     DeferredLoadSection::KeyOverrides,
     DeferredLoadSection::AltRepeat,
     DeferredLoadSection::BehaviorSettings,
+    // Portable module values are part of the complete document too. Include
+    // their newly unconfirmed section in admission, scheduling and explicit
+    // Failed-read retry, not only the final fail-closed snapshot guard.
+    DeferredLoadSection::Modules,
     DeferredLoadSection::Touchpad,
+    DeferredLoadSection::LayerLeds,
+    DeferredLoadSection::Rgb,
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -92,22 +106,29 @@ fn event_defers_automatic_background_load(event: &egui::Event) -> bool {
         egui::Event::Copy
         | egui::Event::Cut
         | egui::Event::Paste(_)
+        | egui::Event::PasteImage(_)
+        | egui::Event::MiddleClickPaste { .. }
         | egui::Event::Text(_)
         | egui::Event::Zoom(_)
         | egui::Event::Rotate(_)
         | egui::Event::MouseWheel { .. }
         | egui::Event::AccessKitActionRequest(_) => true,
         egui::Event::Key { pressed, .. } | egui::Event::PointerButton { pressed, .. } => *pressed,
-        egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_)) => true,
+        egui::Event::Ime(
+            egui::ImeEvent::Preedit { .. }
+            | egui::ImeEvent::Commit(_)
+            | egui::ImeEvent::DeleteSurrounding { .. },
+        ) => true,
         egui::Event::Touch { phase, .. } => {
             matches!(phase, egui::TouchPhase::Start | egui::TouchPhase::Move)
         }
         egui::Event::PointerMoved(_)
         | egui::Event::MouseMoved(_)
         | egui::Event::PointerGone
-        | egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Disabled)
-        | egui::Event::WindowFocused(_)
-        | egui::Event::Screenshot { .. } => false,
+        | egui::Event::ModifiersChanged(_)
+        // `Enabled` and `Disabled`, which egui no longer sends.
+        | egui::Event::Ime(_)
+        | egui::Event::WindowFocused(_) => false,
     }
 }
 
@@ -116,7 +137,17 @@ pub(super) fn run_deferred_load(
     hid: &crate::hid::HidDevice,
     request: &DeferredLoadRequest,
 ) -> anyhow::Result<DeferredLoadPayload> {
+    run_deferred_load_checked(hid, request, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_deferred_load_checked(
+    hid: &crate::hid::HidDevice,
+    request: &DeferredLoadRequest,
+    strict: bool,
+) -> anyhow::Result<DeferredLoadPayload> {
     match request {
+        DeferredLoadRequest::Recovery(request) => run_deferred_load_checked(hid, request, true),
         DeferredLoadRequest::Layer { layer, context } => {
             let keymap =
                 hid.get_keymap_layer(*layer, context.layer_count, context.rows, context.cols)?;
@@ -131,6 +162,10 @@ pub(super) fn run_deferred_load(
             };
             let mut encoders = Vec::with_capacity(context.encoder_count);
             for encoder in 0..context.encoder_count {
+                if strict {
+                    encoders.push(hid.get_encoder(*layer as u8, encoder as u8)?);
+                    continue;
+                }
                 encoders.push(
                     hid.get_encoder(*layer as u8, encoder as u8)
                         .unwrap_or_else(|error| {
@@ -144,8 +179,7 @@ pub(super) fn run_deferred_load(
             let qsid = 200 + *layer as u16;
             let firmware_name = if context.supported_qmk_settings.contains(&qsid) {
                 match hid.get_qmk_setting_string(qsid) {
-                    Ok(name) if !name.trim().is_empty() => Some(name),
-                    Ok(_) => None,
+                    Ok(name) => Some(name),
                     Err(error) => {
                         log::warn!(
                             "get_qmk_setting_string(layer name qsid {qsid}) during staged load: {error}"
@@ -190,14 +224,18 @@ pub(super) fn run_deferred_load(
                     )
                 }
                 BackgroundLayerStep::Encoder { encoder_index } => {
-                    let keycodes = hid
+                    let keycodes = if strict {
+                        hid.get_encoder(*layer as u8, encoder_index as u8)?
+                    } else {
+                        hid
                         .get_encoder(*layer as u8, encoder_index as u8)
                         .unwrap_or_else(|error| {
                             log::warn!(
                                 "get_encoder(layer={layer}, idx={encoder_index}) during background load: {error}"
                             );
                             (0, 0)
-                        });
+                        })
+                    };
                     BackgroundLayerStepResult::Encoder {
                         encoder_index,
                         keycodes,
@@ -206,8 +244,7 @@ pub(super) fn run_deferred_load(
                 BackgroundLayerStep::FirmwareName => {
                     let qsid = 200 + *layer as u16;
                     let firmware_name = match hid.get_qmk_setting_string(qsid) {
-                        Ok(name) if !name.trim().is_empty() => Some(name),
-                        Ok(_) => None,
+                        Ok(name) => Some(name),
                         Err(error) => {
                             log::warn!(
                                 "get_qmk_setting_string(layer name qsid {qsid}) during background load: {error}"
@@ -244,13 +281,11 @@ pub(super) fn run_deferred_load(
                                 } else {
                                     None
                                 };
-                                Ok(ComboEntry {
-                                    keys,
-                                    output: output.into(),
-                                    layer,
-                                })
+                                Ok(ComboEntry::from_vial(keys, output, layer))
                             }
-                            Err(error) if crate::hid::is_disconnect_error(&error) => Err(error),
+                            Err(error) if strict || crate::hid::is_disconnect_error(&error) => {
+                                Err(error)
+                            }
                             Err(error) => {
                                 log::warn!("get_combo({index}) during staged load: {error}");
                                 Ok(ComboEntry::default())
@@ -284,7 +319,9 @@ pub(super) fn run_deferred_load(
                                     tapping_term,
                                 })
                             }
-                            Err(error) if crate::hid::is_disconnect_error(&error) => Err(error),
+                            Err(error) if strict || crate::hid::is_disconnect_error(&error) => {
+                                Err(error)
+                            }
                             Err(error) => {
                                 log::warn!("get_tap_dance({index}) during staged load: {error}");
                                 Ok(Default::default())
@@ -318,15 +355,18 @@ pub(super) fn run_deferred_load(
                                 suppressed_mods,
                                 options,
                             )) => Ok(KeyOverrideEntry {
-                                trigger,
-                                replacement,
+                                trigger: trigger.into(),
+                                replacement: replacement.into(),
+                                native: None,
                                 layers,
                                 trigger_mods,
                                 negative_mod_mask,
                                 suppressed_mods,
                                 options: KeyOverrideOptionsState::from_bits(options),
                             }),
-                            Err(error) if crate::hid::is_disconnect_error(&error) => Err(error),
+                            Err(error) if strict || crate::hid::is_disconnect_error(&error) => {
+                                Err(error)
+                            }
                             Err(error) => {
                                 log::warn!("get_key_override({index}) during staged load: {error}");
                                 Ok(KeyOverrideEntry::default())
@@ -346,7 +386,9 @@ pub(super) fn run_deferred_load(
                                     options: AltRepeatKeyOptionsState::from_bits(options),
                                 })
                             }
-                            Err(error) if crate::hid::is_disconnect_error(&error) => Err(error),
+                            Err(error) if strict || crate::hid::is_disconnect_error(&error) => {
+                                Err(error)
+                            }
                             Err(error) => {
                                 log::warn!(
                                     "get_alt_repeat_key({index}) during staged load: {error}"
@@ -394,6 +436,40 @@ pub(super) fn run_deferred_load(
                 )),
             };
             let payload = payload?;
+            if strict {
+                // These readers retain defaults for ordinary connection paint.
+                // Defaults are not confirmation after an accepted import SET.
+                for &qsid in context.supported_qmk_settings.iter() {
+                    let confirmed = match &payload {
+                        DeferredLoadPayload::Touchpad(settings)
+                            if matches!(qsid, 120..=124 | 142 | 143) =>
+                        {
+                            settings.loaded_qsids.contains(qsid)
+                        }
+                        DeferredLoadPayload::Modules(settings) => settings
+                            .groups
+                            .iter()
+                            .flat_map(|group| &group.fields)
+                            .filter(|field| field.qsid == qsid)
+                            .all(|_| settings.values.contains_key(&qsid)),
+                        DeferredLoadPayload::BehaviorSettings(settings) => match qsid {
+                            1 => settings.grave_escape.supported,
+                            3 => settings.auto_shift_options.loaded,
+                            4 => settings.auto_shift_timeout.is_some(),
+                            5 | 6 => settings.one_shot.supports_qsid(qsid),
+                            7 | 18..=20 | 22..=27 => settings.tap_hold.qsid_loaded(qsid),
+                            9..=17 => settings.mouse_keys.loaded_qsids.contains(qsid),
+                            21 => settings.magic.supported,
+                            _ => true,
+                        },
+                        _ => true,
+                    };
+                    anyhow::ensure!(
+                        confirmed,
+                        "portable setting {qsid} read-only recovery failed"
+                    );
+                }
+            }
             hid.get_protocol_version().map_err(|error| {
                 anyhow::anyhow!("deferred Bluetooth transport check: {error:#}")
             })?;
@@ -419,7 +495,7 @@ fn settings_tab_deferred_sections(tab: SettingsTab) -> &'static [DeferredLoadSec
         SettingsTab::GraveEscape => &[DeferredLoadSection::BehaviorSettings],
         SettingsTab::KeyOverrides => &[DeferredLoadSection::KeyOverrides],
         SettingsTab::AltRepeat => &[DeferredLoadSection::AltRepeat],
-        SettingsTab::Modules => &[DeferredLoadSection::Modules],
+        SettingsTab::Modules | SettingsTab::Display => &[DeferredLoadSection::Modules],
         SettingsTab::Touchpad => &[DeferredLoadSection::Touchpad],
         SettingsTab::Bluetooth => &[DeferredLoadSection::Bluetooth],
         SettingsTab::LayerLeds => &[DeferredLoadSection::LayerLeds],
@@ -445,15 +521,53 @@ fn deferred_full_layout_data_ready(
 
 impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
+    fn selected_settings_deferred_sections(&self) -> &'static [DeferredLoadSection] {
+        if (self.settings_tab == SettingsTab::Encoders && self.encoder_qube_module_route_retired())
+            || (self.settings_tab == SettingsTab::LiveFeatures
+                && self.qmk_universal_field(103).is_some())
+        {
+            // Moved controls still read through the Modules section on staged connections.
+            &[DeferredLoadSection::Modules]
+        } else {
+            settings_tab_deferred_sections(self.settings_tab)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn deferred_section_available(&self, section: DeferredLoadSection) -> bool {
         self.deferred_device_load.section_supported(section)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn import_reconnect_required(&self) -> bool {
+        // Eager connections have no scheduler context for a read-only reload.
+        // Preserve uncertainty: reconnect must obtain fresh device data instead
+        // of retrying SET or publishing the pre-import cache as ready.
+        !self.deferred_device_load.is_staged()
+            && self.deferred_device_load.has_unconfirmed_import_data()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refuse_import_reconnect_required(&mut self) -> bool {
+        if !self.import_reconnect_required() {
+            return false;
+        }
+        self.deferred_full_layout_action = None;
+        self.status_msg = crate::i18n::tr_catalog(
+            self.app_settings.language,
+            "connection.import_reconnect_required",
+        )
+        .into();
+        true
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn selected_layer_data_ready(&self) -> bool {
-        self.deferred_device_load
-            .layer_status(self.selected_layer)
-            .ready()
+        !self.import_reconnect_required()
+            && self
+                .deferred_device_load
+                .layer_status(self.selected_layer)
+                .ready()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -558,7 +672,7 @@ impl EntropyApp {
             }
         }
 
-        if self.keycode_picker.open {
+        if self.keycode_picker.is_open() {
             let picker_sections: &[DeferredLoadSection] = match self.keycode_picker.selected_tab {
                 KeycodeTab::Macro => &[DeferredLoadSection::Macros],
                 KeycodeTab::TapDance => &[DeferredLoadSection::TapDance],
@@ -599,7 +713,7 @@ impl EntropyApp {
         }
 
         if self.main_menu_tab != MainMenuTab::Keyboard {
-            for &section in settings_tab_deferred_sections(self.settings_tab) {
+            for &section in self.selected_settings_deferred_sections() {
                 if matches!(
                     self.deferred_device_load.section_status(section),
                     DeferredLoadStatus::NotLoaded
@@ -633,9 +747,9 @@ impl EntropyApp {
         }) {
             self.deferred_device_load.defer_background_for_user_input();
         }
-        (self.main_menu_tab != MainMenuTab::Settings
-            || self.settings_tab != SettingsTab::MatrixTester)
-            && !self.keycode_picker.open
+        !(self.main_menu_tab == MainMenuTab::Settings
+            && self.settings_tab == SettingsTab::MatrixTester)
+            && !self.keycode_picker.is_open()
             && self.keycode_picker.result.is_none()
             && self.editing_layer.is_none()
             && self.pending_handed_swap.is_none()
@@ -674,6 +788,27 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn request_entlayout_import_after_full_load(&mut self) {
+        if self.keycode_picker.ak820_profile {
+            self.deferred_full_layout_action = None;
+            return;
+        }
+        // Eager connections cannot schedule a cold/uncertain lighting read.
+        if !self.deferred_device_load.is_staged() {
+            if let Err(error) = self.require_complete_entlayout_lighting() {
+                self.deferred_full_layout_action = None;
+                self.status_msg = error.to_string();
+                return;
+            }
+        }
+        if self.refuse_import_reconnect_required() {
+            return;
+        }
+        if !self.deferred_device_load.is_staged() && !self.hid_write_task_owner_active() {
+            if let Err(error) = self.confirm_entlayout_macros() {
+                self.status_msg = error.to_string();
+                return;
+            }
+        }
         self.retry_failed_full_layout_loads(DeferredFullLayoutAction::ImportEntlayout);
         if self.deferred_full_layout_action_ready(DeferredFullLayoutAction::ImportEntlayout) {
             self.import_entlayout_dialog();
@@ -689,6 +824,29 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn request_entlayout_export_after_full_load(&mut self) {
+        if self.keycode_picker.ak820_profile {
+            self.deferred_full_layout_action = None;
+            return;
+        }
+        // Eager connections cannot schedule a cold/uncertain lighting read.
+        if !self.deferred_device_load.is_staged() {
+            if let Err(error) = self.require_complete_entlayout_lighting() {
+                self.deferred_full_layout_action = None;
+                self.status_msg = error.to_string();
+                return;
+            }
+        }
+        if self.refuse_import_reconnect_required() {
+            return;
+        }
+        // Eager devices have no deferred GET context. If a worker owns HID,
+        // queue the action and confirm when that owner returns the handle.
+        if !self.deferred_device_load.is_staged() && !self.hid_write_task_owner_active() {
+            if let Err(error) = self.confirm_entlayout_macros() {
+                self.status_msg = error.to_string();
+                return;
+            }
+        }
         self.retry_failed_full_layout_loads(DeferredFullLayoutAction::ExportEntlayout);
         if self.deferred_full_layout_action_ready(DeferredFullLayoutAction::ExportEntlayout) {
             self.export_entlayout_dialog();
@@ -704,6 +862,9 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn request_image_export_after_full_load(&mut self) {
+        if self.refuse_import_reconnect_required() {
+            return;
+        }
         self.retry_failed_full_layout_loads(DeferredFullLayoutAction::OpenImageExport);
         if self.deferred_full_layout_action_ready(DeferredFullLayoutAction::OpenImageExport) {
             self.open_layout_image_export_page();
@@ -722,6 +883,31 @@ impl EntropyApp {
         let Some(action) = self.deferred_full_layout_action else {
             return;
         };
+        if self.refuse_import_reconnect_required() {
+            ctx.request_repaint();
+            return;
+        }
+        if !self.deferred_device_load.is_staged()
+            && !matches!(action, DeferredFullLayoutAction::OpenImageExport)
+            && self.keycode_picker.macro_count > 0
+            && !self
+                .deferred_device_load
+                .section_status(DeferredLoadSection::Macros)
+                .ready()
+        {
+            if self.hid_write_task_owner_active() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                return;
+            }
+            // Resume this explicit request with GET only. A failed read ends
+            // the action; later frames must not retry either GET or SET.
+            if let Err(error) = self.confirm_entlayout_macros() {
+                self.deferred_full_layout_action = None;
+                self.status_msg = error.to_string();
+                ctx.request_repaint();
+                return;
+            }
+        }
         let failed_layer = (0..self.layer_count.max(1)).find_map(|layer| {
             match self.deferred_device_load.layer_status(layer) {
                 DeferredLoadStatus::Failed(error) => Some(format!("Layer{layer}: {error}")),
@@ -883,6 +1069,7 @@ impl EntropyApp {
                 }
             }
             DeferredLoadPayload::Macros(texts) => {
+                self.keycode_picker.reset_macro_editor();
                 self.keycode_picker.macro_count = texts.len();
                 self.keycode_picker.macro_texts = texts.clone();
                 self.keycode_picker.macro_actions = texts
@@ -896,11 +1083,10 @@ impl EntropyApp {
             DeferredLoadPayload::Combos(entries) => {
                 self.combo_entries = entries.clone();
                 self.combo_synced_entries = entries;
+                self.combo_undo_recovery = None;
                 self.combo_dirty = false;
                 self.combo_edit_revision = self.combo_edit_revision.wrapping_add(1);
                 self.combo_attempted_revision = None;
-                self.combo_names
-                    .resize(self.combo_entries.len(), String::new());
                 normalize_combo_colors(&mut self.combo_colors, self.combo_entries.len());
                 let highest_used = self
                     .combo_entries
@@ -908,7 +1094,7 @@ impl EntropyApp {
                     .enumerate()
                     .filter(|(index, combo)| {
                         !combo.output.is_no()
-                            || combo.keys.iter().any(|keycode| *keycode != 0)
+                            || combo.trigger_bindings().any(|binding| !binding.is_no())
                             || combo.layer.is_some()
                             || self
                                 .combo_names
@@ -937,21 +1123,26 @@ impl EntropyApp {
             }
             DeferredLoadPayload::KeyOverrides(entries) => {
                 self.key_override_entries = entries;
-                let mut invalid_modifier_triggers = 0;
-                for entry in &mut self.key_override_entries {
-                    if matches!(entry.trigger, 0x00E0..=0x00E7) && entry.options.enabled {
+                self.key_override_pending_slots.clear();
+                for (slot, entry) in self.key_override_entries.iter_mut().enumerate() {
+                    if entry.native.is_none()
+                        && matches!(
+                            entry.trigger,
+                            crate::keyboard::KeyBinding::Vial(0x00E0..=0x00E7)
+                        )
+                        && entry.options.enabled
+                    {
                         Self::normalize_key_override_entry(entry);
-                        invalid_modifier_triggers += 1;
+                        self.key_override_pending_slots.insert(slot, false);
                     }
                 }
-                self.key_override_names
-                    .resize(self.key_override_entries.len(), String::new());
                 self.key_override_visible_count = 1;
                 self.selected_key_override = 0;
-                self.key_override_dirty = invalid_modifier_triggers > 0;
-                if invalid_modifier_triggers > 0 {
+                self.key_override_dirty = !self.key_override_pending_slots.is_empty();
+                if self.key_override_dirty {
                     log::warn!(
-                        "Disabled {invalid_modifier_triggers} invalid Key Override modifier trigger(s)"
+                        "Disabled {} invalid Key Override modifier trigger(s)",
+                        self.key_override_pending_slots.len()
                     );
                 }
                 self.key_override_undo_stack.clear();
@@ -962,8 +1153,6 @@ impl EntropyApp {
             }
             DeferredLoadPayload::AltRepeat(entries) => {
                 self.alt_repeat_entries = entries;
-                self.alt_repeat_names
-                    .resize(self.alt_repeat_entries.len(), String::new());
                 self.alt_repeat_visible_count = if self.alt_repeat_entries.is_empty() {
                     1
                 } else {
@@ -984,6 +1173,12 @@ impl EntropyApp {
                     .map(|timeout| timeout.to_string())
                     .unwrap_or_default();
                 self.mouse_keys_settings = settings.mouse_keys;
+                self.keycode_picker.supports_mouse_keys = self.mouse_keys_settings.supported
+                    || matches!(
+                        self.keycode_picker.action_firmware,
+                        crate::action_support::FirmwareFamily::Rmk
+                            | crate::action_support::FirmwareFamily::Rynk
+                    );
                 self.tap_hold_settings = settings.tap_hold;
                 self.magic_settings = settings.magic;
                 self.one_shot_settings = settings.one_shot;
@@ -1026,9 +1221,23 @@ impl EntropyApp {
                     .set_section_status(DeferredLoadSection::Bluetooth, DeferredLoadStatus::Loaded);
             }
             DeferredLoadPayload::LayerLeds(settings) => {
+                let confirmed = [settings.brightness.as_ref(), settings.timeout.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .all(|s| s.loaded)
+                    && settings
+                        .layer_colors
+                        .iter()
+                        .chain(&settings.bt_profile_colors)
+                        .all(|s| s.loaded);
                 self.layer_led_settings = settings;
+                let status = if confirmed {
+                    DeferredLoadStatus::Loaded
+                } else {
+                    DeferredLoadStatus::Failed("Failed to read LED indication settings".into())
+                };
                 self.deferred_device_load
-                    .set_section_status(DeferredLoadSection::LayerLeds, DeferredLoadStatus::Loaded);
+                    .set_section_status(DeferredLoadSection::LayerLeds, status);
             }
             DeferredLoadPayload::Rgb(settings) => {
                 self.rgb_settings = settings;
@@ -1038,8 +1247,13 @@ impl EntropyApp {
                     .map(|layout| layout.supports_rgb)
                     .unwrap_or(false)
                     || self.rgb_settings.supported;
+                let status = if self.rgb_settings.loaded {
+                    DeferredLoadStatus::Loaded
+                } else {
+                    DeferredLoadStatus::Failed("Failed to read RGB lighting settings".into())
+                };
                 self.deferred_device_load
-                    .set_section_status(DeferredLoadSection::Rgb, DeferredLoadStatus::Loaded);
+                    .set_section_status(DeferredLoadSection::Rgb, status);
             }
         }
     }
@@ -1071,7 +1285,15 @@ impl EntropyApp {
                     }
                 }
             }
-            if let Some(name) = firmware_name.filter(|name| !name.trim().is_empty()) {
+            if let Some(name) = firmware_name {
+                if layer < 16 {
+                    self.confirmed_firmware_layer_names |= 1u16 << layer;
+                }
+                self.layer_names_from_firmware
+                    .resize(layout.layers.len(), false);
+                if let Some(confirmed) = self.layer_names_from_firmware.get_mut(layer) {
+                    *confirmed = true;
+                }
                 if let Some(layer_name) = layout.layer_names.get_mut(layer) {
                     *layer_name = name.clone();
                 }
@@ -1172,6 +1394,14 @@ impl EntropyApp {
                     self.layer_names.get(layer),
                 ) {
                     *current = previous.clone();
+                    result
+                        .layer_names_from_firmware
+                        .resize(result.layer_count, false);
+                    result.layer_names_from_firmware[layer] = self
+                        .layer_names_from_firmware
+                        .get(layer)
+                        .copied()
+                        .unwrap_or(false);
                 }
             }
         }
@@ -1273,6 +1503,9 @@ impl EntropyApp {
         }
         if let Some(previous) = self.device_about_info.as_ref() {
             result.about_info.battery_halves = previous.battery_halves;
+            if let Some(battery) = result.about_info.battery_halves.as_mut() {
+                battery.usb_powered = [None; 2];
+            }
         }
     }
 
@@ -1300,7 +1533,8 @@ impl EntropyApp {
             return true;
         }
 
-        let Some(section) = settings_tab_deferred_sections(self.settings_tab)
+        let Some(section) = self
+            .selected_settings_deferred_sections()
             .iter()
             .copied()
             .find(|section| !self.deferred_device_load.section_status(*section).ready())
@@ -1327,6 +1561,32 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn draw_import_reconnect_required(&self, ui: &mut egui::Ui, rect: egui::Rect) {
+        crate::ui_style::allocate_ui_at_rect(ui, rect, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((rect.height() * 0.42).max(24.0));
+                ui.label(
+                    RichText::new(crate::i18n::tr_catalog(
+                        self.app_settings.language,
+                        "connection.import_unconfirmed",
+                    ))
+                    .size(14.0)
+                    .color(app_muted_text(self.dark_mode)),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(crate::i18n::tr_catalog(
+                        self.app_settings.language,
+                        "connection.import_reconnect_required",
+                    ))
+                    .size(12.0)
+                    .color(app_muted_text(self.dark_mode)),
+                );
+            });
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn draw_deferred_gate_body(
         &self,
         ui: &mut egui::Ui,
@@ -1335,6 +1595,10 @@ impl EntropyApp {
         loading_key: &'static str,
         failed_key: &'static str,
     ) -> bool {
+        if self.import_reconnect_required() {
+            self.draw_import_reconnect_required(ui, content_rect);
+            return false;
+        }
         crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
             let mut retry = false;
             ui.vertical_centered(|ui| {
@@ -1392,6 +1656,10 @@ impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn draw_deferred_keyboard_overlay(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
+        if self.import_reconnect_required() {
+            self.draw_import_reconnect_required(ui, rect);
+            return;
+        }
         let selected_status = self.deferred_device_load.layer_status(self.selected_layer);
         let target = if !selected_status.ready() {
             DeferredOverlayTarget::Layer(self.selected_layer, selected_status)
@@ -1525,6 +1793,55 @@ impl EntropyApp {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cleared_firmware_layer_name_survives_foreground_and_background_loads() {
+        let (hid, _) = crate::hid::HidDevice::test_device();
+        let mut context = context();
+        context.supported_qmk_settings = std::sync::Arc::new(vec![200]);
+        let context = std::sync::Arc::new(context);
+        for request in [
+            DeferredLoadRequest::Layer {
+                layer: 0,
+                context: context.clone(),
+            },
+            DeferredLoadRequest::BackgroundLayerStep {
+                layer: 0,
+                step: BackgroundLayerStep::FirmwareName,
+                context: context.clone(),
+            },
+        ] {
+            let name = match run_deferred_load(&hid, &request).unwrap() {
+                DeferredLoadPayload::Layer { firmware_name, .. } => firmware_name,
+                DeferredLoadPayload::BackgroundLayerStep {
+                    result: BackgroundLayerStepResult::FirmwareName(name),
+                    ..
+                } => name,
+                _ => panic!("unexpected layer response"),
+            };
+            assert_eq!(name, Some(String::new()));
+        }
+
+        let mut app = EntropyApp::new_inert_for_test();
+        app.layout = Some(
+            KeyboardLayout::from_vial_json(&serde_json::json!({
+                "name": "Cleared", "matrix": {"rows": 1, "cols": 1},
+                "layouts": {"keymap": [["0,0"]]}, "layer_names": ["Old"]
+            }))
+            .unwrap(),
+        );
+        app.layer_names = vec!["Old".into()];
+        app.apply_deferred_layer(0, vec![0], vec![], vec![], None);
+        assert_eq!(
+            app.layer_names[0], "Old",
+            "missing read must preserve the cached name"
+        );
+        app.apply_deferred_layer(0, vec![0], vec![], vec![], Some(String::new()));
+        assert_eq!(app.layer_names[0], "");
+        assert_eq!(app.layout.as_ref().unwrap().layer_names[0], "");
+        assert_eq!(app.keycode_picker.layer_names[0], "");
+    }
+
     fn context() -> DeferredDeviceLoadContext {
         DeferredDeviceLoadContext {
             json: std::sync::Arc::new(serde_json::json!({})),
@@ -1547,11 +1864,243 @@ mod tests {
             rgb_supported: false,
             lighting_mode: None,
             supports_rmk_native_key_actions: false,
+            supports_universal_numero: false,
             supports_universal_symbols: false,
             supports_universal_russian_letters: false,
+            supports_extended_russian_letters: false,
             supports_rmk_native_combo_output: false,
             supports_rmk_native_tap_dance_actions: false,
             supports_rmk_combo_layers: false,
+        }
+    }
+
+    #[test]
+    fn k03_module_route_hidden_navigation_still_schedules_and_applies_shared_module_owner() {
+        use crate::rynk::session::testing::{board, link, Stored};
+        use rmk_types_rynk::protocol::rynk::Cmd;
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let json: serde_json::Value = serde_json::from_str(include_str!(
+            "test_fixtures/k03_qube_global_definition.json"
+        ))
+        .unwrap();
+        let ids = vec![336, 337, 338, 340, 342, 344, 346, 348, 350, 352];
+        let mut stored = Stored::new(1, 1, 1);
+        for id in &ids {
+            stored.settings.insert(*id, vec![1]);
+        }
+        let (board, state) = board(stored);
+        let session =
+            crate::rynk::session::RynkSession::new(link("k03-module-route-deferred", &board));
+        let mut app = EntropyApp::new_inert_for_test();
+        app.layout = Some(KeyboardLayout::from_vial_json(&json).unwrap());
+        app.device_manager
+            .replace_devices(vec![crate::device::Device {
+                name: "K03 (Qube)".into(),
+                vendor_id: 0xE126,
+                product_id: 0x0070,
+                manufacturer: "Ergohaven".into(),
+                serial_number: String::new(),
+                bus_type: "Usb".into(),
+                path: "k03-module-route-deferred".into(),
+                instance_token: String::new(),
+                firmware: FirmwareProtocol::Rynk,
+            }]);
+        app.selected_device = Some(0);
+        app.main_menu_tab = MainMenuTab::Settings;
+        let mut context = context();
+        context.json = std::sync::Arc::new(json.clone());
+        context.supported_qmk_settings = std::sync::Arc::new(ids.clone());
+        context.modules_supported = true;
+        context.layer_count = 1;
+        context.encoder_count = 6;
+        app.deferred_device_load = DeferredDeviceLoadState::staged(context);
+        for tab in [SettingsTab::Encoders, SettingsTab::Display] {
+            app.settings_tab = tab;
+            assert!(
+                matches!(
+                    app.deferred_request_for_current_view(false),
+                    Some(DeferredLoadRequest::Section {
+                        section: DeferredLoadSection::Modules,
+                        ..
+                    })
+                ),
+                "retained page schedules the shared owner"
+            );
+        }
+        // Execute the actual Rynk reader and deferred apply; no synthetic values.
+        let settings = EntropyApp::read_module_settings(&json, &ids, &session);
+        app.finish_deferred_device_load(DeferredLoadPayload::Modules(settings));
+        assert!(app
+            .deferred_device_load
+            .section_status(DeferredLoadSection::Modules)
+            .ready());
+        assert_eq!(app.qube_display_fields().len(), 3);
+        assert_eq!(app.module_settings.value(352), 1);
+        assert!(app.global_encoder_settings_group().is_some());
+        assert!(!app.module_settings_route_available(app.layout.as_ref().unwrap()));
+        assert!(app.deferred_request_for_current_view(false).is_none());
+        let state = state.lock().unwrap();
+        assert!(state.writes().is_empty());
+        assert_eq!(
+            state
+                .received
+                .iter()
+                .filter(|cmd| **cmd == Cmd::GetSetting)
+                .count(),
+            ids.len()
+        );
+    }
+
+    #[test]
+    fn imperial_module_route_hidden_navigation_still_schedules_and_applies_shared_module_owner() {
+        use crate::rynk::session::testing::{board, link, Stored};
+        use rmk_types_rynk::protocol::rynk::Cmd;
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let json: serde_json::Value = serde_json::from_str(include_str!(
+            "test_fixtures/imperial_qube_global_definition.json"
+        ))
+        .unwrap();
+        let ids = vec![336, 337, 338, 340, 342, 352];
+        let mut stored = Stored::new(1, 1, 1);
+        for id in &ids {
+            stored.settings.insert(*id, vec![1]);
+        }
+        let (board, state) = board(stored);
+        let session =
+            crate::rynk::session::RynkSession::new(link("imperial-module-route-deferred", &board));
+        let mut app = EntropyApp::new_inert_for_test();
+        app.layout = Some(KeyboardLayout::from_vial_json(&json).unwrap());
+        app.device_manager
+            .replace_devices(vec![crate::device::Device {
+                name: "Imperial44(Qube)".into(),
+                vendor_id: 0xE126,
+                product_id: 0x0044,
+                manufacturer: "Ergohaven".into(),
+                serial_number: String::new(),
+                bus_type: "Usb".into(),
+                path: "imperial-module-route-deferred".into(),
+                instance_token: String::new(),
+                firmware: FirmwareProtocol::Rynk,
+            }]);
+        app.selected_device = Some(0);
+        app.main_menu_tab = MainMenuTab::Settings;
+        let mut context = context();
+        context.json = std::sync::Arc::new(json.clone());
+        context.supported_qmk_settings = std::sync::Arc::new(ids.clone());
+        context.modules_supported = true;
+        context.layer_count = 1;
+        context.encoder_count = 2;
+        app.deferred_device_load = DeferredDeviceLoadState::staged(context);
+        for tab in [SettingsTab::Encoders, SettingsTab::Display] {
+            app.settings_tab = tab;
+            assert!(
+                matches!(
+                    app.deferred_request_for_current_view(false),
+                    Some(DeferredLoadRequest::Section {
+                        section: DeferredLoadSection::Modules,
+                        ..
+                    })
+                ),
+                "retained page schedules the shared owner"
+            );
+        }
+        // Execute the actual Rynk reader and deferred apply; no synthetic values.
+        let settings = EntropyApp::read_module_settings(&json, &ids, &session);
+        app.finish_deferred_device_load(DeferredLoadPayload::Modules(settings));
+        assert!(app
+            .deferred_device_load
+            .section_status(DeferredLoadSection::Modules)
+            .ready());
+        assert_eq!(app.qube_display_fields().len(), 3);
+        assert_eq!(app.module_settings.value(352), 1);
+        assert!(app.global_encoder_settings_group().is_some());
+        assert!(!app.module_settings_route_available(app.layout.as_ref().unwrap()));
+        assert!(app.deferred_request_for_current_view(false).is_none());
+        let state = state.lock().unwrap();
+        assert!(state.writes().is_empty());
+        assert_eq!(
+            state
+                .received
+                .iter()
+                .filter(|cmd| **cmd == Cmd::GetSetting)
+                .count(),
+            ids.len()
+        );
+    }
+
+    #[test]
+    fn op36_module_route_display_still_schedules_and_loads_modules_owner() {
+        use crate::rynk::session::testing::{board, link, Stored};
+        use rmk_types_rynk::protocol::rynk::Cmd;
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        for data in [
+            include_str!("test_fixtures/op36_qube_definition.json"),
+            include_str!("test_fixtures/op36_named_qube_universal_definition.json"),
+        ] {
+            let json: serde_json::Value = serde_json::from_str(data).unwrap();
+            let ids = vec![336, 337, 338];
+            let mut stored = Stored::new(1, 1, 1);
+            for id in &ids {
+                stored.settings.insert(*id, vec![0]);
+            }
+            let (board, state) = board(stored);
+            let session = crate::rynk::session::RynkSession::new(link("op36-module-route", &board));
+            let mut app = EntropyApp::new_inert_for_test();
+            app.layout = Some(KeyboardLayout::from_vial_json(&json).unwrap());
+            app.module_settings = EntropyApp::module_settings_from_definition(&json, &ids);
+            app.device_manager
+                .replace_devices(vec![crate::device::Device {
+                    name: "OP36 (Qube)".into(),
+                    vendor_id: 0xE126,
+                    product_id: 0x0036,
+                    manufacturer: "Ergohaven".into(),
+                    serial_number: String::new(),
+                    bus_type: "Usb".into(),
+                    path: "op36-module-route".into(),
+                    instance_token: String::new(),
+                    firmware: FirmwareProtocol::Rynk,
+                }]);
+            app.selected_device = Some(0);
+            app.main_menu_tab = MainMenuTab::Settings;
+            let mut context = context();
+            context.json = std::sync::Arc::new(json.clone());
+            context.supported_qmk_settings = std::sync::Arc::new(ids.clone());
+            context.modules_supported = true;
+            context.layer_count = 1;
+            context.encoder_count = 0;
+            app.deferred_device_load = DeferredDeviceLoadState::staged(context);
+            app.settings_tab = SettingsTab::Display;
+            assert!(matches!(
+                app.deferred_request_for_current_view(false),
+                Some(DeferredLoadRequest::Section {
+                    section: DeferredLoadSection::Modules,
+                    ..
+                })
+            ));
+            let settings = EntropyApp::read_module_settings(&json, &ids, &session);
+            app.finish_deferred_device_load(DeferredLoadPayload::Modules(settings));
+            assert!(app
+                .deferred_device_load
+                .section_status(DeferredLoadSection::Modules)
+                .ready());
+            assert!(app.deferred_request_for_current_view(false).is_none());
+            assert_eq!(app.qube_display_fields().len(), 3);
+            assert!(!app.module_settings_route_available(app.layout.as_ref().unwrap()));
+            assert!(!app.show_separate_encoder_visibility_settings(app.layout.as_ref().unwrap()));
+            assert!(state.lock().unwrap().writes().is_empty());
+            assert_eq!(
+                state
+                    .lock()
+                    .unwrap()
+                    .received
+                    .iter()
+                    .filter(|cmd| **cmd == Cmd::GetSetting)
+                    .count(),
+                3
+            );
+            assert_eq!(app.module_settings.value(336), 0);
+            assert_eq!(app.module_settings.value(337), 0);
+            assert_eq!(app.module_settings.value(338), 0);
         }
     }
 
@@ -1758,6 +2307,61 @@ mod tests {
     }
 
     #[test]
+    fn entlayout_lighting_and_modules_wait_for_bluetooth_load() {
+        let mut state = DeferredDeviceLoadState::staged(context());
+        for layer in 1..4 {
+            state.set_layer_status(layer, DeferredLoadStatus::Loaded);
+        }
+        for section in ENTLAYOUT_EXPORT_SECTIONS {
+            if state.section_supported(section) {
+                state.set_section_status(section, DeferredLoadStatus::Loaded);
+            }
+        }
+        for section in [DeferredLoadSection::Rgb, DeferredLoadSection::Modules] {
+            state.set_section_status(section, DeferredLoadStatus::NotLoaded);
+            for action in [
+                DeferredFullLayoutAction::ExportEntlayout,
+                DeferredFullLayoutAction::ImportEntlayout,
+            ] {
+                assert!(!deferred_full_layout_data_ready(&state, action));
+            }
+            state.set_section_status(section, DeferredLoadStatus::Loaded);
+            assert!(deferred_full_layout_data_ready(
+                &state,
+                DeferredFullLayoutAction::ExportEntlayout
+            ));
+        }
+    }
+
+    #[test]
+    fn entlayout_layer_colors_wait_for_bluetooth_load() {
+        let mut load_context = context();
+        load_context.layer_leds_supported = true;
+        let mut state = DeferredDeviceLoadState::staged(load_context);
+        for layer in 1..4 {
+            state.set_layer_status(layer, DeferredLoadStatus::Loaded);
+        }
+        for section in ENTLAYOUT_EXPORT_SECTIONS {
+            if state.section_supported(section) && section != DeferredLoadSection::LayerLeds {
+                state.set_section_status(section, DeferredLoadStatus::Loaded);
+            }
+        }
+        for action in [
+            DeferredFullLayoutAction::ExportEntlayout,
+            DeferredFullLayoutAction::ImportEntlayout,
+        ] {
+            assert!(!deferred_full_layout_data_ready(&state, action));
+        }
+        state.set_section_status(DeferredLoadSection::LayerLeds, DeferredLoadStatus::Loaded);
+        for action in [
+            DeferredFullLayoutAction::ExportEntlayout,
+            DeferredFullLayoutAction::ImportEntlayout,
+        ] {
+            assert!(deferred_full_layout_data_ready(&state, action));
+        }
+    }
+
+    #[test]
     fn entlayout_export_waits_for_behavior_and_touchpad_values_over_bluetooth() {
         let mut load_context = context_with_behavior_settings();
         load_context.touchpad_supported = true;
@@ -1793,6 +2397,70 @@ mod tests {
             &state,
             DeferredFullLayoutAction::ExportEntlayout
         ));
+    }
+
+    #[test]
+    fn unconfirmed_import_recovery_refuses_default_fallback_until_real_read() {
+        for section in [
+            None,
+            Some(DeferredLoadSection::Combos),
+            Some(DeferredLoadSection::TapDance),
+            Some(DeferredLoadSection::KeyOverrides),
+            Some(DeferredLoadSection::AltRepeat),
+        ] {
+            let mut app = EntropyApp::new_inert_for_test();
+            let mut context = context();
+            context.encoder_count = 1;
+            context.combo_count = 1;
+            context.tap_dance_count = 1;
+            context.key_override_count = 1;
+            context.alt_repeat_count = 1;
+            let context = std::sync::Arc::new(context);
+            app.deferred_device_load = DeferredDeviceLoadState::staged((*context).clone());
+            let request = if let Some(section) = section {
+                app.deferred_device_load
+                    .mark_import_section_unconfirmed(section);
+                DeferredLoadRequest::Section { section, context }
+            } else {
+                app.deferred_device_load.mark_import_layer_unconfirmed(0);
+                DeferredLoadRequest::Layer { layer: 0, context }
+            };
+            let (hid, recorder) = crate::hid::HidDevice::test_device();
+            let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let transport = fail.clone();
+            recorder.respond_by(move |r| {
+                if r[0] == 0xfe
+                    && matches!(r[1], 3 | 0x0d)
+                    && transport.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Some(Err("injected recovery read error".into()));
+                }
+                None
+            });
+            app.hid_device = Some(hid.into());
+            let ctx = egui::Context::default();
+            for recovered in [false, true] {
+                fail.store(!recovered, std::sync::atomic::Ordering::SeqCst);
+                assert!(matches!(
+                    app.start_vial_hid_operation(
+                        &ctx,
+                        crate::app::vial_hid_task::VialHidOperation::Deferred(request.clone())
+                    ),
+                    crate::app::vial_hid_task::VialHidTaskStart::Started
+                ));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while app.vial_hid_task.is_some() && std::time::Instant::now() < deadline {
+                    app.poll_vial_hid_task(&ctx);
+                    std::thread::yield_now();
+                }
+                assert!(app.vial_hid_task.is_none());
+                assert_eq!(
+                    app.deferred_device_load.has_unconfirmed_import_data(),
+                    !recovered,
+                    "recovery confirmed fabricated values: {section:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1870,7 +2538,7 @@ mod tests {
         app.deferred_device_load = DeferredDeviceLoadState::staged(context());
         app.main_menu_tab = MainMenuTab::Keyboard;
         app.selected_layer = 0;
-        app.keycode_picker.open = false;
+        app.keycode_picker.reset_picker_session();
         app.keycode_picker.result = None;
         app.app_settings.sticky_layout_window = false;
         app
@@ -2029,6 +2697,66 @@ mod tests {
     }
 
     #[test]
+    fn universal_qmk_live_features_reads_geometry_through_deferred_modules() {
+        let mut app = staged_app();
+        let mut context = context();
+        let definition = serde_json::from_str(include_str!(
+            "../../tests/fixtures/phenom-universal-symbols-test1.json"
+        ))
+        .unwrap();
+        app.layout = Some(KeyboardLayout::from_vial_json(&definition).unwrap());
+        app.supported_qmk_settings = vec![100, 101, 102, 103];
+        app.module_settings =
+            EntropyApp::module_settings_from_definition(&definition, &app.supported_qmk_settings);
+        context.json = std::sync::Arc::new(definition);
+        context.modules_supported = true;
+        context.supported_qmk_settings = std::sync::Arc::new(app.supported_qmk_settings.clone());
+        app.deferred_device_load = DeferredDeviceLoadState::staged(context);
+        app.main_menu_tab = MainMenuTab::Settings;
+        app.settings_tab = SettingsTab::LiveFeatures;
+
+        assert_eq!(
+            app.deferred_request_for_current_view(false)
+                .and_then(|r| r.section()),
+            Some(DeferredLoadSection::Modules),
+        );
+        app.deferred_device_load
+            .set_section_status(DeferredLoadSection::Modules, DeferredLoadStatus::Loaded);
+        assert!(app.deferred_request_for_current_view(false).is_none());
+    }
+
+    #[test]
+    fn qube_display_deferred_load_uses_original_module_owner() {
+        let mut app = staged_app();
+        let mut context = context();
+        context.modules_supported = true;
+        context.json = std::sync::Arc::new(
+            serde_json::from_str(include_str!(
+                "../../tests/fixtures/qube-display-settings.json"
+            ))
+            .unwrap(),
+        );
+        context.supported_qmk_settings = std::sync::Arc::new(vec![336, 337, 338]);
+        app.deferred_device_load = DeferredDeviceLoadState::staged(context);
+        app.main_menu_tab = MainMenuTab::Settings;
+        app.settings_tab = SettingsTab::Display;
+        assert_eq!(
+            settings_tab_deferred_sections(SettingsTab::Display),
+            &[DeferredLoadSection::Modules]
+        );
+        let request = app.deferred_request_for_current_view(true).unwrap();
+        assert_eq!(request.section(), Some(DeferredLoadSection::Modules));
+        app.deferred_device_load
+            .set_section_status(DeferredLoadSection::Modules, DeferredLoadStatus::Loaded);
+        assert_ne!(
+            app.deferred_request_for_current_view(false)
+                .and_then(|r| r.section()),
+            Some(DeferredLoadSection::Modules),
+            "Display must not reload Modules continuously"
+        );
+    }
+
+    #[test]
     fn settings_page_behavior_values_preempt_background_layers() {
         let mut app = staged_app();
         app.deferred_device_load =
@@ -2127,6 +2855,7 @@ mod tests {
                 delta: egui::vec2(0.0, 10.0),
                 modifiers: egui::Modifiers::NONE,
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
             }
         ));
     }
@@ -2136,7 +2865,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = staged_app();
         let (hid, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         // This test covers queue order rather than the separate initial-idle policy.
         app.deferred_device_load
             .allow_background_layer_now_for_test();

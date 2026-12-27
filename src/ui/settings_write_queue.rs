@@ -16,7 +16,7 @@ pub(super) enum QmkSettingWritePolicy {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn qmk_setting_write_policy(qsid: u16) -> QmkSettingWritePolicy {
-    if matches!(qsid, 120..=124 | 142 | 143 | 230..=249) {
+    if matches!(qsid, 120..=124 | 142 | 143 | 230..=251) {
         QmkSettingWritePolicy::VerifiedReadback
     } else {
         QmkSettingWritePolicy::SetOnly
@@ -36,6 +36,8 @@ enum SettingsWriteTarget {
         group_title: String,
         field_title: String,
         display_label: String,
+        verified_readback: bool,
+        universal: bool,
     },
     Touchpad {
         display_label: String,
@@ -44,6 +46,9 @@ enum SettingsWriteTarget {
         display_label: String,
     },
     OneShot {
+        display_label: String,
+    },
+    AutoShift {
         display_label: String,
     },
     LayerLed {
@@ -76,6 +81,7 @@ impl SettingsWriteTarget {
             | Self::Touchpad { display_label }
             | Self::TapHold { display_label }
             | Self::OneShot { display_label }
+            | Self::AutoShift { display_label }
             | Self::LayerLed { display_label }
             | Self::Display { display_label } => display_label,
         }
@@ -96,6 +102,9 @@ impl SettingsWriteTarget {
             }
             Self::OneShot { display_label } => {
                 format!("one-shot field={display_label:?}")
+            }
+            Self::AutoShift { display_label } => {
+                format!("auto-shift field={display_label:?}")
             }
             Self::LayerLed { display_label } => {
                 format!("layer-led field={display_label:?}")
@@ -120,6 +129,7 @@ impl SettingsWriteTarget {
         // writes still need readback because some firmware acknowledges SET
         // without applying the requested value.
         self.is_touchpad()
+            || matches!(self, Self::Module { verified_readback: true, .. })
             || matches!(self, Self::Display { .. })
             || (matches!(self, Self::LayerLed { .. }) && !is_bluetooth_transport)
     }
@@ -180,131 +190,8 @@ impl SettingsWriteTarget {
             Self::LayerLed { .. } => {
                 layer_led_settings.set_value(qsid, readback);
             }
-            Self::Display { .. } => {
-                if (246..=247).contains(&qsid) && display_settings.sm62_stars_supported {
-                    let side = (qsid - 246) as usize;
-                    display_settings.sm62_stars_values[side] = readback.min(1) as u8;
-                    display_settings.confirmed_sm62_stars_values[side] = readback.min(1) as u8;
-                    return;
-                }
-                if (248..=249).contains(&qsid) && display_settings.sm62_screens_off_supported {
-                    let side = (qsid - 248) as usize;
-                    display_settings.sm62_screens_off_values[side] = readback.min(1) as u8;
-                    display_settings.confirmed_sm62_screens_off_values[side] =
-                        readback.min(1) as u8;
-                    return;
-                }
-                if (244..=245).contains(&qsid) && display_settings.sm62_language_supported {
-                    let side = (qsid - 244) as usize;
-                    display_settings.sm62_language_values[side] = readback.min(1) as u8;
-                    display_settings.confirmed_sm62_language_values[side] = readback.min(1) as u8;
-                    return;
-                }
-                if (242..=243).contains(&qsid) && display_settings.sm62_hold_supported {
-                    let side = (qsid - 242) as usize;
-                    display_settings.sm62_hold_ms[side] = readback.min(10_000);
-                    display_settings.confirmed_sm62_hold_ms[side] = readback.min(10_000);
-                    return;
-                }
-                if (240..=241).contains(&qsid) && display_settings.sm62_date_supported {
-                    let side = (qsid - 240) as usize;
-                    display_settings.sm62_date_values[side] = readback.min(1) as u8;
-                    display_settings.confirmed_sm62_date_values[side] = readback.min(1) as u8;
-                    return;
-                }
-                if (230..=239).contains(&qsid) && display_settings.sm62_supported {
-                    let index = (qsid - 230) as usize;
-                    display_settings.sm62_values[index] = readback.min(255) as u8;
-                    display_settings.confirmed_sm62_values[index] = readback.min(255) as u8;
-                    return;
-                }
-                let value = readback.min(u8::MAX as u16) as u8;
-                if let Some(index) = DATE_QSIDS.iter().position(|q| *q == qsid) {
-                    display_settings.date[index] = value;
-                    display_settings.confirmed_date[index] = value;
-                } else if let Some(index) = DISPLAY_COLOR_QSIDS
-                    .iter()
-                    .position(|candidate| *candidate == qsid)
-                {
-                    display_settings.color[index] = value;
-                    display_settings.confirmed_color[index] = value;
-                } else if let Some(index) = DISPLAY_BACKGROUND_COLOR_QSIDS
-                    .iter()
-                    .position(|candidate| *candidate == qsid)
-                {
-                    display_settings.background_color[index] = value;
-                    display_settings.confirmed_background_color[index] = value;
-                } else if qsid == DISPLAY_BRIGHTNESS_QSID {
-                    display_settings.brightness = value.min(100);
-                    display_settings.confirmed_brightness = value.min(100);
-                } else if qsid == DISPLAY_BUTTON_STYLE_QSID {
-                    display_settings.button_style = value.min(32);
-                    display_settings.confirmed_button_style = value.min(32);
-                } else if let Some(index) = CLOCK_TEXT_COLOR_QSIDS
-                    .iter()
-                    .position(|candidate| *candidate == qsid)
-                {
-                    display_settings.clock_text_color[index] = value;
-                    display_settings.confirmed_clock_text_color[index] = value;
-                } else if let Some(index) = CLOCK_BACKGROUND_COLOR_QSIDS
-                    .iter()
-                    .position(|candidate| *candidate == qsid)
-                {
-                    display_settings.clock_background_color[index] = value;
-                    display_settings.confirmed_clock_background_color[index] = value;
-                } else if let Some(index) = CLOCK_INFO_COLOR_QSIDS
-                    .iter()
-                    .position(|candidate| *candidate == qsid)
-                {
-                    display_settings.clock_info_color[index] = value;
-                    display_settings.confirmed_clock_info_color[index] = value;
-                } else if let Some(index) = CLOCK_MODIFIERS_COLOR_QSIDS
-                    .iter()
-                    .position(|candidate| *candidate == qsid)
-                {
-                    display_settings.clock_modifiers_color[index] = value;
-                    display_settings.confirmed_clock_modifiers_color[index] = value;
-                } else if qsid == CLOCK_VISIBLE_QSID {
-                    display_settings.clock_visible = value != 0;
-                    display_settings.confirmed_clock_visible = value != 0;
-                } else if qsid == CLOCK_OPACITY_QSID {
-                    display_settings.clock_opacity = value.min(100);
-                    display_settings.confirmed_clock_opacity = value.min(100);
-                } else if qsid == CLOCK_INFO_VISIBLE_QSID {
-                    display_settings.clock_info_visible = value != 0;
-                    display_settings.confirmed_clock_info_visible = value != 0;
-                } else if qsid == CLOCK_INFO_OPACITY_QSID {
-                    display_settings.clock_info_opacity = value.min(100);
-                    display_settings.confirmed_clock_info_opacity = value.min(100);
-                } else if qsid == CLOCK_MODIFIERS_VISIBLE_QSID {
-                    display_settings.clock_modifiers_visible = value != 0;
-                    display_settings.confirmed_clock_modifiers_visible = value != 0;
-                } else if qsid == CLOCK_MODIFIERS_OPACITY_QSID {
-                    display_settings.clock_modifiers_opacity = value.min(100);
-                    display_settings.confirmed_clock_modifiers_opacity = value.min(100);
-                } else if qsid == CLOCK_STYLE_QSID {
-                    display_settings.clock_style = value.min(9);
-                    display_settings.confirmed_clock_style = value.min(9);
-                } else if qsid == CLOCK_SIZE_QSID {
-                    display_settings.clock_size = value.min(3);
-                    display_settings.confirmed_clock_size = value.min(3);
-                } else if qsid == CLOCK_ALIGNMENT_QSID {
-                    display_settings.clock_alignment = value.min(2);
-                    display_settings.confirmed_clock_alignment = value.min(2);
-                } else if qsid == CLOCK_DELAY_QSID {
-                    display_settings.clock_delay = value.min(7);
-                    display_settings.confirmed_clock_delay = value.min(7);
-                } else if qsid == CLOCK_COLON_BLINK_QSID {
-                    display_settings.clock_colon_blink = value != 0;
-                    display_settings.confirmed_clock_colon_blink = value != 0;
-                } else if qsid == CLOCK_BACKGROUND_DIM_QSID {
-                    display_settings.clock_background_dim = value.min(100);
-                    display_settings.confirmed_clock_background_dim = value.min(100);
-                } else if qsid == DISPLAY_TIMEOUT_QSID {
-                    display_settings.display_timeout = value.min(7);
-                    display_settings.confirmed_display_timeout = value.min(7);
-                }
-            }
+            Self::Display { .. } => display_settings.reconcile_display_readback(qsid, readback),
+            Self::AutoShift { .. } => {} // Applied on every successful SET below.
         }
     }
 }
@@ -318,6 +205,13 @@ struct SettingsWriteRequest {
     old_value: u16,
     requested: u16,
     target: SettingsWriteTarget,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SettingsWriteRequest {
+    fn is_qmk_universal(&self, qsid: u16) -> bool {
+        self.qsid == qsid && matches!(self.target, SettingsWriteTarget::Module { universal: true, .. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -428,7 +322,7 @@ pub(super) struct SettingsWriteTask {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct SettingsWriteResult {
-    hid_device: Option<crate::hid::HidDevice>,
+    hid_device: Option<crate::device_session::DeviceSession>,
     request: SettingsWriteRequest,
     result: Result<u16, ModuleSettingWritebackError>,
     disconnected: bool,
@@ -436,7 +330,7 @@ struct SettingsWriteResult {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_settings_write(
-    hid: &crate::hid::HidDevice,
+    hid: &crate::device_session::DeviceSession,
     request: &SettingsWriteRequest,
 ) -> (Result<u16, ModuleSettingWritebackError>, bool) {
     // Check the physical session at dispatch as well as enqueue: a queued
@@ -452,6 +346,18 @@ fn run_settings_write(
             false,
         );
     }
+    // Only the descriptor-admitted Universal host setting uses read-before-write.
+    // Run under the same HID owner and generation as every other settings request.
+    if request.is_qmk_universal(101) {
+        match hid.get_qmk_setting_u8(request.qsid) {
+            Ok(value) if u16::from(value) == request.requested => return (Ok(u16::from(value)), false),
+            Ok(_) => {},
+            Err(error) => {
+                let disconnected = !hid.is_transport_available() || setting_error_is_disconnect(request.qsid, &error);
+                return (Err(ModuleSettingWritebackError::ReadbackFailed(error.to_string())), disconnected);
+            }
+        }
+    }
     let policy = if request
         .target
         .verifies_readback(hid.is_bluetooth_transport())
@@ -465,11 +371,11 @@ fn run_settings_write(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn retry_sm62_setting_io<T>(
-    hid: &crate::hid::HidDevice,
+    hid: &crate::device_session::DeviceSession,
     qsid: u16,
     mut operation: impl FnMut() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let attempts = if (230..=249).contains(&qsid) { 3 } else { 1 };
+    let attempts = if (230..=251).contains(&qsid) { 3 } else { 1 };
     for attempt in 0..attempts {
         match operation() {
             Ok(value) => return Ok(value),
@@ -496,7 +402,7 @@ fn setting_error_is_disconnect(qsid: u16, error: &anyhow::Error) -> bool {
     // LVGL paints the first full frame. A timeout is a failed setting I/O,
     // not proof that Windows lost the USB device. Only retire the selected
     // HID session when the transport reports an actual disconnect.
-    if (230..=249).contains(&qsid) {
+    if (230..=251).contains(&qsid) {
         crate::hid::is_transport_disconnect_error(error)
     } else {
         crate::hid::is_disconnect_error(error)
@@ -516,7 +422,7 @@ fn setting_readback_delay(qsid: u16, attempt: usize) -> std::time::Duration {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_qmk_setting_value(
-    hid: &crate::hid::HidDevice,
+    hid: &crate::device_session::DeviceSession,
     qsid: u16,
     width: u8,
     requested: u16,
@@ -524,7 +430,7 @@ pub(super) fn write_qmk_setting_value(
 ) -> (Result<u16, ModuleSettingWritebackError>, bool) {
     let disconnected = std::cell::Cell::new(false);
     let write = || {
-        if (230..=249).contains(&qsid) {
+        if (230..=251).contains(&qsid) {
             log::debug!("SM62 setting SET start qsid={qsid} requested={requested}");
         }
         let result = retry_sm62_setting_io(hid, qsid, || {
@@ -534,11 +440,8 @@ pub(super) fn write_qmk_setting_value(
                 hid.set_qmk_setting_u8(qsid, requested as u8)
             }
         });
-        if (230..=249).contains(&qsid) {
-            log::debug!(
-                "SM62 setting SET finished qsid={qsid} ok={}",
-                result.is_ok()
-            );
+        if (230..=251).contains(&qsid) {
+            log::debug!("SM62 setting SET finished qsid={qsid} ok={}", result.is_ok());
         }
         result.map_err(|error| {
             disconnected
@@ -553,7 +456,7 @@ pub(super) fn write_qmk_setting_value(
             let delay = setting_readback_delay(qsid, readback_attempt);
             readback_attempt += 1;
             std::thread::sleep(delay);
-            if (230..=249).contains(&qsid) {
+            if (230..=251).contains(&qsid) {
                 log::debug!("SM62 setting GET start qsid={qsid} attempt={readback_attempt}");
             }
             let result = retry_sm62_setting_io(hid, qsid, || {
@@ -563,11 +466,8 @@ pub(super) fn write_qmk_setting_value(
                     hid.get_qmk_setting_u8(qsid).map(|readback| readback as u16)
                 }
             });
-            if (230..=249).contains(&qsid) {
-                log::debug!(
-                    "SM62 setting GET finished qsid={qsid} ok={}",
-                    result.is_ok()
-                );
+            if (230..=251).contains(&qsid) {
+                log::debug!("SM62 setting GET finished qsid={qsid} ok={}", result.is_ok());
             }
             result.map_err(|error| {
                 disconnected.set(
@@ -704,6 +604,15 @@ impl EntropyApp {
         }
     }
 
+    // Slider edits supersede unsent values, but never cancel an in-flight SET.
+    // The caller scopes this to the Phenom mode-speed fields; discrete module
+    // selectors retain their existing ordered-write behavior.
+    pub(super) fn coalesce_pending_module_setting(&mut self, qsid: u16) {
+        self.settings_write_queue.pending.retain(|request| {
+            request.qsid != qsid || !matches!(request.target, SettingsWriteTarget::Module { .. })
+        });
+    }
+
     pub(super) fn queue_module_setting_write(
         &mut self,
         ModuleSettingMetadata {
@@ -716,6 +625,15 @@ impl EntropyApp {
         old_value: u16,
         requested: u16,
     ) {
+        let universal = self.qmk_universal_field(qsid).is_some_and(|(index, field)| {
+            self.module_settings.groups[index].title == group_title && field.title == field_title
+        });
+        let phenom_display = self.module_settings.groups.iter().any(|group| {
+            group.title == group_title && group.fields.iter().any(|field| {
+                field.qsid == qsid && field.title == field_title
+                    && super::display_settings_ui::phenom_display_module_field(group, field)
+            })
+        });
         self.queue_settings_write(SettingsWriteRequest {
             id: 0,
             generation: self.settings_write_generation,
@@ -724,6 +642,10 @@ impl EntropyApp {
             old_value,
             requested,
             target: SettingsWriteTarget::Module {
+                verified_readback: universal || phenom_display
+                    || (qsid == 352 && self.module_settings.groups.iter().any(|group|
+                    group.title == group_title && group.is_k03_global_encoder_step())),
+                universal,
                 group_title,
                 field_title,
                 display_label,
@@ -797,6 +719,31 @@ impl EntropyApp {
         });
     }
 
+    pub(super) fn queue_auto_shift_setting_write(
+        &mut self,
+        display_label: &str,
+        qsid: u16,
+        old_value: u16,
+        requested: u16,
+    ) {
+        let width = match qsid {
+            3 => 1,
+            4 => 2,
+            _ => return,
+        };
+        self.queue_settings_write(SettingsWriteRequest {
+            id: 0,
+            generation: self.settings_write_generation,
+            qsid,
+            width,
+            old_value,
+            requested,
+            target: SettingsWriteTarget::AutoShift {
+                display_label: display_label.to_owned(),
+            },
+        });
+    }
+
     pub(super) fn queue_layer_led_setting_write(
         &mut self,
         display_label: String,
@@ -805,6 +752,25 @@ impl EntropyApp {
         old_value: u16,
         requested: u16,
     ) {
+        if self
+            .entlayout_unconfirmed_indication_qsids()
+            .contains(&qsid)
+        {
+            let readback = self.hid_device.as_ref().map(|hid| {
+                if width > 1 {
+                    hid.get_qmk_setting_u16(qsid)
+                } else {
+                    hid.get_qmk_setting_u8(qsid).map(u16::from)
+                }
+            });
+            match readback {
+                Some(Ok(value)) => self.reconcile_indication_setting(qsid, value),
+                _ => {
+                    self.status_msg = "Failed to reload LED setting; reconnect the keyboard".into();
+                    return;
+                }
+            }
+        }
         self.queue_settings_write(SettingsWriteRequest {
             id: 0,
             generation: self.settings_write_generation,
@@ -898,11 +864,13 @@ impl EntropyApp {
 
         let fallback = request.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
+        let event_pause = hid_device.pause_application_event_polling();
         std::thread::spawn(move || {
+            let _event_pause = event_pause;
             #[cfg(target_os = "macos")]
             let _hid_lock = hid_device.macos_hid_operation_lock();
 
-            let (result, disconnected) = if (230..=249).contains(&request.qsid) {
+            let (result, disconnected) = if (230..=251).contains(&request.qsid) {
                 hid_device.with_host_output_paused_for_settings(|| {
                     run_settings_write(&hid_device, &request)
                 })
@@ -967,6 +935,16 @@ impl EntropyApp {
                     return;
                 }
                 self.hid_device = None;
+                if task.request.target.is_display() && !self.display_settings.sm62_supported {
+                    self.display_settings.unconfirmed_qsids.insert(task.request.qsid);
+                    self.display_settings.invalidate_macropad_accent_dependents(task.request.qsid);
+                }
+                if matches!(task.request.target, SettingsWriteTarget::LayerLed { .. }) {
+                    self.invalidate_indication_setting(task.request.qsid);
+                }
+                if task.request.is_qmk_universal(103) {
+                    self.module_settings.values.remove(&task.request.qsid);
+                }
                 let error = crate::i18n::tr_catalog(
                     self.app_settings.language,
                     "settings_write.worker_failed",
@@ -994,9 +972,7 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn record_superseded_sm62_readback(&mut self, request: &SettingsWriteRequest, readback: u16) {
-        if !request.target.is_display() || !(230..=249).contains(&request.qsid) {
-            return;
-        }
+        if !request.target.is_display() || !(230..=251).contains(&request.qsid) { return; }
         // Readback is still confirmed even if superseded by another edit.
         // Use the one protocol decoder, but retain all newer desired values.
         let mut observed = self.display_settings.clone();
@@ -1018,8 +994,8 @@ impl EntropyApp {
         self.display_settings.confirmed_sm62_language_values =
             observed.confirmed_sm62_language_values;
         self.display_settings.confirmed_sm62_stars_values = observed.confirmed_sm62_stars_values;
-        self.display_settings.confirmed_sm62_screens_off_values =
-            observed.confirmed_sm62_screens_off_values;
+        self.display_settings.confirmed_sm62_screens_off_values = observed.confirmed_sm62_screens_off_values;
+        self.display_settings.sm62_color_scheme = observed.sm62_color_scheme;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1034,6 +1010,28 @@ impl EntropyApp {
             return;
         }
         self.hid_device = hid_device;
+        let universal_geometry = request.is_qmk_universal(103);
+        if universal_geometry {
+            // Even a superseded request describes the current device state until
+            // the next write finishes. Pending selection/status are separate.
+            match &result {
+                Ok(actual @ 0..=1)
+                | Err(ModuleSettingWritebackError::ReadbackMismatch { actual: actual @ 0..=1, .. }) => {
+                    self.module_settings.set_value(request.qsid, *actual);
+                }
+                _ => {
+                    // A SET may already have applied. Neither the old value nor
+                    // the requested one is confirmed after a lost/malformed GET.
+                    self.module_settings.values.remove(&request.qsid);
+                }
+            }
+        }
+        if request.target.is_display() && !self.display_settings.sm62_supported {
+            self.display_settings.invalidate_macropad_accent_dependents(request.qsid);
+            if result.is_err() {
+                self.display_settings.unconfirmed_qsids.insert(request.qsid);
+            }
+        }
         let context = request.target.log_context();
         let newer_debounced_value = request
             .target
@@ -1046,6 +1044,17 @@ impl EntropyApp {
                     self.qmk_settings_write_queue
                         .record_confirmed_value(request.qsid, readback);
                 }
+                if matches!(request.target, SettingsWriteTarget::AutoShift { .. }) {
+                    // Track the last acknowledged value even when there is a
+                    // newer draft; that draft may fail without reaching the board.
+                    match request.qsid {
+                        3 => {
+                            self.auto_shift_options = AutoShiftOptionsState::from_bits(readback as u8)
+                        }
+                        4 => self.auto_shift_timeout = Some(readback),
+                        _ => {}
+                    }
+                }
                 let current = self.settings_write_queue.complete(
                     request.id,
                     request.qsid,
@@ -1055,18 +1064,20 @@ impl EntropyApp {
                     self.record_superseded_sm62_readback(&request, readback);
                 }
                 if current && newer_debounced_value.is_none() {
-                    request.target.reconcile_readback(
-                        SettingsReadbackState {
-                            module_settings: &mut self.module_settings,
-                            touchpad_settings: &mut self.touchpad_settings,
-                            tap_hold_settings: &mut self.tap_hold_settings,
-                            one_shot_settings: &mut self.one_shot_settings,
-                            layer_led_settings: &mut self.layer_led_settings,
-                            display_settings: &mut self.display_settings,
-                        },
-                        request.qsid,
-                        readback,
-                    );
+                    if !universal_geometry {
+                        request.target.reconcile_readback(
+                            SettingsReadbackState {
+                                module_settings: &mut self.module_settings,
+                                touchpad_settings: &mut self.touchpad_settings,
+                                tap_hold_settings: &mut self.tap_hold_settings,
+                                one_shot_settings: &mut self.one_shot_settings,
+                                layer_led_settings: &mut self.layer_led_settings,
+                                display_settings: &mut self.display_settings,
+                            },
+                            request.qsid,
+                            readback,
+                        );
+                    }
                     if request.target.is_touchpad() {
                         self.status_msg = crate::i18n::tr_catalog_format(
                             self.app_settings.language,
@@ -1084,6 +1095,11 @@ impl EntropyApp {
                 );
             }
             Err(error) => {
+                if matches!(request.target, SettingsWriteTarget::LayerLed { .. })
+                    && !matches!(&error, ModuleSettingWritebackError::ReadbackMismatch { .. })
+                {
+                    self.invalidate_indication_setting(request.qsid);
+                }
                 if request.target.is_touchpad() {
                     if let ModuleSettingWritebackError::ReadbackMismatch { actual, .. } = &error {
                         self.qmk_settings_write_queue
@@ -1102,7 +1118,9 @@ impl EntropyApp {
                     }
                 }
                 if current && newer_debounced_value.is_none() {
-                    if let ModuleSettingWritebackError::ReadbackMismatch { actual, .. } = &error {
+                    if let (false, ModuleSettingWritebackError::ReadbackMismatch { actual, .. }) =
+                        (universal_geometry, &error)
+                    {
                         request.target.reconcile_readback(
                             SettingsReadbackState {
                                 module_settings: &mut self.module_settings,
@@ -1115,6 +1133,15 @@ impl EntropyApp {
                             request.qsid,
                             *actual,
                         );
+                    }
+                    if matches!(request.target, SettingsWriteTarget::AutoShift { .. })
+                        && request.qsid == 4
+                        && self.auto_shift_timeout_text == request.requested.to_string()
+                    {
+                        self.auto_shift_timeout_text = self
+                            .auto_shift_timeout
+                            .map(|timeout| timeout.to_string())
+                            .unwrap_or_default();
                     }
                     self.status_msg = crate::i18n::tr_catalog_format(
                         self.app_settings.language,
@@ -1191,6 +1218,7 @@ mod tests {
     #[test]
     fn sm62_setting_io_retries_a_transient_timeout() {
         let (hid, _) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
         let mut attempts = 0;
         let result = retry_sm62_setting_io(&hid, 230, || {
             attempts += 1;
@@ -1206,6 +1234,7 @@ mod tests {
     #[test]
     fn sm62_setting_io_does_not_retry_a_physical_disconnect() {
         let (hid, _) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
         let mut attempts = 0;
         let result = retry_sm62_setting_io(&hid, 235, || -> anyhow::Result<()> {
             attempts += 1;
@@ -1376,6 +1405,8 @@ mod tests {
         let mut display_settings = DisplaySettingsState::default();
         let mut layer_led_settings = LayerLedSettingsState {
             brightness: Some(LayerLedNumericSetting {
+                min: 0,
+                loaded: true,
                 qsid: 316,
                 width: 2,
                 value: 32,
@@ -1389,6 +1420,8 @@ mod tests {
             group_title: "Modules".to_owned(),
             field_title: "Mode".to_owned(),
             display_label: "Mode".to_owned(),
+            verified_readback: false,
+            universal: false,
         }
         .reconcile_readback(
             SettingsReadbackState {
@@ -1785,7 +1818,7 @@ mod tests {
             },
         };
         let (generic, recorder) = crate::hid::HidDevice::test_device();
-        assert_eq!(run_settings_write(&generic, &request), (Ok(1), false));
+        assert_eq!(run_settings_write(&generic.into(), &request), (Ok(1), false));
         let requests = recorder.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0][..5], [0xfe, 11, 22, 0, 1]);
@@ -1794,7 +1827,7 @@ mod tests {
         // dispatched later with an AK820 session, regardless of readiness.
         for ready in [false, true] {
             let (ak820, recorder) = crate::hid::HidDevice::test_ak820_device(ready);
-            let (result, disconnected) = run_settings_write(&ak820, &request);
+            let (result, disconnected) = run_settings_write(&ak820.into(), &request);
             assert!(matches!(
                 result,
                 Err(ModuleSettingWritebackError::SetFailed(_))
@@ -1811,7 +1844,7 @@ mod tests {
         let creation_context = eframe::CreationContext::_new_kittest(ctx);
         let mut app = EntropyApp::new(&creation_context);
         let (ak820, recorder) = crate::hid::HidDevice::test_ak820_device(true);
-        app.hid_device = Some(ak820);
+        app.hid_device = Some(ak820.into());
         app.tap_hold_settings.permissive_hold = false;
         app.queue_tap_hold_setting_write("Permissive hold".to_owned(), 22, 1, 0, 1);
         assert_eq!(app.pending_settings_write_value(22), None);
@@ -1825,6 +1858,7 @@ mod tests {
     #[test]
     fn tap_hold_and_one_shot_writes_match_vial_set_without_readback() {
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
+        let hid_device = crate::device_session::DeviceSession::from(hid_device);
         let tap_hold = SettingsWriteRequest {
             id: 1,
             generation: 0,
@@ -1862,6 +1896,7 @@ mod tests {
         let (hid_device, recorder) = crate::hid::HidDevice::test_device_with_fault_after_requests(
             Some((0, crate::hid::TestHidFault::IgnoreQmkSettingSet)),
         );
+        let hid_device = crate::device_session::DeviceSession::from(hid_device);
         let request = SettingsWriteRequest {
             id: 1,
             generation: 0,
@@ -1905,6 +1940,8 @@ mod tests {
             group_title: "Modules".to_owned(),
             field_title: "Mode".to_owned(),
             display_label: "Mode".to_owned(),
+            verified_readback: false,
+            universal: false,
         };
         app.settings_write_queue.enqueue(module_request);
         let module_request = app
@@ -2080,5 +2117,108 @@ mod tests {
 
         assert_eq!(app.touchpad_settings.scroll_sens, 9);
         assert!(!app.qmk_settings_write_pending());
+    }
+
+    #[test]
+    fn review_layer_led_applied_set_lost_response_invalidates_and_refreshes() {
+        use std::sync::{
+            atomic::{AtomicU16, Ordering},
+            Arc,
+        };
+        let mut app = EntropyApp::new_inert_for_test();
+        app.layer_led_settings.supported = true;
+        app.supported_qmk_settings = vec![316];
+        app.layer_led_settings.brightness = Some(LayerLedNumericSetting {
+            min: 0,
+            loaded: true,
+            qsid: 316,
+            width: 2,
+            value: 32,
+            max: 255,
+            variants: vec![],
+        });
+        let actual = Arc::new(AtomicU16::new(32));
+        let device = actual.clone();
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        recorder.respond_by(move |r| {
+            if r[..2] == [0xfe, 0x0b] {
+                device.store(u16::from_le_bytes([r[4], r[5]]), Ordering::SeqCst);
+                return Some(Err("lost SET response".into()));
+            }
+            if r[..2] == [0xfe, 0x0a] {
+                let mut response = [0; 32];
+                response[1..3].copy_from_slice(&device.load(Ordering::SeqCst).to_le_bytes());
+                return Some(Ok(response));
+            }
+            None
+        });
+        app.hid_device = Some(hid.into());
+        app.queue_layer_led_setting_write("brightness".into(), 316, 2, 32, 128);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.settings_write_task.is_some() && std::time::Instant::now() < deadline {
+            app.poll_settings_write(&egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(app.settings_write_task.is_none());
+        assert_eq!(actual.load(Ordering::SeqCst), 128);
+        assert!(!app.layer_led_settings.brightness.as_ref().unwrap().loaded);
+        assert!(app.entlayout_portable_settings_snapshot().is_empty());
+        let device = actual.clone();
+        recorder.respond_by(move |r| {
+            if r[..2] == [0xfe, 0x0b] {
+                device.store(u16::from_le_bytes([r[4], r[5]]), Ordering::SeqCst);
+                None
+            } else if r[..2] == [0xfe, 0x0a] {
+                let mut response = [0; 32];
+                response[1..3].copy_from_slice(&device.load(Ordering::SeqCst).to_le_bytes());
+                Some(Ok(response))
+            } else {
+                None
+            }
+        });
+        app.queue_layer_led_setting_write("brightness".into(), 316, 2, 32, 64);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.settings_write_task.is_some() && std::time::Instant::now() < deadline {
+            app.poll_settings_write(&egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(app.layer_led_settings.brightness.as_ref().unwrap().loaded);
+        assert_eq!(
+            app.layer_led_settings.brightness.as_ref().unwrap().value,
+            64
+        );
+        let requests = recorder.requests();
+        let refresh = requests
+            .iter()
+            .position(|r| r[..2] == [0xfe, 0x0a])
+            .unwrap();
+        let second = requests
+            .iter()
+            .rposition(|r| r[..2] == [0xfe, 0x0b])
+            .unwrap();
+        assert!(refresh < second);
+        actual.store(100, Ordering::SeqCst);
+        let device = actual.clone();
+        recorder.respond_by(move |r| {
+            if r[..2] == [0xfe, 0x0a] {
+                let mut response = [0; 32];
+                response[1..3].copy_from_slice(&device.load(Ordering::SeqCst).to_le_bytes());
+                Some(Ok(response))
+            } else {
+                None
+            }
+        });
+        app.queue_layer_led_setting_write("brightness".into(), 316, 2, 64, 32);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.settings_write_task.is_some() && std::time::Instant::now() < deadline {
+            app.poll_settings_write(&egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        assert!(app.settings_write_task.is_none());
+        assert!(app.layer_led_settings.brightness.as_ref().unwrap().loaded);
+        assert_eq!(
+            app.layer_led_settings.brightness.as_ref().unwrap().value,
+            100
+        );
     }
 }

@@ -27,8 +27,14 @@ impl EntropyApp {
                 && !self.keycode_picker.tap_dance_entries.is_empty();
             let key_override_supported = !self.key_override_entries.is_empty();
             let show_application_layouts_item = self.application_layouts_supported();
-            let auto_shift_supported =
-                self.auto_shift_timeout.is_some() || self.supported_qmk_settings.contains(&4);
+            let auto_shift_supported = !self.keycode_picker.ak820_profile
+                && (self.auto_shift_timeout.is_some() || self.supported_qmk_settings.contains(&4));
+            #[cfg(not(target_arch = "wasm32"))]
+            let key_behavior_supported = (self.ak820_demo && self.ak820_offline_extensions.is_some())
+                || self.ak820_key_behavior_snapshot().is_some();
+            #[cfg(target_arch = "wasm32")]
+            let key_behavior_supported = false;
+            let behavior_label = app_layout_text(lang, "Поведение клавиш", "Key behavior");
             let show_host_tools = self.layout.is_some() && !self.keycode_picker.ak820_profile;
             let host_item_count = if show_host_tools { 2 } else { 0 };
             let advanced_item_count = host_item_count
@@ -37,7 +43,8 @@ impl EntropyApp {
                 + tap_dance_supported as usize
                 + combo_supported as usize
                 + auto_shift_supported as usize
-                + key_override_supported as usize;
+                + key_override_supported as usize
+                + key_behavior_supported as usize;
             let autolayer_label = app_layout_text(lang, "Автослой", "Autolayer");
             let mut advanced_menu_labels = Vec::new();
             if show_application_layouts_item {
@@ -60,7 +67,10 @@ impl EntropyApp {
                 advanced_menu_labels.push(crate::i18n::tr(lang, TrKey::AutoShiftTitle));
             }
             if key_override_supported {
-                advanced_menu_labels.push(crate::i18n::tr(lang, TrKey::OverridesTitle));
+                advanced_menu_labels.push(crate::i18n::tr(lang, TrKey::KeyOverridesTitle));
+            }
+            if key_behavior_supported {
+                advanced_menu_labels.push(behavior_label);
             }
             let advanced_dropdown_width =
                 adaptive_top_icon_dropdown_width(ui, advanced_menu_labels, 152.0);
@@ -100,12 +110,12 @@ impl EntropyApp {
                     tap_dance_hovered,
                     combo_hovered,
                     auto_shift_hovered,
-                    key_override_hovered,
+                    key_options_hovered,
                     application_layouts_hovered,
                     advanced_clicked,
                 ) = show_top_dropdown(
                     ui.ctx(),
-                    egui::Id::new("advanced_dropdown_area"),
+                    egui::Id::unique("advanced_dropdown_area"),
                     dropdown_rect.min,
                     |ui| {
                         ui.set_min_width(item_width);
@@ -194,12 +204,32 @@ impl EntropyApp {
                                 ui,
                                 item_width,
                                 TopMenuIcon::KeyOverrides,
-                                crate::i18n::tr(lang, TrKey::OverridesTitle),
+                                crate::i18n::tr(lang, TrKey::KeyOverridesTitle),
                                 true,
                                 self.main_menu_tab == MainMenuTab::Advanced
                                     && self.settings_tab == SettingsTab::KeyOverrides,
                             )
                         });
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let key_behavior_resp = key_behavior_supported.then(|| {
+                            top_dropdown_icon_item(
+                                ui,
+                                item_width,
+                                TopMenuIcon::TapHold,
+                                behavior_label,
+                                true,
+                                self.main_menu_tab == MainMenuTab::Advanced
+                                    && self.settings_tab == SettingsTab::KeyBehavior,
+                            )
+                        });
+                        #[cfg(target_arch = "wasm32")]
+                        let key_behavior_resp: Option<egui::Response> = None;
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if key_behavior_resp.as_ref().is_some_and(|r| r.clicked()) {
+                            self.close_top_dropdowns(ui.ctx());
+                            self.settings_tab = SettingsTab::KeyBehavior;
+                            self.main_menu_tab = MainMenuTab::Advanced;
+                        }
                         if text_expander_resp.as_ref().is_some_and(|r| r.clicked()) {
                             self.close_top_dropdowns(ui.ctx());
                             self.open_text_expander_settings_page();
@@ -245,6 +275,11 @@ impl EntropyApp {
                             .unwrap_or(false)
                         {
                             self.close_top_dropdowns(ui.ctx());
+                            if self.main_menu_tab != MainMenuTab::Advanced
+                                || self.settings_tab != SettingsTab::KeyOverrides
+                            {
+                                Self::reset_key_override_guide(ui.ctx());
+                            }
                             self.settings_tab = SettingsTab::KeyOverrides;
                             self.main_menu_tab = MainMenuTab::Advanced;
                         }
@@ -268,10 +303,8 @@ impl EntropyApp {
                                 .as_ref()
                                 .map(|r| r.hovered())
                                 .unwrap_or(false),
-                            key_override_resp
-                                .as_ref()
-                                .map(|r| r.hovered())
-                                .unwrap_or(false),
+                            key_override_resp.as_ref().is_some_and(|r| r.hovered())
+                                || key_behavior_resp.as_ref().is_some_and(|r| r.hovered()),
                             application_layouts_resp
                                 .as_ref()
                                 .is_some_and(|response| response.hovered()),
@@ -287,6 +320,7 @@ impl EntropyApp {
                                     .as_ref()
                                     .map(|r| r.clicked())
                                     .unwrap_or(false)
+                                || key_behavior_resp.as_ref().is_some_and(|r| r.clicked())
                                 || key_override_resp
                                     .as_ref()
                                     .map(|r| r.clicked())
@@ -309,7 +343,7 @@ impl EntropyApp {
                                 || tap_dance_hovered
                                 || combo_hovered
                                 || auto_shift_hovered
-                                || key_override_hovered
+                                || key_options_hovered
                                 || application_layouts_hovered
                                 || pointer_over_bridge),
                     )
@@ -344,7 +378,7 @@ mod tests {
         app.layout = Some(layout.clone());
         let tab = egui::Rect::from_min_size(egui::pos2(400.0, 10.0), egui::vec2(100.0, 32.0));
         let draw = |app: &mut EntropyApp, advanced: bool, lang, events| {
-            ctx.run_ui(
+            crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -368,7 +402,7 @@ mod tests {
                         );
                     }
                 },
-            )
+            ))
         };
         let label_pos = |output: &egui::FullOutput, label: &str| {
             output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -443,7 +477,7 @@ mod tests {
         app.keycode_picker.macro_count = 1;
         let tab = egui::Rect::from_min_size(egui::pos2(400.0, 10.0), egui::vec2(100.0, 32.0));
         let draw = |app: &mut EntropyApp, events| {
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -462,7 +496,8 @@ mod tests {
                         false,
                     )
                 },
-            );
+            )
+            .drop_without_applying_deltas();
         };
         draw(&mut app, vec![]);
         // Two host-tool rows, then a divider, then the Macros row.

@@ -1,5 +1,11 @@
 use super::*;
 
+include!("k03_module_route_tests.inc");
+include!("imperial_module_route_tests.inc");
+include!("classic_names_routes_tests.inc");
+include!("op36_module_route_tests.inc");
+include!("velvet_trackball_routes_tests.inc");
+
 fn device(name: &str, vendor_id: u16, product_id: u16) -> crate::device::Device {
     crate::device::Device {
         name: name.into(),
@@ -19,31 +25,16 @@ fn labels(app: &mut EntropyApp, ctx: &egui::Context, lang: crate::i18n::Language
     let mut output = None;
     // Areas need one layout pass before their visible paint pass.
     for _ in 0..2 {
-        output = Some(ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 1600.0),
-                )),
-                ..Default::default()
-            },
-            |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                    app.draw_layout_settings_dropdown(
-                        ui,
-                        Some(&layout),
-                        lang,
-                        Some(egui::Rect::from_min_size(
-                            egui::pos2(500.0, 0.0),
-                            egui::vec2(80.0, 30.0),
-                        )),
-                        false,
-                        false,
-                        true,
-                    );
-                });
-            },
-        ));
+        output = Some(crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0))),
+            ..Default::default()
+        }, |ctx| {
+            ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                app.draw_layout_settings_dropdown(ui, Some(&layout), lang,
+                    Some(egui::Rect::from_min_size(egui::pos2(500.0, 0.0), egui::vec2(80.0, 30.0))),
+                    false, false, true);
+            }));
+        })));
     }
     output
         .unwrap()
@@ -69,8 +60,12 @@ fn fixture(ctx: &egui::Context) -> EntropyApp {
         .flat_map(|group| group["fields"].as_array().unwrap())
         .map(|field| field["qsid"].as_u64().unwrap() as u16)
         .collect();
-    assert!(!app.supported_qmk_settings.iter().any(|id| (230..=239).contains(id)),
-        "recorded K04 definition has no display IDs; collisions below are deliberate synthetic controls");
+    assert!(
+        !app.supported_qmk_settings
+            .iter()
+            .any(|id| (230..=239).contains(id)),
+        "recorded K04 definition has no display IDs; collisions below are deliberate synthetic controls"
+    );
     app.module_settings =
         EntropyApp::module_settings_from_definition(&definition, &app.supported_qmk_settings);
     app.layer_led_settings.supported = true;
@@ -78,12 +73,48 @@ fn fixture(ctx: &egui::Context) -> EntropyApp {
     app
 }
 
+#[test]
+fn qube_display_settings_menu_click_opens_display_ru_en() {
+    for lang in [crate::i18n::Language::Russian, crate::i18n::Language::English] {
+        let ctx = egui::Context::default();
+        let mut app = fixture(&ctx);
+        let definition: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/qube-display-settings.json")).unwrap();
+        app.module_settings.groups.extend(EntropyApp::module_settings_groups(&definition, &[336, 337, 338]));
+        app.settings_tab = SettingsTab::Modules;
+        let layout = app.layout.clone().unwrap();
+        let frame = |app: &mut EntropyApp, events: Vec<egui::Event>| {
+            crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0))), events, ..Default::default()
+            }, |ctx| {
+                ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                    app.draw_layout_settings_dropdown(ui, Some(&layout), lang,
+                        Some(egui::Rect::from_min_size(egui::pos2(500.0, 0.0), egui::vec2(80.0, 30.0))), false, false, true);
+                }));
+            }))
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let title = crate::i18n::tr_catalog(lang, "display_settings.title");
+        let positions: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == title => Some(t.pos + t.galley.size() * 0.5), _ => None
+        }).collect();
+        assert_eq!(positions.len(), 1);
+        let pos = positions[0];
+        for pressed in [true, false] {
+            frame(&mut app, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default()
+            }]);
+        }
+        assert!(app.settings_tab == SettingsTab::Display);
+    }
+}
+
 fn screenless_menu(lang: crate::i18n::Language) {
     let _storage = crate::app::app_storage::ScopedTempConfig::new();
     let ctx = egui::Context::default();
     let mut app = fixture(&ctx);
     let (hid, recorder) = crate::hid::HidDevice::test_device();
-    app.hid_device = Some(hid);
+    app.hid_device = Some(hid.into());
     for keyboard in [
         device("Ergohaven K:04", 0xE126, 0x0074),
         device("Generic screenless", 0x1234, 0x5678),
@@ -96,12 +127,16 @@ fn screenless_menu(lang: crate::i18n::Language) {
         let baseline = labels(&mut app, &ctx, lang);
         let title = crate::i18n::tr_catalog(lang, "display_settings.title");
         assert!(!baseline.iter().any(|label| label == title));
-        assert!(baseline
-            .iter()
-            .any(|label| label == crate::i18n::tr(lang, crate::i18n::Key::LayerLedsTitle)));
-        assert!(baseline
-            .iter()
-            .any(|label| label == crate::i18n::tr_catalog(lang, app.module_settings_title_key())));
+        assert!(
+            baseline
+                .iter()
+                .any(|label| label == crate::i18n::tr(lang, crate::i18n::Key::LayerLedsTitle))
+        );
+        assert!(
+            baseline.iter().any(
+                |label| label == crate::i18n::tr_catalog(lang, app.module_settings_title_key())
+            )
+        );
         for state in 0..4 {
             app.display_settings.supported = state == 0;
             app.display_settings.sm62_supported = state == 1;
@@ -114,8 +149,10 @@ fn screenless_menu(lang: crate::i18n::Language) {
                 app.supported_qmk_settings.extend(230..=239);
             }
             let actual = labels(&mut app, &ctx, lang);
-            assert!(!actual.iter().any(|label| label == title),
-                "screenless selected device must not paint Display ({lang:?}, synthetic stale/collision state {state}): {actual:?}");
+            assert!(
+                !actual.iter().any(|label| label == title),
+                "screenless selected device must not paint Display ({lang:?}, synthetic stale/collision state {state}): {actual:?}"
+            );
             assert_eq!(
                 actual, baseline,
                 "all unrelated menu entries and their order must remain unchanged"
@@ -180,7 +217,7 @@ fn catalog_production_loader_to_menu_matrix_preserves_existing_routes_ru_en() {
                         "{row}"
                     );
                 }
-                app.hid_device = Some(hid);
+                app.hid_device = Some(hid.into());
                 app.device_manager.replace_devices(vec![keyboard]);
                 app.selected_device = Some(0);
                 let baseline = labels(&mut app, &ctx, lang);
@@ -283,7 +320,7 @@ fn legacy_lcd_contract_and_oled_preset_page_stay_separate_from_dedicated_page() 
             app.layout = Some(KeyboardLayout::from_vial_json(definition).unwrap());
             app.app_settings.language = lang;
             let (hid, recorder) = crate::hid::HidDevice::test_device();
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             app.layout_options_value = Some(0);
             app.device_manager.replace_devices(vec![device(
                 name,
@@ -291,33 +328,22 @@ fn legacy_lcd_contract_and_oled_preset_page_stay_separate_from_dedicated_page() 
                 row["product_id"].as_u64().unwrap() as u16,
             )]);
             app.selected_device = Some(0);
-            assert!(!labels(&mut app, &ctx, lang)
-                .iter()
-                .any(|s| s == crate::i18n::tr_catalog(lang, "display_settings.title")));
+            assert!(
+                !labels(&mut app, &ctx, lang)
+                    .iter()
+                    .any(|s| s == crate::i18n::tr_catalog(lang, "display_settings.title"))
+            );
             let indices = app.user_layout_option_indices(app.layout.as_ref().unwrap());
             if oled && !indices.is_empty() {
                 let options = app.layout.as_ref().unwrap().layout_options.clone();
-                let out = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                    egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                        let rect =
-                            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1600.0));
+                let out = crate::app::discard_texture_deltas(ctx.run_pass(egui::RawInput::default(), |ctx| {
+                    ctx.root_ui(|ui| egui::CentralPanel::default().show(ui, |ui| {
+                        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0,1600.0));
                         app.draw_layout_options_settings_page(ui, rect);
-                    });
-                });
-                let painted: Vec<String> = out
-                    .shapes
-                    .into_iter()
-                    .filter_map(|s| match s.shape {
-                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
-                        _ => None,
-                    })
-                    .collect();
-                assert!(
-                    indices.iter().any(|&i| painted
-                        .iter()
-                        .any(|s| s == &crate::i18n::tr_text(lang, &options[i].label))),
-                    "working OLED preset controls: {name} {painted:?}"
-                );
+                    }));
+                }));
+                let painted: Vec<String> = out.shapes.into_iter().filter_map(|s| match s.shape {egui::Shape::Text(t) => Some(t.galley.text().to_owned()), _=>None}).collect();
+                assert!(indices.iter().any(|&i| painted.iter().any(|s| s == &crate::i18n::tr_text(lang, &options[i].label))), "working OLED preset controls: {name} {painted:?}");
                 oled_count += 1;
             }
             assert!(recorder.requests().is_empty());
@@ -364,12 +390,14 @@ fn k04_definition_bluetooth_color_ids_do_not_advertise_a_display() {
             (321, "BT profile 3 color"),
             (322, "BT profile 4 color"),
         ] {
-            assert!(definition["settings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|g| g["fields"].as_array().unwrap())
-                .any(|f| f["qsid"] == id && f["title"] == title));
+            assert!(
+                definition["settings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|g| g["fields"].as_array().unwrap())
+                    .any(|f| f["qsid"] == id && f["title"] == title)
+            );
         }
         let (hid, recorder) = crate::hid::HidDevice::test_device();
         // Production connect uses this loader for all three IDs. The actual K04
@@ -387,7 +415,7 @@ fn k04_definition_bluetooth_color_ids_do_not_advertise_a_display() {
             "BT color IDs must not launch display probes"
         );
         let request_count = recorder.requests().len();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.device_manager
             .replace_devices(vec![device("K:04", 0xE126, 0x0074)]);
         app.selected_device = Some(0);
@@ -412,6 +440,47 @@ fn k04_actual_settings_dropdown_excludes_display_russian() {
 }
 
 #[test]
+fn sm62_menu_hides_modules_when_only_the_moved_universal_group_is_advertised() {
+    let ctx = egui::Context::default();
+    let mut app = EntropyApp::new_inert_for_test();
+    let mut definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/phenom-universal-symbols-test1.json"
+    ))
+    .unwrap();
+    // SM62 shares this Universal Symbols definition, but has no pointing modules.
+    definition["settings"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|group| group["name"] == "Universal Symbols");
+    app.layout = Some(KeyboardLayout::from_vial_json(&definition).unwrap());
+    app.device_manager
+        .replace_devices(vec![device("SM62", 0xE126, 0x00B2)]);
+    app.selected_device = Some(0);
+    app.firmware = FirmwareProtocol::Vial;
+    for (ids, expect_modules) in [
+        (&[100, 101, 102, 103][..], false),
+        (&[100, 101, 102][..], true),
+    ] {
+        app.supported_qmk_settings = ids.to_vec();
+        app.module_settings = EntropyApp::module_settings_from_definition(&definition, ids);
+        assert!(app.module_settings.supported, "keep the shared reader");
+        for lang in crate::i18n::Language::ALL {
+            let actual = labels(&mut app, &ctx, lang);
+            let modules = crate::i18n::tr_catalog(lang, app.module_settings_title_key());
+            let display = crate::i18n::tr_catalog(lang, "display_settings.title");
+            let live = crate::i18n::tr(lang, crate::i18n::Key::LiveFeaturesTitle);
+            assert_eq!(
+                actual.iter().any(|label| label == modules),
+                expect_modules,
+                "{actual:?}"
+            );
+            assert!(actual.iter().any(|label| label == display));
+            assert!(actual.iter().any(|label| label == live));
+        }
+    }
+}
+
+#[test]
 fn display_devices_keep_actual_menu_through_reload_selection_and_inventory_order() {
     let _storage = crate::app::app_storage::ScopedTempConfig::new();
     for lang in [
@@ -427,7 +496,7 @@ fn display_devices_keep_actual_menu_through_reload_selection_and_inventory_order
                 let ctx = egui::Context::default();
                 let mut app = fixture(&ctx);
                 let (hid, recorder) = crate::hid::HidDevice::test_device();
-                app.hid_device = Some(hid);
+                app.hid_device = Some(hid.into());
                 let k04 = device("K:04", 0xE126, 0x0074);
                 app.device_manager.replace_devices(if display_first {
                     vec![display.clone(), k04]
@@ -450,13 +519,20 @@ fn display_devices_keep_actual_menu_through_reload_selection_and_inventory_order
                         Vec::new()
                     };
                     let actual = labels(&mut app, &ctx, lang);
-                    assert_eq!(actual.iter().any(|label| label == crate::i18n::tr_catalog(lang, "display_settings.title")), selected == index,
-                        "selected identity, not pending or stale capability cache, determines visibility: {actual:?}");
+                    assert_eq!(
+                        actual.iter().any(|label| label
+                            == crate::i18n::tr_catalog(lang, "display_settings.title")),
+                        selected == index,
+                        "selected identity, not pending or stale capability cache, determines visibility: {actual:?}"
+                    );
                 }
                 app.selected_device = None;
-                assert!(!labels(&mut app, &ctx, lang)
-                    .iter()
-                    .any(|label| label == crate::i18n::tr_catalog(lang, "display_settings.title")));
+                assert!(
+                    !labels(&mut app, &ctx, lang)
+                        .iter()
+                        .any(|label| label
+                            == crate::i18n::tr_catalog(lang, "display_settings.title"))
+                );
                 assert!(recorder.requests().is_empty());
             }
         }

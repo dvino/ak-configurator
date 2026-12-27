@@ -1,13 +1,17 @@
 //! Portable local example projects. This format is deliberately unrelated to
 //! firmware backup archives: it contains no OEM ROM, device identity or restore
 //! authorization. Canonical geometry comes from the bundled example template.
-use crate::ak820_typed_storage::{Extensions, KeyOverride, QmkSettings, TapDance, SCHEMA};
-use crate::app::ak820_beta1_profiles::{self as beta, KeycodeSource, ProfileId};
+use crate::ak820_qs_versioned_offline::SettingsRecord;
+use crate::ak820_typed_storage::{slot_offset, KeyOverride, TapDance, SCHEMA};
 use crate::app::ak820_offline_extensions::OfflineExtensions;
+use crate::app::ak820_profile::{KeycodeSource, ProfileId};
 use crate::app::{Ak820OfflineProfileProject, ComboEntry};
 use crate::keyboard::KeyBinding;
 use crate::keycode_picker::MacroAction;
 use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "mcp")]
+pub(crate) mod mcp;
 
 type Result<T> = std::result::Result<T, String>;
 const FORMAT: &str = "ak820-local-offline-example-project";
@@ -28,6 +32,11 @@ struct Project {
     macros: Vec<Macro>,
     combos: Vec<Combo>,
     combo_term: Option<u16>,
+    combo_descriptions: Vec<String>,
+    tap_dance_names: Vec<String>,
+    tap_dance_descriptions: Vec<String>,
+    key_override_names: Vec<String>,
+    key_override_descriptions: Vec<String>,
     layer_names: Vec<String>,
     rgb: Rgb,
     extensions: Option<Records>,
@@ -99,28 +108,23 @@ fn vial(value: KeyBinding) -> Result<u16> {
 fn parse(raw: &[u8]) -> Result<Project> {
     require(raw.len() <= MAX_JSON, "Project exceeds size limit")?;
     let value = crate::ak820_settings_backup::parse_json(raw)?;
-    if value.get("format").and_then(serde_json::Value::as_str) == Some(FORMAT)
-        && value.get("version").and_then(serde_json::Value::as_u64) == Some(1)
-    {
-        return Err("Offline project version 1 is a beta.1 format and cannot be migrated automatically; open an existing v1 file in a compatible beta.1 application and export its contents manually".into());
-    }
     let project: Project = serde_json::from_value(value).map_err(|e| e.to_string())?;
     require(
         project.format == FORMAT,
         "Unsupported offline project format",
     )?;
-    require(project.version == 2, "Unsupported offline project version")?;
+    require(project.version == 3, "Unsupported offline project version")?;
     require(
-        project.target_release == beta::BETA_RELEASE,
+        project.target_release == crate::ak820_current::RELEASE,
         "Offline project targets a different firmware release",
     )?;
     require(
-        project.source_catalog_sha256 == beta::SOURCE_CATALOG_SHA256,
+        project.source_catalog_sha256 == crate::ak820_current::DEFINITION_SHA256,
         "Project firmware catalog identity differs",
     )?;
-    let profile = id(&project.profile_id)?;
+    id(&project.profile_id)?;
     require(
-        project.source_ihx_sha256 == beta::profile(profile).build_identity.ihx_sha256,
+        project.source_ihx_sha256 == crate::ak820_current::IHX_SHA256,
         "Project image identity differs from this profile",
     )?;
     require(
@@ -133,11 +137,11 @@ fn parse(raw: &[u8]) -> Result<Project> {
     Ok(project)
 }
 fn id(raw: &str) -> Result<ProfileId> {
-    beta::profiles()
-        .iter()
-        .find(|p| p.profile.as_str() == raw)
-        .map(|p| p.profile)
-        .ok_or_else(|| "Unknown offline profile".into())
+    if raw == "main" {
+        Ok(ProfileId::Main)
+    } else {
+        Err("Only the current main profile is supported".into())
+    }
 }
 /// Read identity before constructing the canonical bundled profile template.
 pub(crate) fn profile_id(raw: &[u8]) -> Result<ProfileId> {
@@ -145,7 +149,7 @@ pub(crate) fn profile_id(raw: &[u8]) -> Result<ProfileId> {
 }
 fn check_code(profile: ProfileId, code: u16, source: KeycodeSource) -> Result<()> {
     require(
-        beta::supports_keycode(profile, code, source),
+        profile == ProfileId::Main && crate::ak820::ImageContract::Beta6.assignable(code, source),
         "Keycode is unsupported for profile/source",
     )
 }
@@ -242,45 +246,56 @@ impl Action {
 fn carrier() -> Vec<u8> {
     let mut nvm = vec![0; 0x2800];
     nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
-    nvm[0x6a8..0x6c0].copy_from_slice(&QmkSettings::default().encode());
     nvm
+}
+fn settings(raw: &[u8]) -> Result<SettingsRecord> {
+    require(
+        raw.len() == 24 && raw[2] == 3,
+        "Only canonical QS v3 is supported",
+    )?;
+    let value = crate::ak820_current::decode_settings(raw)?;
+    require(raw == value.encode(), "Noncanonical QMK settings record")?;
+    Ok(value)
 }
 impl Records {
     fn from_nvm(nvm: &[u8]) -> Result<Self> {
-        let v = Extensions::decode_nvm(nvm)?;
+        let ext = OfflineExtensions::from_nvm(nvm)?;
+        let raw = &ext.nvm()[0x6a8..0x6c0];
+        let value = crate::ak820_current::decode_settings(raw)?;
+        let mut td = Vec::new();
+        let mut ko = Vec::new();
+        for i in 0..8 {
+            let at = slot_offset(true, i)?;
+            td.push(TapDance::decode(&nvm[at..at + 10])?.encode()?.to_vec());
+            let at = slot_offset(false, i)?;
+            ko.push(KeyOverride::decode(&nvm[at..at + 10])?.encode()?.to_vec());
+        }
         Ok(Self {
             schema: SCHEMA,
-            settings: v.settings.encode().to_vec(),
-            tap_dance: v
-                .tap_dance
-                .iter()
-                .map(|v| v.encode().map(|b| b.to_vec()))
-                .collect::<Result<_>>()?,
-            key_overrides: v
-                .key_overrides
-                .iter()
-                .map(|v| v.encode().map(|b| b.to_vec()))
-                .collect::<Result<_>>()?,
+            settings: value.encode().to_vec(),
+            tap_dance: td,
+            key_overrides: ko,
         })
     }
     fn candidate(&self, profile: ProfileId) -> Result<Vec<u8>> {
         require(
-            self.schema == SCHEMA && self.tap_dance.len() == 8 && self.key_overrides.len() == 8,
+            profile == ProfileId::Main
+                && self.schema == SCHEMA
+                && self.tap_dance.len() == 8
+                && self.key_overrides.len() == 8,
             "Invalid typed record schema/count",
         )?;
-        let settings = QmkSettings::decode(&self.settings)?;
-        require(
-            self.settings == settings.encode(),
-            "Noncanonical QMK settings record",
-        )?;
-        let mut v = Extensions::decode_nvm(&carrier())?;
-        v.settings = settings;
+        settings(&self.settings)?;
+        let mut nvm = carrier();
+        nvm[0x6a8..0x6c0].copy_from_slice(&self.settings);
         for i in 0..8 {
-            v.tap_dance[i] = TapDance::decode(&self.tap_dance[i])?;
-            v.key_overrides[i] = KeyOverride::decode(&self.key_overrides[i])?;
+            let at = slot_offset(true, i)?;
+            nvm[at..at + 10].copy_from_slice(&TapDance::decode(&self.tap_dance[i])?.encode()?);
+            let at = slot_offset(false, i)?;
+            nvm[at..at + 10]
+                .copy_from_slice(&KeyOverride::decode(&self.key_overrides[i])?.encode()?);
         }
-        // Inactive records must equal canonical defaults, including timeout QSID4.
-        v.apply_to_nvm(&carrier(), profile)
+        Ok(nvm)
     }
 }
 impl Project {
@@ -317,6 +332,26 @@ impl Project {
                 && self.combos.len() == 8,
             "Invalid project record counts",
         )?;
+        require(
+            self.layer_names.iter().all(|n| n.chars().count() <= 12)
+                && self
+                    .combos
+                    .iter()
+                    .all(|combo| combo.name.chars().count() <= 12),
+            "Invalid layer or Combo name",
+        )?;
+        for labels in [
+            &self.combo_descriptions,
+            &self.tap_dance_names,
+            &self.tap_dance_descriptions,
+            &self.key_override_names,
+            &self.key_override_descriptions,
+        ] {
+            require(
+                labels.len() == 8 && labels.iter().all(|name| name.chars().count() <= 120),
+                "Invalid rule metadata",
+            )?;
+        }
         for layer in &self.layers {
             require(layer.len() == 83, "Invalid matrix layer length")?;
             for &k in layer {
@@ -350,8 +385,8 @@ impl Project {
             "Macros exceed profile capacity",
         )?;
         require(
-            matches!(self.combo_term, None | Some(40)),
-            "Offline Combo term is fixed",
+            self.combo_term.is_some_and(|v| (1..=1000).contains(&v)),
+            "Invalid Combo term",
         )?;
         for c in &self.combos {
             let [a, b, x, y] = c.keys;
@@ -365,17 +400,14 @@ impl Project {
                             && (4..=0xa4).contains(&b)
                             && a != b
                             && (c.output == 0x7c73
+                                || (0xa8..=0xc2).contains(&c.output)
                                 || (c.output < 0x2000
                                     && ((4..=0xa4).contains(&(c.output & 255))
                                         || (0xe0..=0xe7).contains(&(c.output & 255))))))),
                 "Unsupported Combo record",
             )?;
         }
-        let effects = beta::rgb_modes(profile)
-            .iter()
-            .map(|(_, wire)| *wire)
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
+        let effects = crate::ak820_current::RGB_MODES;
         require(
             self.rgb.brightness <= 160
                 && effects.contains(&self.rgb.effect)
@@ -385,11 +417,15 @@ impl Project {
             "Invalid saved RGB values",
         )?;
         require(
-            self.extensions.is_some() == (beta::profile(profile).settings_schema == SCHEMA),
+            self.extensions.is_some(),
             "Typed records do not match profile schema",
         )?;
         if let Some(records) = &self.extensions {
             records.candidate(profile)?;
+            require(
+                Some(settings(&records.settings)?.get(2)?) == self.combo_term,
+                "Combo term differs from QMK settings",
+            )?;
         }
         Ok(())
     }
@@ -414,11 +450,11 @@ pub(crate) fn export_project(p: &Ak820OfflineProfileProject) -> Result<Vec<u8>> 
     )?;
     let doc = Project {
         format: FORMAT.into(),
-        version: 2,
-        target_release: beta::BETA_RELEASE.into(),
+        version: 3,
+        target_release: crate::ak820_current::RELEASE.into(),
         profile_id: p.profile.as_str().into(),
-        source_catalog_sha256: beta::SOURCE_CATALOG_SHA256.into(),
-        source_ihx_sha256: beta::profile(p.profile).build_identity.ihx_sha256.clone(),
+        source_catalog_sha256: crate::ak820_current::DEFINITION_SHA256.into(),
+        source_ihx_sha256: crate::ak820_current::IHX_SHA256.into(),
         physical_keys: p.layout.keys.iter().map(|k| [k.row, k.col]).collect(),
         encoder_directions: p
             .layout
@@ -443,16 +479,27 @@ pub(crate) fn export_project(p: &Ak820OfflineProfileProject) -> Result<Vec<u8>> 
             .collect(),
         combos: (0..8)
             .map(|i| {
+                let entry = &p.combo_entries[i];
+                require(
+                    entry.extra_keys.is_empty(),
+                    "AK820 supports two combo triggers",
+                )?;
+                let [a, b, x, y] = entry.keys;
                 Ok(Combo {
-                    keys: p.combo_entries[i].keys,
-                    output: vial(p.combo_entries[i].output)?,
-                    layer: p.combo_entries[i].layer,
+                    keys: [vial(a)?, vial(b)?, vial(x)?, vial(y)?],
+                    output: vial(entry.output)?,
+                    layer: entry.layer,
                     name: p.combo_names[i].clone(),
                     color: p.combo_colors[i],
                 })
             })
             .collect::<Result<_>>()?,
         combo_term: p.combo_term,
+        combo_descriptions: p.combo_descriptions.clone(),
+        tap_dance_names: p.tap_dance_names.clone(),
+        tap_dance_descriptions: p.tap_dance_descriptions.clone(),
+        key_override_names: p.key_override_names.clone(),
+        key_override_descriptions: p.key_override_descriptions.clone(),
         layer_names: p.layer_names.clone(),
         rgb: Rgb {
             effect: p.rgb_settings.effect,
@@ -498,15 +545,16 @@ pub(crate) fn import_project(
     template.combo_entries = doc
         .combos
         .iter()
-        .map(|c| ComboEntry {
-            keys: c.keys,
-            output: c.output.into(),
-            layer: c.layer,
-        })
+        .map(|c| ComboEntry::from_vial(c.keys, c.output, c.layer))
         .collect();
     template.combo_names = doc.combos.iter().map(|c| c.name.clone()).collect();
     template.combo_colors = doc.combos.iter().map(|c| c.color).collect();
     template.combo_term = doc.combo_term;
+    template.combo_descriptions = doc.combo_descriptions;
+    template.tap_dance_names = doc.tap_dance_names;
+    template.tap_dance_descriptions = doc.tap_dance_descriptions;
+    template.key_override_names = doc.key_override_names;
+    template.key_override_descriptions = doc.key_override_descriptions;
     template.layer_names = doc.layer_names;
     template.rgb_settings.effect = doc.rgb.effect;
     template.rgb_settings.brightness = doc.rgb.brightness;
@@ -525,152 +573,31 @@ pub(crate) fn import_project(
 }
 
 #[cfg(test)]
-mod tests {
+mod current_tests {
     use super::*;
-    pub(super) fn fixture(profile: ProfileId) -> Ak820OfflineProfileProject {
-        let value = serde_json::from_str(include_str!("../assets/ak820/layout.json")).unwrap();
-        let mut layout = crate::keyboard::KeyboardLayout::from_vial_json(&value).unwrap();
-        layout.layers = vec![vec![KeyBinding::Vial(4); 83]; 6];
-        layout.encoder_layers = vec![vec![4; 2]; 6];
-        Ak820OfflineProfileProject {
-            profile,
-            layout,
-            macro_texts: vec![b"sample".to_vec(); 16],
-            macro_actions: vec![vec![MacroAction::Tap(4), MacroAction::Delay(250)]; 16],
-            macro_names: vec!["M".into(); 16],
-            macro_descriptions: vec!["description".into(); 16],
-            combo_entries: vec![ComboEntry::default(); 8],
-            combo_names: vec!["Combo".into(); 8],
-            combo_colors: vec![0; 8],
-            combo_term: Some(40),
-            layer_names: vec!["Layer".into(); 6],
-            rgb_settings: crate::app::RgbSettingsState {
-                effect: 2,
-                last_enabled_effect: 2,
-                brightness: 160,
-                ..Default::default()
-            },
-            extensions: if beta::profile(profile).settings_schema == SCHEMA {
-                Some(OfflineExtensions::from_nvm(&carrier()).unwrap())
-            } else {
-                None
-            },
-        }
-    }
     #[test]
-    fn all_nine_examples_roundtrip_and_strict_mutations() {
-        for image in beta::profiles() {
-            let p = fixture(image.profile);
-            let bytes = export_project(&p).unwrap();
-            assert_eq!(profile_id(&bytes).unwrap(), image.profile);
-            let restored = import_project(&bytes, fixture(image.profile)).unwrap();
-            assert_eq!(restored.macro_texts, p.macro_texts);
-            assert_eq!(restored.macro_actions, p.macro_actions);
-            assert_eq!(export_project(&restored).unwrap(), bytes);
-            if let Some(other) = beta::profiles()
-                .iter()
-                .find(|candidate| candidate.profile != image.profile)
-            {
-                assert!(import_project(&bytes, fixture(other.profile)).is_err());
-            }
-            for mutation in 0..8 {
-                let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                match mutation {
-                    0 => v["unknown"] = true.into(),
-                    1 => v["rgb"]["brightness"] = 161.into(),
-                    2 => v["layers"][0][0] = 0xffff.into(),
-                    3 => v["physicalKeys"][0] = v["physicalKeys"][1].clone(),
-                    4 => v["encoders"][0] = serde_json::json!([4]),
-                    5 => v["sourceCatalogSha256"] = "bad".into(),
-                    6 => v["macros"][0]["stream"] = serde_json::json!([0]),
-                    _ => v["combos"][0]["keys"] = serde_json::json!([4, 4, 0, 0]),
-                }
-                assert!(
-                    import_project(&serde_json::to_vec(&v).unwrap(), fixture(image.profile))
-                        .is_err()
-                );
-            }
-        }
-    }
-    #[test]
-    fn strict_json_and_identity() {
-        assert!(profile_id(br#"{"version":1,"version":1}"#).is_err());
-        assert!(profile_id(b"{} {}").is_err());
-        assert!(profile_id(br#"{"format":"ak820-settings-backup"}"#).is_err());
-        assert!(profile_id(&vec![b' '; MAX_JSON + 1]).is_err());
-        let mut legacy: serde_json::Value =
-            serde_json::from_slice(&export_project(&fixture(ProfileId::Main)).unwrap()).unwrap();
-        legacy["version"] = 1.into();
-        legacy.as_object_mut().unwrap().remove("targetRelease");
-        legacy.as_object_mut().unwrap().remove("sourceIhxSha256");
-        assert!(parse(&serde_json::to_vec(&legacy).unwrap())
-            .unwrap_err()
-            .contains("cannot be migrated automatically"));
-        let mut current: serde_json::Value =
-            serde_json::from_slice(&export_project(&fixture(ProfileId::Main)).unwrap()).unwrap();
-        current["targetRelease"] = "v0.6.0-beta.1".into();
-        assert!(parse(&serde_json::to_vec(&current).unwrap()).is_err());
-        current["targetRelease"] = beta::BETA_RELEASE.into();
-        current["sourceIhxSha256"] = "bad".into();
-        assert!(parse(&serde_json::to_vec(&current).unwrap()).is_err());
-    }
-    #[test]
-    fn macros_validate_sources_and_wire_limits() {
-        assert!(validate_stream(ProfileId::Main, b"ASCII").is_ok());
-        assert!(validate_stream(ProfileId::Main, &[128]).is_err());
-        assert!(validate_stream(ProfileId::Main, &[0]).is_err());
-        assert!(validate_stream(ProfileId::Main, &[1, 9]).is_err());
-        assert!(validate_stream(ProfileId::Main, &[1, 1, 4]).is_ok());
-        assert!(validate_stream(ProfileId::Main, &[1, 5, 0, 0x52]).is_err());
-        assert!(check_code(ProfileId::Main, 0x5700, KeycodeSource::Encoder).is_err());
-        assert!(Action::Delay(65025).bytes().is_err());
-    }
-    #[test]
-    fn typed_records_roundtrip_and_inactive_fields_fail_closed() {
-        for profile in [ProfileId::Mmo, ProfileId::Shortcuts, ProfileId::Creative] {
-            let original = carrier();
-            let records = Records::from_nvm(&original).unwrap();
-            let json = serde_json::to_vec(&records).unwrap();
-            let decoded: Records = serde_json::from_slice(&json).unwrap();
-            assert_eq!(decoded.candidate(profile).unwrap(), original);
-            let mut invalid = decoded.clone();
-            invalid.schema = 0x082002;
-            assert!(invalid.candidate(profile).is_err());
-            invalid = decoded;
-            invalid.tap_dance.pop();
-            assert!(invalid.candidate(profile).is_err());
-        }
-        let mut records = Records::from_nvm(&carrier()).unwrap();
-        let mut settings = QmkSettings::default();
-        settings.set(4, 123).unwrap();
-        records.settings = settings.encode().to_vec();
-        assert!(records.candidate(ProfileId::Creative).is_err());
-        assert!(records.candidate(ProfileId::Main).is_ok());
-    }
-}
-
-#[cfg(test)]
-mod size_boundary_tests {
-    use super::*;
-
-    #[test]
-    fn normalized_import_and_export_share_the_same_size_boundary() {
-        // Use the same full project fixture as the codec roundtrip tests.
-        let mut project = super::tests::fixture(ProfileId::Main);
-        let baseline = export_project(&project).unwrap();
-        let text_room = MAX_JSON - baseline.len();
-        project.layer_names[0] = "a".repeat(text_room + "Layer".len());
-        let exact = export_project(&project).unwrap();
-        assert_eq!(exact.len(), MAX_JSON);
-        let reopened = import_project(&exact, super::tests::fixture(ProfileId::Main)).unwrap();
-        assert_eq!(export_project(&reopened).unwrap(), exact);
-        project.layer_names[0].push('a');
-        assert!(export_project(&project).is_err());
-        let mut doc: serde_json::Value = serde_json::from_slice(&exact).unwrap();
-        doc["layerNames"][0].as_str().unwrap();
-        doc["layerNames"][0] = format!("{}a", doc["layerNames"][0].as_str().unwrap()).into();
-        let compact = serde_json::to_vec(&doc).unwrap();
-        assert!(compact.len() < MAX_JSON);
-        assert!(import_project(&compact, super::tests::fixture(ProfileId::Main)).is_err());
+    fn current_records_roundtrip_and_reject_prior_and_boundaries() {
+        let nvm = carrier();
+        let records = Records::from_nvm(&nvm).unwrap();
+        assert_eq!(settings(&records.settings).unwrap().get(22).unwrap(), 1);
+        assert_eq!(
+            settings(&records.settings).unwrap().get(23).unwrap(),
+            crate::ak820_current::LEADER_TIMEOUT_MS
+        );
+        let rebuilt = records.candidate(ProfileId::Main).unwrap();
+        assert_eq!(
+            Records::from_nvm(&rebuilt).unwrap().settings,
+            records.settings
+        );
+        let mut bad = records.clone();
+        bad.settings[2] = 2;
+        assert!(bad.candidate(ProfileId::Main).is_err());
+        let mut bad = records.clone();
+        bad.tap_dance[0][9] = 128;
+        assert!(bad.candidate(ProfileId::Main).is_err());
+        let mut bad = records;
+        bad.key_overrides.pop();
+        assert!(bad.candidate(ProfileId::Main).is_err());
+        assert!(parse(br#"{"format":"ak820-local-offline-example-project","version":2}"#).is_err());
     }
 }

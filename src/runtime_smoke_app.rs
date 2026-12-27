@@ -26,6 +26,8 @@ pub(crate) struct RuntimeSmokeApp {
     tray_host: &'static str,
     #[cfg(target_os = "linux")]
     tray_fixture: Option<crate::runtime_smoke_linux::TrayFixture>,
+    #[cfg(target_os = "linux")]
+    window_probe: Option<crate::runtime_smoke_linux::WindowProbe>,
 }
 
 impl RuntimeSmokeApp {
@@ -48,6 +50,8 @@ impl RuntimeSmokeApp {
             tray_host: "native_desktop",
             #[cfg(target_os = "linux")]
             tray_fixture: None,
+            #[cfg(target_os = "linux")]
+            window_probe: None,
         };
         #[cfg(target_os = "linux")]
         let mut result = result;
@@ -174,7 +178,7 @@ impl eframe::App for RuntimeSmokeApp {
         }
         eframe::App::logic(&mut self.inner, ctx, frame);
         #[cfg(target_os = "windows")]
-        self.inner.cache_windows_hwnd(frame);
+        self.inner.cache_windows_hwnd(frame, ctx);
         #[cfg(target_os = "macos")]
         self.inner.cache_macos_ns_window(frame);
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -212,6 +216,14 @@ impl eframe::App for RuntimeSmokeApp {
                     "settings_navigation",
                     "Application settings rendered using private temporary preferences",
                 );
+                #[cfg(target_os = "linux")]
+                match crate::runtime_smoke_linux::WindowProbe::observe(frame) {
+                    Ok(probe) => self.window_probe = Some(probe),
+                    Err(error) => {
+                        self.fail(ctx, &format!("X11 visibility probe failed: {error}"));
+                        return;
+                    }
+                }
                 self.inner.minimize_window_to_tray(ctx);
                 if !self.inner.native_tray_available() || !self.hidden() {
                     self.fail(
@@ -223,7 +235,14 @@ impl eframe::App for RuntimeSmokeApp {
                 self.advance(3);
             }
             3 if self.stage_at.elapsed() >= Duration::from_millis(250) => {
-                if !matches!(self.native_visible(frame), Ok(false)) {
+                #[cfg(target_os = "linux")]
+                let hidden = self
+                    .window_probe
+                    .take()
+                    .is_some_and(|mut probe| probe.destroyed(frame));
+                #[cfg(not(target_os = "linux"))]
+                let hidden = matches!(self.native_visible(frame), Ok(false));
+                if !hidden {
                     self.fail(
                         ctx,
                         "Native OS window remained visible after hide or visibility query failed",

@@ -7,11 +7,11 @@ fn capture<R>(paint: impl FnOnce(&mut egui::Ui) -> R) -> (R, Vec<egui::Shape>) {
     let clip = egui::Rect::from_min_max(egui::pos2(-500.0, -500.0), egui::pos2(500.0, 500.0));
     let mut paint = Some(paint);
     let mut result = None;
-    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
         ui.set_clip_rect(clip);
         ui.visuals_mut().override_text_color = Some(INK);
         result = Some(paint.take().unwrap()(ui));
-    });
+    }));
     assert!(output.platform_output.commands.is_empty());
     let shapes = output
         .shapes

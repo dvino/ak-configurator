@@ -67,6 +67,9 @@ pub(super) enum TopMenuIcon {
     KeyLegendOrder,
     LayerOperations,
     ShowHideKeys,
+    Backups,
+    Project,
+    Reread,
     ImportLayout,
     ExportLayout,
     ExportImage,
@@ -95,16 +98,20 @@ pub(super) enum TopMenuIcon {
     Unlock,
     AppSettings,
     ApplicationLayouts,
+    Help,
     AboutEntropy,
 }
 
 impl TopMenuIcon {
     #[cfg(test)]
-    pub(super) const ALL: [TopMenuIcon; 33] = [
+    pub(super) const ALL: [TopMenuIcon; 37] = [
         TopMenuIcon::Device,
         TopMenuIcon::KeyLegendOrder,
         TopMenuIcon::LayerOperations,
         TopMenuIcon::ShowHideKeys,
+        TopMenuIcon::Backups,
+        TopMenuIcon::Project,
+        TopMenuIcon::Reread,
         TopMenuIcon::ImportLayout,
         TopMenuIcon::ExportLayout,
         TopMenuIcon::ExportImage,
@@ -133,6 +140,7 @@ impl TopMenuIcon {
         TopMenuIcon::Unlock,
         TopMenuIcon::AppSettings,
         TopMenuIcon::ApplicationLayouts,
+        TopMenuIcon::Help,
         TopMenuIcon::AboutEntropy,
     ];
 
@@ -148,6 +156,9 @@ impl TopMenuIcon {
             TopMenuIcon::KeyLegendOrder => ("🌐", Layers),
             TopMenuIcon::LayerOperations => ("☰", Layers),
             TopMenuIcon::ShowHideKeys => ("▧", Layers),
+            TopMenuIcon::Backups => ("💾", Files),
+            TopMenuIcon::Project => ("📂", Files),
+            TopMenuIcon::Reread => ("⟳", Devices),
             TopMenuIcon::ImportLayout => ("📥", Files),
             TopMenuIcon::ExportLayout => ("📤", Files),
             TopMenuIcon::ExportImage => ("🖼", Files),
@@ -176,6 +187,7 @@ impl TopMenuIcon {
             TopMenuIcon::Unlock => ("🔓", Service),
             TopMenuIcon::AppSettings => ("⚙", Meta),
             TopMenuIcon::ApplicationLayouts => ("▤", HostTools),
+            TopMenuIcon::Help => ("❓", Meta),
             TopMenuIcon::AboutEntropy => ("🛈", Meta),
         }
     }
@@ -193,11 +205,14 @@ impl TopMenuIcon {
 mod tests {
     use super::*;
 
-    const LAYOUT_MENU_ICONS: [TopMenuIcon; 9] = [
+    const LAYOUT_MENU_ICONS: [TopMenuIcon; 12] = [
         TopMenuIcon::Device,
         TopMenuIcon::KeyLegendOrder,
         TopMenuIcon::LayerOperations,
         TopMenuIcon::ShowHideKeys,
+        TopMenuIcon::Backups,
+        TopMenuIcon::Project,
+        TopMenuIcon::Reread,
         TopMenuIcon::ImportLayout,
         TopMenuIcon::ExportLayout,
         TopMenuIcon::ExportImage,
@@ -214,7 +229,7 @@ mod tests {
         TopMenuIcon::AutoShift,
         TopMenuIcon::KeyOverrides,
     ];
-    const CONFIG_MENU_ICONS: [TopMenuIcon; 16] = [
+    const CONFIG_MENU_ICONS: [TopMenuIcon; 17] = [
         TopMenuIcon::Rgb,
         TopMenuIcon::LayerLeds,
         TopMenuIcon::Display,
@@ -230,6 +245,7 @@ mod tests {
         TopMenuIcon::Lock,
         TopMenuIcon::Unlock,
         TopMenuIcon::AppSettings,
+        TopMenuIcon::Help,
         TopMenuIcon::AboutEntropy,
     ];
 

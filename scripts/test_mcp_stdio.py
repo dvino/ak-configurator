@@ -14,12 +14,15 @@ import threading
 import time
 
 VERSIONS = ("2025-11-25", "2026-07-28")
-TOOLS = {"ak820_devices", "ak820_session", "ak820_read", "ak820_tests", "ak820_trace", "ak820_operation", "ak820_backup", "ak820_prepare"}
+TOOLS = {"ak820_devices", "ak820_session", "ak820_project", "ak820_keycodes", "ak820_preferences", "ak820_startup", "ak820_application", "ak820_lighting", "ak820_keyboard", "ak820_backup", "ak820_restore", "ak820_update", "ak820_help", "ak820_read", "ak820_tests", "ak820_trace", "ak820_operation"}
 
 
 class Client:
-    def __init__(self, binary, version, backend="mock"):
-        flags = ["--mcp-stdio"] if backend is None else ["--mcp-stdio", "--mcp-access=read-only", f"--mcp-backend={backend}"]
+    def __init__(self, binary, version, backend="mock", access="read-only", expose=False):
+        flags = ["--mcp-stdio"] if backend is None else ["--mcp-stdio", f"--mcp-access={access}", f"--mcp-backend={backend}"]
+        if expose:
+            flags.append("--mcp-expose-bindings")
+        self.expose = expose
         self.process = subprocess.Popen(
             [str(binary), *flags],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -29,6 +32,7 @@ class Client:
         self.closed = False
         self.next_id = 0
         self.version = version
+        self.backend = "mock" if backend == "mock" else "hid"
         self.modern = version == "2026-07-28"
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.err_reader = threading.Thread(target=self._read_stderr, daemon=True)
@@ -146,7 +150,15 @@ class Client:
         texts = [json.loads(item["text"]) for item in result.get("content", []) if item.get("type") == "text"]
         assert value in texts, "Text fallback disagrees with structuredContent"
         assert value.get("format") == "ak820-mcp-result-1"
-        assert value.get("backend") == "mock" and value.get("evidence") == "host_model"
+        assert value.get("backend") == self.backend
+        if name == "ak820_application" and arguments["action"] == "about" and not error:
+            assert value.get("evidence") == "local_application"
+        elif name == "ak820_help" and not error:
+            assert value.get("evidence") == "local_help"
+        elif name == "ak820_keycodes" and not error:
+            assert value.get("evidence") == "local_catalog"
+        elif self.backend == "mock" and name != "ak820_keycodes":
+            assert value.get("evidence") == "host_model"
         assert value["verification"]["setters_sent"] == 0
         assert value["verification"]["physical_behavior_validated"] is False
         if error:
@@ -187,18 +199,55 @@ class Client:
             assert code == 0, f"Server exited {code} after EOF: {''.join(self.stderr)[-4096:]}"
 
 
+# Denial must happen before parsing even malformed arguments and without touching HID.
+FORBIDDEN = ("ak820_backup_raw", "ak820_prepare", "ak820_restore_raw", "ak820_execute",
+             "ak820_export", "ak820_hid", "ak820_nonexistent")
+
+def assert_denials(client):
+    for name in FORBIDDEN:
+        for arguments in ({}, {"action": ["invalid"], "path": "/forbidden", "unexpected": True}):
+            client.tool(name, arguments, "authorization_denied")
+
+def assert_catalog(catalog):
+    assert catalog["release"] == "v0.6.0-beta.6", catalog
+    assert catalog["status"] == "candidate" and catalog["profile"] == "main", catalog
+    settings = {s["qsid"]: s for s in catalog["settings"]}
+    assert sorted(settings) == sorted(catalog["runtime_qmk_settings_ids"])
+    assert {i: s["default"] for i, s in settings.items()} == {
+        1: 0, 2: 40, 3: 0, 4: 175, 6: 0, 7: 200, 18: 0, 19: 80, 22: 1, 23: 300}
+    assert settings[3]["bits"] == {"enabled": 1, "exclude_letters": 16,
+                                    "exclude_numbers": 8, "exclude_punctuation": 4}
+    assert settings[22]["choices"] == {"en": 0, "ru": 1}
+    assert settings[23]["min"] == 1 and settings[23]["max"] == 1000 and settings[23]["unit"] == "ms"
+    assert catalog["led_mapping"] == "ak820-beta6-slot-map-v1"
+    modules = catalog["modules"]
+    assert len(modules) == 17 and len(set(modules)) == 17
+    assert all(isinstance(module, str) and module for module in modules)
+    for field in ("hardware_validated", "settings_writes_authorized",
+                  "backup_authorized", "flashing_authorized"):
+        assert catalog[field] is False, catalog
+
+
 def exercise(binary, version):
     client = Client(binary, version)
     try:
         tools = client.request("tools/list", {})["tools"]
         assert {tool["name"] for tool in tools} == TOOLS
+        for query in ("KC_VOLU", "Volume Up", "громкость выше", "0xa9"):
+            result = client.tool("ak820_keycodes", {"target": "encoder", "query": query})
+            assert result["data"]["entries"][0]["keycode"] == 0xa9
+        assert client.tool("ak820_keycodes", {"query": "Fn"})["data"]["entries"][0]["keycode"] == 0x5221
+        assert client.tool("ak820_keycodes", {"query": "AS_OFF"})["data"]["entries"][0]["keycode"] == 0x7c14
+        assert not client.tool("ak820_keycodes", {"target": "combo_input", "query": "KC_VOLU"})["data"]["entries"]
+        assert not client.tool("ak820_keycodes", {"keycode": 0x7c00})["data"]["entries"]
+        client.tool("ak820_keycodes", {"limit": 49}, "INVALID_ARGUMENT")
+        client.tool("ak820_keycodes", {"raw": True}, "INVALID_ARGUMENT")
         assert all(tool.get("inputSchema") and tool.get("outputSchema") for tool in tools)
         resources = client.request("resources/list", {})["resources"]
-        assert {"ak820://server", "ak820://inputs"}.issubset({r["uri"] for r in resources})
+        assert {"ak820://server", "ak820://inputs", "ak820://catalog"}.issubset({r["uri"] for r in resources})
         assert client.resource("ak820://server")["access"] == "read-only"
         assert client.resource("ak820://inputs")["inputs"] == []
-        catalog = next(r["uri"] for r in resources if r["uri"].startswith("ak820://catalog/"))
-        assert len(client.resource(catalog)["profiles"]) == 10
+        assert_catalog(client.resource("ak820://catalog"))
         # rmcp 3.8's bounded transport discards malformed/oversize lines and
         # continues. Verify recovery, not an invented JSON-RPC parse-error reply.
         client.raw('{"unterminated":\n')
@@ -208,13 +257,19 @@ def exercise(binary, version):
                    '"params":{"name":"ak820_devices","arguments":{"refresh":false,"refresh":true}}}\n')
         client.raw('{"jsonrpc":"2.0","id":-104,"method":"tools/call",'
                    '"params":{"name":"ak820_devices","arguments":{"refresh":false,"\\u0072efresh":true}}}\n')
+        # Do not echo ambiguous IDs, notifications or the contents of rejected calls.
+        # A valid request ID still gets a response if its arguments are ambiguous.
+        for ident in (-103, -104):
+            reply = client.decode(client.lines.get(timeout=5))
+            assert reply == {"jsonrpc": "2.0", "id": ident, "error": {
+                "code": -32600, "message": "Invalid request"}}, reply
         assert len(client.request("tools/list", {}, reject_unrelated=True)["tools"]) == len(TOOLS)
         client.raw("x" * 65537 + "\n")
         assert len(client.request("tools/list", {})["tools"]) == len(TOOLS)
         assert client.request_error("unknown/method", {})["code"] == -32601
         client.notify("notifications/cancelled", {"requestId": 999999, "reason": "contract test"})
         assert len(client.request("tools/list", {})["tools"]) == len(TOOLS)
-        client.tool("ak820_nonexistent", {}, "INVALID_ARGUMENT")
+        assert_denials(client)
         client.tool("ak820_devices", {"refresh": "yes"}, "INVALID_ARGUMENT")
         client.tool("ak820_devices", {"refresh": False, "raw_path": "/forbidden"}, "INVALID_ARGUMENT")
         inventory = client.tool("ak820_devices", {"refresh": True})
@@ -232,32 +287,6 @@ def exercise(binary, version):
             assert time.monotonic() < deadline, "Open operation deadline exceeded"
             time.sleep(0.01)
         session = opened["device_session_id"]
-        generation = opened["session_generation"]
-        prepare = {"device_session_id": session, "expected_generation": generation, "backup_artifact_id": "unknown", "target_release": "v0.6.0-beta.5", "target_profile": "main", "settings_mode": "defaults", "prerelease_opt_in": True}
-        client.tool("ak820_prepare", {**prepare, "path": "forbidden"}, "INVALID_ARGUMENT")
-        preparation = client.tool("ak820_prepare", prepare)
-        prepare_id = preparation["data"]["operation_id"]
-        deadline = time.monotonic() + 5
-        while True:
-            prepare_state = client.tool("ak820_operation", {"action": "status", "operation_id": prepare_id})["data"]
-            if prepare_state["state"] != "running":
-                assert prepare_state["state"] == "failed"
-                assert prepare_state["result"]["error"]["code"] == "BACKUP_INVALID"
-                break
-            assert time.monotonic() < deadline, "Prepare operation deadline exceeded"
-            time.sleep(0.01)
-        client.tool("ak820_backup", {"device_session_id": session, "expected_generation": generation, "path": "forbidden"}, "INVALID_ARGUMENT")
-        backup = client.tool("ak820_backup", {"device_session_id": session, "expected_generation": generation})
-        backup_id = backup["data"]["operation_id"]
-        deadline = time.monotonic() + 5
-        while True:
-            backup_state = client.tool("ak820_operation", {"action": "status", "operation_id": backup_id})["data"]
-            if backup_state["state"] != "running":
-                assert backup_state["state"] == "failed"
-                assert backup_state["result"]["error"]["code"] == "UNSUPPORTED_FEATURE"
-                break
-            assert time.monotonic() < deadline, "Backup operation deadline exceeded"
-            time.sleep(0.01)
         assert client.tool("ak820_session", {"action": "status", "device_session_id": session})["data"]["state"] == "diagnostic"
         assert client.tool("ak820_read", {"device_session_id": session, "section": "identity"})["image"]["status"] == "synthetic"
         suites = client.tool("ak820_tests", {"action": "list"})["data"]["suites"]
@@ -295,10 +324,15 @@ def exercise_hid_metadata(binary, version, default=False):
     try:
         assert {tool["name"] for tool in client.request("tools/list", {})["tools"]} == TOOLS
         resources = client.request("resources/list", {})["resources"]
+        assert "ak820://catalog" in {r["uri"] for r in resources}
         server = client.resource("ak820://server")
         assert server["backend"] == "hid" and server["access"] == "read-only", server
-        catalog = next(r["uri"] for r in resources if r["uri"].startswith("ak820://catalog/"))
-        assert len(client.resource(catalog)["profiles"]) == 10
+        info = client.tool("ak820_application", {"action": "about"})["data"]
+        assert info["version"] and not info["network_accessed"] and not info["synthetic"]
+        client.tool("ak820_application", {"action": "check"}, "authorization_denied")
+        client.tool("ak820_startup", {"action": "clear_device", "revision": "0"}, "authorization_denied")
+        assert_catalog(client.resource("ak820://catalog"))
+        assert_denials(client)
         result = client.request("tools/call", {"name": "ak820_tests", "arguments": {"action": "list"}})
         assert not result.get("isError"), result
         value = result["structuredContent"]
@@ -316,7 +350,22 @@ def main():
                         help="Optional mcp build without the development mock feature")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
+    from test_mcp_editors import exercise_editors, exercise_control_preferences
+    from test_mcp_keyboard import exercise_keyboard, exercise_local_controls
     for version in VERSIONS:
+        for access, check in [("read-only",exercise_editors), ("control",exercise_control_preferences)]:
+            client=Client(binary,version,access=access)
+            try:
+                check(client)
+                exercise_local_controls(client, access == "control")
+            finally:
+                client.close()
+            for expose in (False, True):
+                client = Client(binary, version, access=access, expose=expose)
+                try:
+                    exercise_keyboard(client, access == "control")
+                finally:
+                    client.close()
         exercise(binary, version)
         exercise_hid_metadata(binary, version)
         exercise_hid_metadata(binary, version, default=True)
@@ -326,6 +375,7 @@ def main():
                   ("--mcp-stdio", "--mcp-backend=mock", "--mcp-backend=mock"),
                   ("--mcp-backend=mock",),
                   ("--mcp-stdio", "--mcp-stdio"),
+                  ("--mcp-stdio", "--mcp-expose-bindings", "--mcp-expose-bindings"),
                   ("--mcp-stdio", "--mcp-arbitrary=1")]:
         invalid = subprocess.run([str(binary), *flags], input="", capture_output=True, text=True, timeout=5)
         assert invalid.returncode != 0 and not invalid.stdout.strip(), f"Invalid startup accepted or contaminated stdout: {flags}"

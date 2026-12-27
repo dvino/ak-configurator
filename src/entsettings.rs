@@ -55,13 +55,12 @@ struct EntSettingsWrite {
 impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn export_entsettings_dialog(&mut self) {
-        self.spawn_file_dialog_with_default(
+        self.spawn_file_dialog(
             crate::app::file_dialog::FileDialogAction::ExportEntsettings,
             rfd::FileDialog::new()
-                .add_filter("Entropy app settings", &["entsettings"])
-                .set_file_name("entropy-app-settings.entsettings"),
+                .add_filter("AK Configurator settings", &["entsettings"])
+                .set_file_name("ak-configurator.entsettings"),
             true,
-            Some("entropy-app-settings.entsettings"),
         );
     }
 
@@ -90,7 +89,7 @@ impl EntropyApp {
     pub(super) fn import_entsettings_dialog(&mut self) {
         self.spawn_file_dialog(
             crate::app::file_dialog::FileDialogAction::ImportEntsettings,
-            rfd::FileDialog::new().add_filter("Entropy app settings", &["entsettings"]),
+            rfd::FileDialog::new().add_filter("AK Configurator settings", &["entsettings"]),
             false,
         );
     }
@@ -142,6 +141,10 @@ impl EntropyApp {
 
     fn entsettings_snapshot(&self) -> EntSettingsFile {
         let mut settings = self.app_settings.clone();
+        settings.ak820_backup_folder = None;
+        settings.ak820_recovery_manifests.clear();
+        settings.ak820_release_observation = Default::default();
+        settings.ak820_os_indicator.enabled = false;
         settings.ui_scale = clamp_ui_scale(settings.ui_scale);
         settings.text_expander_rule_files =
             normalize_text_expander_rule_files(&settings.text_expander_rule_files);
@@ -162,7 +165,7 @@ impl EntropyApp {
         EntSettingsFile {
             format: ENTSETTINGS_FORMAT.to_owned(),
             version: ENTSETTINGS_VERSION,
-            created_by: "Entropy".to_owned(),
+            created_by: "AK Configurator".to_owned(),
             created_at: chrono::Local::now().to_rfc3339(),
             settings,
             text_expander_extra_files,
@@ -181,7 +184,19 @@ impl EntropyApp {
         bundle: EntSettingsFile,
         paths: &EntSettingsStoragePaths,
     ) -> Result<()> {
+        let _guard = APP_SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut settings = bundle.settings;
+        settings.ak820_backup_folder.clone_from(&self.app_settings.ak820_backup_folder);
+        settings.ak820_recovery_manifests.clone_from(&self.app_settings.ak820_recovery_manifests);
+        settings.ak820_release_observation.clone_from(&self.app_settings.ak820_release_observation);
+        // A portable theme cannot redirect an existing local permission to
+        // another LED or silently activate an imported mapping.
+        settings.ak820_os_indicator.clone_from(&self.app_settings.ak820_os_indicator);
+        if let Some(saved) = read_settings_for_save(&paths.app_settings)
+            .with_context(|| entsettings_read_error(self.app_settings.language, &paths.app_settings))?
+        {
+            settings.ak820_recovery_manifests.extend(saved.ak820_recovery_manifests);
+        }
         settings.ui_scale = clamp_ui_scale(settings.ui_scale);
         for layouts in settings.application_layouts.values_mut() {
             layouts.normalize();
@@ -215,7 +230,9 @@ impl EntropyApp {
         }
 
         write_entsettings_files(&writes, language)?;
+        drop(_guard);
         self.app_settings = settings;
+        self.keycode_picker.language = self.app_settings.language;
         crate::ui_style::set_accent(self.app_settings.accent_color.color());
         ctx.set_zoom_factor(self.app_settings.ui_scale);
         self.sticky_layout_last_size = None;
@@ -421,7 +438,7 @@ mod tests {
         let root = test_dir("late-write-failure");
         let app_settings = root.join("app_settings.json");
         let primary_rules = root.join("text_expansion_rules.json");
-        std::fs::write(&app_settings, "old app settings").unwrap();
+        std::fs::write(&app_settings, serde_json::to_string(&app.app_settings).unwrap()).unwrap();
         std::fs::write(&primary_rules, "old primary rules").unwrap();
 
         let mut bundle = app.entsettings_snapshot();
@@ -450,7 +467,7 @@ mod tests {
         assert_eq!(app.app_settings.ui_scale, original_ui_scale);
         assert_eq!(
             std::fs::read_to_string(&app_settings).unwrap(),
-            "old app settings"
+            serde_json::to_string(&app.app_settings).unwrap()
         );
         assert_eq!(
             std::fs::read_to_string(&primary_rules).unwrap(),
@@ -458,6 +475,40 @@ mod tests {
         );
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn portable_preferences_cannot_transfer_local_receipts_paths_or_output_consent() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = EntSettingsStoragePaths {
+            app_settings: root.path().join("settings.json"),
+            primary_rules: root.path().join("rules.json"),
+            extra_rules_dir: root.path().to_owned(),
+        };
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.ak820_backup_folder = Some(root.path().join("local"));
+        app.app_settings.ak820_recovery_manifests.insert("local".into());
+        app.app_settings.ak820_release_observation.blocked = true;
+        let mut disk = app.app_settings.clone();
+        disk.ak820_recovery_manifests.insert("worker".into());
+        std::fs::write(&paths.app_settings, serde_json::to_vec(&disk).unwrap()).unwrap();
+        let mut exported = app.entsettings_snapshot();
+        assert!(exported.settings.ak820_backup_folder.is_none());
+        assert!(exported.settings.ak820_recovery_manifests.is_empty());
+        assert!(!exported.settings.ak820_release_observation.blocked);
+        exported.settings.ak820_backup_folder = Some(root.path().join("foreign"));
+        exported.settings.ak820_recovery_manifests.insert("foreign".into());
+        exported.settings.ak820_os_indicator.enabled = true;
+        exported.settings.ak820_os_indicator.layouts.clear();
+        app.apply_entsettings_with_paths(&egui::Context::default(), exported, &paths).unwrap();
+        let saved = read_settings_for_save(&paths.app_settings).unwrap().unwrap();
+        for local in [&app.app_settings, &saved] {
+            assert_eq!(local.ak820_backup_folder, Some(root.path().join("local")));
+            assert!(local.ak820_release_observation.blocked);
+            assert!(!local.ak820_os_indicator.enabled);
+            assert_eq!(local.ak820_os_indicator.layouts, disk.ak820_os_indicator.layouts);
+            assert_eq!(local.ak820_recovery_manifests, disk.ak820_recovery_manifests);
+        }
     }
 
     #[test]

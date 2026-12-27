@@ -15,14 +15,6 @@ const EXPORT_LAYER_HEADER_H_HIDDEN: f32 = 16.0;
 const EXPORT_LAYER_GAP: f32 = 42.0;
 const EXPORT_MAX_SIDE: f32 = 12_000.0;
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
-struct ExportLayerGeometry {
-    bounds: egui::Rect,
-    layer_idx: usize,
-    layout_y: f32,
-}
-
 /// One cosmetic visibility snapshot for the selected keyboard. All export
 /// formats use the same elements, regardless of the active editing mode.
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,10 +63,10 @@ fn export_text(lang: crate::i18n::Language, key: &str) -> &'static str {
         (crate::i18n::Language::Russian, "legends") => "Легенды клавиш",
         (crate::i18n::Language::English, "legends") => "Key legends",
         (crate::i18n::Language::Russian, "legends_tooltip") => {
-            "Выбрать английские или русские подписи клавиш"
+            "EN — только английские подписи; RU — английские и русские с вариантом и порядком из настроек Entropy"
         }
         (crate::i18n::Language::English, "legends_tooltip") => {
-            "Choose English or Russian key labels"
+            "EN shows English only; RU adds Russian using the variant and order from Entropy settings"
         }
         (crate::i18n::Language::Russian, "layer_names") => "Названия слоёв",
         (crate::i18n::Language::English, "layer_names") => "Layer names",
@@ -131,20 +123,6 @@ fn export_theme_label(lang: crate::i18n::Language, theme: LayoutImageExportTheme
         (crate::i18n::Language::English, LayoutImageExportTheme::Light) => "Light",
         (crate::i18n::Language::Russian, LayoutImageExportTheme::Dark) => "Тёмная",
         (crate::i18n::Language::English, LayoutImageExportTheme::Dark) => "Dark",
-    }
-}
-
-fn export_key_legend_label(
-    lang: crate::i18n::Language,
-    key_legend_layout: KeyLegendLayout,
-) -> &'static str {
-    match (lang, key_legend_layout) {
-        (crate::i18n::Language::Russian, KeyLegendLayout::English) => "English",
-        (crate::i18n::Language::English, KeyLegendLayout::English) => "English",
-        (crate::i18n::Language::Russian, KeyLegendLayout::Russian) => "Русская: EN сверху",
-        (crate::i18n::Language::English, KeyLegendLayout::Russian) => "Russian: EN first",
-        (crate::i18n::Language::Russian, KeyLegendLayout::RussianPrimary) => "Русская: RU сверху",
-        (crate::i18n::Language::English, KeyLegendLayout::RussianPrimary) => "Russian: RU first",
     }
 }
 
@@ -371,81 +349,35 @@ fn draw_theme_dropdown(
 fn draw_key_legend_dropdown(
     ui: &mut egui::Ui,
     metrics: crate::ui_style::ResponsiveMetrics,
-    dark: bool,
-    lang: crate::i18n::Language,
     selected_layout: &mut KeyLegendLayout,
 ) {
     let dropdown_id = ui.make_persistent_id("layout_image_export_legends_dropdown");
-    let dropdown_resp = crate::ui_style::modern_dropdown_button_sized(
+    let choices = KeyLegendLayout::IMAGE_EXPORT_CHOICES;
+    let labels = choices.map(|layout| layout.image_export_label().to_owned());
+    let current_choice = selected_layout.image_export_choice();
+    let selected = choices
+        .iter()
+        .position(|layout| *layout == current_choice)
+        .unwrap_or_default();
+    let (_, picked) = crate::ui_style::modern_dropdown_select_sized(
         ui,
         dropdown_id,
-        export_key_legend_label(lang, *selected_layout),
-        ui.visuals().text_color(),
+        &labels,
+        selected,
         metrics.settings_control_width(),
         metrics.settings_control_height(),
         metrics.settings_control_font_size(),
     );
-    crate::ui_style::popup_below_widget(
-        ui,
-        dropdown_id,
-        &dropdown_resp,
-        egui::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
-            ui.set_min_width(metrics.settings_control_width());
-            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-            for layout in [
-                KeyLegendLayout::English,
-                KeyLegendLayout::Russian,
-                KeyLegendLayout::RussianPrimary,
-            ] {
-                let selected = layout == *selected_layout;
-                let (option_rect, option_resp) =
-                    ui.allocate_exact_size(metrics.size(168.0, 28.0), Sense::click());
-                if option_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let option_fill = if selected {
-                    if dark {
-                        Color32::from_rgb(58, 58, 61)
-                    } else {
-                        Color32::from_rgb(236, 236, 238)
-                    }
-                } else if option_resp.hovered() {
-                    crate::ui_style::hover_fill(dark)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(option_rect, 7.0, option_fill);
-                ui.painter().text(
-                    egui::pos2(
-                        option_rect.left() + metrics.value(10.0),
-                        option_rect.center().y,
-                    ),
-                    egui::Align2::LEFT_CENTER,
-                    export_key_legend_label(lang, layout),
-                    FontId::proportional(metrics.value(12.0)),
-                    if selected {
-                        ui.visuals().text_color()
-                    } else {
-                        app_muted_text(dark)
-                    },
-                );
-                if option_resp.clicked() {
-                    *selected_layout = layout;
-                    egui::Popup::close_all(ui.ctx());
-                }
-            }
-        },
-    );
+    if let Some(picked) = picked {
+        *selected_layout = choices[picked];
+    }
 }
 
 /// File extension and picker filter label for a layout-image export format.
 /// Shared by the picker (spawn) and the writer so every format — PNG, SVG, and
 /// PDF — goes through the same async worker dialog and cannot silently diverge.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn layout_image_export_descriptor(
-    format: LayoutImageExportFormat,
-) -> (&'static str, &'static str) {
+fn layout_image_export_descriptor(format: LayoutImageExportFormat) -> (&'static str, &'static str) {
     match format {
         LayoutImageExportFormat::Png => ("png", "PNG image"),
         LayoutImageExportFormat::Svg => ("svg", "SVG image"),
@@ -473,20 +405,12 @@ impl EntropyApp {
         let layer_count = self.layer_count.max(layout.layers.len()).max(1);
         self.ensure_layout_image_export_layers(layer_count);
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(metrics.value(18.0));
-                ui.label(
-                    RichText::new(export_text(lang, "title"))
-                        .size(metrics.value(18.0))
-                        .strong(),
-                );
-                ui.add_space(metrics.value(6.0));
-                ui.label(
-                    RichText::new(export_text(lang, "description"))
-                        .size(metrics.value(13.0))
-                        .color(app_muted_text(dark)),
-                );
+        settings_page(
+            ui,
+            content_rect,
+            export_text(lang, "title"),
+            export_text(lang, "description"),
+            |ui| {
                 if self.app_settings.layout_image_export.format == LayoutImageExportFormat::Pdf {
                     ui.add_space(metrics.value(4.0));
                     ui.label(
@@ -494,16 +418,16 @@ impl EntropyApp {
                             .size(metrics.value(13.0))
                             .color(app_muted_text(dark)),
                     );
+                    ui.add_space(metrics.value(24.0));
                 }
-                ui.add_space(metrics.value(24.0));
 
-                let total_rows = 4 + layer_count;
+                let total_rows = 6 + layer_count;
                 let list = allocate_adaptive_settings_list_viewport(
                     ui,
                     "layout_image_export",
                     metrics,
                     total_rows,
-                    metrics.value(44.0),
+                    settings_action_bar_reserve(metrics, metrics.size(168.0, 32.0)),
                 );
 
                 crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
@@ -513,7 +437,8 @@ impl EntropyApp {
                     self.draw_layout_image_export_rows(
                         ui,
                         list.first_visible_row..list.last_visible_row,
-                        egui::vec2(list.row_content_width, list.row_height),
+                        list.row_content_width,
+                        list.row_height,
                         metrics,
                         dark,
                         list.suppress_tooltips,
@@ -540,12 +465,8 @@ impl EntropyApp {
                     .count();
                 let export_enabled = selected_layers > 0;
                 let button_size = metrics.size(168.0, 32.0);
-                let button_rect = egui::Rect::from_center_size(
-                    egui::pos2(
-                        list.viewport.center().x,
-                        list.viewport.bottom() + metrics.value(34.0),
-                    ),
-                    button_size,
+                let button_rect = fixed_settings_action_bar_rect(
+                    list.viewport, metrics, button_size, 1, 0.0,
                 );
                 crate::ui_style::allocate_ui_at_rect(ui, button_rect, |ui| {
                     ui.set_min_size(button_rect.size());
@@ -573,8 +494,8 @@ impl EntropyApp {
                         );
                     }
                 });
-            });
-        });
+            },
+        );
     }
 
     fn ensure_layout_image_export_layers(&mut self, layer_count: usize) {
@@ -590,15 +511,12 @@ impl EntropyApp {
         &mut self,
         ui: &mut egui::Ui,
         row_range: std::ops::Range<usize>,
-        row_size: egui::Vec2,
+        content_width: f32,
+        row_height: f32,
         metrics: crate::ui_style::ResponsiveMetrics,
         dark: bool,
         suppress_tooltips: bool,
     ) {
-        let egui::Vec2 {
-            x: content_width,
-            y: row_height,
-        } = row_size;
         let lang = self.app_settings.language;
         let tooltip = |text: &'static str| (!suppress_tooltips).then_some(text);
         let switch_width = metrics.value(46.0);
@@ -606,12 +524,21 @@ impl EntropyApp {
 
         for row_idx in row_range {
             match row_idx {
-                0 => {
+                0 | 5 => {
+                    let title = crate::i18n::tr_catalog(lang, if row_idx == 0 {
+                        "app_sections.layout_export_file"
+                    } else {
+                        "app_sections.layout_export_layers"
+                    });
+                    crate::ui_style::settings_list_group_heading(ui, content_width, row_height, title);
+                }
+                1 => {
                     let before = self.app_settings.layout_image_export.format;
                     let mut format = before;
                     crate::ui_style::settings_list_row_with_tooltip(
                         ui,
-                        egui::vec2(content_width, row_height),
+                        content_width,
+                        row_height,
                         export_text(lang, "format"),
                         true,
                         tooltip(export_text(lang, "format_tooltip")),
@@ -623,12 +550,13 @@ impl EntropyApp {
                         save_app_settings(&self.app_settings);
                     }
                 }
-                1 => {
+                2 => {
                     let before = self.app_settings.layout_image_export.theme;
                     let mut theme = before;
                     crate::ui_style::settings_list_row_with_tooltip(
                         ui,
-                        egui::vec2(content_width, row_height),
+                        content_width,
+                        row_height,
                         export_text(lang, "theme"),
                         true,
                         tooltip(export_text(lang, "theme_tooltip")),
@@ -640,37 +568,31 @@ impl EntropyApp {
                         save_app_settings(&self.app_settings);
                     }
                 }
-                2 => {
+                3 => {
                     let before = self.app_settings.layout_image_export.key_legend_layout;
                     let mut key_legend_layout = before;
                     crate::ui_style::settings_list_row_with_tooltip(
                         ui,
-                        egui::vec2(content_width, row_height),
+                        content_width,
+                        row_height,
                         export_text(lang, "legends"),
                         true,
                         tooltip(export_text(lang, "legends_tooltip")),
                         metrics.settings_control_width(),
-                        |ui| {
-                            draw_key_legend_dropdown(
-                                ui,
-                                metrics,
-                                dark,
-                                lang,
-                                &mut key_legend_layout,
-                            )
-                        },
+                        |ui| draw_key_legend_dropdown(ui, metrics, &mut key_legend_layout),
                     );
                     if key_legend_layout != before {
                         self.app_settings.layout_image_export.key_legend_layout = key_legend_layout;
                         save_app_settings(&self.app_settings);
                     }
                 }
-                3 => {
+                4 => {
                     let before = self.app_settings.layout_image_export.show_layer_names;
                     let mut show_layer_names = before;
                     crate::ui_style::settings_list_row_with_tooltip(
                         ui,
-                        egui::vec2(content_width, row_height),
+                        content_width,
+                        row_height,
                         export_text(lang, "layer_names"),
                         true,
                         tooltip(export_text(lang, "layer_names_tooltip")),
@@ -690,7 +612,7 @@ impl EntropyApp {
                     }
                 }
                 layer_row => {
-                    let layer_idx = layer_row - 4;
+                    let layer_idx = layer_row - 6;
                     let Some(selected) = self
                         .app_settings
                         .layout_image_export
@@ -704,7 +626,8 @@ impl EntropyApp {
                     let label = layer_export_label(lang, &self.layer_names, layer_idx);
                     crate::ui_style::settings_list_row_with_tooltip(
                         ui,
-                        egui::vec2(content_width, row_height),
+                        content_width,
+                        row_height,
                         label.as_str(),
                         true,
                         tooltip(export_text(lang, "layer_tooltip")),
@@ -756,13 +679,12 @@ impl EntropyApp {
         // The picker runs on a worker thread; rendering + writing happen in
         // write_layout_image_export once a path comes back. All three formats
         // (PNG, SVG, PDF) go through this same async parented-dialog path.
-        self.spawn_file_dialog_with_default(
+        self.spawn_file_dialog(
             crate::app::file_dialog::FileDialogAction::ExportLayoutImage,
             rfd::FileDialog::new()
                 .add_filter(filter_label, &[extension])
                 .set_file_name(&file_name),
             true,
-            Some(&file_name),
         );
     }
 
@@ -907,6 +829,14 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn image_export_legend_layout(&self) -> KeyLegendLayout {
+        self.app_settings
+            .layout_image_export
+            .key_legend_layout
+            .for_image_export(self.app_settings.key_legend_layout)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn export_layout_geometry(
         &self,
         layout: &KeyboardLayout,
@@ -997,11 +927,9 @@ impl EntropyApp {
                 &mut svg,
                 &font,
                 layout,
-                ExportLayerGeometry {
-                    bounds: geometry.bounds,
-                    layer_idx,
-                    layout_y,
-                },
+                geometry.bounds,
+                layer_idx,
+                layout_y,
                 palette,
                 &visible,
             )?;
@@ -1017,15 +945,13 @@ impl EntropyApp {
         svg: &mut String,
         font: &FontArc,
         layout: &KeyboardLayout,
-        geometry: ExportLayerGeometry,
+        bounds: egui::Rect,
+        layer_idx: usize,
+        layout_y: f32,
         palette: ExportPalette,
         visible: &ExportVisibleElements,
     ) -> anyhow::Result<()> {
-        let ExportLayerGeometry {
-            bounds,
-            layer_idx,
-            layout_y,
-        } = geometry;
+        let legend_layout = self.image_export_legend_layout();
         let encoder_groups =
             export_encoder_groups(layout, bounds, layout_y, &self.module_settings, visible);
 
@@ -1039,12 +965,22 @@ impl EntropyApp {
             {
                 continue;
             }
-            let rect = export_item_rect(key, bounds, layout_y);
+            let rect = export_item_rect(
+                key.x,
+                key.y,
+                key.w,
+                key.h,
+                key.rotation,
+                key.rotation_x,
+                key.rotation_y,
+                bounds,
+                layout_y,
+            );
             write_rotated_rect_svg(svg, rect, key.rotation, palette)?;
 
             let binding = layout.get_key_binding(layer_idx, key_idx);
-            let (label, dimmed) = if binding.is_no() {
-                (String::new(), false)
+            let (label, dimmed, label_binding) = if binding.is_no() {
+                (String::new(), false, binding)
             } else if binding.is_transparent() {
                 let fallback = (0..layer_idx)
                     .rev()
@@ -1058,11 +994,12 @@ impl EntropyApp {
                             &self.layer_names,
                             &self.keycode_picker.macro_names,
                             &self.keycode_picker.tap_dance_names,
-                            self.app_settings.layout_image_export.key_legend_layout,
+                            legend_layout,
                         ),
                         true,
+                        fallback_binding,
                     ),
-                    None => (String::new(), false),
+                    None => (String::new(), false, binding),
                 }
             } else {
                 (
@@ -1072,16 +1009,18 @@ impl EntropyApp {
                         &self.layer_names,
                         &self.keycode_picker.macro_names,
                         &self.keycode_picker.tap_dance_names,
-                        self.app_settings.layout_image_export.key_legend_layout,
+                        legend_layout,
                     ),
                     false,
+                    binding,
                 )
             };
             if !label.is_empty() {
                 let label = number_row_shifted_label(
                     label,
                     self.app_settings.show_shifted_number_symbols,
-                    self.app_settings.layout_image_export.key_legend_layout,
+                    legend_layout,
+                    label_binding,
                 );
                 write_key_label_svg(
                     svg,
@@ -1129,7 +1068,8 @@ impl EntropyApp {
                     &mut image,
                     &font,
                     &title,
-                    egui::pos2(geometry.width * 0.5, section_y + 18.0),
+                    geometry.width * 0.5,
+                    section_y + 18.0,
                     18.0,
                     palette.title_text,
                     0.0,
@@ -1140,11 +1080,9 @@ impl EntropyApp {
                 &mut image,
                 &font,
                 layout,
-                ExportLayerGeometry {
-                    bounds: geometry.bounds,
-                    layer_idx,
-                    layout_y,
-                },
+                geometry.bounds,
+                layer_idx,
+                layout_y,
                 palette,
                 &visible,
             );
@@ -1185,15 +1123,13 @@ impl EntropyApp {
         image: &mut RgbaImage,
         font: &FontArc,
         layout: &KeyboardLayout,
-        geometry: ExportLayerGeometry,
+        bounds: egui::Rect,
+        layer_idx: usize,
+        layout_y: f32,
         palette: ExportPalette,
         visible: &ExportVisibleElements,
     ) {
-        let ExportLayerGeometry {
-            bounds,
-            layer_idx,
-            layout_y,
-        } = geometry;
+        let legend_layout = self.image_export_legend_layout();
         let encoder_groups =
             export_encoder_groups(layout, bounds, layout_y, &self.module_settings, visible);
 
@@ -1207,10 +1143,21 @@ impl EntropyApp {
             {
                 continue;
             }
-            let rect = export_item_rect(key, bounds, layout_y);
+            let rect = export_item_rect(
+                key.x,
+                key.y,
+                key.w,
+                key.h,
+                key.rotation,
+                key.rotation_x,
+                key.rotation_y,
+                bounds,
+                layout_y,
+            );
             draw_rotated_rounded_rect(
                 image,
-                rect,
+                rect.center(),
+                rect.size(),
                 key.rotation.to_radians(),
                 7.0,
                 palette.key_fill,
@@ -1219,8 +1166,8 @@ impl EntropyApp {
             );
 
             let binding = layout.get_key_binding(layer_idx, key_idx);
-            let (label, dimmed) = if binding.is_no() {
-                (String::new(), false)
+            let (label, dimmed, label_binding) = if binding.is_no() {
+                (String::new(), false, binding)
             } else if binding.is_transparent() {
                 let fallback = (0..layer_idx)
                     .rev()
@@ -1234,11 +1181,12 @@ impl EntropyApp {
                             &self.layer_names,
                             &self.keycode_picker.macro_names,
                             &self.keycode_picker.tap_dance_names,
-                            self.app_settings.layout_image_export.key_legend_layout,
+                            legend_layout,
                         ),
                         true,
+                        fallback_binding,
                     ),
-                    None => (String::new(), false),
+                    None => (String::new(), false, binding),
                 }
             } else {
                 (
@@ -1248,16 +1196,18 @@ impl EntropyApp {
                         &self.layer_names,
                         &self.keycode_picker.macro_names,
                         &self.keycode_picker.tap_dance_names,
-                        self.app_settings.layout_image_export.key_legend_layout,
+                        legend_layout,
                     ),
                     false,
+                    binding,
                 )
             };
             if !label.is_empty() {
                 let label = number_row_shifted_label(
                     label,
                     self.app_settings.show_shifted_number_symbols,
-                    self.app_settings.layout_image_export.key_legend_layout,
+                    legend_layout,
+                    label_binding,
                 );
                 draw_key_label_export(
                     image,
@@ -1409,17 +1359,22 @@ fn layout_aabb_rect(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn export_item_rect(key: &PhysicalKey, bounds: egui::Rect, layout_y: f32) -> egui::Rect {
-    let (center_x, center_y) = rotate_layout_point(
-        key.x + key.w * 0.5,
-        key.y + key.h * 0.5,
-        key.rotation_x,
-        key.rotation_y,
-        key.rotation,
-    );
+fn export_item_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    rotation: f32,
+    rotation_x: f32,
+    rotation_y: f32,
+    bounds: egui::Rect,
+    layout_y: f32,
+) -> egui::Rect {
+    let (center_x, center_y) =
+        rotate_layout_point(x + w * 0.5, y + h * 0.5, rotation_x, rotation_y, rotation);
     let size = egui::vec2(
-        (key.w * EXPORT_LAYOUT_UNIT - EXPORT_KEY_PADDING * 2.0).max(1.0),
-        (key.h * EXPORT_LAYOUT_UNIT - EXPORT_KEY_PADDING * 2.0).max(1.0),
+        (w * EXPORT_LAYOUT_UNIT - EXPORT_KEY_PADDING * 2.0).max(1.0),
+        (h * EXPORT_LAYOUT_UNIT - EXPORT_KEY_PADDING * 2.0).max(1.0),
     );
     egui::Rect::from_center_size(
         egui::pos2(
@@ -1498,7 +1453,22 @@ fn export_encoder_groups(
         .iter()
         .enumerate()
         .filter(|(index, _)| visible.key(*index))
-        .map(|(key_idx, key)| (key_idx, export_item_rect(key, bounds, layout_y)))
+        .map(|(key_idx, key)| {
+            (
+                key_idx,
+                export_item_rect(
+                    key.x,
+                    key.y,
+                    key.w,
+                    key.h,
+                    key.rotation,
+                    key.rotation_x,
+                    key.rotation_y,
+                    bounds,
+                    layout_y,
+                ),
+            )
+        })
         .collect();
     let group_rects: Vec<(u8, egui::Rect)> = groups
         .iter()
@@ -1551,7 +1521,7 @@ fn export_encoder_press_label(
             &app.layer_names,
             &app.keycode_picker.macro_names,
             &app.keycode_picker.tap_dance_names,
-            app.app_settings.layout_image_export.key_legend_layout,
+            app.image_export_legend_layout(),
         )
         .replace('\n', " "),
         dimmed,
@@ -1630,7 +1600,7 @@ fn draw_encoder_export(
             &app.layer_names,
             &app.keycode_picker.macro_names,
             &app.keycode_picker.tap_dance_names,
-            app.app_settings.layout_image_export.key_legend_layout,
+            app.image_export_legend_layout(),
         )
         .replace('\n', " ")
     };
@@ -1660,10 +1630,8 @@ fn draw_encoder_export(
             image,
             font,
             &label,
-            egui::pos2(
-                center.x,
-                center.y - radius * if group.press.is_some() { 0.52 } else { 0.34 },
-            ),
+            center.x,
+            center.y - radius * if group.press.is_some() { 0.52 } else { 0.34 },
             fit_text_size(
                 font,
                 &label,
@@ -1688,10 +1656,8 @@ fn draw_encoder_export(
             image,
             font,
             &label,
-            egui::pos2(
-                center.x,
-                center.y + radius * if group.press.is_some() { 0.52 } else { 0.38 },
-            ),
+            center.x,
+            center.y + radius * if group.press.is_some() { 0.52 } else { 0.38 },
             fit_text_size(
                 font,
                 &label,
@@ -1713,7 +1679,8 @@ fn draw_encoder_export(
             image,
             font,
             &label,
-            center,
+            center.x,
+            center.y,
             fit_text_size(font, &label, 7.4, radius * 1.45, 5.8),
             if dimmed {
                 palette.dim_text
@@ -1807,7 +1774,7 @@ fn write_encoder_svg(
             &app.layer_names,
             &app.keycode_picker.macro_names,
             &app.keycode_picker.tap_dance_names,
-            app.app_settings.layout_image_export.key_legend_layout,
+            app.image_export_legend_layout(),
         )
         .replace('\n', " ")
     };
@@ -2067,7 +2034,7 @@ fn draw_key_label_export(
         [only] => {
             let base = if *only == "↵" { 20.0 } else { 12.4 } * scale;
             let size = fit_text_size(font, only, base, available_width, 7.0 * scale);
-            draw_text_centered_rotated(image, font, only, center, size, main, rotation);
+            draw_text_centered_rotated(image, font, only, center.x, center.y, size, main, rotation);
         }
         [upper, lower] => {
             let upper_size = fit_text_size(font, upper, 9.0 * scale, available_width, 5.8 * scale);
@@ -2078,7 +2045,8 @@ fn draw_key_label_export(
                 image,
                 font,
                 upper,
-                center + upper_offset,
+                center.x + upper_offset.x,
+                center.y + upper_offset.y,
                 upper_size,
                 top,
                 rotation,
@@ -2087,7 +2055,8 @@ fn draw_key_label_export(
                 image,
                 font,
                 lower,
-                center + lower_offset,
+                center.x + lower_offset.x,
+                center.y + lower_offset.y,
                 lower_size,
                 main,
                 rotation,
@@ -2104,7 +2073,8 @@ fn draw_key_label_export(
                     image,
                     font,
                     line,
-                    center + offset,
+                    center.x + offset.x,
+                    center.y + offset.y,
                     size,
                     if idx == 0 { top } else { main },
                     rotation,
@@ -2143,15 +2113,12 @@ fn draw_text_centered_rotated(
     image: &mut RgbaImage,
     font: &FontArc,
     text: &str,
-    center: egui::Pos2,
+    center_x: f32,
+    center_y: f32,
     size: f32,
     color: Rgba<u8>,
     rotation: f32,
 ) {
-    let egui::Pos2 {
-        x: center_x,
-        y: center_y,
-    } = center;
     if text.trim().is_empty() {
         return;
     }
@@ -2190,15 +2157,14 @@ fn draw_text_centered_rotated(
 #[cfg(not(target_arch = "wasm32"))]
 fn draw_rotated_rounded_rect(
     image: &mut RgbaImage,
-    rect: egui::Rect,
+    center: egui::Pos2,
+    size: egui::Vec2,
     rotation: f32,
     radius: f32,
     fill: Rgba<u8>,
     stroke: Rgba<u8>,
     stroke_width: f32,
 ) {
-    let center = rect.center();
-    let size = rect.size();
     let half_w = size.x * 0.5;
     let half_h = size.y * 0.5;
     let extent = (half_w * half_w + half_h * half_h).sqrt() + stroke_width + 2.0;

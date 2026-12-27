@@ -3,6 +3,26 @@ use super::*;
 const AUTO_SHIFT_TIMEOUT_MIN_MS: u16 = 1;
 const AUTO_SHIFT_TIMEOUT_MAX_MS: u16 = 1000;
 
+#[derive(Clone, Copy)]
+enum AutoShiftRow {
+    Group(&'static str),
+    Setting(usize),
+}
+
+const AUTO_SHIFT_ROWS: &[AutoShiftRow] = &[
+    AutoShiftRow::Group("device_sections.activation"),
+    AutoShiftRow::Setting(0),
+    AutoShiftRow::Setting(7),
+    AutoShiftRow::Group("device_sections.key_scope"),
+    AutoShiftRow::Setting(1),
+    AutoShiftRow::Setting(2),
+    AutoShiftRow::Setting(3),
+    AutoShiftRow::Setting(4),
+    AutoShiftRow::Group("device_sections.key_repeat"),
+    AutoShiftRow::Setting(5),
+    AutoShiftRow::Setting(6),
+];
+
 impl EntropyApp {
     pub(super) fn draw_auto_shift_settings_page(
         &mut self,
@@ -11,28 +31,24 @@ impl EntropyApp {
         dark: bool,
     ) {
         let lang = self.app_settings.language;
-        let hid_ready = self.hid_connected_for_display();
+        let hid_ready = self.qmk_setting_transport_available();
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            self.preserve_device_editor_during_hid_loan(ui);
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(lang, crate::i18n::Key::AutoShiftTitle))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(
-                        lang,
-                        crate::i18n::Key::AutoShiftDescription,
-                    ))
-                    .size(13.0)
-                    .color(app_muted_text(dark)),
-                );
-                ui.add_space(24.0);
-
+        settings_page(
+            ui,
+            content_rect,
+            crate::i18n::tr(lang, crate::i18n::Key::AutoShiftTitle),
+            if !self.supported_qmk_settings.contains(&3) && self.supported_qmk_settings.contains(&4) {
+                match lang {
+                    crate::i18n::Language::Russian => "Здесь меняется только задержка. Для переключения назначьте клавише AS_ON, AS_OFF или AS_TOGGLE.",
+                    crate::i18n::Language::English => "Only the delay is adjustable here. Assign AS_ON, AS_OFF or AS_TOGGLE to a key to switch Auto Shift.",
+                }
+            } else {
+                crate::i18n::tr(lang, crate::i18n::Key::AutoShiftDescription)
+            },
+            |ui| {
+                if self.ak820_persistent_edits_blocked() {
+                    ui.disable();
+                }
                 if self.auto_shift_timeout.is_none() {
                     crate::ui_style::modal_empty_state(
                         ui,
@@ -45,7 +61,7 @@ impl EntropyApp {
                 if !hid_ready {
                     crate::ui_style::modal_empty_state(
                         ui,
-                        crate::i18n::tr_catalog(self.app_settings.language, "auto_shift_settings.connect_a_vial_keyboard_to_edit_auto_shift_settings"),
+                        crate::i18n::tr_catalog(self.app_settings.language, "auto_shift_settings.connect_device_to_edit_auto_shift_settings"),
                         None,
                     );
                     return;
@@ -62,8 +78,8 @@ impl EntropyApp {
 
                 let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
                 self.draw_auto_shift_editor_content(ui, dark, metrics);
-            });
-        });
+            },
+        );
     }
 
     fn draw_auto_shift_editor_content(
@@ -72,22 +88,17 @@ impl EntropyApp {
         dark: bool,
         metrics: crate::ui_style::ResponsiveMetrics,
     ) {
-        let flags_supported = self.supported_qmk_settings.contains(&3);
-        let timeout_supported = self.supported_qmk_settings.contains(&4);
-        let row_count = usize::from(flags_supported) * 7 + usize::from(timeout_supported);
-        if !flags_supported {
-            ui.label(RichText::new(match self.app_settings.language {
-                crate::i18n::Language::Russian => "В этой версии прошивки здесь можно менять только задержку Auto Shift. Для включения и выключения назначьте клавише действие AS_ON, AS_OFF или AS_TOGGLE.",
-                crate::i18n::Language::English => "This firmware version only allows the Auto Shift timeout to be changed here. To turn Auto Shift on or off, assign AS_ON, AS_OFF or AS_TOGGLE to a key.",
-            }).size(13.0));
-            ui.add_space(12.0);
-        }
         let field_width = metrics.value(86.0);
+        let rows = if self.supported_qmk_settings.contains(&3) {
+            AUTO_SHIFT_ROWS
+        } else {
+            &[AutoShiftRow::Setting(7)]
+        };
         let list = allocate_adaptive_settings_list_viewport(
             ui,
             "auto_shift_settings",
             metrics,
-            row_count,
+            rows.len(),
             0.0,
         );
 
@@ -96,8 +107,19 @@ impl EntropyApp {
             ui.set_min_size(list.content_rect.size());
             ui.spacing_mut().item_spacing.y = 0.0;
             for row_idx in list.first_visible_row..list.last_visible_row {
-                let setting_row = if flags_supported { row_idx } else { 7 };
-                self.draw_auto_shift_row(ui, setting_row, &list, field_width, dark);
+                match rows[row_idx] {
+                    AutoShiftRow::Group(key) => {
+                        crate::ui_style::settings_list_group_heading(
+                            ui,
+                            list.row_content_width,
+                            list.row_height,
+                            crate::i18n::tr_catalog(self.app_settings.language, key),
+                        );
+                    }
+                    AutoShiftRow::Setting(setting_idx) => {
+                        self.draw_auto_shift_row(ui, setting_idx, &list, field_width, dark);
+                    }
+                }
             }
         });
 
@@ -196,55 +218,62 @@ impl EntropyApp {
             ),
             _ => return,
         };
-        let enabled = row_idx == 0
-            || !self.supported_qmk_settings.contains(&3)
-            || (self.auto_shift_options.loaded && self.auto_shift_options.enabled);
+        let pending_flags = self.pending_settings_write_value(3);
+        let mut flags = pending_flags
+            .map(|bits| AutoShiftOptionsState::from_bits(bits as u8))
+            .unwrap_or(self.auto_shift_options);
+        let enabled = if row.2 {
+            flags.loaded && (row_idx == 0 || flags.enabled)
+        } else {
+            !self.supported_qmk_settings.contains(&3) || flags.enabled
+        };
         let tooltip = if suppress_tooltips { None } else { Some(row.1) };
         if row.2 {
-            let mut value = match row_idx {
-                0 => self.auto_shift_options.enabled,
-                1 => self.auto_shift_options.enable_for_modifiers,
-                2 => self.auto_shift_options.no_special,
-                3 => self.auto_shift_options.no_numeric,
-                4 => self.auto_shift_options.no_alpha,
-                5 => self.auto_shift_options.enable_keyrepeat,
-                6 => self.auto_shift_options.disable_keyrepeat_timeout,
-                _ => false,
-            };
             crate::ui_style::settings_list_row_with_tooltip(
                 ui,
-                egui::vec2(content_width, row_height),
+                content_width, row_height,
                 row.0,
                 enabled,
                 tooltip,
                 46.0,
                 |ui| {
+                    let flag = match row_idx {
+                        0 => &mut flags.enabled,
+                        1 => &mut flags.enable_for_modifiers,
+                        2 => &mut flags.no_special,
+                        3 => &mut flags.no_numeric,
+                        4 => &mut flags.no_alpha,
+                        5 => &mut flags.enable_keyrepeat,
+                        6 => &mut flags.disable_keyrepeat_timeout,
+                        _ => return,
+                    };
                     let resp = crate::ui_style::settings_switch_sized_stable_interactive(
                         ui,
                         ("auto_shift_settings", row_idx),
-                        &mut value,
+                        flag,
                         egui::vec2(46.0, 24.0),
                         enabled,
                     );
                     if resp.changed() {
-                        self.write_auto_shift_flag(row_idx, value);
+                        self.write_auto_shift_flag(row_idx, *flag);
                     }
                 },
             );
         } else {
             let timeout_value = self.auto_shift_timeout.unwrap_or(175);
+            let effective_timeout = self.pending_settings_write_value(4).unwrap_or(timeout_value);
             if self.auto_shift_timeout_text.is_empty() {
-                self.auto_shift_timeout_text = timeout_value.to_string();
+                self.auto_shift_timeout_text = effective_timeout.to_string();
             }
             crate::ui_style::settings_list_row_with_tooltip(
                 ui,
-                egui::vec2(content_width, row_height),
+                content_width, row_height,
                 row.0,
                 enabled,
                 tooltip,
                 field_width,
                 |ui| {
-                    let edit_id = egui::Id::new("auto_shift_timeout");
+                    let edit_id = egui::Id::unique("auto_shift_timeout");
                     let resp = crate::ui_style::modern_text_field_interactive(
                         ui,
                         edit_id,
@@ -273,19 +302,22 @@ impl EntropyApp {
                             self.auto_shift_timeout_text = filtered.clone();
                         }
                         if let Ok(parsed) = filtered.parse::<u32>() {
-                            let timeout_value = parsed.clamp(
+                            let requested = parsed.clamp(
                                 AUTO_SHIFT_TIMEOUT_MIN_MS as u32,
                                 AUTO_SHIFT_TIMEOUT_MAX_MS as u32,
                             ) as u16;
-                            self.write_auto_shift_timeout(timeout_value);
+                            self.auto_shift_timeout_text = requested.to_string();
+                            if requested != effective_timeout {
+                                self.write_auto_shift_timeout(requested);
+                            }
                         }
                     }
                 },
             );
         }
     }
-
     fn write_auto_shift_flag(&mut self, bit: usize, enabled: bool) {
+        if self.ak820_persistent_edits_blocked() { return; }
         if bit > 6 || !self.supported_qmk_settings.contains(&3) {
             return;
         }
@@ -325,6 +357,7 @@ impl EntropyApp {
     }
 
     fn write_auto_shift_timeout(&mut self, timeout: u16) {
+        if self.ak820_persistent_edits_blocked() { return; }
         if !self.supported_qmk_settings.contains(&4) {
             return;
         }
@@ -365,7 +398,7 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&cc);
         let (hid, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.supported_qmk_settings = vec![3, 4];
         app.auto_shift_options.loaded = true;
         app.auto_shift_timeout = Some(175);
@@ -374,7 +407,7 @@ mod tests {
     }
 
     fn draw_page(app: &mut EntropyApp, ctx: &egui::Context) -> egui::FullOutput {
-        ctx.run_ui(
+        crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -383,16 +416,16 @@ mod tests {
                 ..Default::default()
             },
             |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     let rect = ui.max_rect();
                     app.draw_auto_shift_settings_page(ui, rect, true);
                 });
             },
-        )
+        ))
     }
 
     fn draw_enable_row(app: &mut EntropyApp, ctx: &egui::Context, events: Vec<egui::Event>) {
-        let _ = ctx.run_ui(
+        let _ = crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -402,7 +435,7 @@ mod tests {
                 ..Default::default()
             },
             |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     let origin = ui.cursor().min;
                     let list = AdaptiveSettingsListViewport {
                         viewport: ui.max_rect(),
@@ -423,13 +456,13 @@ mod tests {
                     app.draw_auto_shift_row(ui, 0, &list, 86.0, true);
                     ui.ctx().data_mut(|data| {
                         data.insert_temp(
-                            egui::Id::new("auto_shift_test_switch_center"),
+                            egui::Id::unique("auto_shift_test_switch_center"),
                             egui::pos2(origin.x + 520.0 - 23.0, origin.y + 27.0),
                         );
                     });
                 });
             },
-        );
+        ));
     }
 
     fn enter_timeout_text(app: &mut EntropyApp, ctx: &egui::Context, value: &str) {
@@ -460,7 +493,7 @@ mod tests {
                 modifiers: Default::default(),
             },
         ];
-        let _ = ctx.run_ui(
+        let _ = crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -470,14 +503,14 @@ mod tests {
                 ..Default::default()
             },
             |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     let rect = ui.max_rect();
                     app.draw_auto_shift_settings_page(ui, rect, true);
                 });
             },
-        );
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("auto_shift_timeout")));
-        let _ = ctx.run_ui(
+        ));
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("auto_shift_timeout")));
+        let _ = crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -500,12 +533,12 @@ mod tests {
                 ..Default::default()
             },
             |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     let rect = ui.max_rect();
                     app.draw_auto_shift_settings_page(ui, rect, true);
                 });
             },
-        );
+        ));
     }
 
     #[test]
@@ -513,7 +546,7 @@ mod tests {
         let (mut app, ctx, recorder) = test_app();
         draw_enable_row(&mut app, &ctx, vec![]);
         let center = ctx.data(|data| {
-            data.get_temp::<egui::Pos2>(egui::Id::new("auto_shift_test_switch_center"))
+            data.get_temp::<egui::Pos2>(egui::Id::unique("auto_shift_test_switch_center"))
                 .unwrap()
         });
         draw_enable_row(
@@ -656,7 +689,7 @@ mod tests {
 
     #[test]
     fn beta3_main_and_typing_show_only_editable_timeout_without_qsid3_traffic() {
-        use crate::app::ak820_beta1_profiles::ProfileId;
+        use crate::app::ak820_profile::ProfileId;
         for profile in [ProfileId::Main, ProfileId::Typing] {
             let (mut app, ctx, recorder) = test_app();
             let image = crate::ak820::ImageContract::Beta3(profile);

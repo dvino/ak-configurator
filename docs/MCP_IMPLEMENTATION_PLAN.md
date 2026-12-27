@@ -1,3 +1,5 @@
+> Historical record. For beta.6 see the [plan](PLAN.md), [status](STATUS.md) and [MCP](MCP.md).
+
 Русский перевод: [План интеграции MCP](ru/MCP_IMPLEMENTATION_PLAN.md).
 
 # MCP integration plan

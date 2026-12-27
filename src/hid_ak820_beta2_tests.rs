@@ -2,10 +2,6 @@
 //! parent-side contract only; they are not device or durability evidence.
 use super::*;
 
-fn profile() -> crate::app::ak820_beta1_profiles::ProfileId {
-    crate::app::ak820_beta1_profiles::ProfileId::Main
-}
-
 fn status() -> [u8; 32] {
     let mut r = [0; 32];
     r[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]);
@@ -16,7 +12,7 @@ fn qsid_transaction(
     initial: Vec<u8>,
     fault: impl Fn(&[u8; 32], &mut [u8; 32]) -> Result<(), String> + Send + 'static,
 ) -> (HidDevice, super::super::TestHidRecorder) {
-    let (hid, log) = HidDevice::test_beta2_ak820_device(profile(), true);
+    let (hid, log) = HidDevice::test_scripted_settings_transport();
     let mut nvm = initial;
     log.respond_by(move |p| {
         let mut r = [0; 32];
@@ -38,7 +34,10 @@ fn qsid_transaction(
                 let value = u16::from_le_bytes([p[4], p[5]]);
                 let rec = &mut nvm[0x6A8..0x6C0];
                 if rec.iter().all(|b| *b == 0) {
-                    rec[..5].copy_from_slice(b"QS\x01\x0b\x3f");
+                    rec[..5].copy_from_slice(b"QS\x03\x11\xff");
+                    rec[16] = 0;
+                    rec[17] = 1;
+                    rec[20..22].copy_from_slice(&300u16.to_le_bytes());
                     rec[6..8].copy_from_slice(&40u16.to_le_bytes());
                     rec[14..16].copy_from_slice(&175u16.to_le_bytes());
                     rec[8..10].copy_from_slice(&200u16.to_le_bytes());
@@ -52,6 +51,10 @@ fn qsid_transaction(
                     7 => (8, 2),
                     18 => (10, 2),
                     19 => (12, 2),
+                    3 => (16, 1),
+                    22 => (17, 1),
+                    6 => (18, 2),
+                    23 => (20, 2),
                     _ => return Some(Err("unexpected QSID setter".into())),
                 };
                 rec[at.0..at.0 + at.1].copy_from_slice(&value.to_le_bytes()[..at.1]);
@@ -78,9 +81,13 @@ fn qsid_transaction(
                     7 => 0x6B0,
                     18 => 0x6B2,
                     19 => 0x6B4,
+                    3 => 0x6b8,
+                    22 => 0x6b9,
+                    6 => 0x6ba,
+                    23 => 0x6bc,
                     _ => return Some(Err("unexpected QSID".into())),
                 };
-                let width = if id == 1 { 1 } else { 2 };
+                let width = if matches!(id, 1 | 3 | 22) { 1 } else { 2 };
                 if nvm[0x6A8..0x6C0].iter().all(|b| *b == 0) {
                     let v: u16 = match id {
                         1 => 0,
@@ -89,6 +96,8 @@ fn qsid_transaction(
                         7 => 200,
                         18 => 0,
                         19 => 80,
+                        22 => 1,
+                        23 => 300,
                         _ => 0,
                     };
                     r[1..1 + width].copy_from_slice(&v.to_le_bytes()[..width]);
@@ -112,7 +121,7 @@ fn blank_nvm() -> Vec<u8> {
 }
 
 #[test]
-fn beta2_qsid_setter_reads_back_and_preserves_neighboring_nvm_bytes() {
+fn beta6_qsid_setter_reads_back_and_preserves_neighboring_nvm_bytes() {
     let nvm = blank_nvm();
     let (hid, log) = qsid_transaction(nvm, |_, _| Ok(()));
     hid.set_qmk_setting_u16(2, 55).unwrap();
@@ -123,7 +132,17 @@ fn beta2_qsid_setter_reads_back_and_preserves_neighboring_nvm_bytes() {
 }
 
 #[test]
-fn beta2_unchanged_effective_setting_skips_setter_and_blank_materialization() {
+fn beta6_defaults_match_getters_before_first_edit() {
+    for (id, value) in [(3, 0), (22, 1)] {
+        let (hid, log) = qsid_transaction(blank_nvm(), |_, _| Ok(()));
+        hid.set_qmk_setting_u8(id, value).unwrap();
+        assert!(!log.requests().iter().any(|p| p[..2] == [0xFE, 11]));
+        assert!(hid.ak820_editing_ready());
+    }
+}
+
+#[test]
+fn beta6_unchanged_effective_setting_skips_setter_and_blank_materialization() {
     let nvm = blank_nvm();
     let (hid, log) = qsid_transaction(nvm, |_, _| Ok(()));
     hid.set_qmk_setting_u16(2, 40).unwrap();
@@ -132,7 +151,7 @@ fn beta2_unchanged_effective_setting_skips_setter_and_blank_materialization() {
 }
 
 #[test]
-fn beta2_typed_setting_fault_latches_without_retry() {
+fn beta6_typed_setting_fault_latches_without_retry() {
     let (hid, log) = qsid_transaction(blank_nvm(), |p, _| {
         if p[..2] == [0xFE, 11] {
             Err("scripted setter timeout".into())
@@ -150,13 +169,11 @@ fn beta2_typed_setting_fault_latches_without_retry() {
 #[test]
 fn inactive_tap_dance_and_key_override_are_rejected_before_transport() {
     let (hid, log) =
-        HidDevice::test_beta2_ak820_device(crate::app::ak820_beta1_profiles::ProfileId::Main, true);
+        HidDevice::test_beta2_ak820_device(crate::app::ak820_profile::ProfileId::Main, true);
     assert!(hid.set_tap_dance(0, 4, 5, 6, 7, 200).is_err());
     assert!(log.requests().is_empty());
-    let (hid, log) = HidDevice::test_beta2_ak820_device(
-        crate::app::ak820_beta1_profiles::ProfileId::Onehand,
-        true,
-    );
+    let (hid, log) =
+        HidDevice::test_beta2_ak820_device(crate::app::ak820_profile::ProfileId::Onehand, true);
     assert!(hid
         .set_key_override(
             0,
@@ -176,8 +193,7 @@ fn inactive_tap_dance_and_key_override_are_rejected_before_transport() {
 
 #[test]
 fn active_typed_dynamic_rows_preserve_neighbor_nvm_and_verify_readback() {
-    use crate::app::ak820_beta1_profiles::ProfileId::Shortcuts;
-    let (hid, log) = HidDevice::test_beta2_ak820_device(Shortcuts, true);
+    let (hid, log) = HidDevice::test_scripted_settings_transport();
     let mut nvm = vec![0; 0x2800];
     nvm[..2].copy_from_slice(&[0xE6, 0xFE]);
     nvm[37..40].copy_from_slice(&[3, 0x20, 8]);

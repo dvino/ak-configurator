@@ -169,11 +169,96 @@ pub(super) fn show_row_grid(ui: &mut egui::Ui, rows: &[PickerRow]) -> Option<Pic
     triggered
 }
 
+/// Presentation overrides may cover a named action on either mouse button.
+/// Captions are not identities: e.g. HID Undo and an OS Undo chord are distinct.
+fn rows_contain_action(rows: &[PickerRow], action: PickerAction) -> bool {
+    rows.iter()
+        .any(|row| row.action == action || row.secondary == Some(action))
+}
+
 impl KeycodePicker {
-    /// Rows the tab renders, in display order. Only keys the user can pick
-    /// are listed: firmware gating and the value policy are already applied.
+    /// Rows the tab renders, in display order. Presentation owns the existing
+    /// geometry/captions, while the canonical named catalog owns membership.
     pub(super) fn tab_rows(&self, tab: KeycodeTab) -> Vec<PickerRow> {
-        match tab {
+        let mut rows = self.presentation_rows(tab);
+        if !KeycodeTab::VIAL_TABS.contains(&tab) || tab == KeycodeTab::Basic {
+            // Basic is a fixed physical grid, not a wrapped catalog list.
+            // Missing named Basic actions are rendered in Special instead.
+            return rows;
+        }
+        let mut other_actions = None;
+        for key in KEYCODES {
+            let preferred = KeycodeTab::preferred_for_vial_keycode(key.value, false);
+            let home = if preferred == KeycodeTab::Basic {
+                KeycodeTab::Special
+            } else {
+                preferred
+            };
+            if home != tab {
+                continue;
+            }
+            let section = self.named_catalog_section(tab, key);
+            let Some(row) = self.picker_row_in_context(
+                self.table_keycode_row(tab, section, key.value)
+                    .with_aliases(key.name),
+            ) else {
+                continue;
+            };
+            if rows_contain_action(&rows, row.action) {
+                continue;
+            }
+            // Some established presentations deliberately live outside their
+            // default category (e.g. backlight in RGB). Preserve those overrides
+            // and the Basic grid without adding duplicate supplemental actions.
+            // Use presentation sources, never visible tabs/tab_rows: visibility
+            // itself depends on this completed catalog.
+            let covered = other_actions.get_or_insert_with(|| {
+                KeycodeTab::VIAL_TABS
+                    .iter()
+                    .copied()
+                    .filter(|other| *other != tab)
+                    .flat_map(|other| self.presentation_rows(other))
+                    .flat_map(|row| std::iter::once(row.action).chain(row.secondary))
+                    .collect::<Vec<_>>()
+            });
+            if !covered.contains(&row.action) {
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    /// Existing localized headings for supplemental catalog rows. This only
+    /// describes placement; firmware/destination admission stays value-based.
+    fn named_catalog_section(
+        &self,
+        tab: KeycodeTab,
+        key: &crate::keycode::Keycode,
+    ) -> &'static str {
+        let heading = match tab {
+            KeycodeTab::Symbols => return "",
+            KeycodeTab::Rgb => return tr_picker(self.language, tab.i18n_key()),
+            _ => match key.category {
+                KeycodeCategory::Basic | KeycodeCategory::Navigation => {
+                    return tr_picker(self.language, "key_picker.section_basic");
+                }
+                KeycodeCategory::Modifier => {
+                    return tr_picker(self.language, "key_picker.section_plain_modifiers");
+                }
+                KeycodeCategory::Function => "key_picker_text.function_keys",
+                KeycodeCategory::Numpad => "key_picker_text.numpad",
+                KeycodeCategory::Media => "key_picker_text.media_apps_system",
+                KeycodeCategory::Mouse => "key_picker_text.mouse",
+                KeycodeCategory::Special => "key_picker_text.special_qmk_keys",
+            },
+        };
+        crate::i18n::tr_catalog(self.language, heading)
+    }
+
+    /// Context-projected presentation overrides and dynamic resources. Kept
+    /// independent of named-catalog completion and visible-tab enumeration.
+    fn presentation_rows(&self, tab: KeycodeTab) -> Vec<PickerRow> {
+        let rows = match tab {
             KeycodeTab::Basic => self
                 .basic_grid_cells()
                 .into_iter()
@@ -181,16 +266,49 @@ impl KeycodePicker {
                 .map(|cell| cell.row)
                 .collect(),
             KeycodeTab::Symbols | KeycodeTab::Media => self.keycode_table_rows(tab),
-            KeycodeTab::UniversalSymbols => universal_symbol_rows(self.language),
+            KeycodeTab::UniversalSymbols => {
+                let mut rows = if self.context_universal_symbols_available() {
+                    universal_symbol_rows(self.language, self.supports_universal_numero)
+                } else {
+                    Vec::new()
+                };
+                rows.extend(self.device_keycode_rows(KeycodeTab::UniversalSymbols, ""));
+                rows
+            }
             KeycodeTab::Layers => self.layer_rows(KeycodeTab::Layers),
             KeycodeTab::Modifiers => self.modifier_rows(),
             KeycodeTab::Rgb => self.rgb_rows(),
             KeycodeTab::Special => self.special_rows(),
             KeycodeTab::Bluetooth => self.custom_keycode_rows(true),
             KeycodeTab::Custom => self.custom_keycode_rows(false),
-            // Editors, not key grids.
-            KeycodeTab::Macro | KeycodeTab::TapDance => Vec::new(),
+            // Not populated by the action catalog.
+            KeycodeTab::CurrentKeyboard | KeycodeTab::Macro | KeycodeTab::TapDance => Vec::new(),
+        };
+        let mut admitted = Vec::new();
+        for row in rows {
+            if self.contextual_key_pick() {
+                if let PickerAction::ChooseSlot(kind) = row.action {
+                    // Feature fields assign an existing slot; only the ordinary
+                    // main picker opens the advanced resource editor.
+                    admitted.extend(self.slot_rows_for_kind(kind));
+                    continue;
+                }
+            }
+            if let Some(row) = self.picker_row_in_context(row) {
+                admitted.push(row);
+            }
         }
+        admitted
+    }
+
+    /// Keep the displayed payload identical to the binding admitted for this
+    /// destination and phase, including right-click variants and codec aliases.
+    pub(super) fn picker_row_in_context(&self, mut row: PickerRow) -> Option<PickerRow> {
+        row.action = self.picker_action_in_context(row.action)?;
+        row.secondary = row
+            .secondary
+            .and_then(|action| self.picker_action_in_context(action));
+        Some(row)
     }
 
     /// Heading drawn above a single-section tab. Multi-section tabs carry
@@ -217,11 +335,16 @@ impl KeycodePicker {
         self.key_legend_layout.hash(&mut hasher);
         self.show_shifted_number_symbols.hash(&mut hasher);
         self.basic_layout.hash(&mut hasher);
-        self.value_policy.hash(&mut hasher);
+        self.picker_context_fingerprint().hash(&mut hasher);
         self.layer_names.hash(&mut hasher);
         self.custom_keycodes.hash(&mut hasher);
-        self.ak820_beta1_source.hash(&mut hasher);
-        self.ak820_beta1_profile_revision.hash(&mut hasher);
+        self.ak820_profile.hash(&mut hasher);
+        self.ak820_combo_caps_word.hash(&mut hasher);
+        self.ak820_key_overrides_supported.hash(&mut hasher);
+        self.ak820_compact_controls().hash(&mut hasher);
+        self.value_policy.hash(&mut hasher);
+        self.ak820_source.hash(&mut hasher);
+        self.ak820_contract_revision.hash(&mut hasher);
         self.macro_count.hash(&mut hasher);
         self.macro_names.hash(&mut hasher);
         self.tap_dance_entries.len().hash(&mut hasher);
@@ -242,10 +365,18 @@ impl KeycodePicker {
             self.supports_persistent_default_layer,
             self.supports_rmk_native_key_actions,
             self.supports_universal_symbols,
+            self.supports_universal_numero,
             self.supports_universal_russian_letters,
-            self.rmk_native_key_actions_allowed_for_target,
+            self.supports_extended_russian_letters,
+            self.native_endpoint_permission(),
         ]
         .hash(&mut hasher);
+        self.magic_keycodes.hash(&mut hasher);
+        self.action_capabilities().hash(&mut hasher);
+        self.supports_rmk_native_combo_output.hash(&mut hasher);
+        self.supports_rmk_native_tap_dance_actions.hash(&mut hasher);
+        self.supports_macro_ext_keycodes.hash(&mut hasher);
+        self.supports_universal_macros.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -294,7 +425,10 @@ impl KeycodePicker {
         for tab in self.visible_vial_tabs() {
             rows.extend(self.cached_tab_rows(tab).iter().cloned());
         }
-        rows.extend(self.slot_rows());
+        // Contextual tabs already expand their slot choosers from this source.
+        if !self.contextual_key_pick() {
+            rows.extend(self.slot_rows());
+        }
         rows
     }
 
@@ -314,6 +448,11 @@ impl KeycodePicker {
             tooltip,
             PickerAction::Assign(crate::keyboard::KeyBinding::Vial(value)),
         );
+        if let Some(action) = self.ak820_control(value) {
+            return row.with_aliases(action.name)
+                .with_aliases(action.words(crate::i18n::Language::English).1)
+                .with_aliases(action.words(crate::i18n::Language::Russian).1);
+        }
         match crate::keycode::find_keycode(value) {
             Some(kc) => row.with_aliases(kc.name),
             None => row,
@@ -344,51 +483,69 @@ impl KeycodePicker {
     /// Macro and Tap Dance slots by id and user-given name. They live behind
     /// the Special tab choosers, so the search lists them under Special.
     pub(super) fn slot_rows(&self) -> Vec<PickerRow> {
-        let mut rows = Vec::new();
-        if self.supports_macro {
-            let caption = tr_picker(self.language, "macro_editor.picker_item");
-            for idx in 0..self.macro_count {
-                let value = 0x7700 + idx as u16;
-                let user_name = self.macro_names.get(idx).map(String::as_str).unwrap_or("");
-                rows.push(
-                    self.table_keycode_row(KeycodeTab::Special, caption, value)
-                        .with_aliases(format!("{caption} M{idx} {user_name}")),
-                );
-            }
-        }
-        if self.supports_tap_dance {
-            let caption = tr_picker(self.language, "tap_dance_editor.picker_item");
-            for idx in 0..self.tap_dance_entries.len() {
-                let value = 0x5700 + idx as u16;
-                let slot_name = self
-                    .tap_dance_names
-                    .get(idx)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                rows.push(
-                    self.table_keycode_row(KeycodeTab::Special, caption, value)
-                        .with_aliases(format!("{caption} TD{idx} {slot_name}")),
-                );
-            }
-        }
+        let mut rows = self.slot_rows_for_kind(AdvancedSlotKind::Macro);
+        rows.extend(self.slot_rows_for_kind(AdvancedSlotKind::TapDance));
         rows
     }
 
+    fn slot_rows_for_kind(&self, kind: AdvancedSlotKind) -> Vec<PickerRow> {
+        let (supported, count, base, caption_key, prefix, names) = match kind {
+            AdvancedSlotKind::Macro => (
+                self.supports_macro,
+                self.macro_count,
+                0x7700,
+                "macro_editor.picker_item",
+                "M",
+                &self.macro_names,
+            ),
+            AdvancedSlotKind::TapDance => (
+                self.supports_tap_dance,
+                self.tap_dance_entries.len(),
+                0x5700,
+                "tap_dance_editor.picker_item",
+                "TD",
+                &self.tap_dance_names,
+            ),
+        };
+        if !supported {
+            return Vec::new();
+        }
+        let caption = tr_picker(self.language, caption_key);
+        (0..count)
+            .filter_map(|idx| {
+                let value = base + idx as u16;
+                let name = names.get(idx).map(String::as_str).unwrap_or("");
+                self.picker_row_in_context(
+                    self.table_keycode_row(KeycodeTab::Special, caption, value)
+                        .with_aliases(format!("{caption} {prefix}{idx} {name}")),
+                )
+            })
+            .collect()
+    }
+
     pub(super) fn perform_picker_action(&mut self, action: PickerAction) {
+        // Re-evaluate cached clicks against the live destination and phase.
+        let Some(action) = self.picker_action_in_context(action) else {
+            return;
+        };
         match action {
-            PickerAction::Assign(crate::keyboard::KeyBinding::Vial(value)) => {
-                self.assign_keycode_value(value);
-            }
             PickerAction::Assign(binding) => {
-                self.result = Some(binding);
-                self.open = false;
+                self.assign_picker_binding(binding);
             }
-            PickerAction::PickLayer(base) => self.vial_layer_pending = Some(base),
-            PickerAction::PickModKey(base) => self.vial_quantum_pending_mod = Some(base),
-            PickerAction::PickModTap(base) => self.vial_quantum_pending_mt = Some(base),
+            PickerAction::PickLayer(base) => {
+                self.begin_picker_phase(PickerPhase::Layer { base });
+            }
+            PickerAction::PickModKey(base) => {
+                self.begin_picker_phase(PickerPhase::ModifierKey { base });
+            }
+            PickerAction::PickModTap(base) => {
+                self.begin_picker_phase(PickerPhase::TapKey {
+                    base,
+                    original: None,
+                });
+            }
             PickerAction::ChooseSlot(kind) => {
-                self.advanced_macro_layer = None;
-                self.advanced_slot_picker = Some(kind);
+                self.begin_picker_phase(PickerPhase::ResourceSlots(kind));
             }
         }
     }
@@ -439,6 +596,9 @@ impl KeycodePicker {
         row: &PickerRow,
         states: SlotDataStates,
     ) {
+        let Some(row) = self.picker_row_in_context(row.clone()) else {
+            return;
+        };
         if let PickerAction::ChooseSlot(kind) = row.action {
             self.show_special_action_kind_button(
                 ui,
@@ -449,7 +609,7 @@ impl KeycodePicker {
             );
             return;
         }
-        if let Some(action) = row_button(ui, row) {
+        if let Some(action) = row_button(ui, &row) {
             self.perform_picker_action(action);
         }
     }
@@ -459,6 +619,7 @@ impl KeycodePicker {
 mod tests {
     use super::*;
     use crate::keyboard::KeyBinding;
+    include!("velvet_picker_tests.inc");
 
     #[test]
     fn picker_headings_meet_normal_text_contrast_in_both_themes() {
@@ -485,11 +646,12 @@ mod tests {
     }
 
     fn full_picker() -> KeycodePicker {
-        KeycodePicker {
+        let mut picker = KeycodePicker {
             supports_rmk_native_key_actions: true,
+            supports_universal_numero: false,
             supports_universal_symbols: true,
             supports_universal_russian_letters: true,
-            rmk_native_key_actions_allowed_for_target: true,
+            supports_extended_russian_letters: false,
             custom_keycodes: vec![
                 (
                     "BT0".into(),
@@ -507,7 +669,134 @@ mod tests {
             tap_dance_entries: vec![TapDanceEntry::default(); 2],
             tap_dance_names: vec![String::new(), "Wave".into()],
             ..Default::default()
+        };
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        picker.set_native_endpoint_permission(true);
+        picker
+    }
+
+    fn named_catalog_picker() -> KeycodePicker {
+        let mut picker = KeycodePicker {
+            action_firmware: crate::action_support::FirmwareFamily::Qmk,
+            supports_layer_lock: true,
+            supports_mouse_keys: true,
+            supports_macro: true,
+            macro_count: 1,
+            supports_macro_ext_keycodes: true,
+            macro_actions: vec![vec![MacroAction::Tap(4)]],
+            ..Default::default()
+        };
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        picker
+    }
+
+    #[test]
+    fn named_catalog_completion_keeps_presentation_and_basic_grid_unchanged() {
+        for language in [
+            crate::i18n::Language::Russian,
+            crate::i18n::Language::English,
+        ] {
+            for layout in BasicPickerLayout::ALL {
+                let mut picker = named_catalog_picker();
+                picker.language = language;
+                picker.basic_layout = layout;
+                let presented: Vec<_> = KeycodeTab::VIAL_TABS
+                    .iter()
+                    .flat_map(|tab| picker.presentation_rows(*tab))
+                    .collect();
+                let mut supplemental = Vec::new();
+                for tab in KeycodeTab::VIAL_TABS {
+                    let original = picker.presentation_rows(*tab);
+                    let completed = picker.tab_rows(*tab);
+                    assert_eq!(&completed[..original.len()], &original);
+                    if *tab == KeycodeTab::Basic {
+                        assert_eq!(completed, original, "Basic stays a fixed physical grid");
+                    }
+                    for row in &completed[original.len()..] {
+                        assert!(!rows_contain_action(&presented, row.action));
+                        assert!(!rows_contain_action(&supplemental, row.action));
+                        assert!(!row.section.is_empty() || *tab == KeycodeTab::Symbols);
+                        assert_eq!(row.tab, *tab);
+                        assert_eq!(picker.picker_action_in_context(row.action), Some(row.action));
+                        supplemental.push(row.clone());
+                    }
+                }
+                let missing_basic: Vec<_> = KEYCODES
+                    .iter()
+                    .filter(|key| {
+                        KeycodeTab::preferred_for_vial_keycode(key.value, false) == KeycodeTab::Basic
+                    })
+                    .filter_map(|key| {
+                        let action = picker.picker_action_in_context(PickerAction::Assign(
+                            KeyBinding::Vial(key.value),
+                        ))?;
+                        (!rows_contain_action(&presented, action)).then_some((key, action))
+                    })
+                    .collect();
+                assert!(!missing_basic.is_empty(), "fixture includes non-grid Basic actions");
+                let search = picker.search_rows();
+                for (key, action) in missing_basic {
+                    let row = supplemental.iter().find(|row| row.action == action).unwrap();
+                    assert_eq!(row.tab, KeycodeTab::Special);
+                    assert_eq!(row.section, tr_picker(language, "key_picker.section_basic"));
+                    assert!(row.matches(&key.name.to_lowercase(), None));
+                    assert!(search.contains(row));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn named_catalog_completion_intersects_destination_and_composition_admission() {
+        let openers: [fn(&mut KeycodePicker); 4] = [
+            |picker| {
+                picker.open_full_key_picker(KeycodeTab::Basic);
+            },
+            |picker| {
+                picker.open_key_override_trigger_picker(0);
+            },
+            |picker| {
+                picker.open_macro_step_picker(0, 0);
+            },
+            |picker| {
+                picker.begin_picker_phase(PickerPhase::ModifierKey { base: 0x0100 });
+            },
+        ];
+        for open in openers {
+            let mut picker = named_catalog_picker();
+            open(&mut picker);
+            let rows: Vec<_> = KeycodeTab::VIAL_TABS
+                .iter()
+                .flat_map(|tab| picker.tab_rows(*tab))
+                .collect();
+            for key in KEYCODES {
+                let Some(action) = picker.picker_action_in_context(PickerAction::Assign(
+                    KeyBinding::Vial(key.value),
+                )) else {
+                    continue;
+                };
+                assert!(rows_contain_action(&rows, action), "{} is absent", key.name);
+            }
+            for row in rows {
+                assert_eq!(picker.picker_action_in_context(row.action), Some(row.action));
+                if let Some(action) = row.secondary {
+                    assert_eq!(picker.picker_action_in_context(action), Some(action));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_catalog_identity_uses_primary_and_secondary_actions_not_captions() {
+        let primary = PickerAction::Assign(KeyBinding::Vial(0x0004));
+        let secondary = PickerAction::Assign(KeyBinding::Vial(0x0005));
+        let other = PickerAction::Assign(KeyBinding::Vial(0x0006));
+        let rows = [PickerRow::new(KeycodeTab::Modifiers, "", "Same caption", "", primary)
+            .with_secondary(secondary)];
+        assert!(rows_contain_action(&rows, primary));
+        assert!(rows_contain_action(&rows, secondary));
+        assert!(!rows_contain_action(&rows, other));
+        assert!(!rows_contain_action(&rows, PickerAction::PickModKey(0x0004)));
     }
 
     #[test]
@@ -547,25 +836,29 @@ mod tests {
     #[test]
     fn actions_drive_the_same_state_as_the_tab_buttons() {
         let mut picker = KeycodePicker {
-            open: true,
+            layer_count: 4,
+            supports_tap_dance: true,
+            tap_dance_entries: vec![TapDanceEntry::default()],
             ..Default::default()
         };
-        picker.perform_picker_action(PickerAction::PickLayer(0x5220));
-        assert_eq!(picker.vial_layer_pending, Some(0x5220));
-        picker.perform_picker_action(PickerAction::PickModKey(0x0100));
-        assert_eq!(picker.vial_quantum_pending_mod, Some(0x0100));
-        picker.perform_picker_action(PickerAction::PickModTap(0x2100));
-        assert_eq!(picker.vial_quantum_pending_mt, Some(0x2100));
-        picker.perform_picker_action(PickerAction::ChooseSlot(AdvancedSlotKind::TapDance));
-        assert_eq!(
-            picker.advanced_slot_picker,
-            Some(AdvancedSlotKind::TapDance)
-        );
-        assert!(picker.open, "pending picks keep the picker open");
-
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        for (action, phase) in [
+            (PickerAction::PickLayer(0x5220), PickerPhase::Layer { base: 0x5220 }),
+            (PickerAction::PickModKey(0x0100), PickerPhase::ModifierKey { base: 0x0100 }),
+            (PickerAction::PickModTap(0x2100), PickerPhase::TapKey { base: 0x2100, original: None }),
+            (PickerAction::ChooseSlot(AdvancedSlotKind::TapDance), PickerPhase::ResourceSlots(AdvancedSlotKind::TapDance)),
+        ] {
+            picker.search.query = "builder search".into();
+            picker.perform_picker_action(action);
+            assert_eq!(picker.picker_phase(), Some(phase));
+            assert!(picker.search.query.is_empty(), "a composer starts without its builder query");
+            assert!(picker.is_open(), "pending picks keep the picker open");
+            picker.cancel_picker_selection(true);
+            assert_eq!(picker.picker_phase(), Some(PickerPhase::Action));
+        }
         picker.perform_picker_action(PickerAction::Assign(KeyBinding::Vial(0x0004)));
         assert_eq!(picker.result, Some(KeyBinding::Vial(0x0004)));
-        assert!(!picker.open);
+        assert!(!picker.is_open());
     }
 
     /// Accessible name and description of a keycap: the caption users see
@@ -590,15 +883,22 @@ mod tests {
         use egui_kittest::kittest::{NodeT, Queryable};
         use std::collections::HashSet;
 
-        let configs: [fn() -> KeycodePicker; 2] = [KeycodePicker::default, full_picker];
+        let configs: [fn() -> KeycodePicker; 2] = [
+            || {
+                let mut picker = KeycodePicker::default();
+                picker.open_full_key_picker(KeycodeTab::Basic);
+                picker
+            },
+            full_picker,
+        ];
         for make_picker in configs {
             for tab in make_picker().visible_vial_tabs() {
                 let mut picker = make_picker();
-                picker.open = true;
                 picker.selected_tab = tab;
                 picker.language = crate::i18n::Language::English;
                 let mut harness = egui_kittest::Harness::builder()
                     .with_size(egui::vec2(1_400.0, 1_000.0))
+                    .allow_missing_glyphs()
                     .build_ui_state(
                         |ui, picker: &mut KeycodePicker| {
                             picker.show(
@@ -658,6 +958,7 @@ mod tests {
     #[test]
     fn cached_rows_follow_picker_state() {
         let mut picker = KeycodePicker::default();
+        picker.open_full_key_picker(KeycodeTab::Basic);
         assert!(picker.cached_tab_rows(KeycodeTab::Custom).is_empty());
         let q_cell = |cells: &[BasicGridCell]| {
             cells
@@ -682,6 +983,465 @@ mod tests {
         // Dvorak puts the quote key in the Q slot; the caption shows both
         // the shifted and the plain symbol.
         assert_eq!(q_cell(&picker.cached_basic_grid_cells()), "\"\n'");
+    }
+
+    #[test]
+    fn approved_clear_eeprom_catalog_picker_search_and_assigned_ru_en() {
+        use crate::i18n::{tr_text, Language};
+        for language in [Language::Russian, Language::English] {
+            let mut picker = KeycodePicker {
+                language,
+                supports_alt_repeat_key: true,
+                ..Default::default()
+            };
+            picker.open_full_key_picker(KeycodeTab::Special);
+            let rows = picker.special_rows();
+            let row = rows
+                .iter()
+                .find(|r| r.action == PickerAction::Assign(KeyBinding::Vial(0x7c03)))
+                .expect("Clear EEPROM on Special tab");
+            assert_eq!(row.label.replace('\n', " "), "Clear EEPROM");
+            let group: Vec<_> = rows.iter().filter(|r| r.section == row.section).collect();
+            assert_eq!(
+                group[group.len() - 2].action,
+                PickerAction::Assign(KeyBinding::Vial(0x7c7a))
+            );
+            assert_eq!(
+                group.last().unwrap().action,
+                PickerAction::Assign(KeyBinding::Vial(0x7c03))
+            );
+            for query in ["Clear EEPROM", "QK_CLEAR_EEPROM", "EE_CLR"] {
+                assert!(row.matches(&query.to_lowercase(), None), "{query}");
+            }
+            assert_eq!(
+                crate::keycode::find_keycode(0x7c03).unwrap().name,
+                "QK_CLEAR_EEPROM"
+            );
+            let action = crate::rynk::keycode::binding_action(KeyBinding::Vial(0x7c03)).unwrap();
+            assert!(matches!(
+                action,
+                rmk_types_rynk::action::KeyAction::Single(
+                    rmk_types_rynk::action::Action::KeyboardControl(
+                        rmk_types_rynk::action::KeyboardAction::ClearEeprom
+                    )
+                )
+            ));
+            assert_eq!(
+                crate::rynk::keycode::key_binding(action),
+                KeyBinding::Vial(0x7c03)
+            );
+            let serialized = serde_json::to_string(&KeyBinding::Vial(0x7c03)).unwrap();
+            assert_eq!(
+                serde_json::from_str::<KeyBinding>(&serialized).unwrap(),
+                KeyBinding::Vial(0x7c03)
+            );
+            assert_eq!(
+                crate::keycode::keycode_label_with_custom(0x7c03, &[]),
+                "Clear\nEEPROM"
+            );
+            let tip = tr_text(language, &crate::keycode::keycode_tooltip(0x7c03, &[], &[]));
+            assert_eq!(row.tooltip, tip);
+            if language == Language::Russian {
+                assert_eq!(tip,"Сброс сохранённых назначений клавиш и настроек к заводским с перезапуском клавиатуры");
+                assert_eq!(row.section, "Специальные клавиши");
+            } else {
+                assert_eq!(tip,"Reset saved key assignments and settings to factory defaults and restart the keyboard");
+            }
+        }
+    }
+
+    #[test]
+    fn velvet_final_descriptor_gated_normal_picker_native_assignment_and_legacy_absence() {
+        use crate::rynk::session::testing::{board,link,Stored};
+        use rmk_types_rynk::action::{Action,KeyAction};
+        for path in [include_str!("ui/test_fixtures/velvet_final_qube_definition.json"), include_str!("ui/test_fixtures/velvet_named_qube_universal_definition.json")] {
+            let d:serde_json::Value=serde_json::from_str(path).unwrap();
+            let layout=crate::keyboard::KeyboardLayout::from_vial_json(&d).unwrap();
+            let advertised=layout.custom_keycodes.len()==61;
+            let mut picker=KeycodePicker::default();
+            picker.open_full_key_picker(KeycodeTab::Basic);
+            picker.custom_keycodes=layout.custom_keycodes.iter().enumerate().map(|(i,k)|(k.name.clone(),k.label.clone(),k.title.clone(),0x7e00+i as u16)).collect();
+            for language in [crate::i18n::Language::Russian,crate::i18n::Language::English] {
+                picker.language=language;let rows=picker.custom_keycode_rows(false);
+                assert_eq!(rows.iter().any(|r|r.action==PickerAction::Assign(KeyBinding::Vial(0x7e3c))),advertised);
+                if advertised { let row=rows.iter().find(|r|r.action==PickerAction::Assign(KeyBinding::Vial(0x7e3c))).unwrap();assert!(row.matches("normal",None));
+                    let (board,state)=board(Stored::new(1,1,1));let session=crate::rynk::session::RynkSession::new(link("velvet-normal",&board));
+                    session.set_key_binding(0,0,0,KeyBinding::Vial(0x7e3c)).unwrap();assert_eq!(state.lock().unwrap().keymap[0],KeyAction::Single(Action::User(60)));
+                    assert_eq!(crate::rynk::keycode::key_binding(KeyAction::Single(Action::User(60))),KeyBinding::Vial(0x7e3c));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn k04_followon_normal_picker_and_actual_rynk_assignment_roundtrip() {
+        use crate::rynk::session::testing::{board, link, Stored};
+        use rmk_types_rynk::action::{Action, KeyAction};
+        let definitions: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/k04-followon-settings.json"))
+                .unwrap();
+        let old: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/k04-upstream-9e2aef92.json"))
+                .unwrap();
+        for (name, definition) in definitions {
+            assert_eq!(
+                &definition["customKeycodes"].as_array().unwrap()[..60],
+                old[&name]["customKeycodes"].as_array().unwrap()
+            );
+            let layout = crate::keyboard::KeyboardLayout::from_vial_json(&definition).unwrap();
+            let mut picker = KeycodePicker::default();
+            picker.open_full_key_picker(KeycodeTab::Basic);
+            picker.custom_keycodes = layout
+                .custom_keycodes
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    (
+                        k.name.clone(),
+                        k.label.clone(),
+                        k.title.clone(),
+                        0x7e00 + i as u16,
+                    )
+                })
+                .collect();
+            let (board, state) = board(Stored::new(1, 1, 1));
+            let session =
+                crate::rynk::session::RynkSession::new(link("k04-normal-assignment", &board));
+            for language in [
+                crate::i18n::Language::Russian,
+                crate::i18n::Language::English,
+            ] {
+                picker.language = language;
+                let rows = picker.custom_keycode_rows(false);
+                let names = [
+                    "EH_NORMAL",
+                    "EH_SNP",
+                    "EH_SCR",
+                    "EH_TXT",
+                    "EH_L_NORMAL",
+                    "EH_L_SNP",
+                    "EH_L_SCR",
+                    "EH_L_TXT",
+                    "EH_R_NORMAL",
+                    "EH_USR1",
+                    "EH_USR2",
+                    "EH_USR3",
+                ];
+                let expected: Vec<_> = names
+                    .iter()
+                    .map(|name| {
+                        PickerAction::Assign(KeyBinding::Vial(
+                            picker
+                                .custom_keycodes
+                                .iter()
+                                .find(|(n, _, _, _)| n == name)
+                                .unwrap()
+                                .3,
+                        ))
+                    })
+                    .collect();
+                assert_eq!(
+                    rows[..12].iter().map(|r| r.action).collect::<Vec<_>>(),
+                    expected
+                );
+                for (id, name, anchor) in [
+                    (60, "EH_L_NORMAL", "EH_TXT"),
+                    (61, "EH_NORMAL", ""),
+                    (62, "EH_R_NORMAL", "EH_L_TXT"),
+                ] {
+                    let code = 0x7e00 + id;
+                    let pos = rows
+                        .iter()
+                        .position(|r| r.action == PickerAction::Assign(KeyBinding::Vial(code)))
+                        .unwrap();
+                    if anchor.is_empty() {
+                        assert_eq!(pos, 0);
+                    } else {
+                        let anchor = picker
+                            .custom_keycodes
+                            .iter()
+                            .find(|(n, _, _, _)| n == anchor)
+                            .unwrap()
+                            .3;
+                        assert_eq!(
+                            rows[pos - 1].action,
+                            PickerAction::Assign(KeyBinding::Vial(anchor))
+                        );
+                    }
+                    assert!(rows[pos].matches(&name.to_lowercase(), None));
+                    session
+                        .set_key_binding(0, 0, 0, KeyBinding::Vial(code))
+                        .unwrap();
+                    let action = state.lock().unwrap().keymap[0];
+                    assert_eq!(action, KeyAction::Single(Action::User(id as u8)));
+                    assert_eq!(
+                        crate::rynk::keycode::key_binding(action),
+                        KeyBinding::Vial(code)
+                    );
+                }
+            }
+            let legacy = crate::keyboard::KeyboardLayout::from_vial_json(&old[&name]).unwrap();
+            assert!(!legacy.custom_keycodes.iter().any(|k| k.name == "EH_NORMAL"));
+        }
+    }
+
+    #[test]
+    fn approved_normal_descriptor_only_custom_picker_decode_search_and_old_gate() {
+        let definition: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/phenom-approved-timeout20-normal.json"
+        ))
+        .unwrap();
+        for advertised in [false, true] {
+            let mut json = definition.clone();
+            if !advertised {
+                json["customKeycodes"].as_array_mut().unwrap().truncate(73);
+            }
+            let layout = crate::keyboard::KeyboardLayout::from_vial_json(&json).unwrap();
+            let mut picker = KeycodePicker::default();
+            picker.open_full_key_picker(KeycodeTab::Basic);
+            picker.custom_keycodes = layout
+                .custom_keycodes
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    (
+                        k.name.clone(),
+                        k.label.clone(),
+                        k.title.clone(),
+                        0x7e00 + i as u16,
+                    )
+                })
+                .collect();
+            let rows = picker.custom_keycode_rows(false);
+            for (code, label, name) in [
+                (0x7e49, "Left\nNormal", "EH_L_NORMAL"),
+                (0x7e4a, "Normal\nmode", "EH_NORMAL"),
+                (0x7e4b, "Right\nNormal", "EH_R_NORMAL"),
+            ] {
+                let row = rows
+                    .iter()
+                    .find(|r| r.action == PickerAction::Assign(KeyBinding::Vial(code)));
+                assert_eq!(row.is_some(), advertised);
+                if let Some(row) = row {
+                    assert_eq!(row.tab, KeycodeTab::Custom);
+                    assert_eq!(row.label, label);
+                    assert!(row.matches(&name.to_lowercase(), None));
+                    assert!(row.matches("normal", None));
+                    assert_eq!(
+                        crate::keycode::keycode_label_with_custom(code, &layout.custom_keycodes),
+                        label
+                    );
+                    assert_eq!(
+                        crate::keycode::keycode_tooltip(code, &layout.custom_keycodes, &[]),
+                        row.tooltip
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn approved_normal_picker_order_moves_only_display_rows_and_keeps_wire_slots() {
+        let definition: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/phenom-approved-timeout20-normal.json"
+        ))
+        .unwrap();
+        let layout = crate::keyboard::KeyboardLayout::from_vial_json(&definition).unwrap();
+        let mut picker = KeycodePicker::default();
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        picker.custom_keycodes = layout
+            .custom_keycodes
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                (
+                    k.name.clone(),
+                    k.label.clone(),
+                    k.title.clone(),
+                    0x7e00 + i as u16,
+                )
+            })
+            .collect();
+        let original = picker.custom_keycodes.clone();
+        let original_values: Vec<_> = original
+            .iter()
+            .filter(|(n, l, t, _)| {
+                !l.trim().is_empty() && picker.custom_keycode_tab(n, l, t) == KeycodeTab::Custom
+            })
+            .map(|(_, _, _, v)| PickerAction::Assign(KeyBinding::Vial(*v)))
+            .collect();
+        let names = [
+            "EH_NORMAL",
+            "EH_SNP",
+            "EH_SCR",
+            "EH_TXT",
+            "EH_L_NORMAL",
+            "EH_L_SNP",
+            "EH_L_SCR",
+            "EH_L_TXT",
+            "EH_R_NORMAL",
+            "EH_USR1",
+            "EH_USR2",
+            "EH_USR3",
+        ];
+        let mut expected: Vec<_> = names
+            .iter()
+            .map(|name| {
+                PickerAction::Assign(KeyBinding::Vial(
+                    original.iter().find(|(n, _, _, _)| n == name).unwrap().3,
+                ))
+            })
+            .collect();
+        let mode_actions = expected.clone();
+        expected.extend(
+            original_values
+                .iter()
+                .filter(|a| !mode_actions.contains(a))
+                .copied(),
+        );
+        for language in [
+            crate::i18n::Language::Russian,
+            crate::i18n::Language::English,
+        ] {
+            picker.language = language;
+            let rows = picker.custom_keycode_rows(false);
+            assert_eq!(
+                rows.iter().map(|r| r.action.clone()).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                picker.custom_keycodes, original,
+                "descriptor slot ownership must not move"
+            );
+        }
+        // Legacy descriptors do not acquire phantom entries or change order.
+        picker.custom_keycodes.truncate(73);
+        let legacy: Vec<_> = original_values
+            .into_iter()
+            .filter(|a| !matches!(a, PickerAction::Assign(KeyBinding::Vial(0x7e49..=0x7e4b))))
+            .collect();
+        assert_eq!(
+            picker
+                .custom_keycode_rows(false)
+                .iter()
+                .map(|r| r.action.clone())
+                .collect::<Vec<_>>(),
+            legacy
+        );
+        // Same visible labels from an unrelated descriptor are not sufficient.
+        picker.custom_keycodes = original
+            .iter()
+            .map(|(n, l, t, v)| (format!("OTHER_{n}"), l.clone(), t.clone(), *v))
+            .collect();
+        let unrelated: Vec<_> = picker
+            .custom_keycode_rows(false)
+            .into_iter()
+            .map(|r| r.action)
+            .collect();
+        let original_order: Vec<_> = picker
+            .custom_keycodes
+            .iter()
+            .filter(|(_, l, _, _)| !l.trim().is_empty())
+            .filter(|(n, l, t, _)| picker.custom_keycode_tab(n, l, t) == KeycodeTab::Custom)
+            .map(|(_, _, _, v)| PickerAction::Assign(KeyBinding::Vial(*v)))
+            .collect();
+        assert_eq!(unrelated, original_order);
+    }
+
+    #[test]
+    fn contextual_slots_share_tab_and_search_rows_without_advanced_editors() {
+        let mut picker = KeycodePicker {
+            action_firmware: crate::action_support::FirmwareFamily::Qmk,
+            supports_macro: true,
+            macro_count: 2,
+            macro_names: vec!["Signature".into(), "Address".into()],
+            supports_tap_dance: true,
+            tap_dance_entries: vec![TapDanceEntry::default(); 2],
+            ..Default::default()
+        };
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        picker.set_assignment_target(BindingTarget::TapDance);
+        let slots = picker.slot_rows();
+        assert!(!slots.is_empty());
+        let tab = picker.tab_rows(KeycodeTab::Special);
+        assert!(
+            !tab.iter()
+                .any(|row| matches!(row.action, PickerAction::ChooseSlot(_)))
+        );
+        let search = picker.search_rows();
+        for slot in slots {
+            assert!(tab.contains(&slot));
+            assert_eq!(
+                search
+                    .iter()
+                    .filter(|row| row.action == slot.action)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                picker.picker_action_in_context(slot.action),
+                Some(slot.action)
+            );
+        }
+        picker.set_assignment_target(BindingTarget::Key);
+        assert!(
+            picker
+                .tab_rows(KeycodeTab::Special)
+                .iter()
+                .any(|row| { row.action == PickerAction::ChooseSlot(AdvancedSlotKind::Macro) })
+        );
+    }
+
+    #[test]
+    fn cached_rows_project_shared_universal_catalog_for_macro_phase() {
+        let mut picker = KeycodePicker {
+            supports_macro: true,
+            macro_count: 1,
+            supports_macro_ext_keycodes: true,
+            supports_universal_macros: true,
+            supports_universal_symbols: true,
+            macro_actions: vec![vec![MacroAction::Tap(0x0004)]],
+            ..Default::default()
+        };
+        picker.open_macro_step_picker(0, 0);
+        let native = crate::universal_symbols::binding(crate::universal_symbols::USER_SYNC);
+        let expected = PickerAction::Assign(KeyBinding::Vial(
+            0x7E00 + u16::from(crate::universal_symbols::USER_SYNC),
+        ));
+        let projected = picker
+            .picker_row_in_context(
+                PickerRow::new(
+                    KeycodeTab::UniversalSymbols,
+                    "",
+                    "Sync",
+                    "Universal",
+                    PickerAction::Assign(native),
+                )
+                .with_secondary(PickerAction::Assign(
+                    crate::universal_symbols::binding(0xB4),
+                )),
+            )
+            .expect("macro Tap projects the shared native row");
+        assert_eq!(projected.action, expected);
+        assert!(
+            projected.secondary.is_none(),
+            "unsupported secondary must not survive projection"
+        );
+        let rows = picker.cached_tab_rows(KeycodeTab::UniversalSymbols);
+        assert!(rows.iter().any(|row| row.action == expected));
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row.action == PickerAction::Assign(native))
+        );
+        let fingerprint = picker.row_fingerprint();
+        picker.macro_actions[0][0] = MacroAction::Down(0x0004);
+        assert_ne!(fingerprint, picker.row_fingerprint());
+        assert!(
+            picker
+                .cached_tab_rows(KeycodeTab::UniversalSymbols)
+                .is_empty()
+        );
     }
 
     #[test]

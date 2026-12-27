@@ -2,15 +2,13 @@ use crate::device::{Device, DeviceIdentity, DeviceManager};
 use crate::firmware::FirmwareProtocol;
 #[path = "ui/ak820_backup_inspection.rs"]
 mod ak820_backup_inspection;
-#[path = "ak820_beta1_profiles.rs"]
-pub(crate) mod ak820_beta1_profiles;
+#[path = "ak820_profile.rs"]
+pub(crate) mod ak820_profile;
 #[path = "ui/ak820_help.rs"]
 mod ak820_help_ui;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ui/ak820_install.rs"]
 mod ak820_install;
-#[path = "ui/ak820_install_files.rs"]
-mod ak820_install_files;
 #[path = "ui/ak820_offline_extensions.rs"]
 pub(crate) mod ak820_offline_extensions;
 #[path = "ui/ak820_offline_files.rs"]
@@ -22,7 +20,7 @@ mod ak820_offline_project_tests;
 #[path = "ui/ak820_os_indicator.rs"]
 mod ak820_os_indicator;
 #[path = "ui/ak820_restore_request.rs"]
-mod ak820_restore_request;
+pub(crate) mod ak820_restore_request;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ui/ak820_rgb_inputs.rs"]
 mod ak820_rgb_inputs;
@@ -35,8 +33,8 @@ mod ak820_rgb_runtime;
 
 use crate::keyboard::{KeyboardLayout, LayoutOption, PhysicalEncoder, PhysicalKey};
 use crate::keycode::{
-    key_label_font_sizes, keycode_label_with_names_and_layout, keycode_tooltip, KeyLegendLayout,
-    KeyOutputLayout,
+    KeyLegendLayout, KeyOutputLayout, key_label_font_sizes, keycode_label_with_names_and_layout,
+    keycode_tooltip,
 };
 use crate::keycode_picker::{DeferredPickerDataState, KeycodePicker, KeycodeTab};
 use egui::{Color32, FontId, RichText, Sense, Stroke, Vec2};
@@ -65,13 +63,29 @@ mod app_state;
 #[path = "pictogram_origin.rs"]
 mod pictogram_origin;
 pub use app_state::*;
-#[cfg(not(target_arch = "wasm32"))]
-use pictogram_origin::is_known_migrated_stock_pictogram;
 #[cfg(test)]
 use pictogram_origin::LEGACY_NAME_LOOKUPS;
+#[cfg(not(target_arch = "wasm32"))]
+use pictogram_origin::is_known_migrated_stock_pictogram;
 
+#[path = "action_admission.rs"]
+pub(crate) mod action_admission;
 #[path = "app_init.rs"]
 mod app_init;
+#[cfg(feature = "mcp")]
+#[path = "ui/ak820_preferences_api.rs"]
+pub(crate) mod ak820_preferences_api;
+#[cfg(feature = "mcp")]
+pub(crate) fn with_mcp_settings_guard<T>(operation: impl FnOnce() -> Result<T,String>) -> Result<T,String> {
+    let _guard = crate::desktop_lock().map_err(|_| "Cannot access desktop settings lock")?
+        .ok_or("Close the configurator before changing its preferences")?;
+    operation()
+}
+#[cfg(any(test, feature = "mcp"))]
+pub(crate) use app_init::ak820_local_project_template;
+#[path = "startup_device.rs"]
+mod startup_device;
+use startup_device::*;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "runtime_smoke_app.rs"]
@@ -81,35 +95,40 @@ pub(crate) use runtime_smoke_app::{smoke_result, RuntimeSmokeApp};
 
 #[path = "app_storage.rs"]
 mod app_storage;
-#[cfg(all(feature = "mcp", not(test)))]
-pub(crate) use app_storage::read_release_observation;
+pub(crate) use app_storage::{ak820_default_backup_folder,ensure_ak820_backup_folder,read_release_observation};
 use app_storage::*;
 
 #[cfg(test)]
 pub(crate) fn test_config_base_dir() -> std::path::PathBuf {
     storage_config_dir().expect("isolated test config root")
 }
+#[cfg(test)]
+pub(crate) use app_storage::test_config_root;
 #[path = "app_update.rs"]
-mod app_update;
+pub(crate) mod app_update;
 use app_update::*;
+pub(crate) use app_update::format_firmware_version;
 #[path = "app_repaint.rs"]
 mod app_repaint;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "update_notifications.rs"]
+mod update_notifications;
+#[cfg(not(target_arch = "wasm32"))]
 use app_repaint::*;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(target_os = "macos")]
+pub(crate) use update_notifications::prepare_macos_update_notifications;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "application_layout_portable.rs"]
 mod application_layout_portable;
 #[path = "entlayout.rs"]
 mod entlayout;
-#[cfg(not(target_arch = "wasm32"))]
+// Retain the upstream regression suite without shipping its .entlayout
+// command, Unix listener or out-of-band HID export jobs on AK820.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "headless_export.rs"]
 mod headless_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use ak820_os_indicator::{background_helper_enabled, run_background_helper, HelperExit};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use headless_export::{
-    run_headless_export, HeadlessExportRequest, EXIT_INSTANCE_RUNNING, EXIT_USAGE,
-};
 #[path = "entsettings.rs"]
 mod entsettings;
 
@@ -124,8 +143,6 @@ mod onboarding_tour_state;
 use onboarding_tour_state::*;
 #[path = "ui/about_device.rs"]
 mod about_device_ui;
-#[path = "ui/ak820_beta1_profiles.rs"]
-mod ak820_beta1_profiles_ui;
 #[path = "ui/alt_repeat_settings.rs"]
 mod alt_repeat_settings_ui;
 #[path = "ui/app_lifecycle.rs"]
@@ -141,6 +158,9 @@ mod application_layout_runtime;
 mod application_layouts_settings_ui;
 #[path = "ui/auto_shift_settings.rs"]
 mod auto_shift_settings_ui;
+#[cfg(any(target_os = "windows", test))]
+#[path = "ui/background_startup.rs"]
+mod background_startup;
 #[path = "ui/bluetooth_settings.rs"]
 mod bluetooth_settings_ui;
 #[path = "ui/combo_write.rs"]
@@ -150,6 +170,8 @@ use combo_write::ComboWriteTask;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ui/ak820_connection.rs"]
 mod ak820_connection;
+#[cfg(feature = "mcp")]
+pub(crate) use ak820_connection::snapshot as ak820_snapshot;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ui/ak820_status.rs"]
 mod ak820_status;
@@ -159,6 +181,8 @@ mod combo_settings_ui;
 mod device_connect_apply;
 #[path = "ui/device_connect_task.rs"]
 mod device_connect_task;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use device_connect_task::current_qmk_settings;
 #[path = "ui/device_connection.rs"]
 mod device_connection;
 #[path = "ui/device_deferred_load.rs"]
@@ -185,6 +209,10 @@ mod grave_escape_settings_ui;
 mod key_assignment;
 #[path = "ui/layer_operations.rs"]
 mod layer_operations;
+#[path = "ui/rynk_connect.rs"]
+mod rynk_connect;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use rynk_connect::read_rynk_host_mode;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "standby_background.rs"]
 mod standby_background;
@@ -205,7 +233,7 @@ use layout_indicator_window::StickyLayoutViewportEventQueue;
 #[path = "ui/layout_options_settings.rs"]
 mod layout_options_settings_ui;
 #[path = "ui/layout_shared.rs"]
-mod layout_shared;
+pub(crate) mod layout_shared;
 use layout_shared::*;
 #[path = "ui/top_menu_icon_catalog.rs"]
 mod top_menu_icon_catalog;
@@ -247,10 +275,17 @@ mod magic_settings_ui;
 mod matrix_tester;
 #[path = "ui/module_settings.rs"]
 mod module_settings_ui;
+#[path = "ui/qube_display_contract.rs"]
+mod qube_display_contract;
 #[path = "ui/mouse_keys_settings.rs"]
 mod mouse_keys_settings_ui;
 #[path = "ui/onboarding_tour.rs"]
 mod onboarding_tour;
+#[path = "ui/feature_editor_guide.rs"]
+mod feature_editor_guide;
+use feature_editor_guide::FeatureEditorGuideStep;
+#[path = "ui/feature_tutorial.rs"]
+mod feature_tutorial;
 #[path = "ui/qmk_settings_write_queue.rs"]
 mod qmk_settings_write_queue;
 use qmk_settings_write_queue::QmkSettingsWriteQueue;
@@ -270,7 +305,7 @@ mod tap_hold_settings_ui;
 #[path = "ui/text_expander_editor.rs"]
 mod text_expander_editor;
 #[path = "ui/text_expander_emoji.rs"]
-mod text_expander_emoji;
+pub(crate) mod text_expander_emoji;
 #[path = "ui/text_expander_runtime.rs"]
 mod text_expander_runtime;
 #[path = "ui/text_expander_settings.rs"]
@@ -285,6 +320,9 @@ mod touchpad_settings_ui;
 mod typing_trainer_ui;
 #[path = "ui/ui_scale.rs"]
 mod ui_scale;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ui/sm62_fps.rs"]
+mod sm62_fps;
 #[path = "ui/vial_hid_task.rs"]
 mod vial_hid_task;
 #[cfg(not(target_arch = "wasm32"))]
@@ -293,3 +331,11 @@ use vial_hid_task::VialHidTask;
 mod vial_unlock;
 #[path = "ui/window_lifecycle.rs"]
 mod window_lifecycle;
+
+/// egui checks in debug builds that the texture changes of every pass reach a
+/// painter. Tests that run passes on a bare `egui::Context` have no painter.
+#[cfg(test)]
+pub(crate) fn discard_texture_deltas(mut output: egui::FullOutput) -> egui::FullOutput {
+    output.textures_delta.clear();
+    output
+}

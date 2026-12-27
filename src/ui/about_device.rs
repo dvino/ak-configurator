@@ -18,47 +18,21 @@ fn text_or_unknown(value: &str) -> &str {
     }
 }
 
-fn about_title(lang: crate::i18n::Language, product: &str) -> String {
-    let product = text_or_unknown(product);
-    match lang {
-        crate::i18n::Language::Russian => format!("Об устройстве {product}"),
-        crate::i18n::Language::English => format!("About {product}"),
+use crate::i18n::{tr_catalog, tr_catalog_format, Language};
+
+fn about_title(lang: Language, product: &str) -> String {
+    if product.trim().is_empty() {
+        return tr_catalog(lang, "about.device").to_owned();
     }
+    tr_catalog_format(lang, "about.device_title", &[("model", product)])
 }
 
-fn about_empty_title(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Нет данных об устройстве",
-        crate::i18n::Language::English => "No device information",
-    }
-}
-
-fn about_empty_detail(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Подключите клавиатуру, чтобы открыть About Device",
-        crate::i18n::Language::English => "Connect a keyboard to open About Device",
-    }
-}
-
-fn about_entropy_title(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Об AK Configurator",
-        crate::i18n::Language::English => "About AK Configurator",
-    }
-}
-
-fn about_entropy_description(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Настройка AK820 · на основе Entropy (Ergohaven)",
-        crate::i18n::Language::English => "AK820 configuration · based on Entropy (Ergohaven)",
-    }
-}
-
-fn device_about_description(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Информация от выбранной подключенной клавиатуры",
-        crate::i18n::Language::English => "Information reported by the selected connected keyboard",
-    }
+fn device_model(info: &DeviceAboutInfo) -> &str {
+    crate::device::product_display_name(
+        info.vendor_id,
+        info.product_id,
+        info.definition_product_name.unwrap_or(&info.product),
+    )
 }
 
 struct AboutRow {
@@ -141,118 +115,137 @@ pub(super) fn battery_percent_text(lang: crate::i18n::Language, value: Option<u8
         .unwrap_or_else(|| not_reported(lang).to_owned())
 }
 
-fn firmware_update_rows(
-    lang: crate::i18n::Language,
-    target: &FirmwareReleaseTarget,
-    state: &FirmwareUpdateCheckState,
-) -> Vec<AboutRow> {
-    let state_matches = crate::app::firmware_update_target(state) == Some(target);
-    let latest = if state_matches {
-        match state {
-            FirmwareUpdateCheckState::Ready { result, .. } => result.latest_version.clone(),
-            FirmwareUpdateCheckState::Checking { .. } => match lang {
-                crate::i18n::Language::Russian => "проверяется".to_owned(),
-                crate::i18n::Language::English => "checking".to_owned(),
-            },
-            _ => not_reported(lang).to_owned(),
-        }
-    } else {
-        not_reported(lang).to_owned()
+/// The protocol the board speaks and its id: VIA and Vial over Vial, Rynk and
+/// the Ergohaven revision on a Rynk board.
+fn protocol_rows(lang: crate::i18n::Language, info: &DeviceAboutInfo) -> Vec<AboutRow> {
+    let keyboard_id = format!("{:016X}", info.keyboard_id);
+    let Some(rynk) = info.rynk else {
+        return vec![
+            localized_row(
+                lang,
+                "VIA protocol",
+                "VIA protocol",
+                "Версия VIA protocol",
+                "VIA protocol version",
+                info.via_protocol.to_string(),
+            ),
+            localized_row(
+                lang,
+                "Vial protocol",
+                "Vial protocol",
+                "Версия Vial protocol",
+                "Vial protocol version",
+                info.vial_protocol.to_string(),
+            ),
+            localized_monospace_row(
+                lang,
+                "Vial keyboard ID",
+                "Vial keyboard ID",
+                "Идентификатор клавиатуры Vial",
+                "Vial keyboard identifier",
+                keyboard_id,
+            ),
+        ];
     };
-    let status = if !state_matches {
-        match lang {
-            crate::i18n::Language::Russian => "не проверялось".to_owned(),
-            crate::i18n::Language::English => "not checked".to_owned(),
-        }
-    } else {
-        match state {
-            FirmwareUpdateCheckState::Unsupported => match lang {
-                crate::i18n::Language::Russian => "не поддерживается".to_owned(),
-                crate::i18n::Language::English => "not supported".to_owned(),
-            },
-            FirmwareUpdateCheckState::Checking { .. } => match lang {
-                crate::i18n::Language::Russian => "проверяем GitHub Releases".to_owned(),
-                crate::i18n::Language::English => "checking GitHub Releases".to_owned(),
-            },
-            FirmwareUpdateCheckState::Ready { result, .. } => match result.relation {
-                VersionRelation::UpdateAvailable => match lang {
-                    crate::i18n::Language::Russian => "доступно обновление".to_owned(),
-                    crate::i18n::Language::English => "update available".to_owned(),
-                },
-                VersionRelation::UpToDate => match lang {
-                    crate::i18n::Language::Russian => "актуальная версия".to_owned(),
-                    crate::i18n::Language::English => "up to date".to_owned(),
-                },
-                VersionRelation::DevelopmentBuild => match lang {
-                    crate::i18n::Language::Russian => {
-                        "установленная прошивка новее опубликованной".to_owned()
-                    }
-                    crate::i18n::Language::English => {
-                        "installed firmware is newer than published".to_owned()
-                    }
-                },
-            },
-            FirmwareUpdateCheckState::Unavailable { .. } => match lang {
-                crate::i18n::Language::Russian => "опубликованный пакет не найден".to_owned(),
-                crate::i18n::Language::English => "published package not found".to_owned(),
-            },
-            FirmwareUpdateCheckState::Failed { error, .. } => match lang {
-                crate::i18n::Language::Russian => format!("ошибка: {error}"),
-                crate::i18n::Language::English => format!("error: {error}"),
-            },
-        }
-    };
-    let asset = if state_matches {
-        match state {
-            FirmwareUpdateCheckState::Ready { result, .. } => result.asset.name.clone(),
-            FirmwareUpdateCheckState::Unavailable { .. } => match lang {
-                crate::i18n::Language::Russian => "не опубликован".to_owned(),
-                crate::i18n::Language::English => "not published".to_owned(),
-            },
-            _ => not_reported(lang).to_owned(),
-        }
-    } else {
-        not_reported(lang).to_owned()
-    };
-
+    // The connect refuses a board on any other version.
+    let version = rmk_types_rynk::protocol::rynk::ProtocolVersion::CURRENT;
     vec![
+        localized_row(
+            lang,
+            "Протокол",
+            "Protocol",
+            "Протокол RMK для настройки платы и его версия",
+            "RMK's protocol for configuring the board, and its version",
+            format!("Rynk {}.{}", version.major, version.minor),
+        ),
+        localized_row(
+            lang,
+            "Ревизия Ergohaven",
+            "Ergohaven revision",
+            "Ревизия команд Ergohaven в прошивке",
+            "Revision of the Ergohaven commands in the firmware",
+            rynk.revision.to_string(),
+        ),
         localized_monospace_row(
             lang,
-            "Последняя прошивка",
-            "Latest firmware",
-            "Новая стабильная версия RMK с пакетом именно для этого устройства",
-            "Newest stable RMK release containing a package for this exact device",
-            latest,
-        ),
-        localized_row(
-            lang,
-            "Статус прошивки",
-            "Firmware status",
-            "Результат автоматической проверки обновления прошивки",
-            "Automatic firmware update check result",
-            status,
-        ),
-        localized_row(
-            lang,
-            "Пакет прошивки",
-            "Firmware package",
-            "Архив GitHub Release для модели и топологии устройства",
-            "GitHub Release archive for this device model and topology",
-            asset,
+            "ID клавиатуры",
+            "Keyboard ID",
+            "keyboard_uid из GetErgohavenInfo: те же 8 байт, что Vial keyboard ID",
+            "keyboard_uid from GetErgohavenInfo: the same 8 bytes as Vial's keyboard ID",
+            keyboard_id,
         ),
     ]
 }
 
-fn device_about_rows(
-    lang: crate::i18n::Language,
-    info: &DeviceAboutInfo,
-    firmware_update_check: &FirmwareUpdateCheckState,
-) -> Vec<AboutRow> {
-    let firmware_version = info
-        .firmware_version
-        .as_deref()
-        .map(text_or_unknown)
-        .unwrap_or_else(|| not_reported(lang));
+/// What a Rynk board's firmware says it can do (`ErgohavenInfo::caps`).
+fn rynk_capability_rows(lang: crate::i18n::Language, rynk: RynkAboutInfo) -> Vec<AboutRow> {
+    use rmk_types_rynk::protocol::rynk::ergohaven::caps;
+    let has = |cap: u32| rynk.caps & cap != 0;
+    let russian = matches!(lang, crate::i18n::Language::Russian);
+    let symbols = match (has(caps::UNIVERSAL_SYMBOLS), has(caps::RUSSIAN_LETTERS)) {
+        (true, true) if russian => "да, с русскими буквами",
+        (true, true) => "yes, with Russian letters",
+        (symbols, _) => yes_no(lang, symbols),
+    };
+    let host: Vec<&str> = [
+        (caps::HOST_TIME, "время", "time"),
+        (caps::HOST_MEDIA, "медиа", "media"),
+        (caps::HOST_KEYBOARD_LAYOUT, "раскладка", "layout"),
+    ]
+    .into_iter()
+    .filter(|&(cap, ..)| has(cap))
+    .map(|(_, ru, en)| if russian { ru } else { en })
+    .collect();
+    let host = if host.is_empty() {
+        yes_no(lang, false).to_owned()
+    } else {
+        host.join(", ")
+    };
+    vec![
+        localized_row(
+            lang,
+            "Universal Symbols",
+            "Universal Symbols",
+            "Прошивка понимает Universal Symbols и русские буквы среди них",
+            "The firmware understands Universal Symbols, and the Russian letters among them",
+            symbols,
+        ),
+        localized_row(
+            lang,
+            "Данные от компьютера",
+            "Host data",
+            "Что прошивка берёт от Entropy: время, медиа, раскладку",
+            "What the firmware takes from Entropy: the time, media, the keyboard layout",
+            host,
+        ),
+        localized_row(
+            lang,
+            "Заряд обеих половинок",
+            "Battery of both halves",
+            "Прошивка сообщает заряд каждой половинки",
+            "The firmware reports the battery of each half",
+            yes_no(lang, has(caps::BATTERY_HALVES)),
+        ),
+        localized_row(
+            lang,
+            "Layout options",
+            "Layout options",
+            "Прошивка читает и меняет layout options",
+            "The firmware reads and changes layout options",
+            yes_no(lang, has(caps::LAYOUT_OPTIONS)),
+        ),
+        localized_row(
+            lang,
+            "Отложенная запись",
+            "Staged writes",
+            "Раскладка и макросы доходят до flash после ответа, Entropy ждёт, пока запишутся",
+            "Keymap and macro writes reach flash after the reply, and Entropy waits for them",
+            yes_no(lang, has(caps::STAGED_WRITES)),
+        ),
+    ]
+}
+
+fn device_support_rows(lang: Language, info: &DeviceAboutInfo) -> Vec<AboutRow> {
     let macro_memory = info
         .macro_memory_bytes
         .map(|bytes| bytes_label(lang, bytes))
@@ -269,23 +262,11 @@ fn device_about_rows(
         ),
         localized_row(
             lang,
-            "Устройство",
-            "Product",
-            "USB product string",
-            "USB product string",
-            text_or_unknown(crate::device::product_display_name(
-                info.vendor_id,
-                info.product_id,
-                &info.product,
-            )),
-        ),
-        localized_row(
-            lang,
-            "Версия прошивки",
-            "Firmware version",
-            "Runtime VIA id_firmware_version, fallback на Vial JSON metadata",
-            "Runtime VIA id_firmware_version, fallback from Vial JSON metadata",
-            firmware_version,
+            "Название в системе",
+            "Name reported to the system",
+            "Имя, под которым клавиатура видна системе",
+            "The name this keyboard reports to the operating system",
+            text_or_unknown(&info.product),
         ),
         localized_monospace_row(
             lang,
@@ -311,30 +292,9 @@ fn device_about_rows(
             "Current HID path of the selected keyboard",
             text_or_unknown(&info.path),
         ),
-        localized_row(
-            lang,
-            "VIA protocol",
-            "VIA protocol",
-            "Версия VIA protocol",
-            "VIA protocol version",
-            info.via_protocol.to_string(),
-        ),
-        localized_row(
-            lang,
-            "Vial protocol",
-            "Vial protocol",
-            "Версия Vial protocol",
-            "Vial protocol version",
-            info.vial_protocol.to_string(),
-        ),
-        localized_monospace_row(
-            lang,
-            "Vial keyboard ID",
-            "Vial keyboard ID",
-            "Идентификатор клавиатуры Vial",
-            "Vial keyboard identifier",
-            format!("{:016X}", info.keyboard_id),
-        ),
+    ];
+    rows.extend(protocol_rows(lang, info));
+    rows.extend([
         localized_row(
             lang,
             "Macro entries",
@@ -419,291 +379,290 @@ fn device_about_rows(
             lang,
             "QMK Settings",
             "QMK Settings",
-            "Поддержка Vial QMK Settings",
-            "Vial QMK Settings support",
+            if info.rynk.is_some() {
+                "Настройки по QSID через Rynk GetSetting"
+            } else {
+                "Поддержка Vial QMK Settings"
+            },
+            if info.rynk.is_some() {
+                "Settings by QSID over Rynk GetSetting"
+            } else {
+                "Vial QMK Settings support"
+            },
             yes_no(lang, info.qmk_settings),
         ),
-    ];
-
-    if let Some(ruleset) = info.caps_word_ruleset {
-        let language = match ruleset {
-            0 => {
-                if lang == crate::i18n::Language::Russian {
-                    "Английский"
-                } else {
-                    "English"
-                }
-            }
-            1 => {
-                if lang == crate::i18n::Language::Russian {
-                    "Русский"
-                } else {
-                    "Russian"
-                }
-            }
-            _ => {
-                if lang == crate::i18n::Language::Russian {
-                    "Неизвестно"
-                } else {
-                    "Unknown"
-                }
-            }
-        };
-        rows.push(localized_row(
-            lang,
-            "Язык Caps Word",
-            "Caps Word language",
-            "Правила переключения регистра Caps Word, прочитанные из QSID 22",
-            "Caps Word ruleset read from QSID 22",
-            language.to_owned(),
-        ));
-    }
-
-    let firmware_update_row_count = if let Some(target) = &info.firmware_update_target {
-        let update_rows = firmware_update_rows(lang, target, firmware_update_check);
-        let count = update_rows.len();
-        rows.splice(3..3, update_rows);
-        count
-    } else {
-        0
-    };
-
-    if let Some(battery) = info.battery_halves {
-        let battery_row_index = 3 + firmware_update_row_count;
-        rows.insert(
-            battery_row_index,
-            localized_row(
-                lang,
-                "Заряд левой половинки",
-                "Left half battery",
-                "VIA CustomGetValue 0xE8/0x01, left half",
-                "VIA CustomGetValue 0xE8/0x01, left half",
-                battery_percent_text(lang, battery.left),
-            ),
-        );
-        rows.insert(
-            battery_row_index + 1,
-            localized_row(
-                lang,
-                "Заряд правой половинки",
-                "Right half battery",
-                "VIA CustomGetValue 0xE8/0x01, right half",
-                "VIA CustomGetValue 0xE8/0x01, right half",
-                battery_percent_text(lang, battery.right),
-            ),
-        );
+    ]);
+    if let Some(rynk) = info.rynk {
+        rows.extend(rynk_capability_rows(lang, rynk));
     }
 
     rows
 }
 
-fn about_entropy_update_rows(
-    lang: crate::i18n::Language,
-    update_check: &UpdateCheckState,
+fn about_row(
+    lang: Language,
+    key: &'static str,
+    tip: &'static str,
+    value: impl Into<String>,
+) -> AboutRow {
+    AboutRow {
+        label: tr_catalog(lang, key),
+        tooltip: tr_catalog(lang, tip),
+        value: value.into(),
+        monospace: false,
+    }
+}
+
+fn release_message(lang: Language, key: &'static str, version: &str) -> String {
+    tr_catalog_format(lang, key, &[("version", version.trim_start_matches('v'))])
+}
+
+pub(super) fn app_update_summary(lang: Language, state: &UpdateCheckState) -> String {
+    let key = match state {
+        UpdateCheckState::Idle => "about.not_checked",
+        #[cfg(test)]
+        UpdateCheckState::Checking { .. } => "about.checking",
+        UpdateCheckState::Failed(_) => "about.check_failed",
+        UpdateCheckState::Ready(result) => {
+            let key = match result.relation {
+                VersionRelation::UpdateAvailable => match &result.asset {
+                    UpdateAssetState::Available(_) => "about.update_available",
+                    #[cfg(test)]
+                    UpdateAssetState::MissingForPlatform => "about.no_download_for_platform",
+                    #[cfg(test)]
+                    UpdateAssetState::MetadataUnavailable => "about.release_available",
+                },
+                VersionRelation::UpToDate => "about.up_to_date",
+                VersionRelation::DevelopmentBuild => "about.ahead_of_release",
+                VersionRelation::Unknown => "about.cannot_compare",
+            };
+            return release_message(lang, key, &result.latest_version);
+        }
+    };
+    tr_catalog(lang, key).to_owned()
+}
+
+fn firmware_update_summary(
+    lang: Language,
+    target: &FirmwareReleaseTarget,
+    state: &FirmwareUpdateCheckState,
+) -> String {
+    let key = match state {
+        FirmwareUpdateCheckState::Checking {
+            target: checked, ..
+        } if checked == target => "about.checking",
+        FirmwareUpdateCheckState::Ready {
+            target: checked,
+            result,
+        } if checked == target => {
+            let key = match result.relation {
+                VersionRelation::UpdateAvailable
+                    if target.family == FirmwareReleaseFamily::QmkMigration =>
+                {
+                    "about.qmk_migration_available"
+                }
+                VersionRelation::UpdateAvailable => "about.update_available",
+                VersionRelation::UpToDate => "about.up_to_date",
+                VersionRelation::DevelopmentBuild => "about.ahead_of_release",
+                VersionRelation::Unknown => "about.cannot_compare",
+            };
+            return release_message(lang, key, &result.latest_version);
+        }
+        FirmwareUpdateCheckState::Unavailable { target: checked } if checked == target => {
+            "about.no_firmware_download"
+        }
+        FirmwareUpdateCheckState::Failed {
+            target: checked, ..
+        } if checked == target => "about.check_failed",
+        _ => "about.not_checked",
+    };
+    tr_catalog(lang, key).to_owned()
+}
+
+fn firmware_result<'a>(
+    target: Option<&FirmwareReleaseTarget>,
+    state: &'a FirmwareUpdateCheckState,
+) -> Option<&'a FirmwareUpdateCheckResult> {
+    match state {
+        FirmwareUpdateCheckState::Ready {
+            target: checked,
+            result,
+        } if Some(checked) == target => Some(result),
+        _ => None,
+    }
+}
+
+fn device_overview_rows(
+    lang: Language,
+    info: &DeviceAboutInfo,
+    state: &FirmwareUpdateCheckState,
 ) -> Vec<AboutRow> {
-    vec![
-        localized_row(
+    let firmware = info
+        .firmware_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let mut rows = vec![about_row(
+        lang,
+        "about.installed_firmware",
+        "about.installed_firmware_tip",
+        firmware.unwrap_or_else(|| tr_catalog(lang, "about.firmware_unknown")),
+    )];
+    if let Some(target) = &info.firmware_update_target {
+        rows.push(about_row(
             lang,
-            "Приложение",
-            "Application",
-            "Название программы",
-            "Application name",
-            "AK Configurator",
-        ),
-        localized_monospace_row(
+            "about.firmware_updates",
+            "about.firmware_updates_tip",
+            firmware_update_summary(lang, target, state),
+        ));
+        if firmware_result(Some(target), state).is_some() {
+            rows.push(about_row(
+                lang,
+                "about.before_flashing",
+                "about.backup_tip",
+                tr_catalog(lang, "about.backup_layout"),
+            ));
+        }
+    }
+    if let Some(battery) = info.battery_halves {
+        for ((value, powered), (name, tip)) in battery.readings().into_iter().zip([
+            ("about.left_charge", "about.left_charge_tip"),
+            ("about.right_charge", "about.right_charge_tip"),
+        ]) {
+            let usb = tr_catalog(lang, "about.usb_power_connected");
+            let summary = match (value, powered == Some(true)) {
+                (Some(value), true) => {
+                    format!("{} · {usb}", battery_percent_text(lang, Some(value)))
+                }
+                (None, true) => usb.to_owned(),
+                (Some(value), false) => battery_percent_text(lang, Some(value)),
+                (None, false) => continue,
+            };
+            rows.push(about_row(lang, name, tip, summary));
+        }
+    }
+    rows
+}
+
+fn app_support_rows(lang: Language, state: &UpdateCheckState) -> Vec<AboutRow> {
+    let mut rows = vec![
+        about_row(
             lang,
-            "Версия",
-            "Version",
-            "Версия из Cargo package metadata",
-            "Version from Cargo package metadata",
-            env!("CARGO_PKG_VERSION"),
+            "about.platform",
+            "about.platform_tip",
+            crate::app::current_platform_label(),
         ),
-        localized_row(
+        about_row(
             lang,
-            "Платформа",
-            "Platform",
-            "ОС и архитектура текущей сборки",
-            "OS and architecture of this build",
-            update_platform_text(update_check),
+            "about.build",
+            "about.build_tip",
+            crate::app::current_build_label(),
         ),
-        localized_monospace_row(
+    ];
+    if let UpdateCheckState::Failed(error) = state {
+        rows.push(about_row(
             lang,
-            "Последний релиз",
-            "Latest release",
-            "Последняя версия на GitHub Releases",
-            "Latest version on GitHub Releases",
-            latest_release_text(lang, update_check),
-        ),
-        localized_row(
-            lang,
-            "Статус обновления",
-            "Update status",
-            "Результат проверки обновлений",
-            "Update check result",
-            update_status_text(lang, update_check),
-        ),
-        localized_row(
-            lang,
-            "Файл обновления",
-            "Update file",
-            "Подходящий файл релиза для этой ОС",
-            "Release asset selected for this OS",
-            update_asset_text(lang, update_check),
-        ),
-    ]
-}
-
-fn update_platform_text(update_check: &UpdateCheckState) -> String {
-    match update_check {
-        UpdateCheckState::Ready(result) => result.platform_label.clone(),
-        _ => crate::app::current_platform_label(),
+            "about.error",
+            "about.error_tip",
+            error.as_str(),
+        ));
     }
-}
-
-fn latest_release_text(lang: crate::i18n::Language, update_check: &UpdateCheckState) -> String {
-    match update_check {
-        UpdateCheckState::Ready(result) => result.latest_version.clone(),
-        #[cfg(test)]
-        UpdateCheckState::Checking { .. } => match lang {
-            crate::i18n::Language::Russian => "проверяется".to_owned(),
-            crate::i18n::Language::English => "checking".to_owned(),
-        },
-        _ => not_reported(lang).to_owned(),
-    }
-}
-
-fn update_status_text(lang: crate::i18n::Language, update_check: &UpdateCheckState) -> String {
-    match update_check {
-        UpdateCheckState::Idle => match lang {
-            crate::i18n::Language::Russian => "не проверялось".to_owned(),
-            crate::i18n::Language::English => "not checked".to_owned(),
-        },
-        #[cfg(test)]
-        UpdateCheckState::Checking { .. } => match lang {
-            crate::i18n::Language::Russian => "проверяем GitHub Releases".to_owned(),
-            crate::i18n::Language::English => "checking GitHub Releases".to_owned(),
-        },
-        UpdateCheckState::Ready(result) => match result.relation {
-            VersionRelation::UpdateAvailable => match lang {
-                crate::i18n::Language::Russian => "доступно обновление".to_owned(),
-                crate::i18n::Language::English => "update available".to_owned(),
-            },
-            VersionRelation::UpToDate => match lang {
-                crate::i18n::Language::Russian => "актуальная версия".to_owned(),
-                crate::i18n::Language::English => "up to date".to_owned(),
-            },
-            VersionRelation::DevelopmentBuild => match lang {
-                crate::i18n::Language::Russian => "локальная сборка новее релиза".to_owned(),
-                crate::i18n::Language::English => "local build is newer than latest".to_owned(),
-            },
-        },
-        UpdateCheckState::Failed(error) => match lang {
-            crate::i18n::Language::Russian => format!("ошибка: {error}"),
-            crate::i18n::Language::English => format!("error: {error}"),
-        },
-    }
-}
-
-fn update_asset_text(lang: crate::i18n::Language, update_check: &UpdateCheckState) -> String {
-    match update_check {
-        UpdateCheckState::Ready(result) => match &result.asset {
-            UpdateAssetState::Available(asset) => asset.name.clone(),
-            #[cfg(test)]
-            UpdateAssetState::MetadataUnavailable => match lang {
-                crate::i18n::Language::Russian => "данные о файле недоступны".to_owned(),
-                crate::i18n::Language::English => "file metadata unavailable".to_owned(),
-            },
-            #[cfg(test)]
-            UpdateAssetState::MissingForPlatform => match lang {
-                crate::i18n::Language::Russian => "нет файла для этой ОС".to_owned(),
-                crate::i18n::Language::English => "no file for this OS".to_owned(),
-            },
-        },
-        _ => not_reported(lang).to_owned(),
-    }
-}
-
-fn check_updates_label(lang: crate::i18n::Language, checking: bool) -> &'static str {
-    match (lang, checking) {
-        (crate::i18n::Language::Russian, true) => "Проверяем...",
-        (crate::i18n::Language::Russian, false) => "Проверить",
-        (crate::i18n::Language::English, true) => "Checking...",
-        (crate::i18n::Language::English, false) => "Check",
-    }
-}
-
-fn download_update_label(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Скачать",
-        crate::i18n::Language::English => "Download",
-    }
-}
-
-fn changelog_label(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Changelog",
-        crate::i18n::Language::English => "Changelog",
-    }
-}
-
-fn changelog_tooltip(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Открывает changelog релиза на GitHub",
-        crate::i18n::Language::English => "Opens the GitHub release changelog",
-    }
-}
-
-fn browser_open_failed(lang: crate::i18n::Language) -> &'static str {
-    match lang {
-        crate::i18n::Language::Russian => "Не удалось открыть ссылку в браузере",
-        crate::i18n::Language::English => "Failed to open link in the browser",
-    }
+    rows
 }
 
 fn draw_about_rows(
     ui: &mut egui::Ui,
     id_salt: &'static str,
-    metrics: crate::ui_style::ResponsiveMetrics,
-    rows: &[AboutRow],
+    lang: Language,
+    overview: Vec<AboutRow>,
+    support: impl FnOnce() -> Vec<AboutRow>,
     bottom_reserve: f32,
 ) -> egui::Rect {
+    use crate::ui_style::{
+        allocate_ui_at_rect, modern_button, paint_floating_scrollbar_handle,
+        settings_list_row_with_tooltip, ResponsiveMetrics,
+    };
+    let metrics = ResponsiveMetrics::from_ctx(ui.ctx());
+    let details_id = ui.make_persistent_id((id_salt, "show_support"));
+    let expanded = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(details_id))
+        .unwrap_or(false);
+    let details_index = overview.len();
+    let mut rows = overview.into_iter().map(Some).collect::<Vec<_>>();
+    rows.push(None);
+    if expanded {
+        rows.extend(support().into_iter().map(Some));
+    }
     let list =
         allocate_adaptive_settings_list_viewport(ui, id_salt, metrics, rows.len(), bottom_reserve);
-
-    crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
+    let mut toggle = false;
+    allocate_ui_at_rect(ui, list.content_rect, |ui| {
         ui.set_clip_rect(list.viewport);
         ui.set_min_size(list.content_rect.size());
         ui.spacing_mut().item_spacing.y = 0.0;
         let tooltip_enabled = !list.suppress_tooltips;
-        let control_width = metrics.value(248.0);
+        let control_width = (list.row_content_width * 0.57).min(metrics.value(385.0));
         for row in &rows[list.first_visible_row..list.last_visible_row] {
-            crate::ui_style::settings_list_row_with_tooltip(
+            let (label, tooltip) = match row {
+                Some(row) => (row.label, row.tooltip),
+                None => (
+                    tr_catalog(lang, "about.support_details"),
+                    tr_catalog(lang, "about.support_details_tip"),
+                ),
+            };
+            settings_list_row_with_tooltip(
                 ui,
-                egui::vec2(list.row_content_width, list.row_height),
-                row.label,
+                list.row_content_width,
+                list.row_height,
+                label,
                 true,
-                tooltip_enabled.then_some(row.tooltip),
+                tooltip_enabled.then_some(tooltip),
                 control_width,
                 |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let mut text = RichText::new(row.value.as_str())
-                            .size(metrics.value(12.0))
-                            .color(ui.visuals().text_color());
-                        if row.monospace {
-                            text = text.monospace();
-                        }
-                        let resp = ui.add(egui::Label::new(text).truncate());
-                        if row.value.chars().count() > 20 {
-                            resp.on_hover_text(row.value.as_str());
+                        if let Some(row) = row {
+                            let mut text = RichText::new(row.value.as_str())
+                                .size(metrics.settings_control_font_size());
+                            if row.monospace {
+                                text = text.monospace();
+                            }
+                            ui.add(
+                                egui::Label::new(text)
+                                    .truncate()
+                                    .show_tooltip_when_elided(tooltip_enabled),
+                            );
+                        } else {
+                            let caption = tr_catalog(
+                                lang,
+                                if expanded {
+                                    "about.hide_details"
+                                } else {
+                                    "about.show_details"
+                                },
+                            );
+                            let size = egui::vec2(
+                                metrics.value(94.0).min(ui.available_width()),
+                                metrics.settings_control_height(),
+                            );
+                            toggle = modern_button(ui, caption, size, true).clicked();
                         }
                     });
                 },
             );
         }
     });
-
+    if toggle {
+        ui.ctx().data_mut(|d| d.insert_temp(details_id, !expanded));
+        // If a short window has only room for the disclosure, opening it
+        // should reveal the first actual support row instead of staying put.
+        if !expanded && details_index + 1 >= list.last_visible_row {
+            request_settings_list_row_visible(ui, id_salt, details_index + 1);
+        }
+        ui.ctx().request_repaint();
+    }
     if list.has_scrollbar {
-        crate::ui_style::paint_floating_scrollbar_handle(
+        paint_floating_scrollbar_handle(
             ui,
             list.track_rect,
             list.handle_height,
@@ -711,208 +670,189 @@ fn draw_about_rows(
             list.track_hovered,
         );
     }
-
     list.viewport
+}
+
+fn about_actions(
+    ui: &mut egui::Ui,
+    viewport: egui::Rect,
+    count: usize,
+    draw: impl FnOnce(&mut egui::Ui, egui::Vec2),
+) {
+    use crate::ui_style::{allocate_ui_at_rect, ResponsiveMetrics};
+    let metrics = ResponsiveMetrics::from_ctx(ui.ctx());
+    let gap = metrics.value(8.0);
+    let width = ((ui.available_width() - gap * (count - 1) as f32) / count as f32)
+        .clamp(0.0, metrics.value(132.0));
+    let size = egui::vec2(width, metrics.settings_control_height());
+    let rect = fixed_settings_action_bar_rect(viewport, metrics, size, count, gap);
+    allocate_ui_at_rect(ui, rect, |ui| {
+        ui.set_min_size(rect.size());
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            draw(ui, size);
+        });
+    });
+}
+
+fn about_action_reserve(ctx: &egui::Context) -> f32 {
+    let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ctx);
+    settings_action_bar_reserve(metrics, egui::vec2(0.0, metrics.settings_control_height()))
+}
+
+fn update_button(ui: &mut egui::Ui, lang: Language, size: egui::Vec2, checking: bool) -> bool {
+    let label = tr_catalog(
+        lang,
+        if checking {
+            "about.checking_button"
+        } else {
+            "about.check_updates"
+        },
+    );
+    crate::ui_style::modern_button(ui, label, size, !checking).clicked()
+}
+
+fn browser_button(
+    ui: &mut egui::Ui,
+    lang: Language,
+    size: egui::Vec2,
+    label: &'static str,
+    tooltip: &'static str,
+    url: &str,
+    status: &mut String,
+) {
+    if crate::ui_style::modern_button(ui, tr_catalog(lang, label), size, true)
+        .on_hover_text(tr_catalog(lang, tooltip))
+        .clicked()
+        && !crate::app::open_url_in_browser(url)
+    {
+        *status = tr_catalog(lang, "about.browser_failed").to_owned();
+    }
 }
 
 impl EntropyApp {
     pub(super) fn draw_about_device_page(&mut self, ui: &mut egui::Ui, content_rect: egui::Rect) {
         let lang = self.app_settings.language;
-        let dark = ui.visuals().dark_mode;
-        let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
-        let Some(info) = self.device_about_info.clone() else {
-            crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-                crate::ui_style::modal_empty_state(
-                    ui,
-                    about_empty_title(lang),
-                    Some(about_empty_detail(lang)),
-                );
-            });
+        let Some(info) = self.device_about_info.as_ref() else {
+            settings_page(
+                ui,
+                content_rect,
+                tr_catalog(lang, "about.no_keyboard"),
+                tr_catalog(lang, "about.connect_keyboard"),
+                |_| {},
+            );
             return;
         };
-
-        let title = about_title(
-            lang,
-            crate::device::product_display_name(info.vendor_id, info.product_id, &info.product),
-        );
-        let rows = device_about_rows(lang, &info, &self.firmware_update_check);
-        let firmware_update_supported = info.firmware_update_target.is_some();
-
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(metrics.value(18.0));
-                ui.label(RichText::new(title).size(metrics.value(18.0)).strong());
-                ui.add_space(metrics.value(6.0));
-                ui.label(
-                    RichText::new(device_about_description(lang))
-                        .size(metrics.value(13.0))
-                        .color(app_muted_text(dark)),
-                );
-                ui.add_space(metrics.value(24.0));
-                let bottom_reserve = if firmware_update_supported {
-                    metrics.value(54.0)
+        let title = about_title(lang, device_model(info));
+        let target = info.firmware_update_target.as_ref();
+        let supported = target.is_some();
+        let retry_target = target.cloned();
+        let checking = supported
+            && matches!(&self.firmware_update_check,
+            FirmwareUpdateCheckState::Checking { target: checked, .. } if Some(checked) == target);
+        let ready = firmware_result(target, &self.firmware_update_check).cloned();
+        let overview = device_overview_rows(lang, info, &self.firmware_update_check);
+        let support = || {
+            let mut rows = device_support_rows(lang, info);
+            if let FirmwareUpdateCheckState::Failed {
+                target: checked,
+                error,
+            } = &self.firmware_update_check
+            {
+                if Some(checked) == target {
+                    rows.insert(
+                        0,
+                        about_row(lang, "about.error", "about.error_tip", error.as_str()),
+                    );
+                }
+            }
+            rows
+        };
+        let mut retry = false;
+        settings_page(
+            ui,
+            content_rect,
+            &title,
+            tr_catalog(lang, "about.device_description"),
+            |ui| {
+                let reserve = if supported {
+                    about_action_reserve(ui.ctx())
                 } else {
                     0.0
                 };
-                let list_viewport =
-                    draw_about_rows(ui, "about_device", metrics, &rows, bottom_reserve);
-                if !firmware_update_supported {
-                    return;
+                let viewport =
+                    draw_about_rows(ui, "about_device", lang, overview, support, reserve);
+                if supported {
+                    about_actions(
+                        ui,
+                        viewport,
+                        1 + 2 * usize::from(ready.is_some()),
+                        |ui, size| {
+                            retry = update_button(ui, lang, size, checking);
+                            if let Some(result) = &ready {
+                                browser_button(
+                                    ui,
+                                    lang,
+                                    size,
+                                    "about.release_notes",
+                                    "about.firmware_notes_tip",
+                                    &result.release_url,
+                                    &mut self.status_msg,
+                                );
+                                browser_button(
+                                    ui,
+                                    lang,
+                                    size,
+                                    "about.download",
+                                    "about.backup_tip",
+                                    &result.asset.url,
+                                    &mut self.status_msg,
+                                );
+                            }
+                        },
+                    );
                 }
-                let firmware_checking = matches!(
-                    self.firmware_update_check,
-                    FirmwareUpdateCheckState::Checking { .. }
-                );
-                let firmware_ready = match &self.firmware_update_check {
-                    FirmwareUpdateCheckState::Ready { target, result }
-                        if info.firmware_update_target.as_ref() == Some(target) =>
-                    {
-                        Some(result.clone())
-                    }
-                    _ => None,
-                };
-                let button_size = egui::vec2(metrics.value(132.0), metrics.value(32.0));
-                let button_gap = metrics.value(8.0);
-                let button_count = 1 + 2 * usize::from(firmware_ready.is_some());
-                let actions_width = button_size.x * button_count as f32
-                    + button_gap * button_count.saturating_sub(1) as f32;
-                let actions_rect = egui::Rect::from_center_size(
-                    egui::pos2(
-                        list_viewport.center().x,
-                        list_viewport.bottom() + metrics.value(34.0),
-                    ),
-                    egui::vec2(actions_width, button_size.y),
-                );
-                crate::ui_style::allocate_ui_at_rect(ui, actions_rect, |ui| {
-                    ui.set_min_size(actions_rect.size());
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = button_gap;
-                        if crate::ui_style::modern_button(
-                            ui,
-                            check_updates_label(lang, firmware_checking),
-                            button_size,
-                            !firmware_checking,
-                        )
-                        .clicked()
-                        {
-                            self.firmware_update_check = crate::app::retry_firmware_update_check(
-                                &self.firmware_update_check,
-                            );
-                        }
-
-                        if let Some(result) = firmware_ready {
-                            if crate::ui_style::modern_button(
-                                ui,
-                                download_update_label(lang),
-                                button_size,
-                                true,
-                            )
-                            .clicked()
-                                && !crate::app::open_url_in_browser(&result.asset.url)
-                            {
-                                self.status_msg = browser_open_failed(lang).to_owned();
-                            }
-
-                            if crate::ui_style::modern_button(
-                                ui,
-                                changelog_label(lang),
-                                button_size,
-                                true,
-                            )
-                            .on_hover_text(changelog_tooltip(lang))
-                            .clicked()
-                                && !crate::app::open_url_in_browser(&result.release_url)
-                            {
-                                self.status_msg = browser_open_failed(lang).to_owned();
-                            }
-                        }
-                    });
-                });
-            });
-        });
+            },
+        );
+        if retry {
+            self.firmware_update_check = crate::app::start_firmware_update_check(retry_target);
+        }
     }
 
     pub(super) fn draw_about_entropy_page(&mut self, ui: &mut egui::Ui, content_rect: egui::Rect) {
         let lang = self.app_settings.language;
-        let dark = ui.visuals().dark_mode;
-        let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
-        let rows = about_entropy_update_rows(lang, &self.update_check);
-
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(metrics.value(18.0));
-                ui.label(
-                    RichText::new(about_entropy_title(lang))
-                        .size(metrics.value(18.0))
-                        .strong(),
-                );
-                ui.add_space(metrics.value(6.0));
-                ui.label(
-                    RichText::new(about_entropy_description(lang))
-                        .size(metrics.value(13.0))
-                        .color(app_muted_text(dark)),
-                );
-                ui.add_space(metrics.value(24.0));
-                let list_viewport =
-                    draw_about_rows(ui, "about_entropy", metrics, &rows, metrics.value(54.0));
-
-                let licenses_id = ui.make_persistent_id("font_licenses");
-                let mut show_licenses = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<bool>(licenses_id))
-                    .unwrap_or(false);
-                if show_licenses {
-                    egui::Window::new(crate::i18n::tr_catalog(
-                        lang,
-                        "display_settings.font_licenses",
-                    ))
-                    .open(&mut show_licenses)
-                    .default_size(egui::vec2(650.0, 450.0))
-                    .show(ui.ctx(), |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+        let flatpak_updates = crate::app::app_updates_managed_by_flatpak();
+        let subtitle = tr_catalog_format(
+            lang,
+            "about.app_version",
+            &[("version", env!("CARGO_PKG_VERSION"))],
+        );
+        settings_page(ui, content_rect, "AK Configurator", &subtitle, |ui| {
+            let width = crate::ui_style::settings_page_list_width(ui);
+            let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+            egui::ScrollArea::vertical()
+                .id_salt("about_app_content")
+                .max_height(ui.available_height())
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    if flatpak_updates {
+                        ui.label(tr_catalog(lang, "about.app_updates_flatpak"));
+                    } else {
+                        self.app_update_runtime.draw(ui, lang, &mut self.update_check, self.ak820_demo);
+                    }
+                    ui.add_space(metrics.value(20.0));
+                    ui.weak(match lang {
+                        Language::Russian => "На основе Entropy · GPL-3.0-or-later",
+                        Language::English => "Based on Entropy · GPL-3.0-or-later",
+                    });
+                    ui.collapsing(tr_catalog(lang, "about.licenses"), |ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            ui.label(include_str!("../../LICENSE"));
+                            ui.separator();
                             ui.label(include_str!("../../assets/FONT-LICENSES.txt"));
                         });
                     });
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(licenses_id, show_licenses));
-                }
-                let button_size = egui::vec2(metrics.value(166.0), metrics.value(32.0));
-                let actions_rect = egui::Rect::from_center_size(
-                    egui::pos2(
-                        list_viewport.center().x,
-                        list_viewport.bottom() + metrics.value(34.0),
-                    ),
-                    egui::vec2(button_size.x * 2.0 + metrics.value(8.0), button_size.y),
-                );
-                crate::ui_style::allocate_ui_at_rect(ui, actions_rect, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if crate::ui_style::modern_button(
-                            ui,
-                            crate::i18n::tr_catalog(lang, "display_settings.font_licenses"),
-                            button_size,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            ui.ctx().data_mut(|d| d.insert_temp(licenses_id, true));
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        if crate::ui_style::modern_button(
-                            ui,
-                            match lang {
-                                crate::i18n::Language::Russian => "Обновления приложения",
-                                crate::i18n::Language::English => "Application updates",
-                            },
-                            button_size,
-                            true,
-                        )
-                        .clicked()
-                        {
-                            self.app_update_runtime.open = true;
-                        }
-                    });
                 });
-            });
         });
     }
 }
@@ -921,34 +861,27 @@ impl EntropyApp {
 mod tests {
     use super::*;
 
-    #[test]
-    fn beta4_caps_word_language_readback_is_localized_in_about_device() {
-        for (lang, expected_label, expected_value) in [
-            (
-                crate::i18n::Language::English,
-                "Caps Word language",
-                "Russian",
-            ),
-            (crate::i18n::Language::Russian, "Язык Caps Word", "Русский"),
-        ] {
-            let info = DeviceAboutInfo {
-                caps_word_ruleset: Some(1),
-                ..Default::default()
-            };
-            let rows = device_about_rows(lang, &info, &FirmwareUpdateCheckState::Unsupported);
-            let row = rows.iter().find(|row| row.label == expected_label).unwrap();
-            assert_eq!(row.value, expected_value);
-        }
-    }
-
     fn update_state(asset: UpdateAssetState) -> UpdateCheckState {
         UpdateCheckState::Ready(UpdateCheckResult {
+            platform_label: crate::app::current_platform_label(),
             latest_version: "v0.3.21".to_owned(),
             release_url: "https://github.com/ergohaven/entropy/releases/tag/v0.3.21".to_owned(),
-            platform_label: "Linux x86_64".to_owned(),
             asset,
             relation: VersionRelation::UpdateAvailable,
         })
+    }
+
+    #[test]
+    fn k03_qube_presentation_about_distinguishes_model_from_usb_metadata() {
+        let info = DeviceAboutInfo {
+            vendor_id: 0xE126,
+            product_id: 0x0070,
+            product: "K:03".into(),
+            definition_product_name: Some("K03 (Qube)"),
+            ..Default::default()
+        };
+        assert_eq!(device_model(&info), "K03 (Qube)");
+        assert_eq!(info.product, "K:03");
     }
 
     #[test]
@@ -964,14 +897,13 @@ mod tests {
                 crate::i18n::Language::English,
                 crate::i18n::Language::Russian,
             ] {
-                let rows = device_about_rows(lang, &info, &FirmwareUpdateCheckState::Unsupported);
-                assert_eq!(rows[1].value, "Macropad", "reported {product}");
+                assert_eq!(device_model(&info), "Macropad", "reported {product}");
                 let ctx = egui::Context::default();
                 let cc = eframe::CreationContext::_new_kittest(ctx.clone());
                 let mut app = EntropyApp::new(&cc);
                 app.app_settings.language = lang;
                 app.device_about_info = Some(info.clone());
-                let output = ctx.run_ui(
+                let output = crate::app::discard_texture_deltas(ctx.run_pass(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -979,12 +911,14 @@ mod tests {
                         )),
                         ..Default::default()
                     },
-                    |root_ui| {
-                        egui::CentralPanel::default().show_inside(root_ui, |ui| {
-                            app.draw_about_device_page(ui, ui.max_rect());
+                    |ctx| {
+                        ctx.root_ui(|ui| {
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                app.draw_about_device_page(ui, ui.max_rect());
+                            })
                         });
                     },
-                );
+                ));
                 let texts = output
                     .shapes
                     .iter()
@@ -1026,81 +960,165 @@ mod tests {
         assert!(macro_ext_keycodes_status(crate::i18n::Language::English, &info).contains("RMK"));
     }
 
+    fn value_of<'a>(rows: &'a [AboutRow], label: &str) -> Option<&'a str> {
+        rows.iter()
+            .find(|row| row.label == label)
+            .map(|row| row.value.as_str())
+    }
+
     #[test]
-    fn update_asset_text_distinguishes_missing_metadata_from_missing_asset() {
+    fn a_rynk_board_shows_its_protocol_revision_and_caps_instead_of_vial() {
+        use rmk_types_rynk::protocol::rynk::ergohaven::caps;
+        let info = DeviceAboutInfo {
+            keyboard_id: 0x0123_4567_89AB_CDEF,
+            qmk_settings: true,
+            rynk: Some(RynkAboutInfo {
+                revision: 2,
+                caps: caps::UNIVERSAL_SYMBOLS
+                    | caps::RUSSIAN_LETTERS
+                    | caps::HOST_TIME
+                    | caps::HOST_KEYBOARD_LAYOUT
+                    | caps::STAGED_WRITES,
+            }),
+            ..Default::default()
+        };
+        let version = rmk_types_rynk::protocol::rynk::ProtocolVersion::CURRENT;
+        let protocol = format!("Rynk {}.{}", version.major, version.minor);
+
+        let rows = device_support_rows(crate::i18n::Language::English, &info);
+        for vial in ["VIA protocol", "Vial protocol", "Vial keyboard ID"] {
+            assert_eq!(value_of(&rows, vial), None, "{vial} is not a Rynk row");
+        }
+        assert_eq!(value_of(&rows, "Protocol"), Some(protocol.as_str()));
+        assert_eq!(value_of(&rows, "Ergohaven revision"), Some("2"));
+        assert_eq!(value_of(&rows, "Keyboard ID"), Some("0123456789ABCDEF"));
         assert_eq!(
-            update_asset_text(
-                crate::i18n::Language::English,
-                &update_state(UpdateAssetState::MetadataUnavailable)
-            ),
-            "file metadata unavailable"
+            value_of(&rows, "Universal Symbols"),
+            Some("yes, with Russian letters")
+        );
+        assert_eq!(value_of(&rows, "Host data"), Some("time, layout"));
+        assert_eq!(value_of(&rows, "Battery of both halves"), Some("no"));
+        assert_eq!(value_of(&rows, "Layout options"), Some("no"));
+        assert_eq!(value_of(&rows, "Staged writes"), Some("yes"));
+        let settings = rows.iter().find(|row| row.label == "QMK Settings").unwrap();
+        assert!(settings.tooltip.contains("Rynk"), "{}", settings.tooltip);
+
+        let rows = device_support_rows(crate::i18n::Language::Russian, &info);
+        assert_eq!(value_of(&rows, "Протокол"), Some(protocol.as_str()));
+        assert_eq!(value_of(&rows, "ID клавиатуры"), Some("0123456789ABCDEF"));
+        assert_eq!(
+            value_of(&rows, "Universal Symbols"),
+            Some("да, с русскими буквами")
         );
         assert_eq!(
-            update_asset_text(
-                crate::i18n::Language::English,
-                &update_state(UpdateAssetState::MissingForPlatform)
-            ),
-            "no file for this OS"
-        );
-        assert_eq!(
-            update_asset_text(
-                crate::i18n::Language::Russian,
-                &update_state(UpdateAssetState::MetadataUnavailable)
-            ),
-            "данные о файле недоступны"
+            value_of(&rows, "Данные от компьютера"),
+            Some("время, раскладка")
         );
     }
 
     #[test]
-    fn firmware_rows_are_hidden_for_unsupported_devices() {
-        let info = DeviceAboutInfo::default();
-        let rows = device_about_rows(
-            crate::i18n::Language::English,
-            &info,
-            &FirmwareUpdateCheckState::Unsupported,
+    fn a_vial_board_keeps_its_protocol_rows() {
+        let info = DeviceAboutInfo {
+            via_protocol: 9,
+            vial_protocol: 6,
+            keyboard_id: 0x0123_4567_89AB_CDEF,
+            ..Default::default()
+        };
+        let rows = device_support_rows(crate::i18n::Language::English, &info);
+        assert_eq!(value_of(&rows, "VIA protocol"), Some("9"));
+        assert_eq!(value_of(&rows, "Vial protocol"), Some("6"));
+        assert_eq!(
+            value_of(&rows, "Vial keyboard ID"),
+            Some("0123456789ABCDEF")
         );
-
-        assert!(!rows.iter().any(|row| row.label == "Latest firmware"));
-        assert!(!rows.iter().any(|row| row.label == "Firmware package"));
+        for rynk in [
+            "Protocol",
+            "Ergohaven revision",
+            "Host data",
+            "Staged writes",
+        ] {
+            assert_eq!(value_of(&rows, rynk), None, "{rynk} is a Rynk row");
+        }
+        let settings = rows.iter().find(|row| row.label == "QMK Settings").unwrap();
+        assert_eq!(settings.tooltip, "Vial QMK Settings support");
     }
 
     #[test]
-    fn firmware_rows_show_matching_release_package() {
+    fn update_summary_distinguishes_missing_download_from_missing_metadata() {
+        for lang in [Language::English, Language::Russian] {
+            for (asset, key) in [
+                (
+                    #[cfg(test)]
+                    UpdateAssetState::MissingForPlatform,
+                    "about.no_download_for_platform",
+                ),
+                (
+                    #[cfg(test)]
+                    UpdateAssetState::MetadataUnavailable,
+                    "about.release_available",
+                ),
+            ] {
+                assert_eq!(
+                    app_update_summary(lang, &update_state(asset)),
+                    release_message(lang, key, "0.3.21")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn device_overview_keeps_diagnostics_private_until_disclosed() {
+        let info = DeviceAboutInfo {
+            product: "K04".into(),
+            firmware_version: Some("0.4".into()),
+            ..Default::default()
+        };
+        let lang = Language::English;
+        let rows = device_overview_rows(lang, &info, &FirmwareUpdateCheckState::Unsupported);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].value, "0.4");
+        assert!(value_of(&rows, "VID").is_none());
+        assert!(value_of(&device_support_rows(lang, &info), "VID").is_some());
+    }
+
+    #[test]
+    fn a_matching_firmware_download_keeps_the_backup_warning_visible() {
         let target = FirmwareReleaseTarget {
-            current_version: "0.1.5".to_owned(),
-            asset_prefix: "k04".to_owned(),
+            family: FirmwareReleaseFamily::Rmk,
+            current_version: "0.4".into(),
+            asset_prefix: "k04".into(),
         };
         let info = DeviceAboutInfo {
             firmware_update_target: Some(target.clone()),
             ..Default::default()
         };
-        let state = FirmwareUpdateCheckState::Ready {
+        let state = |target| FirmwareUpdateCheckState::Ready {
             target,
             result: FirmwareUpdateCheckResult {
-                latest_version: "v0.1.6".to_owned(),
-                release_url: "https://github.com/ergohaven/rmk/releases/tag/v0.1.6".to_owned(),
+                latest_version: "v0.5".into(),
+                release_url: String::new(),
                 asset: UpdateAsset {
-                    name: "k04-v0.1.6.zip".to_owned(),
-                    url: "https://github.com/ergohaven/rmk/releases/download/v0.1.6/k04-v0.1.6.zip"
-                        .to_owned(),
+                    name: "k04.zip".into(),
+                    url: String::new(),
                 },
                 relation: VersionRelation::UpdateAvailable,
             },
         };
-
-        let rows = device_about_rows(crate::i18n::Language::English, &info, &state);
-
-        assert_eq!(
-            rows.iter()
-                .find(|row| row.label == "Latest firmware")
-                .map(|row| row.value.as_str()),
-            Some("v0.1.6")
-        );
-        assert_eq!(
-            rows.iter()
-                .find(|row| row.label == "Firmware package")
-                .map(|row| row.value.as_str()),
-            Some("k04-v0.1.6.zip")
-        );
+        for lang in [Language::English, Language::Russian] {
+            let rows = device_overview_rows(lang, &info, &state(target.clone()));
+            assert_eq!(
+                rows[1].value,
+                release_message(lang, "about.update_available", "0.5")
+            );
+            assert_eq!(rows[2].value, tr_catalog(lang, "about.backup_layout"));
+            assert!(value_of(&rows, "Firmware package").is_none());
+            let other = FirmwareReleaseTarget {
+                asset_prefix: "different".into(),
+                ..target.clone()
+            };
+            let stale = state(other);
+            assert!(firmware_result(Some(&target), &stale).is_none());
+            assert_eq!(device_overview_rows(lang, &info, &stale).len(), 2);
+        }
     }
 }

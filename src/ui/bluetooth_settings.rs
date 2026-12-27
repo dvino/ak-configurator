@@ -1,7 +1,9 @@
+use super::layer_led_settings_ui::led_palette_option;
 use super::*;
 
 #[derive(Clone, Copy)]
 enum BluetoothRow {
+    Group(&'static str),
     ChargeIndicator,
     ProfileColor(usize),
 }
@@ -13,7 +15,6 @@ impl EntropyApp {
         content_rect: egui::Rect,
     ) {
         let lang = self.app_settings.language;
-        let dark = ui.visuals().dark_mode;
         let hid_ready = {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -25,25 +26,12 @@ impl EntropyApp {
             }
         };
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr_catalog(lang, "bluetooth_settings.title"))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr_catalog(
-                        lang,
-                        "bluetooth_settings.description",
-                    ))
-                    .size(13.0)
-                    .color(app_muted_text(dark)),
-                );
-                ui.add_space(24.0);
-
+        settings_page(
+            ui,
+            content_rect,
+            crate::i18n::tr_catalog(lang, "bluetooth_settings.title"),
+            crate::i18n::tr_catalog(lang, "bluetooth_settings.description"),
+            |ui| {
                 if !self.bluetooth_settings.supported {
                     crate::ui_style::modal_empty_state(
                         ui,
@@ -96,14 +84,25 @@ impl EntropyApp {
                         list.track_hovered,
                     );
                 }
-            });
-        });
+            },
+        );
     }
 
     fn bluetooth_rows(&self) -> Vec<BluetoothRow> {
         let mut rows = Vec::with_capacity(self.bluetooth_settings.row_count());
-        if self.bluetooth_settings.charge_indicator.is_some() {
+        let has_charge_indicator = self.bluetooth_settings.charge_indicator.is_some();
+        let has_profiles = !self.bluetooth_settings.profile_colors.is_empty();
+        let show_groups = has_charge_indicator && has_profiles;
+        if has_charge_indicator {
+            if show_groups {
+                rows.push(BluetoothRow::Group("device_sections.charging"));
+            }
             rows.push(BluetoothRow::ChargeIndicator);
+        }
+        if show_groups {
+            rows.push(BluetoothRow::Group(
+                "device_sections.bluetooth_profile_colors",
+            ));
         }
         rows.extend(
             (0..self.bluetooth_settings.profile_colors.len()).map(BluetoothRow::ProfileColor),
@@ -119,7 +118,7 @@ impl EntropyApp {
         suppress_tooltips: bool,
         rows: &[BluetoothRow],
     ) {
-        let content_width = metrics.settings_row_content_width();
+        let content_width = ui.available_width();
         let row_height = metrics.settings_row_height();
         let dropdown_width = metrics.value(156.0);
         let switch_width = metrics.value(46.0);
@@ -130,6 +129,14 @@ impl EntropyApp {
                 continue;
             };
             match row {
+                BluetoothRow::Group(key) => {
+                    crate::ui_style::settings_list_group_heading(
+                        ui,
+                        content_width,
+                        row_height,
+                        crate::i18n::tr_catalog(self.app_settings.language, key),
+                    );
+                }
                 BluetoothRow::ChargeIndicator => {
                     let Some(setting) = self.bluetooth_settings.charge_indicator else {
                         continue;
@@ -137,7 +144,8 @@ impl EntropyApp {
                     let mut enabled = setting.value;
                     crate::ui_style::settings_list_row_with_tooltip(
                         ui,
-                        egui::vec2(content_width, row_height),
+                        content_width,
+                        row_height,
                         crate::i18n::tr_catalog(
                             self.app_settings.language,
                             "bluetooth_settings.charge_indicator",
@@ -170,9 +178,8 @@ impl EntropyApp {
                     else {
                         continue;
                     };
-                    let variants = self.bluetooth_variant_labels(&profile.setting.variants);
                     let profile_text = profile.profile.to_string();
-                    self.draw_bluetooth_select_row(
+                    self.draw_bluetooth_color_row(
                         ui,
                         content_width,
                         row_height,
@@ -192,22 +199,14 @@ impl EntropyApp {
                             ))
                         },
                         profile.setting,
-                        variants,
                     );
                 }
             }
         }
     }
 
-    fn bluetooth_variant_labels(&self, variants: &[String]) -> Vec<String> {
-        variants
-            .iter()
-            .map(|variant| crate::i18n::tr_text(self.app_settings.language, variant))
-            .collect()
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn draw_bluetooth_select_row(
+    fn draw_bluetooth_color_row(
         &mut self,
         ui: &mut egui::Ui,
         content_width: f32,
@@ -216,28 +215,52 @@ impl EntropyApp {
         label: String,
         tooltip: Option<String>,
         setting: BluetoothSelectSetting,
-        variants: Vec<String>,
     ) {
         let dark = ui.visuals().dark_mode;
-        let selected_idx = (setting.value as usize).min(variants.len().saturating_sub(1));
+        let language = self.app_settings.language;
+        let scale = (row_height / 54.0).clamp(1.0, 1.12);
+        let palette = bluetooth_palette_for_variants(language, &setting.variants);
+        let selected_idx = (setting.value as usize).min(setting.variants.len().saturating_sub(1));
+        let control_width = if palette.is_some() {
+            crate::ui_style::settings_palette_swatch_size(scale).x
+        } else {
+            dropdown_width
+        };
         crate::ui_style::settings_list_row_with_tooltip(
             ui,
-            egui::vec2(content_width, row_height),
+            content_width,
+            row_height,
             label.as_str(),
             true,
             tooltip.as_deref(),
-            dropdown_width,
+            control_width,
             |ui| {
                 let dropdown_id =
                     ui.make_persistent_id(("bluetooth_setting_dropdown", setting.qsid));
-                let (_, picked) = Self::draw_touchpad_select_control(
-                    ui,
-                    dark,
-                    dropdown_id,
-                    selected_idx,
-                    &variants,
-                    dropdown_width,
-                );
+                let picked = if let Some(options) = palette.as_deref() {
+                    crate::ui_style::settings_palette_picker(
+                        ui,
+                        dropdown_id,
+                        scale,
+                        selected_idx,
+                        options,
+                    )
+                } else {
+                    let variants = setting
+                        .variants
+                        .iter()
+                        .map(|name| crate::i18n::tr_text(language, name))
+                        .collect::<Vec<_>>();
+                    Self::draw_touchpad_select_control(
+                        ui,
+                        dark,
+                        dropdown_id,
+                        selected_idx,
+                        &variants,
+                        dropdown_width,
+                    )
+                    .1
+                };
                 if let Some(picked) = picked {
                     self.write_bluetooth_select_setting(&setting, picked as u16);
                 }
@@ -247,23 +270,33 @@ impl EntropyApp {
 
     fn write_bluetooth_select_setting(&mut self, setting: &BluetoothSelectSetting, value: u16) {
         let value = value.min(setting.variants.len().saturating_sub(1) as u16);
-        if let Some(current) = self
-            .bluetooth_settings
-            .profile_colors
-            .iter_mut()
-            .find(|profile| profile.setting.qsid == setting.qsid)
-        {
-            current.setting.value = value;
-        }
-
         let Some(hid) = &self.hid_device else {
             return;
         };
+        if !setting.loaded {
+            let current = if setting.width > 1 {
+                hid.get_qmk_setting_u16(setting.qsid)
+            } else {
+                hid.get_qmk_setting_u8(setting.qsid).map(u16::from)
+            };
+            if current.is_err() {
+                self.status_msg = "Failed to reload Bluetooth color; reconnect the keyboard".into();
+                return;
+            }
+        }
         let result = if setting.width > 1 {
             hid.set_qmk_setting_u16(setting.qsid, value)
         } else {
             hid.set_qmk_setting_u8(setting.qsid, value.min(u8::MAX as u16) as u8)
         };
+        for p in &mut self.bluetooth_settings.profile_colors {
+            if p.setting.qsid == setting.qsid {
+                p.setting.loaded = result.is_ok();
+                if result.is_ok() {
+                    p.setting.value = value;
+                }
+            }
+        }
         if let Err(e) = result {
             self.status_msg = format!(
                 "Failed to save Bluetooth setting (qsid {}): {}",
@@ -304,6 +337,26 @@ impl EntropyApp {
             }
         }
     }
+}
+
+fn bluetooth_palette_for_variants(
+    language: crate::i18n::Language,
+    variants: &[String],
+) -> Option<Vec<crate::ui_style::SettingsPaletteOption>> {
+    // Firmware owns both the choice inventory and the value written. Look
+    // up the display color by its original name; never reorder the choices.
+    if variants.is_empty() {
+        return None;
+    }
+    variants
+        .iter()
+        .map(|name| {
+            let index = LAYER_LED_PALETTE
+                .iter()
+                .position(|known| known.eq_ignore_ascii_case(name))?;
+            Some(led_palette_option(language, index as u8))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -356,7 +409,7 @@ mod tests {
             supported: true,
             ..BluetoothSettingsState::default()
         };
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
 
         assert_eq!(
             app.start_vial_hid_operation(&ctx, VialHidOperation::BatteryRefresh),
@@ -365,16 +418,14 @@ mod tests {
         assert!(app.hid_device.is_none());
         assert!(app.vial_hid_task_active());
 
-        let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900.0, 700.0),
-            )),
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ui| {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 700.0),
+        ));
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(input, |ui| {
             app.draw_bluetooth_settings_page(ui, ui.max_rect());
-        });
+        }));
         let mut text = Vec::new();
         for clipped_shape in &output.shapes {
             collect_text(&clipped_shape.shape, &mut text);

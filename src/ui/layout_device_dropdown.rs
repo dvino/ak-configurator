@@ -22,14 +22,14 @@ fn layer_operations_submenu_rect(
     egui::Rect::from_min_size(egui::pos2(x, y), submenu_size)
 }
 
-fn entlayout_import_label(lang: crate::i18n::Language) -> &'static str {
+pub(super) fn entlayout_import_label(lang: crate::i18n::Language) -> &'static str {
     match lang {
         crate::i18n::Language::Russian => "Импорт раскладки",
         crate::i18n::Language::English => "Import layout",
     }
 }
 
-fn entlayout_export_label(lang: crate::i18n::Language) -> &'static str {
+pub(super) fn entlayout_export_label(lang: crate::i18n::Language) -> &'static str {
     match lang {
         crate::i18n::Language::Russian => "Экспорт раскладки",
         crate::i18n::Language::English => "Export layout",
@@ -43,7 +43,7 @@ fn layout_image_export_label(lang: crate::i18n::Language) -> &'static str {
     }
 }
 
-fn about_device_label(lang: crate::i18n::Language) -> &'static str {
+pub(super) fn about_device_label(lang: crate::i18n::Language) -> &'static str {
     match lang {
         crate::i18n::Language::Russian => "Об устройстве",
         crate::i18n::Language::English => "About device",
@@ -71,17 +71,30 @@ impl EntropyApp {
                 .data(|d| d.get_temp::<bool>(dropdown_id))
                 .unwrap_or(false);
             let device_count = self.device_manager.devices().len();
-            let show_key_legend_switcher = self.app_settings.key_legend_layout.is_multilingual();
-            // Rows in drawing order: the device list (or its placeholder) |
-            // key legend order, layer operations, show/hide keys | import, export, image
-            // (native builds only) | layout indicator, about device.
-            #[cfg(not(target_arch = "wasm32"))]
-            let (file_rows, file_dividers) = (3, 1);
-            #[cfg(target_arch = "wasm32")]
-            let (file_rows, file_dividers) = (0, 0);
-            let row_count =
-                device_count.max(1) + show_key_legend_switcher as usize + 3 + file_rows + 2;
-            let divider_count = 2 + file_dividers;
+            let loaded = self.layout.is_some();
+            let show_key_legend_switcher =
+                loaded && self.app_settings.key_legend_layout.is_multilingual();
+            let show_reread = cfg!(not(target_arch = "wasm32"))
+                && !self.ak820_demo
+                && self
+                    .selected_device
+                    .and_then(|i| self.device_manager.devices().get(i))
+                    .is_some_and(|dev| dev.is_ak820());
+            let show_import = loaded && !self.keycode_picker.ak820_profile;
+            let project_label = crate::i18n::tr_catalog(lang, "ak820_ui.project");
+            let reread_label = crate::i18n::tr_catalog(lang, "ak820_ui.reread");
+            let file_rows = if cfg!(target_arch = "wasm32") {
+                0
+            } else {
+                self.ak820_demo as usize + 2 * show_import as usize + loaded as usize
+            };
+            let row_count = device_count.max(1)
+                + show_reread as usize
+                + show_key_legend_switcher as usize
+                + 3 * loaded as usize
+                + file_rows
+                + 1;
+            let divider_count = loaded as usize + usize::from(file_rows > 0) + 1;
             let mut device_menu_labels: Vec<String> = if self.device_manager.devices().is_empty() {
                 vec![crate::i18n::tr(lang, TrKey::NoDevicesFound).to_owned()]
             } else {
@@ -98,9 +111,12 @@ impl EntropyApp {
                     })
                     .collect()
             };
+            if show_reread {
+                device_menu_labels.push(reread_label.to_owned());
+            }
             if show_key_legend_switcher {
-                if let Some(order_key) = self.app_settings.key_legend_layout.order_i18n_key() {
-                    device_menu_labels.push(crate::i18n::tr_catalog(lang, order_key).to_owned());
+                if let Some(order_label) = self.app_settings.key_legend_layout.order_label(lang) {
+                    device_menu_labels.push(order_label);
                 }
             }
             device_menu_labels.push(crate::i18n::tr_catalog(lang, "layer_actions.menu").to_owned());
@@ -108,8 +124,13 @@ impl EntropyApp {
                 .push(crate::i18n::tr_catalog(lang, "main_menu.show_hide_keys").to_owned());
             #[cfg(not(target_arch = "wasm32"))]
             {
-                device_menu_labels.push(entlayout_import_label(lang).to_owned());
-                device_menu_labels.push(entlayout_export_label(lang).to_owned());
+                if self.ak820_demo {
+                    device_menu_labels.push(project_label.to_owned());
+                }
+                if show_import {
+                    device_menu_labels.push(entlayout_import_label(lang).to_owned());
+                    device_menu_labels.push(entlayout_export_label(lang).to_owned());
+                }
                 device_menu_labels.push(layout_image_export_label(lang).to_owned());
             }
             device_menu_labels
@@ -130,7 +151,7 @@ impl EntropyApp {
                 ),
                 dropdown_size,
             );
-            let layer_operations_available = self
+            let layer_operations_available = !self.ak820_persistent_edits_blocked() && self
                 .layout
                 .as_ref()
                 .and_then(|layout| layout.layers.get(self.selected_layer))
@@ -167,7 +188,11 @@ impl EntropyApp {
                 .input(|i| i.pointer.hover_pos())
                 .map(|pos| hover_bridge_rect.contains(pos))
                 .unwrap_or(false);
-            let show_dropdown = !egui::Popup::is_any_open(ctx)
+            #[cfg(not(target_arch = "wasm32"))]
+            let preview_export = self.tour_previews_layout_export();
+            #[cfg(target_arch = "wasm32")]
+            let preview_export = false;
+            let show_dropdown = !self.tour_state.active
                 && !advanced_tab_hovered
                 && !settings_tab_hovered
                 && (device_tab_hovered
@@ -175,12 +200,15 @@ impl EntropyApp {
                         && (pointer_over_bridge
                             || (submenu_was_open && pointer_over_stored_layer_operations_bridge))));
 
-            if show_dropdown {
+            if show_dropdown || preview_export {
                 let area_id = ui.make_persistent_id("device_dropdown_area");
                 let mut device_clicked = false;
                 let mut layer_operations_row_rect = None;
                 let mut layer_operations_hovered = false;
                 show_top_dropdown(ctx, area_id, dropdown_rect.min, |ui| {
+                    if preview_export {
+                        ui.disable();
+                    }
                     ui.set_min_width(dropdown_size.x - 16.0);
 
                     let mut requested_device = None;
@@ -208,9 +236,12 @@ impl EntropyApp {
                                 .device_display_names
                                 .get(&dev.display_name_cache_key())
                                 .map(String::as_str);
-                            let display_name = dev.display_name_with_transport(
-                                cached_display_name.unwrap_or(dev.name.as_str()),
-                            );
+                            let name = cached_display_name.unwrap_or(dev.name.as_str());
+                            let display_name = if self.ak820_demo {
+                                name.to_owned()
+                            } else {
+                                dev.display_name_with_transport(name)
+                            };
                             let resp = top_dropdown_icon_item(
                                 ui,
                                 dropdown_size.x - 16.0,
@@ -228,11 +259,10 @@ impl EntropyApp {
                     }
 
                     if let Some(idx) = requested_device {
+                        self.close_top_dropdowns(ctx);
                         #[cfg(not(target_arch = "wasm32"))]
-                        if self.selected_device != Some(idx)
-                            || self.pending_device_connect.is_some()
-                        {
-                            self.start_connect(idx);
+                        if !self.ak820_demo {
+                            self.pick_device(idx);
                         }
                         #[cfg(target_arch = "wasm32")]
                         {
@@ -240,130 +270,177 @@ impl EntropyApp {
                         }
                     }
 
-                    top_dropdown_divider(ui, dropdown_size.x - 16.0);
-                    if show_key_legend_switcher {
-                        if let Some(order_key) =
-                            self.app_settings.key_legend_layout.order_i18n_key()
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if show_reread
+                        && top_dropdown_icon_item(
+                            ui,
+                            dropdown_size.x - 16.0,
+                            TopMenuIcon::Reread,
+                            reread_label,
+                            !self.hid_user_action_busy(),
+                            false,
+                        )
+                        .clicked()
+                    {
+                        if let Some(idx) = self.selected_device {
+                            self.close_top_dropdowns(ctx);
+                            self.main_menu_tab = MainMenuTab::Keyboard;
+                            self.reread_for_indicator(idx);
+                            device_clicked = true;
+                        }
+                    }
+
+                    if loaded {
+                        top_dropdown_divider(ui, dropdown_size.x - 16.0);
+                        if show_key_legend_switcher {
+                            if let Some(order_label) =
+                                self.app_settings.key_legend_layout.order_label(lang)
+                            {
+                                if top_dropdown_icon_item(
+                                    ui,
+                                    dropdown_size.x - 16.0,
+                                    TopMenuIcon::KeyLegendOrder,
+                                    &order_label,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    self.app_settings.key_legend_layout =
+                                        self.app_settings.key_legend_layout.toggled_order();
+                                    save_app_settings(&self.app_settings);
+                                    ctx.request_repaint();
+                                }
+                            }
+                        }
+
+                        let layer_operations_response = top_dropdown_icon_submenu_item(
+                            ui,
+                            dropdown_size.x - 16.0,
+                            TopMenuIcon::LayerOperations,
+                            crate::i18n::tr_catalog(lang, "layer_actions.menu"),
+                            layer_operations_available,
+                            submenu_was_open && pointer_over_stored_layer_operations_bridge,
+                        );
+                        layer_operations_row_rect = Some(layer_operations_response.rect);
+                        layer_operations_hovered =
+                            layer_operations_response.hovered() && layer_operations_available;
+
+                        if top_dropdown_icon_item(
+                            ui,
+                            dropdown_size.x - 16.0,
+                            TopMenuIcon::ShowHideKeys,
+                            crate::i18n::tr_catalog(lang, "main_menu.show_hide_keys"),
+                            self.layout.is_some() && !self.current_encoder_visibility_id.is_empty(),
+                            self.editing_layout_visibility,
+                        )
+                        .clicked()
                         {
-                            let order_label = crate::i18n::tr_catalog(lang, order_key);
-                            if top_dropdown_icon_item(
+                            self.close_top_dropdowns(ctx);
+                            self.start_layout_visibility_edit();
+                            ctx.request_repaint();
+                            device_clicked = true;
+                        }
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if file_rows > 0 {
+                        top_dropdown_divider(ui, dropdown_size.x - 16.0);
+                        if self.ak820_demo
+                            && top_dropdown_icon_item(
                                 ui,
                                 dropdown_size.x - 16.0,
-                                TopMenuIcon::KeyLegendOrder,
-                                order_label,
+                                TopMenuIcon::Project,
+                                project_label,
                                 true,
                                 false,
                             )
                             .clicked()
-                            {
-                                self.app_settings.key_legend_layout =
-                                    self.app_settings.key_legend_layout.toggled_order();
-                                save_app_settings(&self.app_settings);
-                                ctx.request_repaint();
-                            }
+                        {
+                            self.close_top_dropdowns(ctx);
+                            self.main_menu_tab = MainMenuTab::Settings;
+                            self.settings_tab = SettingsTab::OfflineProject;
+                            super::ak820_offline_files::open(ctx);
+                            device_clicked = true;
                         }
-                    }
-
-                    let layer_operations_response = top_dropdown_icon_submenu_item(
-                        ui,
-                        dropdown_size.x - 16.0,
-                        TopMenuIcon::LayerOperations,
-                        crate::i18n::tr_catalog(lang, "layer_actions.menu"),
-                        layer_operations_available,
-                        submenu_was_open && pointer_over_stored_layer_operations_bridge,
-                    );
-                    layer_operations_row_rect = Some(layer_operations_response.rect);
-                    layer_operations_hovered =
-                        layer_operations_response.hovered() && layer_operations_available;
-
-                    if top_dropdown_icon_item(
-                        ui,
-                        dropdown_size.x - 16.0,
-                        TopMenuIcon::ShowHideKeys,
-                        crate::i18n::tr_catalog(lang, "main_menu.show_hide_keys"),
-                        self.layout.is_some() && !self.current_encoder_visibility_id.is_empty(),
-                        self.editing_layout_visibility,
-                    )
-                    .clicked()
-                    {
-                        self.close_top_dropdowns(ctx);
-                        self.start_layout_visibility_edit();
-                        ctx.request_repaint();
-                        device_clicked = true;
-                    }
-
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        top_dropdown_divider(ui, dropdown_size.x - 16.0);
-                        if top_dropdown_icon_item(
-                            ui,
-                            dropdown_size.x - 16.0,
-                            TopMenuIcon::ImportLayout,
-                            entlayout_import_label(lang),
-                            self.layout.is_some() && !self.keycode_picker.ak820_profile,
-                            false,
-                        )
-                        .clicked()
+                        if show_import
+                            && top_dropdown_icon_item(
+                                ui,
+                                dropdown_size.x - 16.0,
+                                TopMenuIcon::ImportLayout,
+                                entlayout_import_label(lang),
+                                true,
+                                false,
+                            )
+                            .clicked()
                         {
                             self.close_top_dropdowns(ctx);
                             self.request_entlayout_import_after_full_load();
                             ctx.request_repaint();
                         }
-                        if top_dropdown_icon_item(
-                            ui,
-                            dropdown_size.x - 16.0,
-                            TopMenuIcon::ExportLayout,
-                            entlayout_export_label(lang),
-                            self.layout.is_some(),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.close_top_dropdowns(ctx);
-                            self.request_entlayout_export_after_full_load();
-                            ctx.request_repaint();
+                        if show_import {
+                            let export = top_dropdown_icon_item(
+                                ui,
+                                dropdown_size.x - 16.0,
+                                TopMenuIcon::ExportLayout,
+                                entlayout_export_label(lang),
+                                self.layout.is_some(),
+                                false,
+                            );
+                            if preview_export {
+                                self.register_tour_target(TourTarget::ExportLayout, export.rect);
+                            } else if export.clicked() {
+                                self.close_top_dropdowns(ctx);
+                                self.request_entlayout_export_after_full_load();
+                                ctx.request_repaint();
+                            }
                         }
-                        if top_dropdown_icon_item(
-                            ui,
-                            dropdown_size.x - 16.0,
-                            TopMenuIcon::ExportImage,
-                            layout_image_export_label(lang),
-                            self.layout.is_some(),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            self.close_top_dropdowns(ctx);
-                            self.request_image_export_after_full_load();
-                            ctx.request_repaint();
+                        if loaded {
+                            if top_dropdown_icon_item(
+                                ui,
+                                dropdown_size.x - 16.0,
+                                TopMenuIcon::ExportImage,
+                                layout_image_export_label(lang),
+                                self.layout.is_some(),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.close_top_dropdowns(ctx);
+                                self.request_image_export_after_full_load();
+                                ctx.request_repaint();
+                            }
                         }
                     }
-
                     top_dropdown_divider(ui, dropdown_size.x - 16.0);
-                    if top_dropdown_icon_item(
-                        ui,
-                        dropdown_size.x - 16.0,
-                        TopMenuIcon::LayoutIndicator,
-                        crate::i18n::tr_catalog(lang, "ui.sticky_layout_window_label"),
-                        true,
-                        self.app_settings.sticky_layout_window,
-                    )
-                    .clicked()
+                    if loaded
+                        && top_dropdown_icon_item(
+                            ui,
+                            dropdown_size.x - 16.0,
+                            TopMenuIcon::LayoutIndicator,
+                            crate::i18n::tr_catalog(lang, "ui.sticky_layout_window_label"),
+                            true,
+                            self.app_settings.sticky_layout_window,
+                        )
+                        .clicked()
                     {
                         self.toggle_sticky_layout_window();
                         ctx.request_repaint();
                         device_clicked = true;
                     }
 
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let update_available = super::ak820_install::update_available(self);
+                    #[cfg(target_arch = "wasm32")]
+                    let update_available = false;
                     if top_dropdown_icon_item_with_indicator(
                         ui,
                         dropdown_size.x - 16.0,
                         TopMenuIcon::AboutDevice,
                         about_device_label(lang),
-                        self.layout.is_some(),
+                        loaded || cfg!(not(target_arch = "wasm32")),
                         self.main_menu_tab == MainMenuTab::Settings
                             && self.settings_tab == SettingsTab::AboutDevice,
-                        crate::app::firmware_update_available(&self.firmware_update_check)
+                        update_available || crate::app::firmware_update_available(&self.firmware_update_check)
                             && self
                                 .device_about_info
                                 .as_ref()
@@ -379,6 +456,9 @@ impl EntropyApp {
                     }
                 });
 
+                if preview_export {
+                    return;
+                }
                 let mut submenu_open = false;
                 let mut submenu_rect_for_state = None;
                 if let Some(row_rect) = layer_operations_row_rect {
@@ -398,20 +478,21 @@ impl EntropyApp {
                             || (submenu_was_open && pointer_over_current_layer_operations_bridge));
 
                     if submenu_open {
-                        let submenu_area =
-                            egui::Area::new(egui::Id::new("device_layer_operations_submenu_area"))
-                                .order(egui::Order::Foreground)
-                                .fixed_pos(desired_submenu_rect.min)
-                                .show(ctx, |ui| {
-                                    top_dropdown_frame(ui.visuals().dark_mode)
-                                        .show(ui, |ui| {
-                                            self.draw_layer_operations_submenu(
-                                                ui,
-                                                layer_operations_submenu_width - 16.0,
-                                            )
-                                        })
-                                        .inner
-                                });
+                        let submenu_area = egui::Area::new(egui::Id::unique(
+                            "device_layer_operations_submenu_area",
+                        ))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(desired_submenu_rect.min)
+                        .show(ctx, |ui| {
+                            top_dropdown_frame(ui.visuals().dark_mode)
+                                .show(ui, |ui| {
+                                    self.draw_layer_operations_submenu(
+                                        ui,
+                                        layer_operations_submenu_width - 16.0,
+                                    )
+                                })
+                                .inner
+                        });
                         let action_clicked = submenu_area.inner;
                         submenu_rect_for_state = Some(submenu_area.response.rect);
                         if action_clicked {

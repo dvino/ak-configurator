@@ -1,24 +1,28 @@
-Русский перевод: [AK Configurator](docs/ru/README.md).
+Русский перевод — [AK Configurator](docs/ru/README.md).
 
 # AK Configurator
 
-<img src="assets/ak-configurator-logo.png" alt="AK Configurator logo" width="240">
+<img src="assets/ak-configurator-logo.png" alt="AK Configurator logo" width="160">
 
-AK Configurator adapts [Entropy](https://github.com/ergohaven/entropy) for the wired AK820. The first public preview, `0.1.0-alpha.1`, targets Windows x86_64 and ARM64. Download the per-user GUI setup or portable ZIP from the [GitHub release](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-alpha.1). Non-Windows builds, if listed, are experimental and unqualified; native macOS acceptance is outside this alpha's scope. See [Status](docs/STATUS.md) for validation and known limits.
+AK Configurator is a desktop editor for the wired AK820 built on [Entropy](https://github.com/ergohaven/entropy). Try a layout without a keyboard, edit individual keys and the encoder, or preview lighting on the keyboard diagram.
 
-The app pins the published AK820 firmware `v0.6.0-beta.5` and its ten exact profiles: Main, Game, Mmo, Typing, Code, Pointer, Onehand, Creative, Shortcuts and Multios. The in-app firmware installation page defaults to Beta5 and requires explicit prerelease opt-in; Beta3 compatibility checks remain, but Beta3 cannot be installed. The Windows setup only installs the app. Behavior on a real keyboard has not been verified, and saved-settings writes remain unavailable.
+| Base layout | Game lighting |
+| --- | --- |
+| [![AK820 layout in the offline editor](docs/images/ak820-layout-en.png)](docs/images/ak820-layout-en.png) | [![Game lighting preview with WASD, arrows and modifiers](docs/images/ak820-game-en.png)](docs/images/ak820-game-en.png) |
 
-The native application includes an optional read-only MCP diagnostic interface. It can inspect bounded metadata and prepare a local installation preview; it does not expose a settings writer, restore executor or firmware flash operation. MCP use is separately enabled by the user. See the [MCP guide](docs/MCP.md) for setup and access boundaries.
+## Try it
 
-The application can display and edit offline profile examples without connecting a keyboard. This does not establish complete keyboard configuration or physical support; see [Status](docs/STATUS.md) for the checked scope.
+1. Open the example from the welcome screen or launch `ak-configurator --demo-ak820`.
+2. Click a key and choose its action. Use **Layout → Offline project** to save or reopen a project on this computer.
+3. Open lighting settings. Try the game scene, paint a group of keys or compare the app and desktop views. The example runs without USB, sound capture or a listening network port.
+4. Open **Config → Input language** to see how the OS light can follow the active layout. Press **F1** for the built-in guide.
 
-## Documentation
+## Development build
 
-- [Installation](docs/INSTALL.md): current Windows candidate status, local build and package checks.
-- [Desktop guide](docs/DESKTOP.md): application controls and current platform/device limits.
-- [MCP guide](docs/MCP.md): optional diagnostics, synthetic checks and access boundaries.
-- [Current status](docs/STATUS.md) and [review record](docs/REVIEW.md): evidence and remaining gates.
-- [Requirements](docs/REQUIREMENTS.md) and [plan](docs/PLAN.md): project scope and delivery gates.
-- [Changelog](CHANGELOG.md): user-visible changes and limits.
+`desktop-dev` targets one exact **beta.6** candidate with all 17 modules. Older images, projects and backups are unsupported. Device recognition, temporary lighting and the layout indicator have offline coverage. Physical operation is unverified. Saving to the keyboard, device backups, restore and installation are unavailable for this candidate. An eligible update uses **Update** and a fresh three-second hold of Esc and left Ctrl.
 
-Firmware sources and releases remain in [dvino/ak820](https://github.com/dvino/ak820). OEM ROM and recovery material stay local. This repository preserves Entropy history, copyright notices and the GPL-3.0-or-later license; see [LICENSE](LICENSE).
+The optional [MCP interface](docs/MCP.md) shares the editor and device policies. It starts read-only. Control requires a separate launch option.
+
+The [published Windows preview](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-alpha.1) predates this redesign. For this branch see [build instructions](BUILD.md), [installation](docs/INSTALL.md), [desktop guide](docs/DESKTOP.md), [verification status](docs/STATUS.md) and [changes](CHANGELOG.md).
+
+Firmware development stays in [dvino/ak820](https://github.com/dvino/ak820). OEM ROM and recovery data stay local. Entropy history, copyright notices and the [GPL-3.0-or-later license](LICENSE) are preserved.

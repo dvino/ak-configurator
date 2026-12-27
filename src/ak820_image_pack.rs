@@ -12,7 +12,7 @@
 use crate::ak820_settings_backup::{sha256, BackupResult};
 use crate::ak820_settings_model::validate_nvm;
 #[cfg(test)]
-use crate::app::ak820_beta1_profiles::ProfileId;
+use crate::app::ak820_profile::ProfileId;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -173,9 +173,15 @@ pub(crate) fn default_nvm(ihx: &str, symbols: &Symbols) -> BackupResult<Vec<u8>>
     {
         target.copy_from_slice(&[value[1], value[0]]);
     }
-    for (index, source) in [1usize, 0, 3, 2].into_iter().enumerate() {
-        let value = &encoders[source * 2..source * 2 + 2];
-        nvm[0x640 + index * 2..0x642 + index * 2].copy_from_slice(&[value[1], value[0]]);
+    // QMK's ENCODER_CCW_CW macro emits {CW, CCW}, the same order as
+    // dynamic_keymap_encoder_to_eeprom_address. Only the endianness changes.
+    for (target, value) in nvm[0x640..0x648]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(encoders.as_chunks::<2>().0)
+    {
+        target.copy_from_slice(&[value[1], value[0]]);
     }
     nvm[0x7f1..0x7f3].copy_from_slice(&16u16.to_le_bytes());
     validate_nvm(&nvm, 0x082003)?;
@@ -495,6 +501,19 @@ pub(crate) fn validate_catalog_payload(
 ) -> BackupResult<EntryMode> {
     validate_catalog_payload_for_image(payload, crate::ak820::ImageContract::Beta3(profile))
 }
+/// Identify only a complete permanent package. The file name and the
+/// profile selected in the editor do not establish its version.
+pub(crate) fn identify_catalog_payload(
+    payload: &[u8],
+) -> BackupResult<crate::ak820::ImageContract> {
+    need(payload.len() == APP_END - APP_START, "Wrong payload size")?;
+    let hash: [u8; 32] = Sha256::digest(&payload[..CODE_END - APP_START]).into();
+    let image = crate::ak820::identify_image(&payload[MANIFEST - APP_START..], &hash)
+        .ok_or("Unknown permanent application image")?;
+    validate_catalog_payload_for_image(payload, image)?;
+    Ok(image)
+}
+
 pub(crate) fn validate_catalog_payload_for_image(
     payload: &[u8],
     image: crate::ak820::ImageContract,
@@ -522,6 +541,14 @@ fn validate_nvm_for_image(nvm: &[u8], image: crate::ak820::ImageContract) -> Bac
         .matrix_profile()
         .and_then(|row| row.settings_identity.as_ref())
         .ok_or("Image lacks qualified packed identity")?;
+    if image == crate::ak820::ImageContract::Beta6 {
+        let layout = crate::ak820_settings_model::validate_nvm_structure(nvm, exact.nvm_schema)?;
+        layout.validate_macros(nvm)?;
+        crate::ak820_typed_storage::NonQsExtensions::decode_nvm(nvm)?;
+        crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])?;
+        return Ok(());
+    }
+    #[cfg(test)]
     if matches!(
         image,
         crate::ak820::ImageContract::Beta4(_) | crate::ak820::ImageContract::Beta5(_)
@@ -692,9 +719,90 @@ fn pack_core(
     Ok(full[APP_START..APP_END].to_vec())
 }
 
+#[test]
+#[ignore = "requires the isolated beta.6 build and models from scripts/test_ak820_private_model.py"]
+fn private_current_packer_agrees_with_reference() {
+    use crate::ak820::ImageContract::Beta6;
+    let read = |key| {
+        std::fs::read(std::env::var_os(key).expect("missing isolated model input"))
+            .expect("unreadable isolated model input")
+    };
+    let payload = read("AK820_BETA6_PERMANENT_PATH");
+    let model = read("AK820_BETA6_MODEL_ROM");
+    let native = read("AK820_BETA6_NATIVE");
+    let ihx = String::from_utf8(read("AK820_BETA6_IHX")).expect("IHX text");
+    let map = String::from_utf8(read("AK820_BETA6_MAP")).expect("map text");
+    assert_eq!(
+        sha256(map.as_bytes()),
+        crate::ak820_current::matrix().identity.map_sha256
+    );
+    let symbols = read_symbols(&map).expect("map symbols");
+    let defaults = default_nvm(&ihx, &symbols).unwrap();
+    let example = crate::app::ak820_local_project_template().unwrap().layout;
+    for layer in 0..6 {
+        for (index, key) in example.keys.iter().enumerate() {
+            let slot = layer * 128 + usize::from(key.row) * 8 + usize::from(key.col);
+            let at = 0x40 + slot * 2;
+            assert_eq!(
+                example.layers[layer][index].vial_keycode().to_be_bytes(),
+                defaults[at..at + 2]
+            );
+        }
+        for (index, encoder) in example.encoders.iter().enumerate() {
+            let at = 0x640 + 4 * layer + 2 * (1 - usize::from(encoder.direction));
+            assert_eq!(
+                example.encoder_layers[layer][index].to_be_bytes(),
+                defaults[at..at + 2]
+            );
+        }
+    }
+    assert_eq!(identify_catalog_payload(&payload).unwrap(), Beta6);
+    let nvm = &payload[CODE_END - APP_START..NVM_END - APP_START];
+    let packed =
+        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Permanent, Beta6)
+            .expect("pack native model");
+    assert!(
+        packed.bytes() == payload,
+        "native package differs from reference"
+    );
+    let rebuilt = pack_candidate_from_project_for_image(
+        &ihx,
+        &symbols,
+        &model,
+        nvm,
+        EntryMode::Permanent,
+        Beta6,
+    )
+    .expect("repack project model");
+    assert!(
+        rebuilt.bytes() == payload,
+        "repacked model differs from reference"
+    );
+    // Match a self-consistent manifest with invalid persisted settings.
+    for offset in [0x6a8 + 2, 0x6a8 + 22] {
+        let mut bad = payload.clone();
+        bad[CODE_END - APP_START + offset] ^= 1;
+        let digest = Sha256::digest(&bad[CODE_END - APP_START..NVM_END - APP_START]);
+        bad[MANIFEST - APP_START + 48..].copy_from_slice(&digest[..16]);
+        assert!(identify_catalog_payload(&bad).is_err());
+    }
+    assert!(
+        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Trial, Beta6).is_err()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_package_rejects_wrong_lengths_and_unrecognized_code_before_selecting_a_profile() {
+        let expected = APP_END - APP_START;
+        for len in [0, expected - 1, expected, expected + 1, 65_536] {
+            assert!(identify_catalog_payload(&vec![0; len]).is_err());
+        }
+        assert!(identify_catalog_payload(&vec![0xff; expected]).is_err());
+    }
 
     #[test]
     fn beta4_image_nvm_accepts_persisted_v2_without_weakening_checks() {
@@ -720,7 +828,7 @@ mod tests {
 
     #[test]
     fn beta5_image_nvm_accepts_official_v2_defaults_and_rejects_corruption() {
-        for row in &crate::app::ak820_beta1_profiles::beta5_firmware_matrix().profiles {
+        for row in &crate::app::ak820_profile::beta5_firmware_matrix().profiles {
             let image = crate::ak820::ImageContract::Beta5(row.profile);
             let nvm = crate::ak820_release::defaults_for_image(image).unwrap();
             validate_nvm_for_image(&nvm, image).unwrap();
@@ -741,11 +849,9 @@ mod tests {
         };
         // Historical metadata must exist to exercise payload checks, not an earlier refusal.
         // Its presence and these private malformed candidates never establish admission.
-        assert!(
-            crate::app::ak820_beta1_profiles::matrix_profile(ProfileId::Main)
-                .settings_identity
-                .is_some()
-        );
+        assert!(crate::app::ak820_profile::matrix_profile(ProfileId::Main)
+            .settings_identity
+            .is_some());
         let source = vec![0; 65536];
         for (length, error) in [
             (0, "Wrong update image length; full ROM forbidden"),

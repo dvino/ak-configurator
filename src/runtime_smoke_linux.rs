@@ -3,6 +3,7 @@
 use anyhow::{ensure, Context};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::{Arc, Mutex};
+use x11_dl::xlib;
 use zbus::blocking::{Connection, Proxy};
 
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -265,9 +266,7 @@ impl TrayFixture {
     }
 }
 
-/// Query the native X11 server's map state; an egui viewport flag alone is not
-/// evidence that the OS window was hidden or restored. Wayland is unqualified.
-pub(crate) fn native_window_visible(frame: &eframe::Frame) -> anyhow::Result<bool> {
+fn frame_window(frame: &eframe::Frame) -> anyhow::Result<xlib::Window> {
     let handle = frame
         .window_handle()
         .context("native window handle unavailable")?;
@@ -279,21 +278,90 @@ pub(crate) fn native_window_visible(frame: &eframe::Frame) -> anyhow::Result<boo
         }
         _ => anyhow::bail!("runtime smoke requires an X11 native window"),
     };
-    let xlib = x11_dl::xlib::Xlib::open().context("load Xlib for native window visibility")?;
-    // A dedicated connection avoids borrowing the renderer's X11 connection.
-    unsafe {
-        let display = (xlib.XOpenDisplay)(std::ptr::null());
-        ensure!(
-            !display.is_null(),
-            "cannot open X11 display for visibility check"
-        );
-        let mut attributes: x11_dl::xlib::XWindowAttributes = std::mem::zeroed();
-        let status = (xlib.XGetWindowAttributes)(display, window, &mut attributes);
-        (xlib.XCloseDisplay)(display);
-        ensure!(
-            status != 0,
-            "XGetWindowAttributes failed for native application window"
-        );
-        Ok(attributes.map_state == x11_dl::xlib::IsViewable)
+    Ok(window)
+}
+
+/// eframe drops its Linux root on hide. Observe the actual X11 window before
+/// the command so an inaccessible handle alone can never pass the smoke test.
+pub(crate) struct WindowProbe {
+    xlib: xlib::Xlib,
+    display: *mut xlib::Display,
+    window: xlib::Window,
+}
+impl WindowProbe {
+    pub(crate) fn observe(frame: &eframe::Frame) -> anyhow::Result<Self> {
+        let window = frame_window(frame)?;
+        let xlib = xlib::Xlib::open().context("load Xlib for native window visibility")?;
+        // SAFETY: this connection is private to the probe on the event-loop
+        // thread. It remains open until Drop, including all error paths.
+        unsafe {
+            let display = (xlib.XOpenDisplay)(std::ptr::null());
+            ensure!(
+                !display.is_null(),
+                "cannot open X11 display for visibility check"
+            );
+            let probe = Self {
+                xlib,
+                display,
+                window,
+            };
+            (probe.xlib.XSelectInput)(display, window, xlib::StructureNotifyMask);
+            (probe.xlib.XSync)(display, xlib::False);
+            ensure!(probe.visible()?, "window was not visible before hiding");
+            Ok(probe)
+        }
     }
+
+    fn visible(&self) -> anyhow::Result<bool> {
+        // SAFETY: the live frame owns the window and Xlib writes the structure
+        // only for this call. No access is made after a failed query.
+        unsafe {
+            let mut attributes: xlib::XWindowAttributes = std::mem::zeroed();
+            let status =
+                (self.xlib.XGetWindowAttributes)(self.display, self.window, &mut attributes);
+            ensure!(
+                status != 0,
+                "XGetWindowAttributes failed for native application window"
+            );
+            Ok(attributes.map_state == xlib::IsViewable)
+        }
+    }
+
+    pub(crate) fn destroyed(&mut self, frame: &eframe::Frame) -> bool {
+        if !matches!(
+            frame.window_handle(),
+            Err(raw_window_handle::HandleError::Unavailable)
+        ) {
+            return false;
+        }
+        // SAFETY: XNextEvent fills the union on our private connection. Read
+        // destroy_window only for the corresponding X event discriminant.
+        unsafe {
+            (self.xlib.XSync)(self.display, xlib::False);
+            while (self.xlib.XPending)(self.display) > 0 {
+                let mut event: xlib::XEvent = std::mem::zeroed();
+                (self.xlib.XNextEvent)(self.display, &mut event);
+                if event.type_ == xlib::DestroyNotify
+                    && event.destroy_window.window == self.window
+                    && event.destroy_window.send_event == xlib::False
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+impl Drop for WindowProbe {
+    fn drop(&mut self) {
+        // SAFETY: the probe owns exactly one successful XOpenDisplay.
+        unsafe {
+            (self.xlib.XCloseDisplay)(self.display);
+        }
+    }
+}
+
+/// A fresh probe checks the new window's map state after restoration.
+pub(crate) fn native_window_visible(frame: &eframe::Frame) -> anyhow::Result<bool> {
+    WindowProbe::observe(frame).map(|_| true)
 }

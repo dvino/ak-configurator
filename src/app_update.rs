@@ -22,6 +22,7 @@ pub(crate) enum VersionRelation {
     UpdateAvailable,
     UpToDate,
     DevelopmentBuild,
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,8 +54,17 @@ impl UpdateCheckResult {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirmwareReleaseFamily {
+    Rmk,
+    Rynk,
+    QmkMigration,
+    Qmk,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FirmwareReleaseTarget {
+    pub(crate) family: FirmwareReleaseFamily,
     pub(crate) current_version: String,
     pub(crate) asset_prefix: String,
 }
@@ -147,8 +157,22 @@ struct LatestAkConfiguratorRelease {
     assets: AkConfiguratorReleaseAssets,
 }
 
+pub(crate) fn current_build_label() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
 pub(crate) fn current_platform_label() -> String {
     format!("{} {}", normalized_os_label(), normalized_arch_label())
+}
+
+/// Firmware update checking remains independent of the app's package channel.
+pub(crate) fn app_updates_managed_by_flatpak() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_setup::flatpak_app_id().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 // Historical stable-metadata reference; the native UI uses verified::start_check.
@@ -355,7 +379,7 @@ pub(crate) fn rmk_firmware_release_target(
     legacy_qube: bool,
     native_rmk_marker: bool,
 ) -> Option<FirmwareReleaseTarget> {
-    if vendor_id != ERGOHAVEN_VENDOR_ID {
+    if vendor_id != ERGOHAVEN_VENDOR_ID || phenom_qmk_asset_prefix(product_id).is_some() {
         return None;
     }
 
@@ -385,9 +409,147 @@ pub(crate) fn rmk_firmware_release_target(
     }
 
     Some(FirmwareReleaseTarget {
+        family: FirmwareReleaseFamily::Rmk,
         current_version: current_version.to_owned(),
         asset_prefix: explicit_asset.or_else(|| catalog_asset.map(str::to_owned))?,
     })
+}
+
+/// Keep the protocol separate from the model: RMK 0.3.0 made Rynk the
+/// unsuffixed package and moved Vial firmware to explicit `-vial` archives.
+pub(crate) fn rynk_firmware_release_target(
+    vendor_id: u16,
+    product_id: u16,
+    firmware_version: Option<&str>,
+    board_definition: &serde_json::Value,
+    legacy_qube: bool,
+) -> Option<FirmwareReleaseTarget> {
+    if vendor_id == ERGOHAVEN_VENDOR_ID && phenom_qmk_asset_prefix(product_id).is_some() {
+        return firmware_release_target(
+            vendor_id,
+            product_id,
+            firmware_version,
+            board_definition,
+            legacy_qube,
+            true,
+        );
+    }
+    let mut target = rmk_firmware_release_target(
+        vendor_id,
+        product_id,
+        firmware_version,
+        board_definition,
+        legacy_qube,
+        true,
+    )?;
+    target.family = FirmwareReleaseFamily::Rynk;
+    Some(target)
+}
+
+pub(crate) fn firmware_release_target(
+    vendor_id: u16,
+    product_id: u16,
+    firmware_version: Option<&str>,
+    vial_json: &serde_json::Value,
+    legacy_qube: bool,
+    native_rmk_marker: bool,
+) -> Option<FirmwareReleaseTarget> {
+    let version = firmware_version?.trim();
+    let firmware_name_is_rmk = vial_json
+        .pointer("/firmware/name")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|name| name.to_ascii_lowercase().contains("rmk"));
+    let is_rmk = native_rmk_marker
+        || numeric_version_parts(version).first() == Some(&0)
+        || firmware_name_is_rmk;
+    // Official Phenom firmware is QMK/Vial while RMK distribution is paused.
+    // This selects the download, not the installed device's protocol/backend.
+    if vendor_id == ERGOHAVEN_VENDOR_ID {
+        if let Some(asset) = phenom_qmk_asset_prefix(product_id) {
+            parse_firmware_version(version)?;
+            return Some(FirmwareReleaseTarget {
+                family: if is_rmk {
+                    FirmwareReleaseFamily::QmkMigration
+                } else {
+                    FirmwareReleaseFamily::Qmk
+                },
+                current_version: version.to_owned(),
+                asset_prefix: asset.to_owned(),
+            });
+        }
+    }
+    let explicit_family = match vial_json.pointer("/entropy/firmwareUpdate/family") {
+        None => None,
+        Some(value) => Some(match value.as_str()? {
+            "rmk" => FirmwareReleaseFamily::Rmk,
+            "qmk" => FirmwareReleaseFamily::Qmk,
+            _ => return None,
+        }),
+    };
+    if explicit_family == Some(FirmwareReleaseFamily::Qmk)
+        && (native_rmk_marker || firmware_name_is_rmk)
+    {
+        return None;
+    }
+    // Asset-only overrides predate QMK checks and belong to RMK. QMK revision
+    // overrides declare family = "qmk" alongside the asset to avoid changing that contract.
+    let family = explicit_family.unwrap_or_else(|| {
+        if is_rmk || vial_json.pointer("/entropy/firmwareUpdate/asset").is_some() {
+            FirmwareReleaseFamily::Rmk
+        } else {
+            FirmwareReleaseFamily::Qmk
+        }
+    });
+    if family == FirmwareReleaseFamily::Rmk {
+        return rmk_firmware_release_target(
+            vendor_id,
+            product_id,
+            Some(version),
+            vial_json,
+            legacy_qube,
+            native_rmk_marker || explicit_family == Some(FirmwareReleaseFamily::Rmk),
+        );
+    }
+    if vendor_id != ERGOHAVEN_VENDOR_ID {
+        return None;
+    }
+    parse_firmware_version(version)?;
+    let explicit = vial_json.pointer("/entropy/firmwareUpdate/asset");
+    let asset_prefix = if let Some(value) = explicit {
+        normalized_asset_prefix(value.as_str()?)?
+    } else {
+        // Verified against ergohaven/vial-qmk keyboard.json USB identities and release assets.
+        // Shared PIDs with ambiguous revisions need explicit definition metadata.
+        match product_id {
+            0x0010 => "remnant_v1",
+            0x0020 => "k02_v1",
+            0x0030 => "planeta_v1",
+            0x0031 => "planeta_v2",
+            0x0040 => "macropad_v1",
+            0x0041 => "macropad_v2",
+            0x0042 => "macropad_v3",
+            0x0050 => "hpd_v1",
+            0x0060 => "velvet_v1",
+            0x00A0 => "k03pro_43mm_v1",
+            0x00B0 => "sm30_v1",
+            _ => return None,
+        }
+        .to_owned()
+    };
+    Some(FirmwareReleaseTarget {
+        family: FirmwareReleaseFamily::Qmk,
+        current_version: version.to_owned(),
+        asset_prefix,
+    })
+}
+
+fn phenom_qmk_asset_prefix(product_id: u16) -> Option<&'static str> {
+    match product_id {
+        0x0052 => Some("phenom_v1"),
+        0x0053 => Some("phenom_mini_v1"),
+        0x0054 => Some("phenom_micro_v1"),
+        _ => None,
+    }
 }
 
 fn legacy_rmk_asset_prefix(product_id: u16, qube: bool) -> Option<&'static str> {
@@ -755,6 +917,40 @@ fn compare_ak_configurator_versions(current: &str, latest: &str) -> VersionRelat
         std::cmp::Ordering::Less => VersionRelation::UpdateAvailable,
         std::cmp::Ordering::Equal => VersionRelation::UpToDate,
         std::cmp::Ordering::Greater => VersionRelation::DevelopmentBuild,
+    }
+}
+
+fn parse_firmware_version(version: &str) -> Option<semver::Version> {
+    let version = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    // Normalization is internal only; retain the exact tag/label for display and assets.
+    if version.split('.').count() == 2 {
+        semver::Version::parse(&format!("{version}.0")).ok()
+    } else {
+        semver::Version::parse(version).ok()
+    }
+}
+
+pub(crate) fn format_firmware_version(major: u32, minor: u32, patch: u32) -> String {
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    }
+}
+
+pub(crate) fn firmware_version_label(
+    runtime: Option<&str>,
+    definition: Option<&str>,
+) -> Option<String> {
+    match (runtime, definition) {
+        (Some(runtime), Some(label))
+            if parse_firmware_version(runtime).is_some()
+                && parse_firmware_version(runtime) == parse_firmware_version(label) =>
+        {
+            Some(label.to_owned())
+        }
+        (Some(runtime), _) => Some(runtime.to_owned()),
+        (None, definition) => definition.map(str::to_owned),
     }
 }
 
@@ -1250,6 +1446,7 @@ mod tests {
     #[test]
     fn selects_newest_stable_release_containing_exact_asset() {
         let target = FirmwareReleaseTarget {
+            family: FirmwareReleaseFamily::Rmk,
             current_version: "0.1.3".to_owned(),
             asset_prefix: "k03".to_owned(),
         };
@@ -1271,6 +1468,7 @@ mod tests {
     #[test]
     fn reports_no_firmware_package_when_no_release_contains_asset() {
         let target = FirmwareReleaseTarget {
+            family: FirmwareReleaseFamily::Rmk,
             current_version: "0.1.6".to_owned(),
             asset_prefix: "missing-package".to_owned(),
         };
@@ -1285,6 +1483,7 @@ mod tests {
     #[test]
     fn ensure_keeps_completed_check_for_same_target() {
         let target = FirmwareReleaseTarget {
+            family: FirmwareReleaseFamily::Rmk,
             current_version: "0.1.6".to_owned(),
             asset_prefix: "k04".to_owned(),
         };
@@ -1312,6 +1511,7 @@ mod tests {
     #[test]
     fn disconnected_firmware_worker_preserves_target_and_reports_failure() {
         let target = FirmwareReleaseTarget {
+            family: FirmwareReleaseFamily::Rmk,
             current_version: "0.1.6".to_owned(),
             asset_prefix: "k04".to_owned(),
         };
@@ -1337,6 +1537,7 @@ mod tests {
     #[test]
     fn missing_firmware_asset_finishes_as_unavailable() {
         let target = FirmwareReleaseTarget {
+            family: FirmwareReleaseFamily::Rmk,
             current_version: "0.1.6".to_owned(),
             asset_prefix: "missing-package".to_owned(),
         };

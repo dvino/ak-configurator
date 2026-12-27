@@ -388,7 +388,7 @@ fn description(version: u32, colors: &Frame) -> Vec<u8> {
         &mut out,
         "82 LEDs; requested host colors; no hardware readback",
     );
-    string(&mut out, "ak820-beta2-slot-map-v1");
+    string(&mut out, crate::ak820_rgb::MAPPING_ID);
     string(&mut out, ""); // No device serial disclosure.
     string(&mut out, "AK Configurator loopback bridge");
     put16(&mut out, 1);

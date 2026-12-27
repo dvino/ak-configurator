@@ -2,12 +2,14 @@
 //! Offline backup settings derivation, ported from firmware bef20f89's
 //! settings_backup.py and pack_ak820.py. No HID, OEM bytes or write operations.
 //! NVM-only parsing proves storage structure, not a running firmware identity.
-use crate::ak820_qs_versioned_offline::{ImageFormat, ImageVersion, RecordVersion, SettingsRecord};
+#[cfg(test)]
+use crate::ak820_qs_versioned_offline::{ImageFormat, ImageVersion};
+use crate::ak820_qs_versioned_offline::{RecordVersion, SettingsRecord};
 use crate::ak820_settings_backup::{
-    macro_logical_length, rgb_wire, rgb_wire_for_profile, sha256, BackupResult, ImageIdentity,
+    macro_logical_length, rgb_wire, sha256, BackupResult, ImageIdentity,
 };
 use crate::ak820_typed_storage::{Extensions, NonQsExtensions, SCHEMA};
-use crate::app::ak820_beta1_profiles::{historical_settings_identity, matrix_profile, ProfileId};
+use crate::app::ak820_profile::ProfileId;
 use serde_json::{json, Map, Value};
 
 const MASK: [u8; 16] = [
@@ -202,6 +204,7 @@ pub(crate) fn settings_from_nvm(nvm: &[u8], rgb_mode: &[u8], combos: bool) -> Ba
 /// Image V2 may retain persisted QS v1; extensions JSON format remains version 1.
 /// Source/target provenance stays in the caller's explicit arguments, not JSON.
 #[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn settings_from_nvm_for_image_offline(
     nvm: &[u8],
     rgb_mode: &[u8],
@@ -231,6 +234,7 @@ pub(crate) struct OfflineSettingsCapabilities {
 /// Target normalization does not confer source capabilities. Disabled Combo
 /// storage remains uninterpreted; this capability grants no transport authority.
 #[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn settings_from_nvm_for_image_with_capabilities_offline(
     nvm: &[u8],
     rgb_mode: &[u8],
@@ -254,6 +258,7 @@ pub(crate) fn settings_from_nvm_for_image_with_capabilities_offline(
 }
 
 /// Marker-bound offline settings derivation; format assumptions grant no device access.
+#[cfg(test)]
 pub(crate) fn settings_from_nvm_for_formats_offline(
     nvm: &[u8],
     rgb_mode: &[u8],
@@ -291,7 +296,9 @@ fn settings_from_versioned_record(
         || {
             let mut settings = Map::new();
             let ids: &[u16] = match record.version() {
+                #[cfg(test)]
                 RecordVersion::V1 => &[1, 2, 4, 7, 18, 19],
+                #[cfg(test)]
                 RecordVersion::V2 => &[1, 2, 4, 7, 18, 19, 3, 6, 22],
                 RecordVersion::V3 => &[1, 2, 4, 7, 18, 19, 3, 6, 22, 23],
             };
@@ -360,81 +367,29 @@ fn derive_settings(
 /// Test-reference profile-only archive callback for a catalog-qualified beta image.
 /// All checks precede derivation. Protected-span hash pins a hardware revision;
 /// unit-level ownership/recovery binding and live stable reads remain separate gates.
-#[cfg(test)]
-pub(crate) fn decode_trusted_rom(
-    rom: &[u8],
-    nvm: &[u8],
-    identity: &ImageIdentity,
-    profile: ProfileId,
-) -> BackupResult<Value> {
-    decode_catalog_rom(rom, nvm, identity, Some(profile), None)
-}
-
 pub(crate) fn decode_trusted_rom_for_image(
     rom: &[u8],
     nvm: &[u8],
     identity: &ImageIdentity,
     image: crate::ak820::ImageContract,
 ) -> BackupResult<Value> {
-    let profile = image.profile().ok_or("Image has no supported profile")?;
-    decode_catalog_rom(rom, nvm, identity, Some(profile), Some(image))
-}
-
-fn decode_catalog_rom(
-    rom: &[u8],
-    nvm: &[u8],
-    identity: &ImageIdentity,
-    profile: Option<ProfileId>,
-    image: Option<crate::ak820::ImageContract>,
-) -> BackupResult<Value> {
-    if let Some(profile) = profile {
-        let contract = image
-            .and_then(|image| image.matrix_profile())
-            .unwrap_or_else(|| {
-                crate::app::ak820_beta1_profiles::previous_firmware_matrix()
-                    .profiles
-                    .iter()
-                    .find(|r| {
-                        r.settings_identity
-                            .as_ref()
-                            .is_some_and(|i| i.ihx_sha256 == identity.ihx_sha256)
-                    })
-                    .unwrap_or_else(|| matrix_profile(profile))
-            });
-        let exact = contract
-            .settings_identity
-            .as_ref()
-            .ok_or("Image lacks qualified packed CODE identity")?;
-        require(
-            identity.ihx_sha256 == exact.ihx_sha256
-                && identity.code_sha256 == exact.code_sha256
-                && identity.definition_sha256 == exact.definition_sha256
-                && identity.schema == exact.nvm_schema,
-            "Archive image differs from exact catalog settings contract",
-        )?;
-        require(
-            exact.combos_version == 1
-                && exact.extensions_version
-                    == if identity.schema == SCHEMA {
-                        Some(1)
-                    } else {
-                        None
-                    },
-            "Unsupported typed contract version",
-        )?;
-    } else {
-        require(
-            identity.definition_sha256
-                == "72b2261e1f7da5ec8ba37b8276bab12f12642e3d6514ec76ca1e4cd9b499fa6e"
-                && historical_settings_identity(
-                    &identity.ihx_sha256,
-                    &identity.code_sha256,
-                    identity.schema,
-                )
-                .is_some(),
-            "Unknown exact historical settings contract",
-        )?;
-    }
+    require(
+        image == crate::ak820::ImageContract::Beta6,
+        "Unknown settings image",
+    )?;
+    let contract = crate::ak820_current::matrix();
+    let exact = contract
+        .settings_identity
+        .as_ref()
+        .ok_or("Missing current settings identity")?;
+    require(
+        profile_image_for_identity(contract.profile, identity) == Some(image),
+        "Archive image differs from exact catalog settings contract",
+    )?;
+    require(
+        exact.combos_version == 1 && exact.extensions_version == Some(1),
+        "Unsupported typed contract version",
+    )?;
     require(
         rom.len() == 65536 && nvm.len() == 0x2800,
         "Incomplete ROM/NVM",
@@ -470,57 +425,22 @@ fn decode_catalog_rom(
         "Journal header is not empty",
     )?;
     require(&rom[0xc700..0xef00] == nvm, "Saved NVM differs from ROM")?;
-    if !matches!(
-        image,
-        Some(crate::ak820::ImageContract::Beta4(_) | crate::ak820::ImageContract::Beta5(_))
-    ) {
-        validate_nvm(nvm, identity.schema)?;
-    }
-    let historical_profile =
-        historical_settings_identity(&identity.ihx_sha256, &identity.code_sha256, identity.schema)
-            .and_then(|h| h.profile);
-    if historical_settings_identity(&identity.ihx_sha256, &identity.code_sha256, identity.schema)
-        .is_some()
-    {
-        for record in nvm[0x658..0x6a8].as_chunks::<10>().0 {
-            require(
-                le(&record[8..]) != 0x7c73,
-                "Historical image does not support Combo Caps Word action",
-            )?;
-        }
-    }
-    let rgb = match profile.or(historical_profile) {
-        Some(p) => rgb_wire_for_profile(&nvm[24..32], false, p)?,
-        None => rgb_wire(&nvm[24..32], false)?,
-    };
-    let combos = match profile {
-        Some(p) => {
-            image
-                .and_then(|image| image.matrix_profile())
-                .unwrap_or_else(|| matrix_profile(p))
-                .capabilities
-                .dynamic_entries
-                .combos
-                > 0
-        }
-        None => {
-            historical_settings_identity(
-                &identity.ihx_sha256,
-                &identity.code_sha256,
-                identity.schema,
-            )
-            .ok_or("Unknown historical Combo contract")?
-            .combos
-        }
-    };
-    let mut settings = settings_from_nvm_for_contract(nvm, &rgb, combos, image)?;
+    let rgb = rgb_wire(&nvm[24..32], false)?;
+    let combos = contract.capabilities.dynamic_entries.combos > 0;
+    let mut settings = settings_from_nvm_for_contract(nvm, &rgb, combos, Some(image))?;
     apply_image_limitations(&mut settings, identity);
     Ok(settings)
 }
+#[cfg(test)]
 pub(crate) fn exact_qs_format(image: crate::ak820::ImageContract) -> BackupResult<ImageFormat> {
     match image {
+        #[cfg(test)]
         crate::ak820::ImageContract::Beta4(_) => ImageFormat::new(ImageVersion::V2, None),
-        crate::ak820::ImageContract::Beta5(_) => {
+        #[cfg(test)]
+        crate::ak820::ImageContract::Alpha3
+        | crate::ak820::ImageContract::Beta2(_)
+        | crate::ak820::ImageContract::Beta3(_) => ImageFormat::new(ImageVersion::V1, None),
+        _ => {
             let marker = image
                 .matrix_profile()
                 .and_then(|row| row.settings_identity.as_ref())
@@ -528,16 +448,30 @@ pub(crate) fn exact_qs_format(image: crate::ak820::ImageContract) -> BackupResul
                 .ok_or("Missing exact image Leader marker")?;
             ImageFormat::new(ImageVersion::V3, Some(marker.milliseconds))
         }
-        _ => ImageFormat::new(ImageVersion::V1, None),
     }
 }
 
-fn settings_from_nvm_for_contract(
+pub(crate) fn settings_from_nvm_for_contract(
     nvm: &[u8],
     rgb: &[u8],
     combos: bool,
     image: Option<crate::ak820::ImageContract>,
 ) -> BackupResult<Value> {
+    if image == Some(crate::ak820::ImageContract::Beta6) {
+        let layout = validate_nvm_structure(nvm, SCHEMA)?;
+        let record = crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])?;
+        return settings_from_versioned_record(
+            nvm,
+            rgb,
+            combos,
+            OfflineSettingsCapabilities { combo_media: true },
+            layout,
+            record,
+        );
+    }
+    #[cfg(not(test))]
+    return Err("Missing current image identity".into());
+    #[cfg(test)]
     if let Some(
         image @ (crate::ak820::ImageContract::Beta4(_) | crate::ak820::ImageContract::Beta5(_)),
     ) = image
@@ -563,26 +497,8 @@ fn settings_from_nvm_for_contract(
 
 /// RAM readback support does not make the durable backup a palette archive.
 pub(crate) fn apply_image_limitations(settings: &mut Value, identity: &ImageIdentity) {
-    let direct = crate::app::ak820_beta1_profiles::firmware_matrix()
-        .profiles
-        .iter()
-        .chain(
-            crate::app::ak820_beta1_profiles::beta4_1_firmware_matrix()
-                .profiles
-                .iter(),
-        )
-        .chain(
-            crate::app::ak820_beta1_profiles::beta5_firmware_matrix()
-                .profiles
-                .iter(),
-        )
-        .any(|r| {
-            r.settings_identity.as_ref().is_some_and(|i| {
-                i.ihx_sha256 == identity.ihx_sha256
-                    && i.code_sha256 == identity.code_sha256
-                    && i.direct_protocol == Some(1)
-            })
-        });
+    let direct = profile_image_for_identity(ProfileId::Main, identity)
+        .is_some_and(|image| image.direct_protocol() == Some(1));
     if direct {
         settings["limitations"][0] = json!(
             "Direct RAM palette is separate and is not included in this durable-settings backup."
@@ -619,6 +535,10 @@ pub(crate) fn validate_profile_archive(
     };
     let image =
         profile_image_for_identity(profile, &identity).ok_or("Unsupported exact archive image")?;
+    require(
+        image.backup_authorized(),
+        "No approved backup for this exact keyboard image",
+    )?;
     validate_image_archive(manifest, files, image, expected_manifest)
 }
 
@@ -642,6 +562,10 @@ pub(crate) fn validate_image_archive(
     image: crate::ak820::ImageContract,
     expected_manifest: Option<&str>,
 ) -> BackupResult<crate::ak820_settings_backup::ValidatedArchive> {
+    require(
+        image.backup_authorized(),
+        "No approved backup for this exact keyboard image",
+    )?;
     let exact = image
         .matrix_profile()
         .and_then(|row| row.settings_identity.as_ref())
@@ -658,34 +582,6 @@ pub(crate) fn validate_image_archive(
         &[identity],
         expected_manifest,
         |rom, nvm, identity| decode_trusted_rom_for_image(rom, nvm, identity, image),
-    )
-}
-
-/// Source-only historical backup admission, with the same full ROM checks as
-/// current images. No historical profile alias or target is introduced.
-pub(crate) fn validate_historical_archive(
-    manifest: &[u8],
-    files: &std::collections::BTreeMap<String, Vec<u8>>,
-    identity: &ImageIdentity,
-    expected_manifest: Option<&str>,
-) -> BackupResult<crate::ak820_settings_backup::ValidatedArchive> {
-    require(
-        identity.definition_sha256
-            == "72b2261e1f7da5ec8ba37b8276bab12f12642e3d6514ec76ca1e4cd9b499fa6e"
-            && historical_settings_identity(
-                &identity.ihx_sha256,
-                &identity.code_sha256,
-                identity.schema,
-            )
-            .is_some(),
-        "Unknown exact historical settings contract",
-    )?;
-    crate::ak820_settings_backup::validate_archive(
-        manifest,
-        files,
-        std::slice::from_ref(identity),
-        expected_manifest,
-        |rom, nvm, image| decode_catalog_rom(rom, nvm, image, None, None),
     )
 }
 
@@ -1182,9 +1078,9 @@ mod tests {
         assert!(erased[0x6a8..0x6c0].iter().all(|&b| b == 255));
     }
     #[test]
-    fn synthetic_archive_envelopes_reach_exact_decoder_but_never_gain_trust() {
+    fn previous_archives_never_reach_the_current_decoder() {
         use crate::ak820::ImageContract::{Beta3, Beta4};
-        for row in crate::app::ak820_beta1_profiles::profiles() {
+        for row in crate::app::ak820_profile::profiles() {
             for image in [Beta3(row.profile), Beta4(row.profile)] {
                 let exact = image
                     .matrix_profile()
@@ -1222,18 +1118,18 @@ mod tests {
                 let raw = canonical(&manifest).unwrap();
                 assert!(validate_profile_archive(&raw, &files, row.profile, None)
                     .unwrap_err()
-                    .contains("protected"));
+                    .contains("Unsupported exact archive image"));
                 assert!(validate_image_archive(&raw, &files, image, Some("wrong-pin")).is_err());
             }
         }
     }
 
     #[test]
-    fn exact_archive_identity_routes_each_release_and_rejects_mismatches() {
-        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4};
-        for row in crate::app::ak820_beta1_profiles::profiles() {
+    fn archive_identity_matches_only_current_main_and_all_exact_fields() {
+        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta6};
+        for row in crate::app::ak820_profile::profiles() {
             let p = row.profile;
-            for image in [Beta2(p), Beta3(p), Beta4(p)] {
+            for image in [Beta2(p), Beta3(p), Beta4(p), Beta5(p), Beta6] {
                 let exact = image
                     .matrix_profile()
                     .unwrap()
@@ -1246,7 +1142,10 @@ mod tests {
                     definition_sha256: exact.definition_sha256.clone(),
                     schema: exact.nvm_schema,
                 };
-                assert_eq!(profile_image_for_identity(p, &identity), Some(image));
+                assert_eq!(
+                    profile_image_for_identity(p, &identity),
+                    (image == Beta6 && p == ProfileId::Main).then_some(image)
+                );
                 for field in 0..4 {
                     let mut wrong = identity.clone();
                     match field {
@@ -1262,7 +1161,10 @@ mod tests {
                 } else {
                     ProfileId::Main
                 };
-                assert_eq!(profile_image_for_identity(other, &identity), None);
+                assert_eq!(
+                    profile_image_for_identity(other, &identity),
+                    (image == Beta6 && other == ProfileId::Main).then_some(image)
+                );
                 assert!(validate_image_archive(
                     b"{}",
                     &std::collections::BTreeMap::new(),
@@ -1276,10 +1178,10 @@ mod tests {
 
     #[test]
     fn exact_image_decoder_selects_release_and_never_trusts_synthetic_roms() {
-        use crate::ak820::ImageContract::{Beta3, Beta4};
+        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta6};
         let rom = vec![0; 65536];
         let nvm = &rom[0xc700..0xef00];
-        for row in crate::app::ak820_beta1_profiles::profiles() {
+        for row in crate::app::ak820_profile::profiles() {
             let profile = row.profile;
             let identity = |image: crate::ak820::ImageContract| {
                 let exact = image
@@ -1295,28 +1197,38 @@ mod tests {
                     schema: exact.nvm_schema,
                 }
             };
-            let beta3 = Beta3(profile);
-            let beta4 = Beta4(profile);
-            for (image, other) in [(beta3, beta4), (beta4, beta3)] {
-                assert!(
-                    decode_trusted_rom_for_image(&rom, nvm, &identity(image), image)
-                        .unwrap_err()
-                        .contains("protected")
+            for image in [
+                Beta2(profile),
+                Beta3(profile),
+                Beta4(profile),
+                Beta5(profile),
+            ] {
+                assert_eq!(
+                    decode_trusted_rom_for_image(&rom, nvm, &identity(image), image).unwrap_err(),
+                    "Unknown settings image"
                 );
                 assert!(
-                    decode_trusted_rom_for_image(&rom, nvm, &identity(other), image)
+                    decode_trusted_rom_for_image(&rom, nvm, &identity(image), Beta6)
                         .unwrap_err()
                         .contains("catalog")
                 );
             }
+            assert!(
+                decode_trusted_rom_for_image(&rom, nvm, &identity(Beta6), Beta6)
+                    .unwrap_err()
+                    .contains("protected")
+            );
             assert!(crate::ak820_installer::classify_snapshot(&rom).is_err());
         }
     }
 
     #[test]
     fn synthesized_rom_never_qualifies() {
-        let id = ProfileId::Main;
-        let exact = matrix_profile(id).settings_identity.as_ref().unwrap();
+        let id = crate::ak820::ImageContract::Beta6;
+        let exact = crate::ak820_current::matrix()
+            .settings_identity
+            .as_ref()
+            .unwrap();
         let identity = ImageIdentity {
             ihx_sha256: exact.ihx_sha256.clone(),
             code_sha256: exact.code_sha256.clone(),
@@ -1326,13 +1238,13 @@ mod tests {
         let n = modeled_nvm(identity.schema);
         let mut rom = vec![0; 65536];
         rom[0xc700..0xef00].copy_from_slice(&n);
-        assert!(decode_trusted_rom(&rom, &n, &identity, id)
+        assert!(decode_trusted_rom_for_image(&rom, &n, &identity, id)
             .unwrap_err()
             .contains("protected"));
-        assert!(decode_trusted_rom(&rom[..100], &n, &identity, id).is_err());
+        assert!(decode_trusted_rom_for_image(&rom[..100], &n, &identity, id).is_err());
         let mut wrong = identity.clone();
         wrong.code_sha256 = "0".repeat(64);
-        assert!(decode_trusted_rom(&rom, &n, &wrong, id)
+        assert!(decode_trusted_rom_for_image(&rom, &n, &wrong, id)
             .unwrap_err()
             .contains("catalog"));
     }

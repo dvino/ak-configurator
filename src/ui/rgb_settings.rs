@@ -1,9 +1,10 @@
 use super::*;
+#[cfg(not(target_arch="wasm32"))]
+#[path="ak820_rgb_builtin_ui.rs"]
+mod ak820_builtin_ui;
 
 #[derive(Clone, Copy)]
 struct RgbModalLayout {
-    content_width: f32,
-    top_padding: f32,
     row_height: f32,
     color_row_height: f32,
 }
@@ -12,15 +13,9 @@ impl RgbModalLayout {
     fn responsive(ctx: &egui::Context) -> Self {
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ctx);
         Self {
-            content_width: metrics.settings_content_width(),
-            top_padding: metrics.value(4.0),
             row_height: metrics.settings_row_height(),
             color_row_height: metrics.settings_row_height(),
         }
-    }
-
-    fn modal_layout(self) -> crate::ui_style::ModalLayout {
-        crate::ui_style::ModalLayout::new(self.content_width).with_top_padding(self.top_padding)
     }
 }
 
@@ -66,7 +61,7 @@ fn rgb_picker_contrast(color: impl Into<egui::Rgba>) -> Color32 {
 
 pub(super) fn rgb_section_for_availability(section: usize, scene_available: bool) -> usize {
     if scene_available {
-        section.min(3)
+        section.min(4)
     } else {
         0
     }
@@ -233,10 +228,27 @@ impl EntropyApp {
         if !is_ak820 {
             return false;
         }
+        if self
+            .hid_device
+            .as_ref()
+            .is_some_and(|h| h.is_ak820_session() && !(h.ak820_editing_ready() && h.ak820_image().is_some_and(|image|image.volatile_rgb())))
+        {
+            self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
+                "Проверьте подключение и прочитайте настройки клавиатуры."
+            } else {
+                "Check the connection and read keyboard settings."
+            }
+            .into();
+            return true;
+        }
         if self.rgb_exit_pending
             || self.exit_after_hid_write
             || self.rgb_uncertain == Some(self.connection_generation)
         {
+            return true;
+        }
+        if self.ak820_os_indicator_owns_hid() {
+            self.defer_builtin(edit);
             return true;
         }
         if active.is_none() && !self.validate_selected_hid_owner() {
@@ -279,7 +291,7 @@ impl EntropyApp {
         if request.value.effect != 0 {
             request.value.last_enabled_effect = request.value.effect;
         }
-        request.save = request.value.effect != 1
+        request.save = crate::ak820_current::SAVED_WRITES_AUTHORIZED && request.value.effect != 1
             && !(request.value.effect == 0 && request.value.last_enabled_effect == 1);
         if request.value.kind != RgbSupportKind::VialRgb
             || request.value.brightness > request.value.max_brightness
@@ -314,8 +326,8 @@ impl EntropyApp {
         }
         let admitted = self.hid_device.as_ref().is_some_and(|hid| {
             hid.is_bound_to(&request.device)
-                && hid
-                    .ak820_prevalidate_rgb(
+                && hid.as_vial().is_some_and(|hid| {
+                    hid.ak820_prevalidate_rgb(
                         request.value.effect,
                         request.value.speed,
                         request.value.hue,
@@ -324,6 +336,7 @@ impl EntropyApp {
                         request.save,
                     )
                     .is_ok()
+                })
         });
         if admitted
             && self.start_vial_hid_operation(ctx, VialHidOperation::Ak820RgbWrite(request))
@@ -369,7 +382,8 @@ impl EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         let scene_available = self
             .ak820_demo_profile
-            .is_some_and(|p| ak820_beta1_profiles::has_feature(p, "vialrgb-direct"))
+            .is_some_and(|p| p==ak820_profile::ProfileId::Main && crate::ak820::ImageContract::Beta6.volatile_rgb())
+            || self.active_rgb_request().is_some_and(|r| r.image.volatile_rgb() && r.generation==self.connection_generation)
             || self.ak820_rgb_scene_running()
             || self.ak820_rgb_scene_owns_hid()
             // Preserve only capabilities captured from the verified image;
@@ -378,28 +392,30 @@ impl EntropyApp {
             || self
                 .hid_device
                 .as_ref()
-                .and_then(crate::hid::HidDevice::ak820_image)
-                .is_some_and(|image| image.profile().is_some() && image.rgb_modes().contains(&1));
+                .and_then(|session| session.ak820_image())
+                .is_some_and(|image| image.volatile_rgb());
         #[cfg(target_arch = "wasm32")]
         let scene_available = false;
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            self.preserve_device_editor_during_hid_loan(ui);
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(lang, crate::i18n::Key::RgbTitle))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(lang, crate::i18n::Key::RgbDescription))
-                        .size(13.0)
-                        .color(app_muted_text(dark)),
-                );
-                ui.add_space(10.0);
-
+        settings_page(
+            ui,
+            content_rect,
+            if scene_available && content_rect.height()<415. {""} else if scene_available {
+                if lang==crate::i18n::Language::Russian {"Подсветка"} else {"Lighting"}
+            }else{crate::i18n::tr(lang, crate::i18n::Key::RgbTitle)},
+            if scene_available {""} else {crate::i18n::tr(lang, crate::i18n::Key::RgbDescription)},
+            |ui| {
+                if !scene_available {
+                    self.preserve_device_editor_during_hid_loan(ui);
+                }
+                let content_width=if scene_available {ui.available_width().min(752.)}else{ui.available_width()};
+                ui.allocate_ui_with_layout(egui::vec2(content_width,ui.available_height()),egui::Layout::top_down(egui::Align::Center),|ui|{
+                    ui.set_width(content_width);
+                    if scene_available {
+                        // These lines tell the user what will run. Keep the same
+                        // contrast as the other settings pages in both themes.
+                        ui.visuals_mut().weak_text_color = Some(app_muted_text(dark));
+                    }
                 let section_id = ui.make_persistent_id("rgb_page_section");
                 let mut section_index = ui
                     .ctx()
@@ -426,6 +442,7 @@ impl EntropyApp {
                         }
                         .to_owned(),
                         "OpenRGB".to_owned(),
+                        if lang == crate::i18n::Language::Russian { "Программы" } else { "Apps" }.to_owned(),
                     ]);
                 }
                 section_index = rgb_section_for_availability(section_index, scene_available);
@@ -455,14 +472,16 @@ impl EntropyApp {
                     .data_mut(|d| d.insert_temp(section_id, section_index));
 
                 #[cfg(not(target_arch = "wasm32"))]
+                if scene_available && !self.ak820_rgb_scene_running() {
+                    if let Some(message) = self.ak820_rgb_notice(lang == crate::i18n::Language::Russian) {
+                        ui.label(message);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
                 if self.ak820_rgb_scene_running() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(if lang == crate::i18n::Language::Russian {
-                                "RGB-источник работает"
-                            } else {
-                                "RGB source is running"
-                            })
+                            RichText::new(self.ak820_rgb_input_label(lang == crate::i18n::Language::Russian).unwrap_or_default())
                             .strong(),
                         );
                         let stop = if lang == crate::i18n::Language::Russian {
@@ -498,17 +517,6 @@ impl EntropyApp {
                 egui::ScrollArea::vertical()
                     .id_salt(("rgb_page_scroll", section_index))
                     .show(ui, |ui| {
-                        if self.ak820_demo && section_index == 0 {
-                            ui.label(match lang {
-                        crate::i18n::Language::Russian => {
-                            "Изменения сохраняются в памяти офлайн-профиля до закрытия приложения."
-                        }
-                        crate::i18n::Language::English => {
-                            "Changes stay in this offline profile until the application closes."
-                        }
-                    });
-                        }
-
                         if !self.rgb_settings.supported {
                             crate::ui_style::modal_empty_state(
                                 ui,
@@ -542,9 +550,25 @@ impl EntropyApp {
                                 && !self.ak820_os_indicator_owns_hid()
                                 && matches!(self.connect_state, ConnectState::Idle)
                                 && self.hid_device.as_ref().is_some_and(|h| {
-                                    !h.is_ak820_session() || h.ak820_editing_ready()
+                                    !h.is_ak820_session() || (h.ak820_editing_ready() && h.ak820_image().is_some_and(|image|image.volatile_rgb()))
                                 }));
                         if section_index == 0 {
+                            let read_only = self.ak820_display_image().is_some() && !self.ak820_display_image().is_some_and(|i|i.volatile_rgb());
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if scene_available {
+                                let in_flight=self.active_rgb_request().is_some_and(|r|r.image.volatile_rgb() && r.generation==self.connection_generation && self.rgb_uncertain!=Some(self.connection_generation));
+                                let can_defer = self.ak820_os_indicator_owns_hid() && self.ak820_rgb_controls_ready();
+                                self.draw_ak820_builtin_lighting(ui,can_write || in_flight || can_defer,lang==crate::i18n::Language::Russian);
+                                return;
+                            }
+                            if !can_write && (read_only || !self.hid_write_task_owner_active()) {
+                                ui.label(match (lang, read_only) {
+                                    (crate::i18n::Language::Russian, true) => "Настройки подсветки доступны только для чтения.",
+                                    (crate::i18n::Language::English, true) => "Lighting settings are read-only.",
+                                    (crate::i18n::Language::Russian, false) => "Проверьте подключение клавиатуры.",
+                                    (crate::i18n::Language::English, false) => "Check the keyboard connection.",
+                                });
+                            }
                             ui.add_enabled_ui(can_write, |ui| {
                                 self.draw_rgb_editor_content(
                                     ui,
@@ -555,12 +579,13 @@ impl EntropyApp {
                         } else {
                             #[cfg(not(target_arch = "wasm32"))]
                             {
-                                let section = match section_index.min(3) {
+                                let section = match section_index.min(4) {
                                     1 => super::ak820_rgb_palette::RgbSection::Scenes,
                                     2 => super::ak820_rgb_palette::RgbSection::Music,
-                                    _ => super::ak820_rgb_palette::RgbSection::OpenRgb,
+                                    3 => super::ak820_rgb_palette::RgbSection::OpenRgb,
+                                    _ => super::ak820_rgb_palette::RgbSection::Applications,
                                 };
-                                ui.separator();
+                                ui.add_space(6.);
                                 self.draw_ak820_rgb_palette(ui, section);
                             }
                             #[cfg(target_arch = "wasm32")]
@@ -573,13 +598,45 @@ impl EntropyApp {
                             });
                         }
                     });
-            });
-        });
+                });
+            },
+        );
+    }
+
+    pub(in crate::app) fn reload_rgb_settings(&mut self) -> bool {
+        let Some(hid) = self
+            .hid_device
+            .as_ref()
+            .and_then(crate::device_session::DeviceSession::as_vial)
+        else {
+            return false;
+        };
+        let mode = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.lighting_mode.as_deref());
+        let state = load_rgb_settings_for_mode(hid, mode);
+        if state.loaded {
+            self.rgb_settings = state;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_rgb_settings_loaded(&mut self) -> bool {
+        if self.rgb_settings.loaded || self.reload_rgb_settings() {
+            return true;
+        }
+        self.status_msg = "Failed to reload RGB settings; reconnect the keyboard".into();
+        false
     }
 
     fn set_rgb_effect(&mut self, ctx: &egui::Context, effect: u16) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.ak820_rgb_scene_stop();
+        if !self.ak820_os_indicator_owns_hid() || self.ak820_rgb_scene_running() {
+            self.ak820_rgb_scene_stop();
+        }
         if self.ak820_demo {
             if self.rgb_settings.supported_effects.contains(&effect) {
                 self.rgb_settings.effect = effect;
@@ -594,7 +651,14 @@ impl EntropyApp {
         if self.queue_ak820_rgb(ctx, |value| value.effect = effect) {
             return;
         }
-        let Some(hid) = &self.hid_device else {
+        if !self.ensure_rgb_settings_loaded() {
+            return;
+        }
+        let Some(hid) = self
+            .hid_device
+            .as_ref()
+            .and_then(crate::device_session::DeviceSession::as_vial)
+        else {
             return;
         };
         let result = match self.rgb_settings.kind {
@@ -619,15 +683,23 @@ impl EntropyApp {
                 self.autosave_rgb_settings();
             }
             Err(e) => {
+                self.rgb_settings.loaded = false;
                 self.status_msg = format!("Failed to update RGB effect: {}", e);
                 log::warn!("set_rgb_effect failed: {e}");
             }
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn test_gui_set_rgb_brightness(&mut self, brightness: u8) {
+        self.set_rgb_brightness(&egui::Context::default(), brightness);
+    }
+
     fn set_rgb_brightness(&mut self, ctx: &egui::Context, brightness: u8) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.ak820_rgb_scene_stop();
+        if !self.ak820_os_indicator_owns_hid() || self.ak820_rgb_scene_running() {
+            self.ak820_rgb_scene_stop();
+        }
         if self.ak820_demo {
             self.rgb_settings.brightness = brightness.min(self.rgb_settings.max_brightness);
             return;
@@ -637,7 +709,14 @@ impl EntropyApp {
         if self.queue_ak820_rgb(ctx, |value| value.brightness = brightness) {
             return;
         }
-        let Some(hid) = &self.hid_device else {
+        if !self.ensure_rgb_settings_loaded() {
+            return;
+        }
+        let Some(hid) = self
+            .hid_device
+            .as_ref()
+            .and_then(crate::device_session::DeviceSession::as_vial)
+        else {
             return;
         };
         let result = match self.rgb_settings.kind {
@@ -657,6 +736,7 @@ impl EntropyApp {
                 self.autosave_rgb_settings();
             }
             Err(e) => {
+                self.rgb_settings.loaded = false;
                 self.status_msg = format!("Failed to update RGB brightness: {}", e);
                 log::warn!("set_rgb_brightness failed: {e}");
             }
@@ -665,7 +745,9 @@ impl EntropyApp {
 
     fn set_rgb_color(&mut self, ctx: &egui::Context, hue: u8, saturation: u8) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.ak820_rgb_scene_stop();
+        if !self.ak820_os_indicator_owns_hid() || self.ak820_rgb_scene_running() {
+            self.ak820_rgb_scene_stop();
+        }
         if self.ak820_demo {
             self.rgb_settings.hue = hue;
             self.rgb_settings.saturation = saturation;
@@ -679,7 +761,14 @@ impl EntropyApp {
         }) {
             return;
         }
-        let Some(hid) = &self.hid_device else {
+        if !self.ensure_rgb_settings_loaded() {
+            return;
+        }
+        let Some(hid) = self
+            .hid_device
+            .as_ref()
+            .and_then(crate::device_session::DeviceSession::as_vial)
+        else {
             return;
         };
         let result = match self.rgb_settings.kind {
@@ -700,6 +789,7 @@ impl EntropyApp {
                 self.autosave_rgb_settings();
             }
             Err(e) => {
+                self.rgb_settings.loaded = false;
                 self.status_msg = format!("Failed to update RGB color: {}", e);
                 log::warn!("set_rgb_color failed: {e}");
             }
@@ -708,7 +798,9 @@ impl EntropyApp {
 
     fn set_rgb_speed(&mut self, ctx: &egui::Context, speed: u8) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.ak820_rgb_scene_stop();
+        if !self.ak820_os_indicator_owns_hid() || self.ak820_rgb_scene_running() {
+            self.ak820_rgb_scene_stop();
+        }
         if self.ak820_demo {
             self.rgb_settings.speed = speed;
             return;
@@ -718,7 +810,14 @@ impl EntropyApp {
         if self.queue_ak820_rgb(ctx, |value| value.speed = speed) {
             return;
         }
-        let Some(hid) = &self.hid_device else {
+        if !self.ensure_rgb_settings_loaded() {
+            return;
+        }
+        let Some(hid) = self
+            .hid_device
+            .as_ref()
+            .and_then(crate::device_session::DeviceSession::as_vial)
+        else {
             return;
         };
         let result = match self.rgb_settings.kind {
@@ -738,6 +837,7 @@ impl EntropyApp {
                 self.autosave_rgb_settings();
             }
             Err(e) => {
+                self.rgb_settings.loaded = false;
                 self.status_msg = format!("Failed to update RGB speed: {}", e);
                 log::warn!("set_rgb_speed failed: {e}");
             }
@@ -760,7 +860,11 @@ impl EntropyApp {
             // saved built-in effect rather than persisting an empty palette.
             return;
         }
+        let Some(hid) = hid.as_vial() else {
+            return;
+        };
         if let Err(e) = hid.save_rgb() {
+            self.rgb_settings.loaded = false;
             self.status_msg = format!("Failed to save RGB settings: {}", e);
             log::warn!("save_rgb failed: {e}");
         }
@@ -792,8 +896,14 @@ impl EntropyApp {
             a: 1.0,
         };
 
-        crate::ui_style::modal_content(ui, layout.modal_layout(), |ui| {
-            let content_width = layout.content_width;
+        let body = ui.available_rect_before_wrap();
+        let rect = egui::Rect::from_center_size(
+            body.center(),
+            egui::vec2(crate::ui_style::settings_page_list_width(ui), body.height()),
+        );
+        crate::ui_style::modal_scroll_content(ui, rect, "rgb_settings_body", |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let content_width = ui.available_width();
             let scale = (layout.row_height / 54.0).clamp(1.0, 1.12);
             let rgb_value_width = 36.0 * scale;
             let rgb_slider_width = 160.0 * scale;
@@ -802,6 +912,15 @@ impl EntropyApp {
             let rgb_control_height = 32.0 * scale;
             let rgb_font_size = 12.5 * scale;
 
+            crate::ui_style::settings_list_group_heading(
+                ui,
+                content_width,
+                layout.row_height,
+                crate::i18n::tr_catalog(
+                    self.app_settings.language,
+                    "device_sections.lighting_effect",
+                ),
+            );
             crate::ui_style::settings_list_row(
                 ui,
                 content_width,
@@ -910,6 +1029,15 @@ impl EntropyApp {
                 },
             );
 
+            crate::ui_style::settings_list_group_heading(
+                ui,
+                content_width,
+                layout.row_height,
+                crate::i18n::tr_catalog(
+                    self.app_settings.language,
+                    "device_sections.lighting_appearance",
+                ),
+            );
             let color_enabled = rgb_effect_supports_color(self.rgb_settings.kind, selected_effect);
             crate::ui_style::settings_list_row(
                 ui,
@@ -1150,5 +1278,131 @@ mod ak820_offline_rgb_tests {
         assert_eq!(app.rgb_settings.last_enabled_effect, 6);
         app.autosave_rgb_settings();
         assert!(app.hid_device.is_none() && app.shared_hid_output.is_none());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod lighting_backup_tests {
+    use super::*;
+
+    #[test]
+    fn entlayout_lighting_ui_edits_reload_uncertain_rgb_before_saving() {
+        let mut app = EntropyApp::new_inert_for_test();
+        let definition: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/k04-vial-b4709ab9.json"))
+                .unwrap();
+        app.layout = Some(KeyboardLayout::from_vial_json(&definition).unwrap());
+        app.layout.as_mut().unwrap().lighting_mode = Some("qmk_rgblight".into());
+        app.rgb_settings = RgbSettingsState {
+            supported: true,
+            kind: RgbSupportKind::QmkRgblight,
+            ..Default::default()
+        };
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        recorder.respond_by(|r| (r[0] == 8).then(|| Err("read failed".into())));
+        app.hid_device = Some(hid.into());
+        app.set_rgb_speed(&egui::Context::default(), 99);
+        assert!(!app.rgb_settings.loaded);
+        assert!(!recorder.requests().iter().any(|r| r[0] == 7 || r[0] == 9));
+        recorder.respond_by(|r| {
+            let mut response = [0; 32];
+            match &r[..2] {
+                [8, 0x80] => response[2] = 80,
+                [8, 0x81] => response[2] = 6,
+                [8, 0x82] => response[2] = 42,
+                [8, 0x83] => {
+                    response[2] = 17;
+                    response[3] = 200;
+                }
+                _ => return None,
+            }
+            Some(Ok(response))
+        });
+        app.set_rgb_speed(&egui::Context::default(), 99);
+        assert!(app.rgb_settings.loaded);
+        assert_eq!(
+            (
+                app.rgb_settings.effect,
+                app.rgb_settings.brightness,
+                app.rgb_settings.speed
+            ),
+            (6, 80, 99)
+        );
+        assert_eq!(
+            (app.rgb_settings.hue, app.rgb_settings.saturation),
+            (17, 200)
+        );
+        assert_eq!(recorder.requests().iter().filter(|r| r[0] == 9).count(), 1);
+    }
+
+    #[test]
+    fn review_rgb_applied_set_lost_response_revokes_confirmation() {
+        let mut app = EntropyApp::new_inert_for_test();
+        let definition: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/k04-vial-b4709ab9.json"))
+                .unwrap();
+        app.layout = Some(KeyboardLayout::from_vial_json(&definition).unwrap());
+        app.layout.as_mut().unwrap().lighting_mode = Some("qmk_rgblight".into());
+        app.rgb_settings = RgbSettingsState {
+            loaded: true,
+            supported: true,
+            kind: RgbSupportKind::QmkRgblight,
+            brightness: 32,
+            ..Default::default()
+        };
+        let actual = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(32));
+        let device = actual.clone();
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        recorder.respond_by(move |r| {
+            if r[..2] == [7, 0x80] {
+                device.store(r[2], std::sync::atomic::Ordering::SeqCst);
+                Some(Err("lost response".into()))
+            } else if r[0] == 8 {
+                Some(Err("read unavailable".into()))
+            } else {
+                None
+            }
+        });
+        app.hid_device = Some(hid.into());
+        app.set_rgb_brightness(&egui::Context::default(), 128);
+        assert_eq!(actual.load(std::sync::atomic::Ordering::SeqCst), 128);
+        assert!(!app.rgb_settings.loaded);
+        app.set_rgb_speed(&egui::Context::default(), 99);
+        assert!(!recorder.requests().iter().any(|r| r[..2] == [7, 0x82]));
+        recorder.respond_by(|r| {
+            let mut response = [0; 32];
+            match &r[..2] {
+                [8, 0x80] => response[2] = 128,
+                [8, 0x81] => response[2] = 6,
+                [8, 0x82] => response[2] = 42,
+                [8, 0x83] => {
+                    response[2] = 17;
+                    response[3] = 200;
+                }
+                _ => return None,
+            }
+            Some(Ok(response))
+        });
+        app.set_rgb_speed(&egui::Context::default(), 99);
+        assert!(app.rgb_settings.loaded);
+        assert_eq!(app.rgb_settings.brightness, 128);
+        assert_eq!(app.rgb_settings.speed, 99);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod ak820_permission_tests {
+    use super::*;
+
+    #[test]
+    fn readonly_session_rejects_rgb_edits_without_hid_io() {
+        let mut app = EntropyApp::new_inert_for_test();
+        let (hid, recorder) = crate::hid::HidDevice::test_ak820_device(false);
+        app.hid_device = Some(hid.into());
+        let old = app.rgb_settings.clone();
+        app.set_rgb_brightness(&egui::Context::default(), 99);
+        assert_eq!(app.rgb_settings.brightness, old.brightness);
+        assert!(recorder.requests().is_empty());
+        assert!(!app.status_msg.is_empty());
     }
 }

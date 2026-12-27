@@ -1,56 +1,76 @@
-Русский перевод: [Установка](ru/INSTALL.md).
+[Русский](ru/INSTALL.md)
 
-# Install and run
+# Download and run AK Configurator
 
-AK Configurator `0.1.0-alpha.1` targets Windows x86_64 and ARM64. Download the per-user GUI installer or portable ZIP from the [GitHub release](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-alpha.1). The GUI installer is the primary path; the ZIP is the alternative. Windows packages use a local development signing certificate, not a public-CA identity. Windows may display publisher or trust warnings depending on the computer; the release makes no system-wide trust or SmartScreen claim. Non-Windows packages, if listed, are experimental and unqualified. Native macOS acceptance is outside this alpha's scope. See [Status](STATUS.md) for validation and known limits.
+This guide covers the portable **0.1.0-alpha.2-dev** trial. The local packages are unsigned. They have no public release URL. The [published Windows alpha.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-alpha.1) is an earlier application. Check the [status](STATUS.md) for builds actually available and tested.
 
-## Windows package
+Download the archive and its matching `.sha256` file from the same trusted delivery. Put them in a new empty directory. Keep the original names. Checksums detect damaged files. They do not authenticate the publisher. If either check fails, stop. Do not mix extracted files from different builds.
 
-Choose the files for the Windows architecture from the release assets:
+| Platform | Archive ending |
+| --- | --- |
+| Windows | `windows-x86_64.zip` or `windows-arm64.zip` |
+| Linux | `linux-x86_64.tar.gz` or `linux-arm64.tar.gz` |
+| macOS | `macos-arm64.app.zip` or `macos-x86_64.app.zip` |
 
-| Architecture | GUI installer | Portable archive |
-|---|---|---|
-| x86_64 | `ak-configurator-0.1.0-alpha.1-windows-x86_64-setup.exe` | `ak-configurator-0.1.0-alpha.1-windows-x86_64.zip` |
-| ARM64 | `ak-configurator-0.1.0-alpha.1-windows-arm64-setup.exe` | `ak-configurator-0.1.0-alpha.1-windows-arm64.zip` |
+Use the architecture of the downloaded archive in the examples. The commands verify the archive, extract it, verify the internal `SHA256SUMS` and open the demo without connecting to USB. Use the complete directory. In particular, keep `audio` next to the executable. Running the app does not require Python or a separate CAVA installation.
 
-Download the matching `.sha256` sidecar and verify the file's SHA256 before extraction or launch. For a ZIP, extract it only after the external check passes, then verify the archive's internal `SHA256SUMS` before launching any file. If a checksum is missing or differs, stop. The examples below use x86_64; use the corresponding ARM64 filenames for ARM64.
+## Windows
 
-Start the matching `*-setup.exe` from Explorer and follow its per-user setup wizard. The ARM64 package contains a native ARM64 app and audio helper; its Inno Setup bootstrap uses x64 emulation on Windows 11 ARM. Whether Windows trusts the local development certificate is an operating-system decision. See [Status](STATUS.md) for the checked installer behavior and remaining limits.
-
-PowerShell verification and extraction:
+Open PowerShell in the download directory. Use a fresh directory, separate from any installed copy. If Windows blocks this unsigned trial, follow the computer's software policy.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$archive = 'ak-configurator-0.1.0-alpha.1-windows-x86_64.zip'
-$expected = ((Get-Content -LiteralPath "$archive.sha256") -split '\s+', 2)[0].ToLowerInvariant()
-$hashOutput = certutil -hashfile $archive SHA256
-$actual = ($hashOutput | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | Select-Object -First 1).ToLowerInvariant()
-if ($actual -ne $expected) { throw 'Archive SHA256 mismatch' }
+$name = 'ak-configurator-0.1.0-alpha.2-dev-windows-x86_64'
+$archive = "$name.zip"
+$expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw) -split '\s+')[0]
+if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
+if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Archive mismatch' }
+if (Test-Path -LiteralPath $name) { throw 'Choose an empty directory' }
 Expand-Archive -LiteralPath $archive -DestinationPath .
-Set-Location ($archive -replace '\.zip$', '')
+Set-Location -LiteralPath $name
 Get-Content -LiteralPath SHA256SUMS | ForEach-Object {
-    $expectedHash, $relativeFile = $_ -split '  ', 2
-    $hashOutput = certutil -hashfile $relativeFile SHA256
-    $actualHash = ($hashOutput | Where-Object { $_ -match '^[0-9a-fA-F]{64}$' } | Select-Object -First 1).ToLowerInvariant()
-    if ($actualHash -ne $expectedHash.ToLowerInvariant()) { throw "SHA256 mismatch: $relativeFile" }
+    $expectedHash, $file = $_ -split '  ', 2
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expectedHash) { throw "Mismatch $file" }
 }
+Start-Process -FilePath .\ak-configurator.exe -ArgumentList '--demo-ak820'
 ```
 
-After those checks pass, start the portable app with `Start-Process .\ak-configurator.exe`. The optional legacy `.ps1` installer follows the PowerShell execution policy on that PC. The GUI installer runs natively. Running the app requires no Python installation; repository packaging scripts use Python 3.11 or newer and its standard library. See [Status](STATUS.md) for validation results.
+To start normally, quit the demo and open `ak-configurator.exe`. No administrator account is required for the portable application.
 
-## Build from source
+## Linux
 
-Use a Windows x86_64 Rust toolchain with the MSVC C++ build tools and Windows SDK. From the repository root:
+Run from a graphical desktop with the required system libraries. Music uses the default PulseAudio output or the PipeWire PulseAudio service. The layout detector needs a supported session. See [desktop help](DESKTOP.md).
 
-```powershell
-cargo build --release --locked --features mcp
-.\target\release\ak-configurator.exe --self-check
+```sh
+name=ak-configurator-0.1.0-alpha.2-dev-linux-x86_64
+sha256sum -c "$name.tar.gz.sha256" &&
+test ! -e "$name" &&
+tar -xzf "$name.tar.gz" &&
+cd "$name" &&
+sha256sum -c SHA256SUMS &&
+./ak-configurator --demo-ak820
 ```
 
-The self-check itself does not open the GUI, enumerate HID devices, access the network or perform a device operation. The standalone executable is not the complete candidate package; the package also needs its verified public firmware inputs and other declared files.
+To start normally, run `./ak-configurator` from the extracted directory.
 
-## Current limits
+## macOS
 
-This alpha covers Windows x86_64 and ARM64 packaging. Linux qualification is pending; macOS native acceptance is outside the approved scope. Neither platform is qualified. Validation of interactive ARM64 use and installer behavior is recorded in [Status](STATUS.md). Candidate builds include the read-only MCP feature; its server starts only with the explicit MCP arguments. A plain Cargo build omits the feature. MCP can report metadata and create a local installation preview, but has no settings-write, restore-execute or firmware-flash operation. The app does not qualify the keyboard's physical behavior. No physical keyboard operation was performed. Do not unlock, reset, enter the loader or write to a keyboard as part of installation testing.
+Use these commands when a matching package is available. The trial has no notarization claim. Respect macOS security prompts. Music needs macOS 14.2 or newer and permission to record system audio.
 
-See [Status](STATUS.md) for current evidence and [Review](REVIEW.md) for the release gates.
+```sh
+name=ak-configurator-0.1.0-alpha.2-dev-macos-arm64
+shasum -a 256 -c "$name.app.zip.sha256" &&
+test ! -e "$name" &&
+ditto -x -k "$name.app.zip" . &&
+cd "$name" &&
+shasum -a 256 -c SHA256SUMS &&
+open -n AK-Configurator.app --args --demo-ak820
+```
+
+To start normally, open `AK-Configurator.app`.
+
+## First use
+
+Try the standard and Fn layers, [lighting](RGB-PLAN.md) and **F1**. The [MCP server](MCP.md) starts only with explicit arguments. This package targets one exact beta.6 build. It contains no installable keyboard image. Older projects and backups cannot be opened. No device write, unlock or reset is part of installation.
+
+**Quit** ends the program even if closing its window normally leaves it in the tray. To remove the portable copy, quit and remove its extracted directory. Keep personal projects and settings. For a source build see [build instructions](../BUILD.md).

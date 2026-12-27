@@ -6,59 +6,33 @@ use crate::hid::hid_protocol::{
     CMD_VIAL_GET_ENCODER, CMD_VIAL_QMK_SETTINGS_GET, CMD_VIA_VIAL_PREFIX,
 };
 use anyhow::{bail, Context, Result};
-#[cfg(not(test))]
 use futures_lite::{future, StreamExt};
 use std::collections::HashMap;
-#[cfg(not(test))]
-use std::sync::atomic::AtomicBool;
-#[cfg(not(test))]
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(not(test))]
-use std::sync::OnceLock;
-#[cfg(not(test))]
-use std::sync::{mpsc, Mutex};
-use std::time::Duration;
-#[cfg(not(test))]
-use std::time::Instant;
-#[cfg(not(test))]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use zbus::blocking::connection::Builder as ConnectionBuilder;
-#[cfg(not(test))]
 use zbus::blocking::fdo::ObjectManagerProxy;
-#[cfg(not(test))]
 use zbus::blocking::{Connection, Proxy};
-#[cfg(not(test))]
 use zbus::fdo::ManagedObjects;
-#[cfg(not(test))]
-use zbus::zvariant::Value;
-#[cfg(not(test))]
-use zbus::zvariant::{ObjectPath, OwnedValue};
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-#[cfg(not(test))]
-const BLUEZ_DESTINATION: &str = "org.bluez";
+pub(crate) const BLUEZ_DESTINATION: &str = "org.bluez";
 const BLUEZ_GATT_PREFIX: &str = "bluez-gatt:";
-#[cfg(not(test))]
-const DEVICE_INTERFACE: &str = "org.bluez.Device1";
-#[cfg(not(test))]
-const SERVICE_INTERFACE: &str = "org.bluez.GattService1";
-#[cfg(not(test))]
-const CHARACTERISTIC_INTERFACE: &str = "org.bluez.GattCharacteristic1";
-#[cfg(not(test))]
+pub(crate) const DEVICE_INTERFACE: &str = "org.bluez.Device1";
+pub(crate) const SERVICE_INTERFACE: &str = "org.bluez.GattService1";
+pub(crate) const CHARACTERISTIC_INTERFACE: &str = "org.bluez.GattCharacteristic1";
 const DESCRIPTOR_INTERFACE: &str = "org.bluez.GattDescriptor1";
-#[cfg(not(test))]
 const HID_SERVICE_UUID: &str = "1812";
 const REPORT_MAP_CHARACTERISTIC_UUID: &str = "2a4b";
 const REPORT_CHARACTERISTIC_UUID: &str = "2a4d";
 const REPORT_REFERENCE_DESCRIPTOR_UUID: &str = "2908";
 // UUIDv5(DNS) values shared with RMK's vendor Vial transport.
-#[cfg(not(test))]
 const VIAL_GATT_SERVICE_UUID: &str = "8cfa65ff-3b6d-55f3-8b67-49693930420d";
 const VIAL_GATT_INPUT_UUID: &str = "7a115e75-ae8e-51b4-9f46-dbd15af07dc3";
 const VIAL_GATT_OUTPUT_UUID: &str = "70ca58d5-fdbf-5497-a33f-d1e8e1698678";
-#[cfg(not(test))]
 const BLUEZ_METHOD_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(not(test))]
 const BLUEZ_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(not(test))]
 const BLUEZ_REPLY_TIMEOUT: Duration = Duration::from_millis(2_500);
 // RMK requests a 7.5 ms connection interval after pairing. BlueZ does not
 // reliably forward the input notification to every desktop stack, so the
@@ -66,7 +40,6 @@ const BLUEZ_REPLY_TIMEOUT: Duration = Duration::from_millis(2_500);
 // every fallback read multiplied a single BLE round trip across every startup
 // and keymap request. One connection interval is enough; a response that is
 // not ready yet is rejected by `response_matches` and retried safely.
-#[cfg(not(test))]
 const BLUEZ_REPLY_POLL_INTERVAL: Duration = Duration::from_millis(8);
 // GET_ENCODER and QMK_SETTINGS_GET do not echo an identifier in successful
 // replies. BlueZ may therefore surface the previous characteristic value or a
@@ -121,7 +94,6 @@ enum GattWriteType {
 }
 
 impl GattWriteType {
-    #[cfg(not(test))]
     fn bluez_name(self) -> &'static str {
         match self {
             Self::Request => "request",
@@ -130,7 +102,6 @@ impl GattWriteType {
     }
 }
 
-#[cfg(not(test))]
 #[derive(Clone, Debug)]
 struct BluezDeviceSummary {
     name: String,
@@ -148,8 +119,14 @@ fn bluez_service_path(path: &str) -> Option<&str> {
         .filter(|path| path.starts_with('/'))
 }
 
-#[cfg(not(test))]
-fn bluez_connection() -> Result<Connection> {
+pub(crate) fn bluez_connection() -> Result<Connection> {
+    #[cfg(test)]
+    bail!("Live BlueZ access is disabled in unit tests");
+    #[cfg(not(test))]
+    if crate::isolated_runtime() {
+        bail!("Live BlueZ access is disabled in isolated application modes");
+    }
+    #[cfg(not(test))]
     ConnectionBuilder::system()
         .context("Failed to create BlueZ D-Bus connection builder")?
         .method_timeout(BLUEZ_METHOD_TIMEOUT)
@@ -157,8 +134,7 @@ fn bluez_connection() -> Result<Connection> {
         .context("Failed to connect to the BlueZ system bus")
 }
 
-#[cfg(not(test))]
-fn managed_objects(connection: &Connection) -> Result<ManagedObjects> {
+pub(crate) fn managed_objects(connection: &Connection) -> Result<ManagedObjects> {
     let proxy = ObjectManagerProxy::builder(connection)
         .destination(BLUEZ_DESTINATION)
         .context("Invalid BlueZ D-Bus destination")?
@@ -171,31 +147,36 @@ fn managed_objects(connection: &Connection) -> Result<ManagedObjects> {
         .context("Failed to enumerate BlueZ GATT objects")
 }
 
-#[cfg(not(test))]
-fn property_string(properties: &HashMap<String, OwnedValue>, name: &str) -> Option<String> {
+pub(crate) fn property_string(
+    properties: &HashMap<String, OwnedValue>,
+    name: &str,
+) -> Option<String> {
     properties
         .get(name)
         .and_then(|value| <&str>::try_from(value).ok())
         .map(str::to_owned)
 }
 
-#[cfg(not(test))]
-fn property_bool(properties: &HashMap<String, OwnedValue>, name: &str) -> Option<bool> {
+pub(crate) fn property_bool(properties: &HashMap<String, OwnedValue>, name: &str) -> Option<bool> {
     properties
         .get(name)
         .and_then(|value| bool::try_from(value).ok())
 }
 
-#[cfg(not(test))]
-fn property_path(properties: &HashMap<String, OwnedValue>, name: &str) -> Option<String> {
+pub(crate) fn property_path(
+    properties: &HashMap<String, OwnedValue>,
+    name: &str,
+) -> Option<String> {
     properties
         .get(name)
         .and_then(|value| <&ObjectPath<'_>>::try_from(value).ok())
         .map(ToString::to_string)
 }
 
-#[cfg(not(test))]
-fn property_strings(properties: &HashMap<String, OwnedValue>, name: &str) -> Vec<String> {
+pub(crate) fn property_strings(
+    properties: &HashMap<String, OwnedValue>,
+    name: &str,
+) -> Vec<String> {
     properties
         .get(name)
         .and_then(|value| value.try_clone().ok())
@@ -203,7 +184,6 @@ fn property_strings(properties: &HashMap<String, OwnedValue>, name: &str) -> Vec
         .unwrap_or_default()
 }
 
-#[cfg(not(test))]
 fn property_bytes(properties: &HashMap<String, OwnedValue>, name: &str) -> Vec<u8> {
     properties
         .get(name)
@@ -212,8 +192,7 @@ fn property_bytes(properties: &HashMap<String, OwnedValue>, name: &str) -> Vec<u
         .unwrap_or_default()
 }
 
-#[cfg(not(test))]
-fn interface_properties<'a>(
+pub(crate) fn interface_properties<'a>(
     interfaces: &'a HashMap<zbus::names::OwnedInterfaceName, HashMap<String, OwnedValue>>,
     interface: &str,
 ) -> Option<&'a HashMap<String, OwnedValue>> {
@@ -228,17 +207,15 @@ fn uuid_matches(value: &str, short: &str) -> bool {
         || value.eq_ignore_ascii_case(&format!("0000{short}-0000-1000-8000-00805f9b34fb"))
 }
 
-#[cfg(not(test))]
-type BluezSummaries = (
+fn collect_bluez_summaries(
+    objects: &ManagedObjects,
+) -> (
     HashMap<String, BluezDeviceSummary>,
     HashMap<String, String>,
     HashMap<String, String>,
     Vec<CharacteristicSummary>,
     Vec<DescriptorSummary>,
-);
-
-#[cfg(not(test))]
-fn collect_bluez_summaries(objects: &ManagedObjects) -> BluezSummaries {
+) {
     let mut devices = HashMap::new();
     let mut hid_services = HashMap::new();
     let mut vendor_services = HashMap::new();
@@ -330,12 +307,17 @@ fn retain_service_summaries(
     });
 }
 
-#[cfg(not(test))]
 fn resolved_bluez_summaries(
     connection: &Connection,
     objects: &ManagedObjects,
     only_service: Option<&str>,
-) -> BluezSummaries {
+) -> (
+    HashMap<String, BluezDeviceSummary>,
+    HashMap<String, String>,
+    HashMap<String, String>,
+    Vec<CharacteristicSummary>,
+    Vec<DescriptorSummary>,
+) {
     let (devices, mut hid_services, mut vendor_services, mut characteristics, mut descriptors) =
         collect_bluez_summaries(objects);
     if let Some(service) = only_service {
@@ -462,15 +444,15 @@ fn select_hid_vial_endpoints(
             })
             .collect();
 
-        let vial_report_id = characteristics
+        let report_map = characteristics
             .iter()
             .find(|characteristic| {
                 characteristic.service == *service
                     && uuid_matches(&characteristic.uuid, REPORT_MAP_CHARACTERISTIC_UUID)
             })
-            .and_then(|characteristic| {
-                crate::hid::vial_report_id_from_hid_descriptor(&characteristic.value)
-            });
+            .map(|characteristic| characteristic.value.as_slice())
+            .filter(|value| !value.is_empty());
+        let vial_report_id = report_map.and_then(crate::hid::vial_report_id_from_hid_descriptor);
         let report_reference = |characteristic: &CharacteristicSummary| {
             descriptors
                 .iter()
@@ -501,10 +483,11 @@ fn select_hid_vial_endpoints(
                         })
                 }),
             )
-        } else if reports.len() == 2 {
+        } else if reports.len() == 2 && report_map.is_none() {
             // Backward-compatible fallback for older BlueZ/RMK combinations
             // that expose a dedicated Vial HID service but do not cache its
-            // Report Map or Report Reference values.
+            // Report Map or Report Reference values. A cached map without the
+            // Vial usage is another two-report service, such as Rynk's.
             (
                 reports.iter().find(|characteristic| {
                     characteristic
@@ -565,7 +548,7 @@ fn select_vial_endpoints(
     endpoints
 }
 
-fn parse_bluez_modalias(modalias: &str) -> (u16, u16) {
+pub(crate) fn parse_bluez_modalias(modalias: &str) -> (u16, u16) {
     let lower = modalias.to_ascii_lowercase();
     let Some(vendor_start) = lower.find(":v").map(|index| index + 2) else {
         return (0, 0);
@@ -585,7 +568,6 @@ fn parse_bluez_modalias(modalias: &str) -> (u16, u16) {
     (vendor, product)
 }
 
-#[cfg(not(test))]
 fn devices_from_objects(connection: &Connection, objects: &ManagedObjects) -> Vec<Device> {
     let (devices, hid_services, vendor_services, characteristics, descriptors) =
         resolved_bluez_summaries(connection, objects, None);
@@ -618,7 +600,6 @@ fn devices_from_objects(connection: &Connection, objects: &ManagedObjects) -> Ve
     .collect()
 }
 
-#[cfg(not(test))]
 pub(crate) fn scan_devices() -> Vec<Device> {
     let result = (|| -> Result<Vec<Device>> {
         static SCAN_CONNECTION: OnceLock<Mutex<Option<Connection>>> = OnceLock::new();
@@ -652,7 +633,6 @@ pub(crate) fn scan_devices() -> Vec<Device> {
 
 /// Return the last completed BlueZ scan and refresh it on a dedicated worker.
 /// USB discovery must never wait for a stalled D-Bus call.
-#[cfg(not(test))]
 pub(crate) fn scan_devices_cached_nonblocking() -> Vec<Device> {
     static SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
     static SCAN_CACHE: OnceLock<Mutex<Vec<Device>>> = OnceLock::new();
@@ -680,7 +660,6 @@ pub(crate) fn scan_devices_cached_nonblocking() -> Vec<Device> {
     cached
 }
 
-#[cfg(not(test))]
 fn service_device_path(objects: &ManagedObjects, service: &str) -> Option<String> {
     let service_path = objects.keys().find(|path| path.as_str() == service)?;
     let properties = interface_properties(objects.get(service_path)?, SERVICE_INTERFACE)?;
@@ -689,7 +668,6 @@ fn service_device_path(objects: &ManagedObjects, service: &str) -> Option<String
 
 /// Validate BOTH the service's Device property and that Device1's address.
 /// A cached service path is not permission to connect a different BlueZ owner.
-#[cfg(not(test))]
 fn validated_service_owner(
     objects: &ManagedObjects,
     service: &str,
@@ -740,8 +718,20 @@ fn validate_service_identity(
     Ok(())
 }
 
-#[cfg(not(test))]
-fn ensure_device_connected(connection: &Connection, device_path: &str) -> Result<()> {
+/// A paired entry is also listed while asleep. Do not have a background host
+/// page it merely because it appears in the device picker.
+pub(crate) fn host_data_endpoint_connected(device: &Device) -> bool {
+    let check = || -> Result<bool> {
+        let service = bluez_service_path(&device.path).context("Invalid BlueZ service")?;
+        let connection = bluez_connection()?;
+        let owner = validated_service_owner(&managed_objects(&connection)?, service, device)?;
+        let proxy = Proxy::new(&connection, BLUEZ_DESTINATION, owner.as_str(), DEVICE_INTERFACE)?;
+        Ok(proxy.get_property::<bool>("Connected")? && proxy.get_property::<bool>("ServicesResolved")?)
+    };
+    check().unwrap_or(false)
+}
+
+pub(crate) fn ensure_device_connected(connection: &Connection, device_path: &str) -> Result<()> {
     let proxy = Proxy::new(connection, BLUEZ_DESTINATION, device_path, DEVICE_INTERFACE)
         .context("Failed to create the BlueZ device proxy")?;
     let connected = proxy.get_property::<bool>("Connected").unwrap_or(false);
@@ -767,7 +757,6 @@ fn ensure_device_connected(connection: &Connection, device_path: &str) -> Result
     }
 }
 
-#[cfg(not(test))]
 fn endpoints_for_service(
     connection: &Connection,
     objects: &ManagedObjects,
@@ -785,8 +774,10 @@ fn endpoints_for_service(
         .find(|endpoints| endpoints.service == service)
 }
 
-#[cfg(not(test))]
-fn characteristic_proxy<'a>(connection: &'a Connection, path: &'a str) -> Result<Proxy<'a>> {
+pub(crate) fn characteristic_proxy<'a>(
+    connection: &'a Connection,
+    path: &'a str,
+) -> Result<Proxy<'a>> {
     Proxy::new(
         connection,
         BLUEZ_DESTINATION,
@@ -796,19 +787,16 @@ fn characteristic_proxy<'a>(connection: &'a Connection, path: &'a str) -> Result
     .context("Failed to create a BlueZ GATT characteristic proxy")
 }
 
-#[cfg(not(test))]
 fn descriptor_proxy<'a>(connection: &'a Connection, path: &'a str) -> Result<Proxy<'a>> {
     Proxy::new(connection, BLUEZ_DESTINATION, path, DESCRIPTOR_INTERFACE)
         .context("Failed to create a BlueZ GATT descriptor proxy")
 }
 
-#[cfg(not(test))]
-fn value_bytes(value: &Value<'_>) -> Option<Vec<u8>> {
+pub(crate) fn value_bytes(value: &Value<'_>) -> Option<Vec<u8>> {
     let array: &zbus::zvariant::Array<'_> = value.downcast_ref().ok()?;
     array.iter().map(|item| u8::try_from(item).ok()).collect()
 }
 
-#[cfg(not(test))]
 struct NotificationListener {
     connection: Connection,
     input_path: String,
@@ -816,7 +804,6 @@ struct NotificationListener {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(not(test))]
 impl NotificationListener {
     fn shutdown(&mut self) {
         let _ = self.stop_tx.try_send(());
@@ -831,14 +818,12 @@ impl NotificationListener {
     }
 }
 
-#[cfg(not(test))]
 impl Drop for NotificationListener {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-#[cfg(not(test))]
 fn spawn_notification_listener(
     input_path: String,
     notification_tx: mpsc::Sender<Vec<u8>>,
@@ -953,7 +938,6 @@ pub(crate) struct LinuxBleDevice {
 
 #[cfg(not(test))]
 impl LinuxBleDevice {
-    #[cfg(not(test))]
     pub(crate) fn open(device: &Device) -> Result<Self> {
         let service = bluez_service_path(&device.path)
             .context("Invalid BlueZ Vial device path")?
@@ -1137,10 +1121,10 @@ impl LinuxBleDevice {
             "{}",
             last_unrelated
                 .or_else(|| last_read_error.map(|error| format!(
-                    "Bluetooth Vial timeout; direct reply read failed: {error}"
+                    "Bluetooth timeout; direct reply read failed: {error}"
                 )))
                 .unwrap_or_else(|| {
-                    "Bluetooth Vial timeout — keyboard did not respond".to_owned()
+                    "Bluetooth timeout — keyboard did not respond".to_owned()
                 })
         )
     }
@@ -1214,6 +1198,11 @@ impl Drop for LinuxBleDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_tests_reject_live_bluez_connection() {
+        assert!(bluez_connection().err().unwrap().to_string().contains("disabled in unit tests"));
+    }
 
     fn characteristic(
         path: &str,
@@ -1364,6 +1353,44 @@ mod tests {
                 output_write_types: vec![GattWriteType::Request, GattWriteType::Command],
                 transport: VialGattTransport::Hid,
             }]
+        );
+    }
+
+    /// K:04 Mini on Rynk: a second HID service of two reports carries Rynk
+    /// (usage page 0xFF14), and BlueZ has its Report Map.
+    #[test]
+    fn a_cached_report_map_without_vial_is_not_a_vial_service() {
+        let services = HashMap::from([("/service0033".to_owned(), "/device".to_owned())]);
+        let mut report_map =
+            characteristic("/service0033/char0036", "/service0033", "2a4b", &["read"]);
+        report_map.value = vec![
+            0x06, 0x14, 0xFF, 0x09, 0x61, 0xA1, 0x01, 0x09, 0x62, 0x15, 0x00, 0x26, 0xFF, 0x00,
+            0x75, 0x08, 0x95, 0x20, 0x81, 0x02, 0x09, 0x63, 0x15, 0x00, 0x91, 0x02, 0xC0,
+        ];
+        let mut characteristics = vec![
+            characteristic(
+                "/service0033/char003c",
+                "/service0033",
+                "2a4d",
+                &["read", "notify"],
+            ),
+            characteristic(
+                "/service0033/char0040",
+                "/service0033",
+                "2a4d",
+                &["read", "write-without-response", "write"],
+            ),
+        ];
+
+        // Without the map, two reports still read as a Vial service.
+        assert_eq!(
+            select_hid_vial_endpoints(&services, &characteristics, &[]).len(),
+            1
+        );
+        characteristics.push(report_map);
+        assert_eq!(
+            select_hid_vial_endpoints(&services, &characteristics, &[]),
+            []
         );
     }
 

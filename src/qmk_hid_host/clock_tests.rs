@@ -372,16 +372,17 @@ fn one_desktop_sampler_survives_subscription_churn_and_discards_old_epoch() {
         entered.recv_timeout(Duration::from_millis(60)).is_err(),
         "idle service polled"
     );
-    let first = service.subscribe(mode);
+    let bridge = Arc::new(BridgeWake::default());
+    let first = service.subscribe(mode, &bridge);
     assert_eq!(entered.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
     drop(first);
     // Reusing the same production service cannot spawn another query or worker
     // when repeated enable/reconnect arrives during an uninterruptible call.
     for _ in 0..100 {
-        drop(service.subscribe(mode));
+        drop(service.subscribe(mode, &bridge));
     }
-    let survivor = service.subscribe(mode);
-    let peer = service.subscribe(mode);
+    let survivor = service.subscribe(mode, &bridge);
+    let peer = service.subscribe(mode, &bridge);
     assert_eq!(service.owner.shared.state.lock().unwrap().demand, [0, 0, 2]);
     drop(peer);
     assert_eq!(service.owner.shared.state.lock().unwrap().demand, [0, 0, 1]);
@@ -486,11 +487,7 @@ fn assert_adopted_clock_bridge_reopens_dedicated(
     let (selected, selected_reports) = crate::hid::HidDevice::test_device();
     let (adopted, adopted_reports) = crate::hid::HidDevice::test_device();
     let (replacement, replacement_reports) = crate::hid::HidDevice::test_device();
-    let mut capability = [0xff; 32];
-    for (slot, id) in (357u16..=371).enumerate() {
-        capability[slot * 2..slot * 2 + 2].copy_from_slice(&id.to_le_bytes());
-    }
-    replacement_reports.respond_with([capability]);
+    test_script_host_definition(&replacement_reports, &["time"], true);
 
     let (opened_tx, opened_rx) = std::sync::mpsc::channel();
     let mut replacement = Some(replacement);
@@ -519,7 +516,7 @@ fn assert_adopted_clock_bridge_reopens_dedicated(
 
     assert!(opened_rx.recv_timeout(Duration::from_secs(1)).unwrap());
     await_report(&selected_reports, 0, DATA_DATE);
-    assert!(bridge.adopt_selected_hid(adopted).is_ok());
+    assert!(bridge.adopt_selected_hid(adopted, false).is_ok());
     await_report(&adopted_reports, 0, DATA_HOST_STATUS);
     disconnect(&adopted_reports);
 

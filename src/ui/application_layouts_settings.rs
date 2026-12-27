@@ -1,5 +1,29 @@
 use super::application_layout_runtime::app_layout_text;
+use super::combo_settings_ui::GuidedEditorControlRow;
 use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutolayerRow {
+    LayoutsHeading,
+    AddLayout,
+    LayoutSelector,
+    Application,
+    SwitchingHeading,
+    AutomaticSwitching,
+    ReturnToDefault,
+    StatusHeading,
+    FocusedApplication,
+    ActiveLayout,
+    Detector,
+    GnomeIntegration,
+    InstallStatus,
+    OrganizationHeading,
+    Categories,
+}
+
+#[cfg(test)]
+#[path = "application_layout_games_tests.rs"]
+mod games_category_tests;
 
 #[derive(Debug, Clone, Copy)]
 struct ApplicationPickerGeometry {
@@ -86,11 +110,7 @@ fn automatic_application_layout_name(
     application: &crate::application_layouts::DetectedApplication,
     excluding_id: Option<&str>,
 ) -> String {
-    let base = if application.display_name.trim().is_empty() {
-        application.executable.trim()
-    } else {
-        application.display_name.trim()
-    };
+    let base = application.name();
     let base = if base.is_empty() { "Application" } else { base };
     if !settings.layout_name_exists(base, excluding_id) {
         return base.to_owned();
@@ -120,7 +140,6 @@ fn application_picker_geometry(viewport: egui::Vec2, scale: f32) -> ApplicationP
     }
 }
 
-#[cfg(test)]
 fn centered_application_picker_content_rect(
     available: egui::Rect,
     requested_width: f32,
@@ -177,10 +196,13 @@ impl EntropyApp {
         self.application_categories_name.clear();
     }
 
-    pub(super) fn dismiss_application_layouts_dialogs_if_page_inactive(&mut self) {
-        if self.main_menu_tab == MainMenuTab::Advanced
+    pub(super) fn application_layouts_page_open(&self) -> bool {
+        self.main_menu_tab == MainMenuTab::Advanced
             && self.settings_tab == SettingsTab::ApplicationLayouts
-        {
+    }
+
+    pub(super) fn dismiss_application_layouts_dialogs_if_page_inactive(&mut self) {
+        if self.application_layouts_page_open() {
             return;
         }
         if self.application_picker_open {
@@ -200,105 +222,84 @@ impl EntropyApp {
         self.poll_gnome_integration_install(ui.ctx());
 
         let language = self.app_settings.language;
+        let title = app_layout_text(language, "Автослой", "Autolayer");
+        let description = app_layout_text(
+            language,
+            "Настройте автоматическое переключение раскладок для приложений",
+            "Configure automatic layout switching for applications",
+        );
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
-        let content_width = metrics.settings_content_width();
-        let title_y = content_rect.top() + metrics.value(30.0);
-        let description_y = title_y + metrics.value(28.0);
-        let body_top = description_y + metrics.value(26.0);
-        let center_x = content_rect.center().x;
-        let body_rect = egui::Rect::from_min_max(
-            egui::pos2(center_x - content_width / 2.0, body_top),
-            egui::pos2(center_x + content_width / 2.0, content_rect.bottom()),
-        );
-        let dark = ui.visuals().dark_mode;
-
-        ui.painter().text(
-            egui::pos2(center_x, title_y),
-            egui::Align2::CENTER_CENTER,
-            app_layout_text(language, "Автослой", "Autolayer"),
-            egui::FontId::proportional(metrics.value(18.0)),
-            ui.visuals().text_color(),
-        );
-        ui.painter().text(
-            egui::pos2(center_x, description_y),
-            egui::Align2::CENTER_CENTER,
-            app_layout_text(
-                language,
-                "Настройте автоматическое переключение раскладок для приложений",
-                "Configure automatic layout switching for applications",
-            ),
-            egui::FontId::proportional(metrics.value(13.0)),
-            app_muted_text(dark),
-        );
-
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            if !self.application_layouts_supported() {
+        if !self.application_layouts_supported() {
+            settings_page(ui, content_rect, title, description, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(metrics.value(150.0));
-                    let macropad_connected = self
-                        .selected_device
-                        .and_then(|index| self.device_manager.devices().get(index))
-                        .is_some_and(super::application_layout_runtime::device_supports_application_layouts);
-                    ui.label(if macropad_connected {
-                        app_layout_text(
-                            language,
-                            "Установленная прошивка Macropad не поддерживает раскладки приложений. Обновите прошивку и переподключите устройство.",
-                            "The installed Macropad firmware does not support application layouts. Update the firmware and reconnect the device.",
-                        )
-                    } else {
-                        app_layout_text(
-                            language,
-                            "Подключите Macropad, чтобы настроить раскладки приложений.",
-                            "Connect Macropad to configure application layouts.",
-                        )
+                            ui.add_space(metrics.value(150.0));
+                            let macropad_connected = self
+                                .selected_device
+                                .and_then(|index| self.device_manager.devices().get(index))
+                                .is_some_and(super::application_layout_runtime::device_supports_application_layouts);
+                            ui.label(if macropad_connected {
+                                app_layout_text(
+                                    language,
+                                    "Установленная прошивка Macropad не поддерживает раскладки приложений. Обновите прошивку и переподключите устройство.",
+                                    "The installed Macropad firmware does not support application layouts. Update the firmware and reconnect the device.",
+                                )
+                            } else {
+                                app_layout_text(
+                                    language,
+                                    "Подключите Macropad, чтобы настроить раскладки приложений.",
+                                    "Connect Macropad to configure application layouts.",
+                                )
+                            });
                     });
-                });
-                return;
-            }
-
-            self.ensure_application_layout_settings();
-            let action_size = metrics.size(126.0, 34.0);
-            let action_gap = metrics.value(10.0);
-            let row_count = self.application_layouts_editor_row_count();
-            let list_rect = body_rect.translate(egui::vec2(0.0, metrics.value(4.0)));
-            crate::ui_style::allocate_ui_at_rect(ui, list_rect, |ui| {
-                let list = allocate_adaptive_settings_list_viewport_capped(
-                    ui,
-                    "application_layouts_settings",
-                    metrics,
-                    row_count,
-                    metrics.value(26.0) + action_size.y,
-                    metrics.settings_row_height(),
-                    6,
-                );
-                crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
-                    ui.set_clip_rect(list.viewport);
-                    ui.set_min_size(list.content_rect.size());
-                    self.draw_application_layouts_editor(
-                        ui,
-                        metrics,
-                        list.first_visible_row..list.last_visible_row,
-                    );
-                });
-                if list.has_scrollbar {
-                    crate::ui_style::paint_floating_scrollbar_handle(
-                        ui,
-                        list.track_rect,
-                        list.handle_height,
-                        list.scroll_ratio,
-                        list.track_hovered,
-                    );
-                }
-                let action_rect = fixed_settings_action_bar_rect(
-                    list.viewport,
-                    metrics,
-                    action_size,
-                    2,
-                    action_gap,
-                );
-                self.draw_application_layouts_actions(ui, action_rect, metrics);
             });
-        });
+        } else {
+            self.ensure_application_layout_settings();
+            use AutolayerRow::*;
+            let status = self.application_layouts_status_rows();
+            let layout: [(_, _, &[AutolayerRow]); 4] = [
+                (
+                    "autolayer_guide.mapping_title",
+                    "autolayer_guide.mapping_description",
+                    &[AddLayout, LayoutSelector, Application],
+                ),
+                (
+                    "autolayer_guide.switching_title",
+                    "autolayer_guide.switching_description",
+                    &[AutomaticSwitching, ReturnToDefault],
+                ),
+                (
+                    "autolayer_guide.status_title",
+                    "autolayer_guide.status_description",
+                    &status,
+                ),
+                (
+                    "autolayer_guide.categories_title",
+                    "autolayer_guide.categories_description",
+                    &[Categories],
+                ),
+            ];
+            let steps = layout.map(|(title, description, rows)| FeatureEditorGuideStep {
+                title,
+                description,
+                layout: GuidedStepLayout::Rows(rows.len()),
+            });
+            self.draw_guided_feature_editor(
+                ui,
+                content_rect,
+                title,
+                description,
+                &steps,
+                |app, ui, step| {
+                    if let Some(step) = step {
+                        let rows = layout[step].2;
+                        app.draw_application_layouts_editor(ui, metrics, rows, rows.len() == 1);
+                    } else {
+                        app.draw_full_application_layouts_editor(ui, metrics, &status);
+                    }
+                    false
+                },
+            );
+        }
         self.draw_application_picker_v2(ui.ctx());
         self.draw_application_categories_modal(ui.ctx());
     }
@@ -330,7 +331,7 @@ impl EntropyApp {
         crate::ui_style::centered_modal_window(
             ctx,
             app_layout_text(language, "Категории", "Categories"),
-            egui::Id::new("autolayer_categories_modal"),
+            egui::Id::unique("autolayer_categories_modal"),
             &mut open,
             metrics.size(380.0, 208.0),
         )
@@ -473,15 +474,10 @@ impl EntropyApp {
     }
 
     fn ensure_application_layout_settings(&mut self) {
-        let Some(key) = self.application_layout_device_key() else {
-            return;
-        };
         let installed_presets = crate::app_discovery::installed_builtin_presets();
-        let settings = self
-            .app_settings
-            .application_layouts
-            .entry(key)
-            .or_default();
+        // Use the same Default-derived geometry seed as ordinary editing.
+        // A settings-first visit must not provision the Macropad catalog on SM62.
+        let Some(settings) = self.application_layout_settings_mut() else { return; };
         let mut changed = settings.normalize();
         changed |= settings.provision_builtin_presets(installed_presets.as_ref().ok());
         if changed {
@@ -496,7 +492,8 @@ impl EntropyApp {
                 && (matches!(
                     self.application_discovery.foreground_status.state,
                     crate::app_discovery::ForegroundState::BackendUnavailable(_)
-                ) || self.gnome_integration_install_task.is_some()
+                ) || self.application_discovery.gnome_exclusion_keys.is_none()
+                    || self.gnome_integration_install_task.is_some()
                     || self.gnome_integration_install_result.is_some())
         }
         #[cfg(not(target_os = "linux"))]
@@ -517,18 +514,93 @@ impl EntropyApp {
         }
     }
 
-    fn application_layouts_editor_row_count(&self) -> usize {
-        let show_gnome = self.application_layouts_show_gnome_integration();
-        8 + usize::from(show_gnome)
-            + usize::from(show_gnome && self.application_layouts_install_feedback_visible())
+    fn application_layouts_status_rows(&self) -> Vec<AutolayerRow> {
+        use AutolayerRow::*;
+        let mut rows = vec![FocusedApplication, ActiveLayout, Detector];
+        if self.application_layouts_show_gnome_integration() {
+            rows.push(GnomeIntegration);
+            if self.application_layouts_install_feedback_visible() {
+                rows.push(InstallStatus);
+            }
+        }
+        rows
+    }
+
+    fn application_layouts_full_rows(status: &[AutolayerRow]) -> Vec<AutolayerRow> {
+        use AutolayerRow::*;
+        let mut rows = vec![
+            LayoutsHeading,
+            LayoutSelector,
+            Application,
+            SwitchingHeading,
+            AutomaticSwitching,
+            ReturnToDefault,
+            StatusHeading,
+        ];
+        rows.extend_from_slice(status);
+        rows.extend([OrganizationHeading, Categories]);
+        rows
+    }
+
+    fn draw_full_application_layouts_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        metrics: crate::ui_style::ResponsiveMetrics,
+        status: &[AutolayerRow],
+    ) {
+        let actions = FeatureEditorActionBar::new(ui, metrics);
+        let action_gap = metrics.value(10.0);
+        let action_width = metrics
+            .value(160.0)
+            .min(((ui.available_width() - action_gap) / 2.0).max(0.0));
+        let action_size = actions.size(egui::vec2(action_width, metrics.value(34.0)));
+        let rows = Self::application_layouts_full_rows(status);
+        let scroll_input_enabled = !self.modal_or_popup_open(ui.ctx());
+        let list = allocate_adaptive_settings_list_viewport_with_scroll_input(
+            ui,
+            "application_layouts_settings",
+            metrics,
+            rows.len(),
+            actions.reserve(action_size),
+            scroll_input_enabled,
+        );
+        crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
+            ui.set_clip_rect(list.viewport);
+            ui.set_min_size(list.content_rect.size());
+            self.draw_application_layouts_editor(
+                ui,
+                metrics,
+                &rows[list.first_visible_row..list.last_visible_row],
+                false,
+            );
+        });
+        if list.has_scrollbar {
+            crate::ui_style::paint_floating_scrollbar_handle(
+                ui,
+                list.track_rect,
+                list.handle_height,
+                list.scroll_ratio,
+                list.track_hovered,
+            );
+        }
+        let rect = actions.rect(list.viewport, action_size, 2, action_gap, 0.0);
+        self.draw_application_layouts_actions(
+            ui,
+            rect,
+            action_size,
+            action_gap,
+            actions.font_size(),
+        );
     }
 
     fn draw_application_layouts_editor(
         &mut self,
         ui: &mut egui::Ui,
         metrics: crate::ui_style::ResponsiveMetrics,
-        visible_rows: std::ops::Range<usize>,
+        rows: &[AutolayerRow],
+        focused: bool,
     ) {
+        use AutolayerRow::*;
         let language = self.app_settings.language;
         let Some(device_key) = self.application_layout_device_key() else {
             return;
@@ -550,100 +622,56 @@ impl EntropyApp {
         let mut automatically_return_to_default = snapshot.automatically_return_to_default;
         let mut automatic_switching_enabled = snapshot.automatic_switching_enabled;
 
-        let row_width = metrics.settings_row_content_width();
+        let row_width = ui.available_width();
         let row_height = metrics.settings_row_height();
-        let control_width = metrics.value(260.0);
+        let control_width = metrics.settings_control_width();
+        let status_width = metrics.value(260.0);
         let control_height = metrics.settings_control_height();
         let control_font = metrics.settings_control_font_size();
+        let switch_size = metrics.size(46.0, 24.0);
+        let row_layout = GuidedEditorControlRow {
+            width: row_width,
+            height: if focused {
+                metrics.settings_keycap_row_height()
+            } else {
+                row_height
+            },
+            focused,
+        };
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        if visible_rows.contains(&0) {
-            crate::ui_style::settings_list_row_with_tooltip(
-            ui,
-            egui::vec2(row_width, row_height),
-            app_layout_text(language, "Включить", "Enable"),
-            true,
-            Some(app_layout_text(language,
-                "OFF: фокус окна не меняет ручной выбор. ON: действуют правила приложений",
-                "OFF: window focus does not change the manual selection. ON: application rules apply")),
-            metrics.value(46.0),
-            |ui| {
-                crate::ui_style::settings_switch_sized_stable(
-                    ui,
-                    "application_layout_master_automatic_switching",
-                    &mut automatic_switching_enabled,
-                    metrics.size(46.0, 24.0),
-                );
-            },
-        );
+        if rows.contains(&LayoutsHeading) {
+            crate::ui_style::settings_list_group_heading(
+                ui,
+                row_width,
+                row_height,
+                app_layout_text(language, "Раскладки", "Layouts"),
+            );
         }
-        if visible_rows.contains(&1) {
-            crate::ui_style::settings_list_row_with_tooltip(
-            ui,
-            egui::vec2(row_width, row_height),
-            app_layout_text(
-                language,
-                "Автоматически возвращаться к Default",
-                "Automatically return to Default",
-            ),
-            true,
-            Some(app_layout_text(
-                language,
-                "Общая настройка для всех раскладок. Приложения с включённым автопереключением активируют свои раскладки. Приложения с выключенным автопереключением сохраняют ручной выбор. Если включено, любое другое окно возвращает Default.",
-                "Global setting for all layouts. Applications with automatic switching enabled activate their layouts. Applications with it disabled preserve the manual selection. When enabled, any other window returns to Default.",
-            )),
-            metrics.value(46.0),
-            |ui| {
-                crate::ui_style::settings_switch_sized_stable(
-                    ui,
-                    "application_layout_automatic_return_default",
-                    &mut automatically_return_to_default,
-                    metrics.size(46.0, 24.0),
-                )
-                .on_hover_text(app_layout_text(
-                    language,
-                    "Если активному приложению не назначена включённая раскладка, Macropad автоматически возвращается к Default",
-                    "When the active application has no enabled assigned layout, Macropad automatically returns to Default",
-                ));
-            },
-        );
+        if rows.contains(&AddLayout) {
+            let size = metrics.size(160.0, 34.0);
+            row_layout.show(
+                ui,
+                app_layout_text(language, "Новая раскладка", "New layout"),
+                Some(Self::add_application_layout_tooltip(language)),
+                size,
+                |ui| {
+                    self.draw_add_application_layout_button(ui, size, control_font);
+                },
+            );
         }
-        let mut changed = false;
-        if let Some(settings) = self.app_settings.application_layouts.get_mut(&device_key) {
-            if settings.automatic_switching_enabled != automatic_switching_enabled {
-                settings.automatic_switching_enabled = automatic_switching_enabled;
-                changed = true;
-            }
-            if settings.automatically_return_to_default != automatically_return_to_default {
-                settings.automatically_return_to_default = automatically_return_to_default;
-                changed = true;
-            }
-        }
-
-        let next_row = self.draw_application_layouts_detector_status(
-            ui,
-            language,
-            row_width,
-            row_height,
-            control_width,
-            control_height,
-            control_font,
-            &visible_rows,
-        );
 
         let layout_selector_tooltip = app_layout_text(
             language,
             "Выберите раскладку для редактирования",
             "Select a layout to edit",
         );
-        if visible_rows.contains(&next_row) {
-            crate::ui_style::settings_list_row_with_tooltip(
+        if rows.contains(&LayoutSelector) {
+            row_layout.show(
                 ui,
-                egui::vec2(row_width, row_height),
-                app_layout_text(language, "Раскладка", "Layout"),
-                true,
+                app_layout_text(language, "Раскладка для редактирования", "Layout to edit"),
                 Some(layout_selector_tooltip),
-                control_width,
+                egui::vec2(control_width, control_height),
                 |ui| {
                     let dropdown_id = ui.make_persistent_id("application_layout_selector");
                     let dropdown = crate::ui_style::modern_dropdown_button_sized(
@@ -665,9 +693,7 @@ impl EntropyApp {
                         dropdown_id,
                         &dropdown,
                         crate::ui_style::GroupedDropdownOptions {
-                            default: &layouts[0],
-                            groups: &groups,
-                            selected_id: &selected_id,
+                            default: &layouts[0], groups: &groups, selected_id: &selected_id,
                         },
                         control_width,
                         control_font,
@@ -695,7 +721,7 @@ impl EntropyApp {
                 selected.id == crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID;
             let executable = selected.executable.clone();
 
-            let mut application_display = if is_default {
+            let application_display = if is_default {
                 app_layout_text(
                     language,
                     "Для остальных приложений",
@@ -718,31 +744,32 @@ impl EntropyApp {
                     "The application linked to the selected layout. Click Edit to choose another running application",
                 )
             };
-            if visible_rows.contains(&(next_row + 1)) {
+            if rows.contains(&Application) {
                 crate::ui_style::settings_list_row_with_tooltip(
                     ui,
-                    egui::vec2(row_width, row_height),
+                    row_width,
+                    row_height,
                     app_layout_text(language, "Приложение", "Application"),
-                    !is_default,
+                    true,
                     Some(application_tooltip),
                     metrics.value(APPLICATION_LAYOUT_APPLICATION_CONTROL_WIDTH),
                     |ui| {
+                        if is_default {
+                            crate::ui_style::settings_value_label(
+                                ui,
+                                RichText::new(&application_display).size(control_font),
+                            )
+                            .on_hover_text(application_tooltip);
+                            return;
+                        }
                         let gap = metrics.value(APPLICATION_LAYOUT_CONTROL_GAP);
                         let choose_width = metrics.value(82.0);
                         let pair =
                             control_pair_geometry(ui.max_rect(), choose_width, gap, control_height);
                         crate::ui_style::allocate_ui_at_rect(ui, pair.leading, |ui| {
-                            crate::ui_style::modern_text_field_interactive(
+                            crate::ui_style::settings_value_label(
                                 ui,
-                                ui.make_persistent_id("application_layout_executable"),
-                                &mut application_display,
-                                pair.leading.width(),
-                                app_layout_text(language, "Исполняемый файл", "Executable"),
-                                120,
-                                crate::ui_style::TextFieldInteraction {
-                                    alignment: egui::Align::Min,
-                                    enabled: false,
-                                },
+                                RichText::new(&application_display).size(control_font),
                             )
                             .on_hover_text(application_tooltip)
                         });
@@ -765,19 +792,123 @@ impl EntropyApp {
             }
         }
 
-        if visible_rows.contains(&(next_row + 2)) {
+        if rows.contains(&SwitchingHeading) {
+            crate::ui_style::settings_list_group_heading(
+                ui,
+                row_width,
+                row_height,
+                app_layout_text(language, "Автопереключение", "Switching"),
+            );
+        }
+        if rows.contains(&AutomaticSwitching) {
+            row_layout.show(
+                ui,
+                app_layout_text(language, "Автоматическое переключение", "Automatic switching"),
+                Some(app_layout_text(
+                    language,
+                    "OFF: фокус окна не меняет ручной выбор. ON: действуют правила приложений",
+                    "OFF: window focus does not change the manual selection. ON: application rules apply",
+                )),
+                switch_size,
+                |ui| {
+                    crate::ui_style::settings_switch_sized_stable(
+                        ui,
+                        "application_layout_master_automatic_switching",
+                        &mut automatic_switching_enabled,
+                        switch_size,
+                    );
+                },
+            );
+        }
+        if rows.contains(&ReturnToDefault) {
+            row_layout.show(
+                ui,
+                app_layout_text(
+                    language,
+                    "Автоматически возвращаться к Default",
+                    "Automatically return to Default",
+                ),
+                Some(app_layout_text(
+                    language,
+                    "Общая настройка для всех раскладок. Приложения с включённым автопереключением активируют свои раскладки. Приложения с выключенным автопереключением сохраняют ручной выбор. Если включено, любое другое окно возвращает Default.",
+                    "Global setting for all layouts. Applications with automatic switching enabled activate their layouts. Applications with it disabled preserve the manual selection. When enabled, any other window returns to Default.",
+                )),
+                switch_size,
+                |ui| {
+                    crate::ui_style::settings_switch_sized_stable(
+                        ui,
+                        "application_layout_automatic_return_default",
+                        &mut automatically_return_to_default,
+                        switch_size,
+                    )
+                    .on_hover_text(app_layout_text(
+                        language,
+                        "Если активному приложению не назначена включённая раскладка, Macropad автоматически возвращается к Default",
+                        "When the active application has no enabled assigned layout, Macropad automatically returns to Default",
+                    ));
+                },
+            );
+        }
+        let mut changed = false;
+        if let Some(settings) = self.app_settings.application_layouts.get_mut(&device_key) {
+            if settings.automatic_switching_enabled != automatic_switching_enabled {
+                settings.automatic_switching_enabled = automatic_switching_enabled;
+                changed = true;
+            }
+            if settings.automatically_return_to_default != automatically_return_to_default {
+                settings.automatically_return_to_default = automatically_return_to_default;
+                changed = true;
+            }
+        }
+
+        if rows.contains(&StatusHeading) {
+            crate::ui_style::settings_list_group_heading(
+                ui,
+                row_width,
+                row_height,
+                app_layout_text(language, "Состояние", "Status"),
+            );
+        }
+        self.draw_application_layouts_runtime_status(
+            ui,
+            &device_key,
+            language,
+            row_width,
+            row_height,
+            status_width,
+            control_font,
+            rows,
+        );
+        self.draw_application_layouts_detector_status(
+            ui,
+            language,
+            row_width,
+            row_height,
+            status_width,
+            control_height,
+            control_font,
+            rows,
+        );
+
+        if rows.contains(&OrganizationHeading) {
+            crate::ui_style::settings_list_group_heading(
+                ui,
+                row_width,
+                row_height,
+                app_layout_text(language, "Организация", "Organization"),
+            );
+        }
+        if rows.contains(&Categories) {
             let tooltip = app_layout_text(
                 language,
                 "Создать, переименовать или удалить категории приложений",
                 "Create, rename, or delete application categories",
             );
-            crate::ui_style::settings_list_row_with_tooltip(
+            row_layout.show(
                 ui,
-                egui::vec2(row_width, row_height),
                 app_layout_text(language, "Категории", "Categories"),
-                true,
                 Some(tooltip),
-                metrics.value(82.0),
+                egui::vec2(metrics.value(82.0), control_height),
                 |ui| {
                     if crate::ui_style::modern_button(
                         ui,
@@ -800,20 +931,37 @@ impl EntropyApp {
             );
         }
 
-        self.draw_application_layouts_runtime_status(
-            ui,
-            &device_key,
-            language,
-            row_width,
-            row_height,
-            control_width,
-            control_font,
-            next_row + 3,
-            &visible_rows,
-        );
-
         if changed {
             save_app_settings(&self.app_settings);
+        }
+    }
+
+    fn add_application_layout_tooltip(language: crate::i18n::Language) -> &'static str {
+        app_layout_text(
+            language,
+            "Создать новую раскладку для запущенного приложения",
+            "Create a new layout for a running application",
+        )
+    }
+
+    fn draw_add_application_layout_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        size: egui::Vec2,
+        font_size: f32,
+    ) {
+        let language = self.app_settings.language;
+        if crate::ui_style::modern_button_with_font(
+            ui,
+            app_layout_text(language, "Добавить раскладку", "Add layout"),
+            size,
+            font_size,
+            true,
+        )
+        .on_hover_text(Self::add_application_layout_tooltip(language))
+        .clicked()
+        {
+            self.open_application_picker(false);
         }
     }
 
@@ -821,7 +969,9 @@ impl EntropyApp {
         &mut self,
         ui: &mut egui::Ui,
         action_rect: egui::Rect,
-        metrics: crate::ui_style::ResponsiveMetrics,
+        action_size: egui::Vec2,
+        action_gap: f32,
+        font_size: f32,
     ) {
         let Some(device_key) = self.application_layout_device_key() else {
             return;
@@ -837,31 +987,16 @@ impl EntropyApp {
         let selected_id = selected.id.clone();
         let is_default = selected_id == crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID;
         let language = self.app_settings.language;
-        let action_size = metrics.size(126.0, 34.0);
-        let action_gap = metrics.value(10.0);
         let actions = centered_button_pair_geometry(action_rect, action_size, action_gap);
-        let add_response = crate::ui_style::allocate_ui_at_rect(ui, actions.leading, |ui| {
-            crate::ui_style::modern_button(
-                ui,
-                app_layout_text(language, "Добавить", "Add"),
-                actions.leading.size(),
-                true,
-            )
-        })
-        .inner
-        .on_hover_text(app_layout_text(
-            language,
-            "Создать новую раскладку для запущенного приложения",
-            "Create a new layout for a running application",
-        ));
-        if add_response.clicked() {
-            self.open_application_picker(false);
-        }
+        crate::ui_style::allocate_ui_at_rect(ui, actions.leading, |ui| {
+            self.draw_add_application_layout_button(ui, actions.leading.size(), font_size);
+        });
         let delete_response = crate::ui_style::allocate_ui_at_rect(ui, actions.trailing, |ui| {
-            crate::ui_style::modern_button(
+            crate::ui_style::modern_button_with_font(
                 ui,
-                app_layout_text(language, "Удалить", "Delete"),
+                app_layout_text(language, "Удалить раскладку", "Delete layout"),
                 actions.trailing.size(),
+                font_size,
                 !is_default,
             )
         })
@@ -909,13 +1044,10 @@ impl EntropyApp {
         row_width: f32,
         row_height: f32,
         control_width: f32,
-        _control_height: f32,
+        control_height: f32,
         control_font: f32,
-        visible_rows: &std::ops::Range<usize>,
-    ) -> usize {
-        #[cfg(target_os = "linux")]
-        let control_height = _control_height;
-        let mut row = 2;
+        rows: &[AutolayerRow],
+    ) {
         let detector = self.application_discovery.foreground_status.clone();
         let (detector_text, detector_details, detector_ok) =
             window_detector_status(&detector, language);
@@ -924,10 +1056,11 @@ impl EntropyApp {
             "Показывает механизм, через который Entropy определяет активное окно. Наведите на значение, чтобы увидеть полный статус",
             "Shows the mechanism Entropy uses to detect the active window. Hover the value to see the full status",
         );
-        if visible_rows.contains(&row) {
+        if rows.contains(&AutolayerRow::Detector) {
             crate::ui_style::settings_list_row_with_tooltip(
                 ui,
-                egui::vec2(row_width, row_height),
+                row_width,
+                row_height,
                 app_layout_text(language, "Детектор окон", "Window detector"),
                 true,
                 Some(detector_tooltip),
@@ -947,86 +1080,71 @@ impl EntropyApp {
                 },
             );
         }
-        row += 1;
-        if self.application_layouts_show_gnome_integration() {
+        if rows.contains(&AutolayerRow::GnomeIntegration) {
             let integration_tooltip = app_layout_text(
                 language,
                 "Устанавливает включённую в Entropy интеграцию GNOME для определения активного окна в Wayland",
                 "Installs the GNOME integration bundled with Entropy to detect the active window on Wayland",
             );
-            if visible_rows.contains(&row) {
-                crate::ui_style::settings_list_row_with_tooltip(
-                    ui,
-                    egui::vec2(row_width, row_height),
-                    app_layout_text(language, "Интеграция GNOME", "GNOME integration"),
-                    true,
-                    Some(integration_tooltip),
-                    control_width,
-                    |_ui| {
-                        #[cfg(target_os = "linux")]
-                        let ui = _ui;
-                        #[cfg(target_os = "linux")]
-                        if self.gnome_integration_install_task.is_some() {
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(control_width, control_height),
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.spinner();
-                                    ui.label(app_layout_text(
-                                        language,
-                                        "Установка и проверка…",
-                                        "Installing and verifying…",
-                                    ));
-                                },
-                            );
-                        } else if crate::ui_style::modern_button(
-                            ui,
-                            app_layout_text(
-                                language,
-                                "Установить и включить",
-                                "Install and enable",
-                            ),
+            crate::ui_style::settings_list_row_with_tooltip(
+                ui,
+                row_width,
+                row_height,
+                app_layout_text(language, "Интеграция GNOME", "GNOME integration"),
+                true,
+                Some(integration_tooltip),
+                control_width,
+                |ui| {
+                    #[cfg(target_os = "linux")]
+                    if self.gnome_integration_install_task.is_some() {
+                        ui.allocate_ui_with_layout(
                             egui::vec2(control_width, control_height),
-                            true,
-                        )
-                        .on_hover_text(integration_tooltip)
-                        .clicked()
-                        {
-                            #[cfg(target_os = "linux")]
-                            self.start_gnome_integration_install();
-                        }
-                    },
-                );
-            }
-            row += 1;
-            #[cfg(target_os = "linux")]
-            if self.application_layouts_install_feedback_visible() {
-                let (message, color) =
-                    self.gnome_integration_install_feedback(language, ui.visuals().dark_mode);
-                if visible_rows.contains(&row) {
-                    crate::ui_style::settings_list_row_with_tooltip(
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spinner();
+                                ui.label(app_layout_text(
+                                    language,
+                                    "Установка и проверка…",
+                                    "Installing and verifying…",
+                                ));
+                            },
+                        );
+                    } else if crate::ui_style::modern_button(
                         ui,
-                        egui::vec2(row_width, row_height),
-                        app_layout_text(language, "Статус установки", "Installation status"),
+                        app_layout_text(language, "Установить и включить", "Install and enable"),
+                        egui::vec2(control_width, control_height),
                         true,
-                        Some(&message),
-                        control_width,
-                        |ui| {
-                            ui.add_sized(
-                                [control_width, control_height],
-                                egui::Label::new(
-                                    RichText::new(&message).size(control_font).color(color),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                }
-                row += 1;
-            }
+                    )
+                    .on_hover_text(integration_tooltip)
+                    .clicked()
+                    {
+                        #[cfg(target_os = "linux")]
+                        self.start_gnome_integration_install();
+                    }
+                },
+            );
         }
-
-        row
+        #[cfg(target_os = "linux")]
+        if rows.contains(&AutolayerRow::InstallStatus) {
+            let (message, color) =
+                self.gnome_integration_install_feedback(language, ui.visuals().dark_mode);
+            crate::ui_style::settings_list_row_with_tooltip(
+                ui,
+                row_width,
+                row_height,
+                app_layout_text(language, "Статус установки", "Installation status"),
+                true,
+                Some(&message),
+                control_width,
+                |ui| {
+                    ui.add_sized(
+                        [control_width, control_height],
+                        egui::Label::new(RichText::new(&message).size(control_font).color(color))
+                            .truncate(),
+                    );
+                },
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1039,10 +1157,8 @@ impl EntropyApp {
         row_height: f32,
         control_width: f32,
         control_font: f32,
-        first_row: usize,
-        visible_rows: &std::ops::Range<usize>,
+        rows: &[AutolayerRow],
     ) {
-        let mut row = first_row;
         let detector = &self.application_discovery.foreground_status;
         let foreground = match &detector.state {
             crate::app_discovery::ForegroundState::Focused(application) => application.label(),
@@ -1069,10 +1185,11 @@ impl EntropyApp {
             "Приложение, окно которого сейчас находится в фокусе и используется для автопереключения",
             "The application whose window is currently focused and used for automatic switching",
         );
-        if visible_rows.contains(&row) {
+        if rows.contains(&AutolayerRow::FocusedApplication) {
             crate::ui_style::settings_list_row_with_tooltip(
                 ui,
-                egui::vec2(row_width, row_height),
+                row_width,
+                row_height,
                 app_layout_text(language, "Приложение в фокусе", "Focused application"),
                 true,
                 Some(foreground_tooltip),
@@ -1087,7 +1204,6 @@ impl EntropyApp {
                 },
             );
         }
-        row += 1;
         let active_layout = self
             .app_settings
             .application_layouts
@@ -1100,10 +1216,11 @@ impl EntropyApp {
             "Раскладка, которая сейчас активна на Macropad",
             "The layout that is currently active on Macropad",
         );
-        if visible_rows.contains(&row) {
+        if rows.contains(&AutolayerRow::ActiveLayout) {
             crate::ui_style::settings_list_row_with_tooltip(
                 ui,
-                egui::vec2(row_width, row_height),
+                row_width,
+                row_height,
                 app_layout_text(language, "Активная раскладка", "Active layout"),
                 true,
                 Some(active_layout_tooltip),
@@ -1352,7 +1469,7 @@ impl EntropyApp {
         let search = self.application_picker_search.trim().to_ascii_lowercase();
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
-        let picker_window_id = egui::Id::new("application_picker_v2");
+        let picker_window_id = egui::Id::unique("application_picker_v2");
         let window_center_x = ctx.content_rect().center().x;
         crate::ui_style::centered_modal_window(
             ctx,
@@ -1655,6 +1772,8 @@ impl EntropyApp {
         if self.application_picker_has_duplicate_rule() {
             return false;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refresh_application_layout_edit_owners(&device_key);
         let settings = self
             .app_settings
             .application_layouts
@@ -1709,6 +1828,236 @@ impl EntropyApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    include!("explicit_picker_intent_tests.inc");
+
+    #[test]
+    fn resident100_final_settings_ui_preserves_overflow_without_internal_status() {
+        let _storage=crate::app::app_storage::ScopedTempConfig::new();let mut app=EntropyApp::new_inert_for_test();
+        app.app_settings.language=crate::i18n::Language::English;let key="resident100-ui".to_owned();
+        let mut s=crate::application_layouts::DeviceApplicationLayouts::default();s.layouts.get_mut("default").unwrap().layers=vec![vec![42;62];16];
+        for i in 0..101{s.create_for_application(&detected_application(&format!("gui-{i:03}"),"GUI"));}s.normalize();
+        let id=s.layouts.values().find(|p|p.id!="default"&&s.snapshot_for_layout(p).resident_slot.is_none()).unwrap().id.clone();s.editor_layout_id=id;
+        app.app_settings.application_layouts.insert(key.clone(),s);app.app_settings.last_application_layout_device_key=Some(key);
+        let ctx=egui::Context::default();let mut texts=Vec::new();
+        let out=crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1200.,900.))),..Default::default()},|ui|{
+            let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+            let rows = EntropyApp::application_layouts_full_rows(&app.application_layouts_status_rows());
+            app.draw_application_layouts_editor(ui, metrics, &rows, false);
+        }));
+        fn visit(shape:&egui::Shape,texts:&mut Vec<String>){match shape{egui::Shape::Text(t)=>texts.push(t.galley.text().into()),egui::Shape::Vec(v)=>for s in v{visit(s,texts)},_=>{}}}
+        for s in &out.shapes{visit(&s.shape,&mut texts);}out.drop_without_applying_deltas();
+        assert!(!texts.iter().any(|s|s.contains("Overflow") || s.contains("Synced") || s.contains("native Default")),"internal status must not leak into final UI: {texts:?}");
+        let settings=app.application_layout_settings().unwrap();
+        assert_eq!(settings.layouts.len(),102,"UI cleanup must never drop overflow profiles");
+        assert!(settings.layouts.values().any(|p|p.id!="default" && settings.snapshot_for_layout(p).resident_slot.is_none()));
+    }
+
+    #[test]
+    fn resident_three_settings_first_provision_uses_sm62_geometry() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.last_application_layout_device_key = Some("resident-settings-first".into());
+        app.layout = Some(KeyboardLayout {
+            name: "SM62".into(), rows:10, cols:7,
+            keys: crate::application_layouts::SM62_APPLICATION_POSITIONS.iter().map(|&(row,col)| crate::keyboard::PhysicalKey {
+                row,col,x:0.0,y:0.0,w:1.0,h:1.0,label:String::new(),rotation:0.0,rotation_x:0.0,rotation_y:0.0,layout_condition:None,
+            }).collect(),
+            layers:vec![vec![crate::keyboard::KeyBinding::Vial(42);62];16],
+            encoders:Vec::new(),encoder_layers:Vec::new(),native_encoder_layers:Vec::new(),native_matrix_layers:Vec::new(),
+            layer_names:crate::application_layouts::default_layer_names(),
+            custom_keycodes:Vec::new(),layout_options:Vec::new(),live_features:Default::default(),supports_rgb:false,lighting_mode:None,firmware:FirmwareProtocol::Vial,
+        });
+        app.deferred_device_load = DeferredDeviceLoadState::complete(16);
+        app.ensure_application_layout_settings();
+        let settings=app.application_layout_settings().unwrap();
+        assert_eq!(settings.layouts.len(),1,"settings-first must not create Macropad presets on SM62");
+        let options = app.application_layout_editor_options();
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].0, crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID);
+        assert!(app.application_layout_editor_grouped_options(&options).is_empty());
+        assert!(settings.layouts.values().all(|layout|layout.layers==vec![vec![42;62];16]));
+    }
+
+    // Synthetic old catalog matching the diagnostic's observable shape, not
+    // a reconstruction of the user's private bindings or raw device bytes.
+    fn sm62_saved_catalog_fixture() -> crate::application_layouts::DeviceApplicationLayouts {
+        use crate::application_layouts::*;
+        let mut settings = DeviceApplicationLayouts::default();
+        settings.geometry = ApplicationLayoutGeometry::legacy(8);
+        settings.layouts.get_mut("default").unwrap().layers = vec![vec![42; 62]; 16];
+        let presets = builtin_application_layout_presets();
+        for preset in &presets {
+            let id = settings.create_from_preset(preset);
+            let profile = settings.layouts.get_mut(&id).unwrap();
+            profile.user_edit_revision = 0;
+            profile.revision = 16;
+            if !["firefox", "obs"].contains(&preset.executable) {
+                settings.pending_builtin_auto_bind.insert(id.clone(), preset.id.into());
+            }
+            if preset.name == "Adobe Premiere Pro" {
+                settings.device_raw_profiles.insert(id, b"opaque record retained byte-for-byte".to_vec());
+            }
+        }
+        let default = settings.layouts.get_mut("default").unwrap();
+        default.layer_names = (0..16).map(|index| format!("Native {index}")).collect();
+        default.user_edit_revision = 16;
+        default.revision = 32;
+        settings.editor_layout_id = "default".into();
+        settings.active_layout_id = "default".into();
+        settings.builtin_presets_provisioned = true;
+        let mut serialized = serde_json::to_value(settings).unwrap();
+        serialized["sm62_seen_builtin_presets"] = serde_json::json!(
+            presets.iter().map(|preset| preset.id).collect::<Vec<_>>()
+        );
+        serde_json::from_value(serialized).unwrap()
+    }
+
+    #[test]
+    fn sm62_saved_catalog_main_chooser_omits_retired_device_record_without_deletion() {
+        use crate::application_layouts::*;
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.language = crate::i18n::Language::English;
+        let key = "saved-sm62-diagnostic".to_owned();
+        let settings = sm62_saved_catalog_fixture();
+        assert_eq!(settings.layouts.len(), 15);
+        assert_eq!(settings.device_raw_profiles.len(), 1);
+        assert!(settings.layouts.values().filter(|p| p.id != "default").all(|p|
+            p.user_edit_revision == 0 && p.layers == settings.layouts["default"].layers
+                && p.layer_names != settings.layouts["default"].layer_names));
+        let public_catalog: Vec<_> = settings.layouts.values().filter(|p| p.id != "default")
+            .map(|p| serde_json::json!({"name":p.name,"executable":p.executable,"identities":p.application_identities})).collect();
+        println!("PUBLIC_CATALOG_JSON={}", serde_json::to_string(&public_catalog).unwrap());
+        let protected_id = settings.device_raw_profiles.keys().next().unwrap().clone();
+        let protected_profile = settings.layouts[&protected_id].clone();
+        let raw_before = settings.device_raw_profiles.clone();
+        let slot_before = settings.resident_slots[&protected_id];
+        app.app_settings.application_layouts.insert(key.clone(), settings);
+        app.app_settings.last_application_layout_device_key = Some(key.clone());
+        crate::app::app_storage::save_app_settings(&app.app_settings);
+        app.app_settings = crate::app::app_storage::load_app_settings();
+        app.ensure_application_layout_settings();
+        let settings = app.application_layout_settings().unwrap();
+        assert_eq!(settings.layouts.len(), 2, "retire host-only entries, retain device record");
+        assert_eq!(settings.layouts[&protected_id], protected_profile);
+        assert_eq!(settings.device_raw_profiles, raw_before);
+        assert_eq!(settings.resident_slots[&protected_id], slot_before);
+        assert!(settings.resident_deleted.is_empty());
+        assert_eq!(settings.active_layout_id, "default");
+        assert_eq!(settings.editor_layout_id, "default");
+        let options = app.application_layout_editor_options();
+        let groups = app.application_layout_editor_labeled_groups(&options, crate::i18n::Language::English);
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        fn visit(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().into()),
+                egui::Shape::Vec(shapes) => for shape in shapes { visit(shape, texts); },
+                _ => {}
+            }
+        }
+        for _ in 0..2 {
+            texts.clear();
+            let out = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 900.))),
+                ..Default::default()
+            }, |ui| {
+                let trigger = ui.button("Default");
+                let id = egui::Id::new("sm62-saved-real-chooser");
+                egui::Popup::open_id(ui.ctx(), id);
+                crate::ui_style::modern_dropdown_grouped_options_with_action(
+                    ui, id, &trigger, crate::ui_style::GroupedDropdownOptions {
+                        default: &("default".into(), "Default".into()), groups: &groups, selected_id: "default",
+                    }, 220., 16., Some("Configure"),
+                );
+            }));
+            for shape in &out.shapes { visit(&shape.shape, &mut texts); }
+            out.drop_without_applying_deltas();
+        }
+        assert!(texts.iter().any(|text| text == "Configure"), "actual popup must be open: {texts:?}");
+        assert!(groups.is_empty(), "retired presets still offered in main chooser: {groups:?}; painted: {texts:?}");
+        assert_eq!(options, vec![("default".into(), "Default".into())]);
+        let settings = app.application_layout_settings().unwrap();
+        assert_eq!(settings.resolve(Some(&DetectedApplication {
+            executable: protected_profile.executable.clone(), ..Default::default()
+        })), "default", "retired template must not auto-activate");
+        crate::app::app_storage::save_app_settings(&app.app_settings);
+        app.app_settings = crate::app::app_storage::load_app_settings();
+        app.ensure_application_layout_settings();
+        assert_eq!(app.application_layout_editor_options(), options, "no resurrection after reload");
+        let settings = app.application_layout_settings().unwrap();
+        assert_eq!(settings.device_raw_profiles, raw_before);
+        assert_eq!(settings.layouts[&protected_id], protected_profile);
+        assert_eq!(settings.resident_slots[&protected_id], slot_before);
+        assert!(settings.resident_deleted.is_empty());
+    }
+
+    #[test]
+    fn sm62_saved_catalog_explicit_add_can_replace_retired_template() {
+        use crate::application_layouts::*;
+        let mut settings = sm62_saved_catalog_fixture();
+        let raw_before = settings.device_raw_profiles.clone();
+        let protected_id = raw_before.keys().next().unwrap().clone();
+        let protected_slot = settings.resident_slots[&protected_id];
+        let application = DetectedApplication {
+            executable: settings.layouts[&protected_id].executable.clone(),
+            display_name: settings.layouts[&protected_id].name.clone(),
+            ..Default::default()
+        };
+        assert!(!settings.application_rule_exists(&application, "", None),
+            "retired template must not block an explicit user-created profile");
+        let authored = settings.create_for_application(&application);
+        settings.provision_builtin_presets(None);
+        assert!(settings.layouts[&authored].user_edit_revision > 0);
+        assert_eq!(settings.layouts.len(), 3);
+        assert_eq!(settings.selectable_layouts().count(), 2);
+        assert!(settings.application_rule_exists(&application, "", None));
+        assert_eq!(settings.resolve(Some(&application)), authored);
+        assert_eq!(settings.device_raw_profiles, raw_before);
+        assert_eq!(settings.resident_slots[&protected_id], protected_slot);
+        assert_ne!(settings.resident_slots[&authored], protected_slot);
+        assert!(settings.resident_deleted.is_empty());
+    }
+
+    #[test]
+    fn resident_three_ordinary_picker_add_edit_persists_slot_and_unrelated_data() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        let key = "resident-three-picker-sm62".to_owned();
+        let mut settings = crate::application_layouts::DeviceApplicationLayouts::default();
+        settings.layouts.get_mut("default").unwrap().layers = vec![vec![42;62];16];
+        settings.provision_builtin_presets(None);
+        let occupied: std::collections::BTreeSet<_> = settings.layouts.values().filter_map(|layout|settings.snapshot_for_layout(layout).resident_slot).collect();
+        let expected_slot=(0..100).find(|slot|!occupied.contains(slot)).expect("builtin catalog must leave room for a custom profile");
+        app.app_settings.application_layouts.insert(key.clone(), settings);
+        app.app_settings.last_application_layout_device_key = Some(key.clone());
+        let unrelated = crate::application_layouts::DeviceApplicationLayouts::default();
+        app.app_settings.application_layouts.insert("other-model".into(), unrelated.clone());
+        app.open_application_picker(false);
+        app.select_application_picker_choice(detected_application("my-editor", "My Editor"));
+        assert!(app.apply_picker_selection(app.application_picker_selected.clone().unwrap()));
+        let settings = &app.app_settings.application_layouts[&key];
+        let id = settings.editor_layout_id.clone();
+        assert_eq!(settings.snapshot_for_layout(&settings.layouts[&id]).resident_slot, Some(expected_slot));
+        let reloaded = crate::app::app_storage::load_app_settings();
+        assert_eq!(&reloaded.application_layouts[&key], settings);
+        assert_eq!(reloaded.application_layouts["other-model"], unrelated);
+        app.open_application_picker(true);
+        let mut selected = detected_application("my-new-editor", "Renamed Editor");
+        selected.identities.push("editor-alias".into());
+        app.select_application_picker_choice(selected);
+        assert!(app.apply_picker_selection(app.application_picker_selected.clone().unwrap()));
+        let reloaded = crate::app::app_storage::load_app_settings();
+        let settings = &reloaded.application_layouts[&key];
+        let layout = &settings.layouts[&id];
+        assert_eq!(layout.executable, "my-new-editor");
+        assert!(layout.application_identities.iter().any(|id|crate::application_layouts::executables_match(id,"editor-alias")));
+        assert_eq!(settings.snapshot_for_layout(layout).resident_slot,Some(expected_slot));
+        assert_eq!(layout.layers,vec![vec![42;62];16]);
+        assert_eq!(reloaded.application_layouts["other-model"],unrelated);
+    }
 
     fn detected_application(
         executable: &str,
@@ -1782,7 +2131,7 @@ mod tests {
     fn status_value_text_reaches_settings_row_right_edge() {
         let ctx = egui::Context::default();
         let edge = std::cell::Cell::new(0.0);
-        let output = ctx.run_ui(
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1793,7 +2142,8 @@ mod tests {
             |ui| {
                 crate::ui_style::settings_list_row_with_tooltip(
                     ui,
-                    egui::vec2(452.0, 54.0),
+                    452.0,
+                    54.0,
                     "Window detector",
                     true,
                     Some("Current detector status"),
@@ -1804,7 +2154,7 @@ mod tests {
                     },
                 );
             },
-        );
+        ));
         let text_edge = output
             .shapes
             .iter()
@@ -1825,7 +2175,7 @@ mod tests {
     #[test]
     fn standard_page_width_fits_status_labels_and_description() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(
+        crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1865,13 +2215,16 @@ mod tests {
                     assert!(width + 4.0 <= row_width - 260.0, "{label}: width={width}");
                 }
             },
-        );
+        ))
+        .drop_without_applying_deltas();
     }
 
     #[test]
     fn page_layout_dropdown_shows_shared_categories_and_preserves_active_layout() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let mut app = EntropyApp::new_inert_for_test();
         app.app_settings.language = crate::i18n::Language::English;
+        app.app_settings.guided_settings_enabled = false;
         let mut settings = crate::application_layouts::DeviceApplicationLayouts::default();
         for (executable, name) in [("firefox", "Firefox"), ("my-tool", "My Tool")] {
             settings.create_for_application_named(
@@ -1896,7 +2249,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let frame = |app: &mut EntropyApp, events| {
-            ctx.run_ui(
+            crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1906,19 +2259,26 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_layouts_settings_page(ui, ui.max_rect()),
-            )
+            ))
         };
         let first = frame(&mut app, vec![]);
-        let selector = first
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Default" => {
+        let visible_text = |label: &'static str| {
+            first.shapes.iter().filter_map(move |shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == label
+                        && shape.clip_rect.intersects(text.visual_bounding_rect()) =>
+                {
                     Some(text.visual_bounding_rect().center())
                 }
                 _ => None,
             })
-            .max_by(|a, b| a.y.total_cmp(&b.y))
+        };
+        let selector_row = visible_text("Layout to edit")
+            .next()
+            .expect("layout selector row");
+        // The later Active layout status row also paints “Default”.
+        let selector = visible_text("Default")
+            .find(|pos| pos.x > selector_row.x && (pos.y - selector_row.y).abs() < 8.0)
             .expect("page dropdown should display Default");
         for pressed in [true, false] {
             frame(
@@ -1974,7 +2334,10 @@ mod tests {
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Firefox" => {
+                egui::Shape::Text(text)
+                    if text.galley.text() == "Firefox"
+                        && shape.clip_rect.intersects(text.visual_bounding_rect()) =>
+                {
                     Some(text.visual_bounding_rect().center())
                 }
                 _ => None,
@@ -2009,28 +2372,37 @@ mod tests {
     }
 
     #[test]
-    fn page_actions_stay_fixed_while_settings_rows_scroll() {
+    fn guide_resumes_mapping_and_full_actions_stay_fixed_while_rows_scroll() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let mut app = EntropyApp::new_inert_for_test();
         app.app_settings.language = crate::i18n::Language::English;
+        app.app_settings.guided_settings_enabled = true;
+        app.app_settings.reduce_guided_motion = true;
+        app.main_menu_tab = MainMenuTab::Advanced;
+        app.settings_tab = SettingsTab::ApplicationLayouts;
         let device_key = "offline-macropad-fixed-actions-test".to_owned();
-        app.app_settings.application_layouts.insert(
-            device_key.clone(),
-            crate::application_layouts::DeviceApplicationLayouts::default(),
-        );
+        let mut settings = crate::application_layouts::DeviceApplicationLayouts::default();
+        settings.automatic_switching_enabled = false;
+        settings.automatically_return_to_default = true;
+        let firefox = settings.create_for_application(&detected_application("firefox", "Firefox"));
+        settings.editor_layout_id = firefox;
+        app.app_settings
+            .application_layouts
+            .insert(device_key.clone(), settings);
         app.app_settings.last_application_layout_device_key = Some(device_key);
         let ctx = egui::Context::default();
         let frame = |app: &mut EntropyApp, events| {
-            ctx.run_ui(
+            crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(900.0, 650.0),
+                        egui::vec2(900.0, 500.0),
                     )),
                     events,
                     ..Default::default()
                 },
                 |ui| app.draw_application_layouts_settings_page(ui, ui.max_rect()),
-            )
+            ))
         };
         let position = |output: &egui::FullOutput, label: &str| {
             output
@@ -2047,13 +2419,58 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing visible {label}"))
         };
+        let click = |app: &mut EntropyApp, output: &egui::FullOutput, label| {
+            let pos = position(output, label);
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                )
+                .drop_without_applying_deltas();
+            }
+        };
+        let mapping = frame(&mut app, vec![]);
+        let selection = |app: &EntropyApp| {
+            let settings = app.application_layout_settings().unwrap();
+            (
+                settings.automatic_switching_enabled,
+                settings.automatically_return_to_default,
+                settings.editor_layout_id.clone(),
+                settings.active_layout_id.clone(),
+            )
+        };
+        let initial_selection = selection(&app);
+        assert!(position(&mapping, "Add layout").y < position(&mapping, "Layout to edit").y);
+        assert!(position(&mapping, "Layout to edit").y < position(&mapping, "Application").y);
+        click(&mut app, &mapping, "Add layout");
+        assert!(app.application_picker_open);
+        let with_picker = frame(&mut app, vec![]);
+        click(&mut app, &with_picker, "Next");
+        app.close_application_picker_dialog();
+        let mapping = frame(&mut app, vec![]);
+        click(&mut app, &mapping, "Show all settings");
         let before = frame(&mut app, vec![]);
+        let resume = position(&before, "Step by step");
         let scrollbar_shapes = before
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
                 egui::Shape::Rect(shape)
-                    if (shape.rect.right() - 685.0).abs() < 2.0
+                    if (shape.rect.right()
+                        - (900.0
+                            + crate::ui_style::ResponsiveMetrics::from_ctx(&ctx)
+                                .settings_page_content_width(900.0))
+                            / 2.0)
+                        .abs()
+                        < 2.0
                         && (shape.rect.width() - 6.0).abs() < 1.0 =>
                 {
                     Some(shape.rect)
@@ -2070,29 +2487,67 @@ mod tests {
             scrollbar_shapes[0].height() < 324.0,
             "a full-height track must not be painted"
         );
-        let add = position(&before, "Add");
-        let delete = position(&before, "Delete");
-        let row = position(&before, "Window detector");
+        let add = position(&before, "Add layout");
+        let delete = position(&before, "Delete layout");
+        let row = position(&before, "Layout to edit");
         let mut after = frame(
             &mut app,
             vec![
                 egui::Event::PointerMoved(egui::pos2(450.0, 280.0)),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -210.0),
+                    delta: egui::vec2(0.0, -54.0),
                     modifiers: egui::Modifiers::NONE,
                     phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
                 },
             ],
         );
         for _ in 0..6 {
             after = frame(&mut app, vec![]);
         }
-        assert!(position(&after, "Window detector").y < row.y - 10.0);
-        assert!(position(&after, "Application").y < position(&after, "Focused application").y);
-        assert!(position(&after, "Focused application").y < position(&after, "Active layout").y);
-        assert!((position(&after, "Add").y - add.y).abs() < 1.0);
-        assert!((position(&after, "Delete").y - delete.y).abs() < 1.0);
+        assert!(position(&after, "Layout to edit").y < row.y - 10.0);
+        after = frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(450.0, 280.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -1000.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ],
+        );
+        for _ in 0..24 {
+            after = frame(&mut app, vec![]);
+        }
+        assert!(position(&after, "Organization").y < position(&after, "Categories").y);
+        assert!((position(&after, "Add layout").y - add.y).abs() < 1.0);
+        assert!((position(&after, "Delete layout").y - delete.y).abs() < 1.0);
+        assert!((position(&after, "Step by step").y - resume.y).abs() < 1.0);
+        assert!(resume.y > add.y && resume.y > delete.y);
+        click(&mut app, &after, "Step by step");
+        let resumed = frame(&mut app, vec![]);
+        position(&resumed, "Add layout");
+        position(&resumed, "Show all settings");
+        click(&mut app, &resumed, "Next");
+        let switching = frame(&mut app, vec![]);
+        assert!(
+            position(&switching, "Automatic switching").y
+                < position(&switching, "Automatically return to Default").y
+        );
+        click(&mut app, &switching, "Next");
+        let status = frame(&mut app, vec![]);
+        assert!(position(&status, "Focused application").y < position(&status, "Active layout").y);
+        assert!(position(&status, "Active layout").y < position(&status, "Window detector").y);
+        click(&mut app, &status, "Next");
+        let categories = frame(&mut app, vec![]);
+        position(&categories, "Edit");
+        click(&mut app, &categories, "Done");
+        position(&frame(&mut app, vec![]), "Step by step");
+        assert_eq!(selection(&app), initial_selection);
     }
 
     #[test]
@@ -2109,7 +2564,7 @@ mod tests {
         app.app_settings.last_application_layout_device_key = Some(device_key);
         let ctx = egui::Context::default();
         let frame = |app: &mut EntropyApp, events| {
-            ctx.run_ui(
+            crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2119,7 +2574,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_layouts_settings_page(ui, ui.max_rect()),
-            )
+            ))
         };
         let output = frame(&mut app, vec![]);
         let name = output
@@ -2173,7 +2628,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut painted = Vec::new();
         for _ in 0..3 {
-            let output = ctx.run_ui(
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2182,7 +2637,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_picker_v2(ui.ctx()),
-            );
+            ));
             painted = output
                 .shapes
                 .iter()
@@ -2204,12 +2659,12 @@ mod tests {
         assert!(painted.iter().any(|text| text == "Other"), "{painted:?}");
         assert!(painted.iter().any(|text| text == "Save"), "{painted:?}");
         let window = ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("application_picker_v2")))
+            .memory(|memory| memory.area_rect(egui::Id::unique("application_picker_v2")))
             .expect("Edit application window must be placed");
         assert!(window.bottom() <= 700.0, "window {window:?}");
         let mut small_output = None;
         for _ in 0..3 {
-            small_output = Some(ctx.run_ui(
+            small_output = Some(crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2218,7 +2673,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_picker_v2(ui.ctx()),
-            ));
+            )));
         }
         let small_output = small_output.unwrap();
         let save = small_output
@@ -2253,7 +2708,7 @@ mod tests {
         let frame = |app: &mut EntropyApp| {
             let mut output = None;
             for _ in 0..3 {
-                output = Some(ctx.run_ui(
+                output = Some(crate::app::discard_texture_deltas(ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -2262,10 +2717,10 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| app.draw_application_picker_v2(ui.ctx()),
-                ));
+                )));
             }
             let rect = ctx
-                .memory(|memory| memory.area_rect(egui::Id::new("application_picker_v2")))
+                .memory(|memory| memory.area_rect(egui::Id::unique("application_picker_v2")))
                 .expect("application picker remains open");
             let output = output.unwrap();
             let footer_y = output
@@ -2336,11 +2791,12 @@ mod tests {
             app.application_picker_name = "Unsaved name".to_owned();
             let ctx = egui::Context::default();
             for _ in 0..3 {
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
                     app.draw_application_picker_v2(ui.ctx());
-                });
+                }))
+                .drop_without_applying_deltas();
             }
-            let _ = ctx.run_ui(
+            crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     events: vec![egui::Event::Key {
                         key: egui::Key::Escape,
@@ -2355,20 +2811,23 @@ mod tests {
                     app.draw_application_picker_v2(ui.ctx());
                     assert!(!ui.input(|input| input.key_pressed(egui::Key::Escape)));
                 },
-            );
+            ))
+            .drop_without_applying_deltas();
             assert!(!app.application_picker_open);
             assert!(app.application_picker_selected.is_none());
             assert!(app.application_picker_name.is_empty());
             let saved = &app.app_settings.application_layouts[&key];
-            assert!(!saved
-                .layouts
-                .values()
-                .any(|layout| layout.name == "Unsaved name"));
+            assert!(
+                !saved
+                    .layouts
+                    .values()
+                    .any(|layout| layout.name == "Unsaved name")
+            );
         }
     }
 
     #[test]
-    fn category_manager_row_follows_application_and_precedes_runtime_status() {
+    fn full_page_orders_layout_linking_switching_live_status_then_categories() {
         let mut app = EntropyApp::new_inert_for_test();
         app.app_settings.language = crate::i18n::Language::English;
         let key = "offline-macropad-category-row-test".to_owned();
@@ -2378,7 +2837,7 @@ mod tests {
         );
         app.app_settings.last_application_layout_device_key = Some(key);
         let ctx = egui::Context::default();
-        let output = ctx.run_ui(
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -2387,13 +2846,15 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
+                let rows = EntropyApp::application_layouts_full_rows(&app.application_layouts_status_rows());
                 app.draw_application_layouts_editor(
                     ui,
                     crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx()),
-                    0..app.application_layouts_editor_row_count(),
+                    &rows,
+                    false,
                 );
             },
-        );
+        ));
         let label_y = |label| {
             output
                 .shapes
@@ -2406,8 +2867,23 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing row: {label}"))
         };
-        assert!(label_y("Application") < label_y("Categories"));
-        assert!(label_y("Categories") < label_y("Focused application"));
+        let order = [
+            "Layouts",
+            "Layout to edit",
+            "Application",
+            "Switching",
+            "Automatic switching",
+            "Automatically return to Default",
+            "Status",
+            "Focused application",
+            "Active layout",
+            "Window detector",
+            "Organization",
+            "Categories",
+        ];
+        for pair in order.windows(2) {
+            assert!(label_y(pair[0]) < label_y(pair[1]), "{pair:?}");
+        }
     }
 
     #[test]
@@ -2426,7 +2902,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = None;
         for _ in 0..3 {
-            output = Some(ctx.run_ui(
+            output = Some(crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2435,7 +2911,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_categories_modal(ui.ctx()),
-            ));
+            )));
         }
         let output = output.unwrap();
         for label in ["Categories", "Category", "Add", "Delete"] {
@@ -2451,7 +2927,7 @@ mod tests {
                 egui::Shape::Text(text) if text.galley.text() == redundant)));
         }
         let window = ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("autolayer_categories_modal")))
+            .memory(|memory| memory.area_rect(egui::Id::unique("autolayer_categories_modal")))
             .expect("category manager window");
         assert!(
             window.left() >= 0.0 && window.right() <= 480.0,
@@ -2493,7 +2969,7 @@ mod tests {
             })
             .expect("Add button text");
         for pressed in [true, false] {
-            let _ = ctx.run_ui(
+            crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2511,14 +2987,16 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_categories_modal(ui.ctx()),
-            );
+            ))
+            .drop_without_applying_deltas();
         }
         assert_eq!(app.application_categories_selected_id, None);
         assert!(app.application_categories_name.is_empty());
         app.application_categories_name = "Projects".to_owned();
-        let create_output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.draw_application_categories_modal(ui.ctx());
-        });
+        let create_output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw_application_categories_modal(ui.ctx());
+            }));
         assert!(create_output
             .shapes
             .iter()
@@ -2530,7 +3008,7 @@ mod tests {
             ((create_center.x + delete_center.x) / 2.0 - window.center().x).abs() < 2.0,
             "Create {create_center:?}, Delete {delete_center:?}, window {window:?}"
         );
-        let _ = ctx.run_ui(
+        crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 events: vec![egui::Event::Key {
                     key: egui::Key::Escape,
@@ -2542,7 +3020,8 @@ mod tests {
                 ..Default::default()
             },
             |ui| app.draw_application_categories_modal(ui.ctx()),
-        );
+        ))
+        .drop_without_applying_deltas();
         assert!(!app.application_categories_open);
     }
 
@@ -2561,7 +3040,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut output = None;
         for _ in 0..3 {
-            output = Some(ctx.run_ui(
+            output = Some(crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2570,7 +3049,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_picker_v2(ui.ctx()),
-            ));
+            )));
         }
         let output = output.unwrap();
         let painted = |label: &str| {
@@ -2590,14 +3069,14 @@ mod tests {
         let add = painted("Add").expect("Add must remain visible at 480×480");
         assert!(add.bottom() < 480.0, "Add {add:?}");
         let baseline_rect = ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("application_picker_v2")))
+            .memory(|memory| memory.area_rect(egui::Id::unique("application_picker_v2")))
             .unwrap();
 
         app.select_application_picker_choice(detected_application("firefox", "Firefox"));
         app.application_picker_name = "Default".to_owned();
         let mut invalid = None;
         for _ in 0..3 {
-            invalid = Some(ctx.run_ui(
+            invalid = Some(crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2606,11 +3085,11 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| app.draw_application_picker_v2(ui.ctx()),
-            ));
+            )));
         }
         let invalid = invalid.unwrap();
         let invalid_rect = ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("application_picker_v2")))
+            .memory(|memory| memory.area_rect(egui::Id::unique("application_picker_v2")))
             .unwrap();
         assert!((invalid_rect.top() - baseline_rect.top()).abs() <= 1.0);
         assert!((invalid_rect.bottom() - baseline_rect.bottom()).abs() <= 1.0);
@@ -2670,12 +3149,12 @@ mod tests {
         assert_eq!(new.category, Some(Category::Development));
         let groups =
             app.application_layout_editor_grouped_options(&app.application_layout_editor_options());
-        assert!(groups
-            .iter()
-            .any(|(category, entries)| category == Category::Development.id()
+        assert!(groups.iter().any(|(category, entries)| {
+            category == Category::Development.id()
                 && entries
                     .iter()
-                    .any(|(id, name)| id == &new.id && name == "Research")));
+                    .any(|(id, name)| id == &new.id && name == "Research")
+        }));
     }
 
     #[test]
@@ -2779,12 +3258,12 @@ mod tests {
         assert_eq!(settings.active_layout_id, "default");
         let groups =
             app.application_layout_editor_grouped_options(&app.application_layout_editor_options());
-        assert!(groups
-            .iter()
-            .any(|(category, entries)| category == Category::Browsers.id()
+        assert!(groups.iter().any(|(category, entries)| {
+            category == Category::Browsers.id()
                 && entries
                     .iter()
-                    .any(|(id, name)| id == &telegram && name == "Work chat")));
+                    .any(|(id, name)| id == &telegram && name == "Work chat")
+        }));
     }
 
     #[test]
@@ -2874,7 +3353,7 @@ mod tests {
     #[test]
     fn default_application_text_fits_beside_edit_in_russian() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(
+        crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -2926,7 +3405,8 @@ mod tests {
                     assert!((pair.trailing.right() - control_width).abs() < 0.01);
                 }
             },
-        );
+        ))
+        .drop_without_applying_deltas();
     }
 
     #[test]
@@ -2941,8 +3421,7 @@ mod tests {
 
         let application = control_pair_geometry(content, trailing_width, gap, content.height());
 
-        {
-            let pair = application;
+        for pair in [application] {
             assert!((pair.trailing.left() - pair.leading.right() - gap).abs() <= 0.01);
             assert!((pair.leading.left() - content.left()).abs() <= 0.01);
             assert!((pair.trailing.right() - content.right()).abs() <= 0.01);
@@ -3001,15 +3480,13 @@ mod tests {
         let mut open = true;
 
         for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(726.0, 620.0),
-                )),
-                ..Default::default()
-            };
-            let _ = ctx.run_ui(input, |_ui| {
-                let id = egui::Id::new("application_picker_real_window_test");
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(726.0, 620.0),
+            ));
+            crate::app::discard_texture_deltas(ctx.run_ui(input, |_ui| {
+                let id = egui::Id::unique("application_picker_real_window_test");
                 let response = crate::ui_style::centered_modal_window(
                     &ctx,
                     "Add application",
@@ -3038,11 +3515,14 @@ mod tests {
                     );
                 });
                 let _ = response;
-            });
+            }))
+            .drop_without_applying_deltas();
         }
 
         let window = ctx
-            .memory(|memory| memory.area_rect(egui::Id::new("application_picker_real_window_test")))
+            .memory(|memory| {
+                memory.area_rect(egui::Id::unique("application_picker_real_window_test"))
+            })
             .expect("modal window should render");
         let field = measured.get().expect("modal content should render");
         let left = field.left() - window.left();

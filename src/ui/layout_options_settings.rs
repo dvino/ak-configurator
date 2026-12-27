@@ -8,14 +8,22 @@ impl EntropyApp {
     ) {
         let lang = self.app_settings.language;
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
-        let row_content_width = metrics.settings_row_content_width();
         let row_height = metrics.settings_row_height();
         let dropdown_width = metrics.value(220.0);
         let switch_width = metrics.value(46.0);
         let switch_size = metrics.size(46.0, 24.0);
 
         let dark = ui.visuals().dark_mode;
-        let hid_ready = self.hid_connected_for_display();
+        let hid_ready = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.hid_connected_for_display()
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                false
+            }
+        };
         let options = self
             .layout
             .as_ref()
@@ -27,26 +35,15 @@ impl EntropyApp {
             .map(|layout| self.user_layout_option_indices(layout))
             .unwrap_or_default();
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            self.preserve_device_editor_during_hid_loan(ui);
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(lang, crate::i18n::Key::DisplayPresetsTitle))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(
-                        lang,
-                        crate::i18n::Key::DisplayPresetsDescription,
-                    ))
-                    .size(13.0)
-                    .color(app_muted_text(dark)),
-                );
-                ui.add_space(24.0);
-
+        settings_page(
+            ui,
+            content_rect,
+            crate::i18n::tr(lang, crate::i18n::Key::DisplayPresetsTitle),
+            crate::i18n::tr(lang, crate::i18n::Key::DisplayPresetsDescription),
+            |ui| {
+                if self.ak820_persistent_edits_blocked() {
+                    ui.disable();
+                }
                 if display_option_indices.is_empty() {
                     crate::ui_style::modal_empty_state(
                         ui,
@@ -73,6 +70,7 @@ impl EntropyApp {
                     total_rows,
                     0.0,
                 );
+                let row_content_width = list.row_content_width;
                 let values = Self::unpack_layout_option_values(
                     &options,
                     self.layout_options_value.unwrap_or(0),
@@ -92,7 +90,8 @@ impl EntropyApp {
                             let mut enabled = values.get(row_idx).copied().unwrap_or(0) != 0;
                             crate::ui_style::settings_list_row_with_tooltip(
                                 ui,
-                                egui::vec2(row_content_width, row_height),
+                                row_content_width,
+                                row_height,
                                 translated_option_label.as_str(),
                                 true,
                                 Some(crate::i18n::tr_catalog(
@@ -139,7 +138,8 @@ impl EntropyApp {
                             };
                             crate::ui_style::settings_list_row_with_tooltip(
                                 ui,
-                                egui::vec2(row_content_width, row_height),
+                                row_content_width,
+                                row_height,
                                 translated_label,
                                 true,
                                 Some(&tooltip),
@@ -249,11 +249,11 @@ impl EntropyApp {
                         list.track_hovered,
                     );
                 }
-            });
-        });
+            },
+        );
     }
 
-    fn set_layout_option_value(&mut self, option_idx: usize, value: u32) {
+    pub(super) fn set_layout_option_value(&mut self, option_idx: usize, value: u32) {
         let Some(options) = self
             .layout
             .as_ref()
@@ -271,6 +271,12 @@ impl EntropyApp {
         }
         let packed = Self::pack_layout_option_values(&options, &values);
         self.layout_options_value = Some(packed);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.layout.as_ref().is_some_and(|layout| layout.firmware == FirmwareProtocol::Vial)
+            && Self::is_universal_geometry_layout_option(&options[option_idx]) {
+            self.queue_universal_geometry_write(packed);
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(option) = options.get(option_idx) {
             if Self::is_display_preset_layout_option(option) {

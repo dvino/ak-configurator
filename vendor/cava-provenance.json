@@ -9,6 +9,7 @@
   "license": "MIT",
   "patches": [
     "Suppress OSC console title when stdout is not a terminal",
+    "Raw-only helpers require an explicit configuration, bound paths and skip user configuration, theme and shader creation",
     "Use public CoreAudio process-tap consent without private TCC lookup or opening Settings",
     "Require six/eight channels before reading sixth/eighth channel during Windows downmix",
     "Windows raw-only build omits unused SDL/GLEW graphics engines; static pthreads runtime",
@@ -19,6 +20,7 @@
     "CMakeLists.txt",
     "cava.c",
     "config.h",
+    "config.c",
     "input/coreaudio_tap.m",
     "input/winscap.c",
     "vcpkg.json",

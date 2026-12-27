@@ -1,13 +1,13 @@
 //! Offline transaction checks; scripted saved bytes do not prove physical durability.
 use super::*;
 
-// Explicitly run with AK820_C01_PERMANENT_PATH pointing to the privately
-// reconstructed 51136-byte beta.5 main permanent payload. Never commit it.
+// Explicitly run with AK820_BETA6_PERMANENT_PATH pointing to the privately
+// reconstructed 51136-byte beta.6 permanent payload. Never commit it.
 #[test]
-#[ignore = "requires private B01 permanent payload in AK820_C01_PERMANENT_PATH"]
-fn diagnostic_bootstrap_exact_beta5_private_payload() {
-    let path = std::env::var_os("AK820_C01_PERMANENT_PATH")
-        .expect("AK820_C01_PERMANENT_PATH is required for the ignored private-input test");
+#[ignore = "requires private beta.6 permanent payload in AK820_BETA6_PERMANENT_PATH"]
+fn diagnostic_bootstrap_exact_beta6_private_payload() {
+    let path = std::env::var_os("AK820_BETA6_PERMANENT_PATH")
+        .expect("AK820_BETA6_PERMANENT_PATH is required for the ignored private-input test");
     let payload = std::fs::read(path).expect("cannot read private permanent payload");
     assert_eq!(payload.len(), 0xc7c0);
     for mutation in ["none", "code", "mode", "schema", "digest"] {
@@ -19,6 +19,15 @@ fn diagnostic_bootstrap_exact_beta5_private_payload() {
             "schema" => rom[0xef8c..0xef90].copy_from_slice(&0x082002u32.to_le_bytes()),
             "digest" => rom[0xef90] ^= 1,
             _ => {}
+        }
+        let candidate = crate::ak820_image_pack::identify_catalog_payload(&rom[0x2800..0xefc0]);
+        if mutation == "none" {
+            assert_eq!(candidate.unwrap(), ImageContract::Beta6);
+        } else {
+            assert!(
+                candidate.is_err(),
+                "unexpected accepted package for {mutation}"
+            );
         }
         let (hid, recorder) = HidDevice::test_ak820_device(false);
         recorder.respond_by(move |p| {
@@ -53,10 +62,7 @@ fn diagnostic_bootstrap_exact_beta5_private_payload() {
             assert!(hid.ak820_diagnostic_status().is_err());
             assert_eq!(recorder.requests().len(), count);
         } else {
-            assert_eq!(
-                result.unwrap().0,
-                ImageContract::Beta5(crate::app::ak820_beta1_profiles::ProfileId::Main)
-            );
+            assert_eq!(result.unwrap().0, ImageContract::Beta6);
             let at = first_status.expect("FD01 after complete CODE");
             assert!(requests[..at].iter().all(|p| p[..2] == [0xfd, 0]));
             assert_eq!(
@@ -128,10 +134,7 @@ fn diagnostic_status_requires_reviewed_image_and_latches_transport_failure() {
     let (unknown, record) = HidDevice::test_ak820_device(false);
     assert!(unknown.ak820_diagnostic_status().is_err());
     assert!(record.requests().is_empty());
-    let (hid, recorder) = HidDevice::test_beta3_ak820_device(
-        crate::app::ak820_beta1_profiles::ProfileId::Main,
-        false,
-    );
+    let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta6);
     recorder.respond_by(|_| Some(Err("synthetic timeout".into())));
     assert!(hid.ak820_diagnostic_status().is_err());
     assert_eq!(recorder.requests().len(), 1);
@@ -143,7 +146,7 @@ fn diagnostic_status_requires_reviewed_image_and_latches_transport_failure() {
 fn diagnostic_status_refuses_preidentified_beta4_without_io() {
     let (hid, recorder) = HidDevice::test_ak820_device(false);
     hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(ImageContract::Beta4(
-        crate::app::ak820_beta1_profiles::ProfileId::Main,
+        crate::app::ak820_profile::ProfileId::Main,
     ));
     assert!(hid.ak820_diagnostic_status().is_err());
     assert!(recorder.requests().is_empty());
@@ -152,10 +155,7 @@ fn diagnostic_status_refuses_preidentified_beta4_without_io() {
 #[test]
 fn diagnostic_status_reports_faults_without_getters_or_retry() {
     for offset in [4, 6, 7, 10, 18] {
-        let (hid, recorder) = HidDevice::test_beta3_ak820_device(
-            crate::app::ak820_beta1_profiles::ProfileId::Main,
-            false,
-        );
+        let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta6);
         recorder.respond_by(move |_| {
             let mut reply = [0; 32];
             reply[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]);
@@ -182,8 +182,7 @@ fn atomic_palette_device_cancellable(
     fail_chunk: Option<u8>,
     cancel_on_read: Option<(std::sync::Arc<AtomicBool>, usize)>,
 ) -> (HidDevice, super::super::TestHidRecorder) {
-    let (hid, log) =
-        HidDevice::test_beta3_ak820_device(crate::app::ak820_beta1_profiles::ProfileId::Main, true);
+    let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
     let mut fake = crate::ak820_rgb::direct::tests::Fake::default();
     fake.fail_chunk = fail_chunk;
     let mut mode = [initial_mode, 0, 42, 80, 200, 100];
@@ -423,7 +422,9 @@ fn direct_v1_frame_failure_latches_without_restore_or_fallback() {
 
 #[test]
 fn direct_getter_requires_exact_contract_before_any_transport() {
-    let (hid, log) = palette_device(None);
+    let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta5(
+        crate::app::ak820_profile::ProfileId::Main,
+    ));
     assert!(hid.ak820_direct_snapshot().is_err());
     assert!(log.requests().is_empty());
     let (hid, log) = atomic_palette_device(0, None);
@@ -433,32 +434,7 @@ fn direct_getter_requires_exact_contract_before_any_transport() {
 }
 
 fn palette_device(fail_at: Option<u8>) -> (HidDevice, super::super::TestHidRecorder) {
-    let (hid, log) =
-        HidDevice::test_beta2_ak820_device(crate::app::ak820_beta1_profiles::ProfileId::Main, true);
-    let mut mode = [2, 0, 42, 80, 200, 100];
-    log.respond_by(move |p| {
-        let mut reply = [0; 32];
-        match (p[0], p[1]) {
-            (0xFD, 1) => reply[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]),
-            (8, 0x41) => {
-                reply[..2].copy_from_slice(&[8, 0x41]);
-                reply[2..8].copy_from_slice(&mode);
-            }
-            (7, 0x42) => {
-                if fail_at == Some(p[2]) {
-                    return Some(Err("scripted Direct timeout".into()));
-                }
-                reply = *p;
-            }
-            (7, 0x41) => {
-                mode.copy_from_slice(&p[2..8]);
-                reply = *p;
-            }
-            _ => return Some(Err(format!("unexpected palette request {p:02x?}"))),
-        }
-        Some(Ok(reply))
-    });
-    (hid, log)
+    atomic_palette_device(2, fail_at)
 }
 
 #[test]
@@ -466,12 +442,12 @@ fn static_palette_is_bounded_and_never_saves_nvm() {
     let (hid, log) = palette_device(None);
     hid.ak820_apply_palette(&[[160, 0, 0]; 82]).unwrap();
     let requests = log.requests();
-    let packets: Vec<_> = requests.iter().filter(|p| p[..2] == [7, 0x42]).collect();
-    assert_eq!(packets.len(), 10);
-    assert_eq!(packets.iter().map(|p| p[4] as usize).sum::<usize>(), 82);
+    let packets: Vec<_> = requests.iter().filter(|p| p[..2] == [7, 0x44]).collect();
+    assert_eq!(packets.len(), 11);
+    assert_eq!(packets.iter().map(|p| p[5] as usize).sum::<usize>(), 82);
     for (index, p) in packets.iter().enumerate() {
-        assert_eq!(p[2] as usize, index * 9);
-        for hsv in p[5..5 + p[4] as usize * 3].as_chunks::<3>().0 {
+        assert_eq!(p[4] as usize, index * 8);
+        for hsv in p[6..6 + p[5] as usize * 3].as_chunks::<3>().0 {
             assert_eq!(*hsv, [0, 255, 160]);
         }
     }
@@ -484,10 +460,10 @@ fn static_palette_is_bounded_and_never_saves_nvm() {
 
 #[test]
 fn palette_timeout_stops_frame_once_and_latches_without_restore() {
-    let (hid, log) = palette_device(Some(27));
+    let (hid, log) = palette_device(Some(24));
     assert!(hid.ak820_apply_palette(&[[0, 160, 0]; 82]).is_err());
     let requests = log.requests();
-    assert_eq!(requests.iter().filter(|p| p[..2] == [7, 0x42]).count(), 4);
+    assert_eq!(requests.iter().filter(|p| p[..2] == [7, 0x44]).count(), 4);
     assert!(!requests.iter().any(|p| p[..2] == [7, 0x41] || p[0] == 9));
     assert!(hid.ak820_apply_palette(&[[0, 0, 160]; 82]).is_err());
     assert_eq!(log.requests().len(), requests.len());
@@ -496,7 +472,7 @@ fn palette_timeout_stops_frame_once_and_latches_without_restore() {
 
 #[test]
 fn palette_rejects_unavailable_profiles_partial_reads_and_invalid_values_before_transport() {
-    use crate::app::ak820_beta1_profiles::ProfileId;
+    use crate::app::ak820_profile::ProfileId;
     for (profile, ready) in [(ProfileId::Code, true), (ProfileId::Main, false)] {
         let (hid, log) = HidDevice::test_beta2_ak820_device(profile, ready);
         assert!(hid.ak820_apply_palette(&[[0, 0, 0]; 82]).is_err());
@@ -528,22 +504,22 @@ fn rgb_stream_enters_direct_once_and_never_saves_frames() {
     ));
     let sent = log.requests();
     let next = &sent[before..];
-    assert_eq!(next.iter().filter(|p| p[..2] == [7, 0x42]).count(), 10);
+    assert_eq!(next.iter().filter(|p| p[..2] == [7, 0x44]).count(), 11);
     assert_eq!(next.iter().filter(|p| p[..2] == [8, 0x41]).count(), 2);
     assert!(!next.iter().any(|p| p[..2] == [7, 0x41] || p[0] == 9));
 }
 
 #[test]
 fn rgb_stream_failure_at_each_packet_boundary_stops_without_retry_or_restore() {
-    for packet in 0..10 {
-        let (hid, log) = palette_device(Some(packet * 9));
+    for packet in 0..11 {
+        let (hid, log) = palette_device(Some(packet * 8));
         let cancel = AtomicBool::new(false);
         assert!(hid
             .ak820_stream_rgb_frame(&[[80; 3]; 82], None, &cancel)
             .is_err());
         let sent = log.requests();
         assert_eq!(
-            sent.iter().filter(|p| p[..2] == [7, 0x42]).count(),
+            sent.iter().filter(|p| p[..2] == [7, 0x44]).count(),
             packet as usize + 1
         );
         assert!(!sent.iter().any(|p| p[..2] == [7, 0x41] || p[0] == 9));
@@ -566,13 +542,17 @@ fn rgb_stream_cancellation_is_checked_before_io_and_between_packets() {
     assert!(log.requests().is_empty());
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
+    let mut fake = crate::ak820_rgb::direct::tests::Fake::default();
     log.respond_by(move |p| {
         let mut reply = *p;
         match (p[0], p[1]) {
             (0xFD, 1) => reply[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]),
             (8, 0x41) => reply[2..8].copy_from_slice(&[2, 0, 0, 0, 0, 100]),
-            (7, 0x42) => worker_cancel.store(true, Ordering::Release),
-            _ => return Some(Err("unexpected command after cancellation".into())),
+            (7, 0x44) => {
+                worker_cancel.store(true, Ordering::Release);
+                return Some(fake.send(p).map_err(|e| e.to_string()));
+            }
+            _ => return Some(fake.send(p).map_err(|e| e.to_string())),
         }
         Some(Ok(reply))
     });
@@ -584,7 +564,7 @@ fn rgb_stream_cancellation_is_checked_before_io_and_between_packets() {
     assert_eq!(
         log.requests()
             .iter()
-            .filter(|p| p[..2] == [7, 0x42])
+            .filter(|p| p[..2] == [7, 0x44])
             .count(),
         1
     );
@@ -675,37 +655,16 @@ fn rgb_restore_preserves_original_across_frames_and_never_saves() {
 }
 
 #[test]
-fn rgb_restore_prior_direct_is_unavailable_and_off_is_preserved() {
+fn rgb_restore_prior_direct_and_off_are_preserved() {
     for mode in [0, 1] {
-        let (hid, log) = palette_device(None);
-        // The initial observed mode is authoritative, including Off.
-        let mut current = [mode, 0, 77, 60, 90, 100];
-        log.respond_by(move |p| {
-            let mut r = *p;
-            match (p[0], p[1]) {
-                (0xfd, 1) => r[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]),
-                (8, 0x41) => r[2..8].copy_from_slice(&current),
-                (7, 0x41) => current.copy_from_slice(&p[2..8]),
-                (7, 0x42) => {}
-                _ => return Some(Err("unexpected".into())),
-            }
-            Some(Ok(r))
-        });
+        let (hid, log) = atomic_palette_device(mode, None);
         let token = start_rgb(&hid);
-        assert_eq!(token.can_restore_builtin(), mode != 1);
-        let before = log.requests().len();
-        let result = hid
-            .ak820_restore_rgb_stream(&token, &AtomicBool::new(false))
-            .unwrap();
-        if mode == 1 {
-            assert_eq!(result, Ak820RgbRestoreResult::Unavailable);
-            assert_eq!(before, log.requests().len());
-        } else {
-            assert_eq!(
-                result,
-                Ak820RgbRestoreResult::Restored([0, 0, 77, 60, 90, 100])
-            );
-        }
+        assert!(token.can_restore_builtin());
+        assert_eq!(
+            hid.ak820_restore_rgb_stream(&token, &AtomicBool::new(false))
+                .unwrap(),
+            Ak820RgbRestoreResult::Restored([mode, 0, 42, 80, 200, 100])
+        );
         assert!(!log.requests().iter().any(|p| p[0] == 9));
     }
 }
@@ -863,7 +822,7 @@ fn macro_device(
     timeout_offset: Option<usize>,
     mismatch: bool,
 ) -> (HidDevice, super::super::TestHidRecorder) {
-    let (hid, log) = HidDevice::test_ak820_device(true);
+    let (hid, log) = HidDevice::test_scripted_settings_transport();
     let mut uploaded = Vec::<u8>::new();
     log.respond_by(move |p| {
         let mut r = [0; 32];
@@ -871,8 +830,7 @@ fn macro_device(
             (0xFD, 1) => r[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]),
             (0xFE, 5) => {
                 r.fill(0xFF);
-                r[0] = unlocked as u8;
-                r[1] = 0;
+                r[..6].copy_from_slice(&[u8::from(unlocked), 0, 0, 0, 0, 5]);
             }
             (0x0F, _) => {
                 let offset = u16::from_be_bytes([p[1], p[2]]) as usize;
@@ -1004,7 +962,7 @@ fn final_macro_readback_mismatch_latches_session() {
 #[test]
 fn rgb_save_checks_scripted_persistent_bytes_and_latches_mismatch() {
     for bad_saved_value in [false, true] {
-        let (hid, log) = HidDevice::test_ak820_device(true);
+        let (hid, log) = HidDevice::test_scripted_settings_transport();
         log.respond_by(move |p| {
             let mut r = [0; 32];
             match (p[0], p[1]) {
@@ -1050,7 +1008,7 @@ fn guarded_rgb_cancels_at_each_packet_boundary_and_latches_failure() {
         .chain((0..=9).map(|n| (true, n)))
         .chain([(false, usize::MAX), (true, usize::MAX)])
     {
-        let (hid, log) = HidDevice::test_ak820_device(true);
+        let (hid, log) = HidDevice::test_scripted_settings_transport();
         let cancel = std::sync::Arc::new(AtomicBool::new(cancel_after == 0));
         let flag = cancel.clone();
         let mut count = 0;
@@ -1127,7 +1085,7 @@ fn guarded_rgb_rejects_read_only_and_unverified_without_packets() {
     assert!(log.requests().is_empty());
     let (hid, log) = HidDevice::test_ak820_device(true);
     hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(ImageContract::Beta5(
-        crate::app::ak820_beta1_profiles::ProfileId::Main,
+        crate::app::ak820_profile::ProfileId::Main,
     ));
     for save in [false, true] {
         assert!(hid
@@ -1145,7 +1103,7 @@ fn guarded_rgb_rejects_read_only_and_unverified_without_packets() {
 fn guarded_rgb_transport_failures_stop_without_retry() {
     for fail_at in 1..=9 {
         for fault in ["timeout", "disconnect", "mismatch"] {
-            let (hid, log) = HidDevice::test_ak820_device(true);
+            let (hid, log) = HidDevice::test_scripted_settings_transport();
             let mut count = 0;
             log.respond_by(move |p| {
                 count += 1;
@@ -1191,7 +1149,7 @@ fn guarded_rgb_transport_failures_stop_without_retry() {
 
 #[test]
 fn guarded_rgb_save_value_mismatch_requires_saved_read_before_failure() {
-    let (hid, log) = HidDevice::test_ak820_device(true);
+    let (hid, log) = HidDevice::test_scripted_settings_transport();
     let mut reads = 0;
     log.respond_by(move |p| {
         let mut r = *p;
@@ -1240,8 +1198,9 @@ fn full_verification_rejects_zero_code_trial_and_unknown_manifest_hash() {
         let mut manifest = [0u8; 64];
         manifest[..8].copy_from_slice(b"AKV1PKG\0");
         manifest[8] = 1;
-        manifest[12..16].copy_from_slice(&0x082002u32.to_le_bytes());
-        for (i, pair) in crate::ak820::CODE_SHA256
+        manifest[12..16].copy_from_slice(&0x082003u32.to_le_bytes());
+        for (i, pair) in crate::ak820_current::PACKED_CODE_SHA256
+            .unwrap()
             .as_bytes()
             .as_chunks::<2>()
             .0

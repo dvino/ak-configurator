@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PopupKey {
-    Picker,
-    MacroKeyPick,
-    RegularKeyPick,
-    PickLayer,
-    PendingKeyPick,
-    TdKeyPick,
-    AdvancedSlot,
+    PickerWindow,
+    MacroKeyPickWindow,
+    RegularKeyPickWindow,
+    PickLayerWindow,
+    PendingKeyPickWindow,
+    TdKeyPickWindow,
+    AdvancedSlotWindow,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -37,7 +37,7 @@ impl PopupState {
     }
 
     pub fn id(&self, key: PopupKey) -> egui::Id {
-        egui::Id::new(("popup", key, self.epochs.get(&key).copied().unwrap_or(0)))
+        egui::Id::unique(("popup", key, self.epochs.get(&key).copied().unwrap_or(0)))
     }
 }
 
@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn popup_id_is_stable_while_open_and_changes_only_on_reopen() {
         let mut state = PopupState::default();
-        let key = PopupKey::Picker;
+        let key = PopupKey::PickerWindow;
         let initial = state.id(key);
         state.begin_frame(key, true);
         let opened = state.id(key);
@@ -66,13 +66,13 @@ mod tests {
     fn popup_kinds_have_independent_ids_and_epochs() {
         let mut state = PopupState::default();
         let keys = [
-            PopupKey::Picker,
-            PopupKey::MacroKeyPick,
-            PopupKey::RegularKeyPick,
-            PopupKey::PickLayer,
-            PopupKey::PendingKeyPick,
-            PopupKey::TdKeyPick,
-            PopupKey::AdvancedSlot,
+            PopupKey::PickerWindow,
+            PopupKey::MacroKeyPickWindow,
+            PopupKey::RegularKeyPickWindow,
+            PopupKey::PickLayerWindow,
+            PopupKey::PendingKeyPickWindow,
+            PopupKey::TdKeyPickWindow,
+            PopupKey::AdvancedSlotWindow,
         ];
         let initial: Vec<_> = keys.iter().map(|&key| state.id(key)).collect();
         assert_eq!(

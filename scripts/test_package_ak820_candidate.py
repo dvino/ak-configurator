@@ -58,50 +58,40 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "escapes temporary root"):
                 guard_windows_smoke_paths(root, local, Path(outside))
 
-    def test_public_inputs_reject_tamper_truncation_and_unknown_profile(self):
+    def test_public_inputs_reject_tampering(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = candidate.ROOT / "assets/ak820"
             target = root / "assets/ak820"
             target.mkdir(parents=True)
-            for name in ("release-catalog.json", "capability-catalog.json", "firmware-matrix.json", "module-descriptions.json"):
-                shutil.copyfile(source / ("beta5-" + name), target / ("beta5-" + name))
-            shutil.copytree(source / "firmware-beta5", target / "firmware-beta5")
-            public_inputs(root)
-            image = target / "firmware-beta5/main/application.ihx"
-            original = image.read_bytes()
+            metadata = target / "beta6-main.json"
+            original = (candidate.ROOT / "assets/ak820/beta6-main.json").read_bytes()
+            metadata.write_bytes(original)
+            self.assertEqual(public_inputs(root), {"offline/beta6-main.json": original})
             for bad in (original[:-1], bytes([original[0] ^ 1]) + original[1:]):
-                image.write_bytes(bad)
+                metadata.write_bytes(bad)
                 with self.assertRaises(ValueError):
                     public_inputs(root)
-            image.write_bytes(original)
-            extra = target / "firmware-beta5/unknown/application.ihx"
-            extra.parent.mkdir()
-            extra.write_bytes(original)
-            with self.assertRaises(ValueError):
-                public_inputs(root)
 
-    def test_runtime_profiles_are_required_and_bound_to_inputs(self):
+    def test_runtime_identity_is_required_and_bound_to_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / "synthetic"
             binary.write_bytes(header("linux-x86_64"))
             runtime = root / "runtime.json"
-            report = {"format": "ak-configurator-self-check-1", "platform": "linux-x86_64", "status": "passed",
+            report = {"format": "ak-configurator-self-check-2", "platform": "linux-x86_64", "status": "passed",
                       "hardware_access": False, "network_access": False,
                       "application_version": tomllib.loads((candidate.ROOT / "Cargo.toml").read_text())["package"]["version"],
                       **runtime_identity()}
-            for profiles in ([], report["profiles"][:-1], report["profiles"] + [report["profiles"][0]],
-                             [{**p, "default_settings_sha256": "0" * 64} if i == 0 else p for i, p in enumerate(report["profiles"])]):
-                runtime.write_text(json.dumps({**report, "profiles": profiles}))
-                with self.assertRaisesRegex(ValueError, "profile identities"):
+            for field in runtime_identity():
+                runtime.write_text(json.dumps({**report, field: "0" * 64}))
+                with self.assertRaisesRegex(ValueError, "Runtime self-check"):
                     candidate.build_package(binary, "linux-x86_64", root / "out", allow_dirty=True, runtime_check=runtime, cava_helper=binary)
             runtime.write_text(json.dumps(report))
             archive = candidate.build_package(binary, "linux-x86_64", root / "out", allow_dirty=True, runtime_check=runtime, cava_helper=binary)
             with tarfile.open(archive) as package:
                 files = {x.name.split("/", 1)[1]: package.extractfile(x).read() for x in package.getmembers()}
-            self.assertEqual(json.loads(files["runtime-self-check.json"])["profiles"], report["profiles"])
-            self.assertEqual(json.loads(files["manifest.json"])["firmware_release"], report["firmware_release"])
+            self.assertEqual(json.loads(files["runtime-self-check.json"]), report)
+            self.assertEqual(json.loads(files["manifest.json"])["firmware_release"], report["candidate_release"])
 
     def test_wrong_architecture_and_truncated_headers_are_rejected(self):
         for platform in candidate.PLATFORMS:
@@ -125,19 +115,18 @@ class CandidateTests(unittest.TestCase):
             binary.write_bytes(header("linux-x86_64"))
             runtime = root / "runtime.json"
             expected = {
-                "format": "ak-configurator-self-check-1",
+                "format": "ak-configurator-self-check-2",
                 "platform": "linux-x86_64", "status": "passed",
                 "hardware_access": False, "network_access": False,
                 "application_version": tomllib.loads((candidate.ROOT / "Cargo.toml").read_text())["package"]["version"],
-                "firmware_release": "v0.6.0-beta.5",
-                "catalog_sha256": candidate.digest((candidate.ROOT / "assets/ak820/beta5-release-catalog.json").read_bytes()),
+                **runtime_identity(),
             }
             for field, wrong in (("application_version", "0.1.0-beta.2"),
-                                 ("firmware_release", "v0.6.0-beta.2"),
-                                 ("catalog_sha256", "0" * 64)):
+                                 ("candidate_release", "v0.6.0-beta.2"),
+                                 ("candidate_definition_sha256", "0" * 64)):
                 with self.subTest(field=field):
                     runtime.write_text(json.dumps({**expected, field: wrong}))
-                    with self.assertRaisesRegex(ValueError, "different application or firmware catalog"):
+                    with self.assertRaisesRegex(ValueError, "Runtime self-check"):
                         candidate.build_package(binary, "linux-x86_64", root / "out", allow_dirty=True, runtime_check=runtime, cava_helper=binary)
                     self.assertFalse((root / "out").exists())
             runtime.write_text("[]")
@@ -152,7 +141,7 @@ class CandidateTests(unittest.TestCase):
             archive = candidate.build_package(binary, "linux-x86_64", root / "out", allow_dirty=True, cava_helper=binary)
             with tarfile.open(archive, "r:gz") as package:
                 contents = {item.name.split("/", 1)[1]: package.extractfile(item).read() for item in package.getmembers()}
-                self.assertTrue({"ak-configurator", "INSTALL.en.md", "INSTALL.ru.md", "RGB-PLAN.en.md", "RGB-PLAN.ru.md", "manifest.json", "firmware-provenance.json", "SHA256SUMS", "LICENSE", "FONT-LICENSES.txt", "LUCIDE-LICENSE.txt", "eframe-LICENSE-MIT", "eframe-LICENSE-APACHE", "offline/firmware-beta5/main/application.ihx", "offline/firmware-beta5/main/application.map", "offline/capability-catalog.json"}.issubset(contents))
+                self.assertTrue({"ak-configurator", "INSTALL.en.md", "INSTALL.ru.md", "RGB-PLAN.en.md", "RGB-PLAN.ru.md", "manifest.json", "firmware-provenance.json", "SHA256SUMS", "LICENSE", "FONT-LICENSES.txt", "LUCIDE-LICENSE.txt", "eframe-LICENSE-MIT", "eframe-LICENSE-APACHE", "offline/beta6-main.json"}.issubset(contents))
                 self.assertEqual(contents["audio/cava"], binary.read_bytes())
                 self.assertIn("audio-sources/fftw-3.3.10.tar.gz", contents)
                 self.assertIn("audio-sources/cava-patched-source.tar.gz", contents)
@@ -163,18 +152,20 @@ class CandidateTests(unittest.TestCase):
                         link = urlsplit(target)
                         if not link.scheme and not link.netloc and link.path:
                             self.assertIn(link.path, contents, (name, target))
+                for language in ("en", "ru"):
+                    self.assertIn(f"(BUILD.{language}.md)".encode(), contents[f"MCP.{language}.md"])
+                    self.assertIn(f"(MCP.{language}.md)".encode(), contents[f"BUILD.{language}.md"])
                 self.assertIn(b"(INSTALL.en.md)", contents["DESKTOP.en.md"])
                 self.assertIn(b"(INSTALL.ru.md)", contents["DESKTOP.ru.md"])
                 self.assertIn(b"(audio-sources/REBUILD.md)", contents["THIRD-PARTY-AUDIO.en.md"])
                 manifest = json.loads(contents["manifest.json"])
                 self.assertEqual(manifest["audio_helper"]["sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
                 self.assertEqual(manifest["audio_helper"]["path"], "audio/cava")
-                self.assertEqual(manifest["firmware_release"], "v0.6.0-beta.5")
+                self.assertEqual(manifest["firmware_release"], "v0.6.0-beta.6")
                 provenance = json.loads(contents["firmware-provenance.json"])
-                self.assertEqual(provenance["tag_object"], "1d960eabb5fd9abf078e6815b0c5c01bfb13a803")
-                self.assertEqual(provenance["tag_commit"], "dfd0770f9ef64bf5c7ab6d40e9f9e7b4354cd2cd")
-                self.assertEqual(manifest["firmware_commit"], provenance["tag_commit"])
-                self.assertEqual(manifest["firmware_tag_object"], provenance["tag_object"])
+                self.assertFalse(provenance["installable"])
+                self.assertEqual(provenance["metadata_sha256"], hashlib.sha256(contents["offline/beta6-main.json"]).hexdigest())
+                self.assertFalse(any(name.startswith("offline/firmware-") for name in contents))
                 self.assertEqual(manifest["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
                 for line in contents["SHA256SUMS"].decode().splitlines():
                     expected, name = line.split("  ")

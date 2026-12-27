@@ -67,6 +67,12 @@ pub(crate) struct LayoutElementVisibility {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AppSettings {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ak820_lighting: Option<crate::ak820_rgb_apps::Rules>,
+    #[cfg(not(target_arch="wasm32"))]
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(crate) ak820_music: Option<crate::ak820_rgb_audio::Options>,
     #[serde(default)]
     pub(crate) ak820_os_indicator: crate::ak820_os_indicator::Settings,
     #[serde(default)]
@@ -75,10 +81,19 @@ pub(crate) struct AppSettings {
     /// do not establish ownership of a recovery image.
     #[serde(default)]
     pub(crate) ak820_recovery_manifests: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) ak820_backup_folder: Option<std::path::PathBuf>,
+    #[serde(default = "default_guided_settings_enabled")]
+    pub(crate) guided_settings_enabled: bool,
+    #[serde(default)]
+    pub(crate) reduce_guided_motion: bool,
     /// Local cosmetic choices, keyed by the same stable device identity as encoder visibility.
     #[serde(default)]
     pub(crate) layout_element_visibility:
         std::collections::BTreeMap<String, LayoutElementVisibility>,
+    /// Local Display view selection for each Phenom device, in left/right order.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) phenom_display_views: std::collections::BTreeMap<String, [bool; 2]>,
     /// Tracks each device whose model-wide encoder visibility was imported locally.
     #[serde(default)]
     pub(crate) migrated_fixed_encoder_visibility: std::collections::BTreeSet<String>,
@@ -87,6 +102,11 @@ pub(crate) struct AppSettings {
     #[serde(default)]
     pub(crate) application_layouts:
         std::collections::BTreeMap<String, crate::application_layouts::DeviceApplicationLayouts>,
+    /// Host rules only, scoped to the approved RP2040 USB-half hardware serial.
+    /// Never contains Default, bindings, deletion intents or active selection.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) sm62_host_rules: std::collections::BTreeMap<String,
+        std::collections::BTreeMap<String, crate::application_layouts::Sm62HostRule>>,
     /// Last Macropad application-layout profile opened by the user. Keeping
     /// this small identity lets Entropy continue resolving foreground apps and
     /// editing saved profiles while the USB device is temporarily offline.
@@ -105,6 +125,12 @@ pub(crate) struct AppSettings {
     pub(crate) launch_at_startup: bool,
     #[serde(default)]
     pub(crate) launch_minimized: bool,
+    #[serde(default)]
+    pub(crate) preferred_startup_device: Option<StartupDevicePreference>,
+    #[serde(default)]
+    pub(crate) app_update_notifications: bool,
+    #[serde(default)]
+    pub(crate) firmware_update_notifications: bool,
     #[serde(default = "default_show_shifted_number_symbols")]
     pub(crate) show_shifted_number_symbols: bool,
     #[serde(default = "default_layer_hover_preview")]
@@ -125,8 +151,12 @@ pub(crate) struct AppSettings {
     pub(crate) sticky_layout_window_size: Option<[f32; 2]>,
     #[serde(default)]
     pub(crate) window_size: Option<[f32; 2]>,
-    #[serde(default)]
-    pub(crate) dark_mode: bool,
+    #[serde(
+        default,
+        alias = "dark_mode",
+        deserialize_with = "deserialize_theme_preference"
+    )]
+    pub(crate) theme_preference: egui::ThemePreference,
     #[serde(default = "crate::i18n::default_language")]
     pub(crate) language: crate::i18n::Language,
     #[serde(default = "default_encoder_hover_enlarge")]
@@ -151,6 +181,9 @@ pub(crate) struct AppSettings {
     pub(crate) diagnostics_enabled: bool,
     #[serde(default)]
     pub(crate) onboarding_tour_seen_version: u16,
+    // Missing in existing profiles: do not replay first-run tutorials after an upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) feature_tutorials_seen: Option<u8>,
     #[serde(default)]
     pub(crate) text_expander_enabled: bool,
     #[serde(default)]
@@ -243,15 +276,28 @@ pub(crate) fn clamp_ui_scale(scale: f32) -> f32 {
         .clamp(UI_SCALE_MIN, UI_SCALE_MAX)
 }
 
+fn default_guided_settings_enabled() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            ak820_lighting: None,
+            #[cfg(not(target_arch="wasm32"))]
+            ak820_music:None,
             ak820_os_indicator: Default::default(),
             ak820_release_observation: Default::default(),
             ak820_recovery_manifests: Default::default(),
+            ak820_backup_folder: None,
+            guided_settings_enabled: default_guided_settings_enabled(),
+            reduce_guided_motion: false,
             layout_element_visibility: std::collections::BTreeMap::new(),
+            phenom_display_views: Default::default(),
             migrated_fixed_encoder_visibility: std::collections::BTreeSet::new(),
             application_layouts: std::collections::BTreeMap::new(),
+            sm62_host_rules: std::collections::BTreeMap::new(),
             last_application_layout_device_key: None,
             application_layout_bindings: Default::default(),
             last_application_layout_device_name: None,
@@ -259,6 +305,9 @@ impl Default for AppSettings {
             close_to_tray_behavior: CloseToTrayBehavior::Ask,
             launch_at_startup: false,
             launch_minimized: false,
+            preferred_startup_device: None,
+            app_update_notifications: false,
+            firmware_update_notifications: false,
             show_shifted_number_symbols: default_show_shifted_number_symbols(),
             layer_hover_preview: default_layer_hover_preview(),
             middle_click_assigns_transparent: false,
@@ -269,7 +318,7 @@ impl Default for AppSettings {
             sticky_layout_dark_mode: false,
             sticky_layout_window_size: None,
             window_size: None,
-            dark_mode: false,
+            theme_preference: egui::ThemePreference::System,
             language: crate::i18n::default_language(),
             encoder_hover_enlarge: default_encoder_hover_enlarge(),
             show_made_by_signature: default_show_made_by_signature(),
@@ -282,6 +331,7 @@ impl Default for AppSettings {
             ui_scale: default_ui_scale(),
             diagnostics_enabled: false,
             onboarding_tour_seen_version: 0,
+            feature_tutorials_seen: Some(0),
             text_expander_enabled: false,
             text_expander_app_blacklist: String::new(),
             text_expander_rule_files: Vec::new(),
@@ -315,22 +365,42 @@ mod app_settings_tests {
     }
 
     #[test]
-    fn app_settings_default_dark_mode_is_light() {
-        assert!(!AppSettings::default().dark_mode);
+    fn guided_settings_defaults_on_and_preserves_a_saved_opt_out() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.guided_settings_enabled);
+        assert!(AppSettings::default().guided_settings_enabled);
+        let off: AppSettings = serde_json::from_str(r#"{"guided_settings_enabled":false}"#).unwrap();
+        let saved = serde_json::to_string(&off).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.guided_settings_enabled);
     }
 
     #[test]
-    fn app_settings_deserializes_saved_dark_mode() {
-        let settings: AppSettings = serde_json::from_str(r#"{"dark_mode":true}"#).unwrap();
+    fn app_settings_default_theme_follows_system() {
+        assert_eq!(AppSettings::default().theme_preference, egui::ThemePreference::System);
+    }
 
-        assert!(settings.dark_mode);
+    #[test]
+    fn app_settings_preserves_legacy_theme_choices() {
+        for (old_value, preference) in [
+            (true, egui::ThemePreference::Dark),
+            (false, egui::ThemePreference::Light),
+        ] {
+            let settings: AppSettings =
+                serde_json::from_value(serde_json::json!({"dark_mode": old_value})).unwrap();
+            assert_eq!(settings.theme_preference, preference);
+            let saved = serde_json::to_value(settings).unwrap();
+            assert!(saved.get("dark_mode").is_none());
+            let restored: AppSettings = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored.theme_preference, preference);
+        }
     }
 
     #[test]
     fn app_settings_deserializes_legacy_settings_without_dark_mode() {
         let settings: AppSettings = serde_json::from_str(r#"{"language":"english"}"#).unwrap();
 
-        assert!(!settings.dark_mode);
+        assert_eq!(settings.theme_preference, egui::ThemePreference::System);
         assert!(!settings.launch_minimized);
         assert!(!settings.middle_click_assigns_transparent);
         assert_eq!(
@@ -387,18 +457,19 @@ pub(crate) fn keycode_tooltip_with_macro_names(
     macro_descriptions: &[String],
     tap_dance_names: &[String],
 ) -> String {
-    if (0x7700..=0x77FF).contains(&value) {
-        let idx = (value - 0x7700) as usize;
-        let name = macro_display_name(macro_names, idx);
-        if let Some(description) = macro_description(macro_descriptions, idx) {
-            return format!("{} — macro {}\n{}", name, idx, description);
+    use crate::action_description::{append_note, ActionSlot};
+    if let Some(slot) = ActionSlot::from_resource_keycode(value) {
+        let names = match slot {
+            ActionSlot::Macro(_) => macro_names,
+            _ => tap_dance_names,
+        };
+        let mut tip = slot.resource_title(names.get(slot.index()).map_or("", String::as_str));
+        if matches!(slot, ActionSlot::Macro(_)) {
+            if let Some(description) = macro_descriptions.get(slot.index()) {
+                append_note(&mut tip, None, description);
+            }
         }
-        return format!("{} — macro {}", name, idx);
-    }
-    if (0x5700..=0x57FF).contains(&value) {
-        let idx = (value - 0x5700) as usize;
-        let name = tap_dance_display_name(tap_dance_names, idx);
-        return format!("{} — tap dance {}", name, idx);
+        return tip;
     }
     keycode_tooltip(value, custom, layer_names)
 }
@@ -420,13 +491,18 @@ pub(crate) fn key_binding_label_with_macro_names(
             tap_dance_names,
             key_legend_layout,
         ),
+        crate::keyboard::KeyBinding::VialTapHold { tap, hold, profile } => format!(
+            "Vial TapHold {tap:?} / {hold:?} (profile {}: {:#x})",
+            profile.index, profile.raw
+        ),
         crate::keyboard::KeyBinding::Rmk(action) => {
             if let Some(label) = crate::universal_symbols::label(action) {
                 return label;
             }
             if let Some(parts) = crate::rmk_native::rmk_mod_tap_parts(action) {
-                let hold =
-                    crate::keycode::modifier_label_from_bits(parts.hold_modifier_bits() as u16);
+                let hold = crate::keycode::mod_tap_hold_label(
+                    &crate::keycode::modifier_label_from_bits(parts.hold_modifier_bits() as u16),
+                );
                 let tap = keycode_label_with_names_and_layout(
                     parts.tap_value(),
                     custom,
@@ -435,7 +511,38 @@ pub(crate) fn key_binding_label_with_macro_names(
                 );
                 return format!("{hold}\n{tap}");
             }
+            if let Some((tap, base)) = crate::rmk_native::rmk_macro_tap_hold_parts(action) {
+                let hold = if base & 0xF000 == 0x4000 {
+                    format!("L{}", (base >> 8) & 0x0F)
+                } else {
+                    crate::keycode::mod_tap_hold_label(
+                        &crate::keycode::modifier_label_from_bits((base >> 8) & 0x1F),
+                    )
+                };
+                let tap = keycode_label_with_macro_names(
+                    tap,
+                    custom,
+                    layer_names,
+                    macro_names,
+                    tap_dance_names,
+                    key_legend_layout,
+                );
+                return format!("{hold}\n{tap}");
+            }
             "RMK\nAction".to_owned()
+        }
+        crate::keyboard::KeyBinding::Rynk(action) => {
+            match crate::rynk::native_v1::v1_label_action(action) {
+                Some(action) => key_binding_label_with_macro_names(
+                    action.into(),
+                    custom,
+                    layer_names,
+                    macro_names,
+                    tap_dance_names,
+                    key_legend_layout,
+                ),
+                None => crate::rynk::native_v1::fallback_label(action),
+            }
         }
     }
 }
@@ -453,11 +560,18 @@ pub(crate) fn key_binding_printable_output(
         crate::keyboard::KeyBinding::Vial(value) => {
             crate::keycode::printable_output(value, key_output_layout)
         }
+        crate::keyboard::KeyBinding::VialTapHold { tap, .. } => {
+            rmk_action_printable_output(rmk_types::action::KeyAction::Tap(tap), key_output_layout)
+        }
         crate::keyboard::KeyBinding::Rmk(action) => {
             if let Some(parts) = crate::rmk_native::rmk_mod_tap_parts(action) {
                 return crate::keycode::printable_output(parts.tap_value(), key_output_layout);
             }
             rmk_action_printable_output(action, key_output_layout)
+        }
+        crate::keyboard::KeyBinding::Rynk(action) => {
+            crate::rynk::native_v1::v1_label_action(action)
+                .and_then(|action| key_binding_printable_output(action.into(), key_output_layout))
         }
     }
 }
@@ -509,6 +623,10 @@ pub(crate) fn key_binding_tooltip_with_macro_names(
             macro_descriptions,
             tap_dance_names,
         ),
+        crate::keyboard::KeyBinding::VialTapHold { tap, hold, profile } => format!(
+            "Vial TapHold {tap:?} / {hold:?}; packed profile {:#x}, index {}",
+            profile.raw, profile.index
+        ),
         crate::keyboard::KeyBinding::Rmk(action) => {
             if let Some(tooltip) = crate::universal_symbols::tooltip(action) {
                 return tooltip;
@@ -527,7 +645,38 @@ pub(crate) fn key_binding_tooltip_with_macro_names(
                     "RMK Mod Tap — tap for {tap}, hold for {hold}\nRight click to change tap key\nCtrl+right-click to switch left/right side"
                 );
             }
+            if let Some((tap, base)) = crate::rmk_native::rmk_macro_tap_hold_parts(action) {
+                let tap = keycode_tooltip_with_macro_names(
+                    tap,
+                    custom,
+                    layer_names,
+                    macro_names,
+                    macro_descriptions,
+                    tap_dance_names,
+                );
+                let hold = if base & 0xF000 == 0x4000 {
+                    format!("MO({})", (base >> 8) & 0x0F)
+                } else {
+                    crate::keycode::modifier_label_from_bits((base >> 8) & 0x1F)
+                };
+                return format!(
+                    "RMK Tap Hold — tap: {tap}, hold: {hold}\nRight click to change tap key"
+                );
+            }
             format!("Native RMK key action: {action:?}")
+        }
+        crate::keyboard::KeyBinding::Rynk(action) => {
+            match crate::rynk::native_v1::v1_label_action(action) {
+                Some(action) => key_binding_tooltip_with_macro_names(
+                    action.into(),
+                    custom,
+                    layer_names,
+                    macro_names,
+                    macro_descriptions,
+                    tap_dance_names,
+                ),
+                None => format!("Native RMK key action: {action:?}"),
+            }
         }
     }
 }
@@ -537,6 +686,10 @@ use std::sync::mpsc;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VialFeatureSupport {
+    /// A positive protocol identity. Missing legacy evidence stays Unknown.
+    pub(crate) action_firmware: crate::action_support::FirmwareFamily,
+    pub(crate) action_evidence: crate::firmware_action_evidence::FirmwareActionEvidence,
+    pub(crate) universal_macros: bool,
     pub(crate) caps_word: bool,
     pub(crate) layer_lock: bool,
     pub(crate) persistent_default_layer: bool,
@@ -549,19 +702,41 @@ pub(crate) enum MacroExtKeycodesDisabledReason {
     RmkVialMacroExtUnsupported,
 }
 
+/// How the connected device's per-half battery readings are refreshed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BatteryRefreshMode {
+    #[default]
+    Legacy,
+    /// The firmware maps the percentages to physical sides itself.
+    RynkMapped,
+    /// The firmware's role-to-side and USB-power semantics are known.
+    RynkCached,
+}
+
+impl BatteryRefreshMode {
+    pub(crate) fn is_view_driven(self) -> bool {
+        self != Self::Legacy
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DeviceAboutInfo {
     pub(crate) manufacturer: String,
     pub(crate) product: String,
+    /// Presentation only, qualified by the connected board definition.
+    /// Never replaces the bus product string or name-based storage keys.
+    pub(crate) definition_product_name: Option<&'static str>,
     pub(crate) vendor_id: u16,
     pub(crate) product_id: u16,
     pub(crate) path: String,
     pub(crate) firmware_version: Option<String>,
     pub(crate) supports_application_layouts: bool,
+    pub(crate) application_layout_geometry: Option<crate::application_layouts::ApplicationLayoutGeometry>,
     // Connection-local only; never a persisted editor/runtime authority grant.
     pub(crate) application_layout_probe_failed: bool,
     pub(crate) firmware_update_target: Option<FirmwareReleaseTarget>,
     pub(crate) supports_battery_halves: bool,
+    pub(crate) battery_refresh_mode: BatteryRefreshMode,
     pub(crate) battery_halves: Option<crate::hid::BatteryHalves>,
     pub(crate) via_protocol: u16,
     pub(crate) vial_protocol: u32,
@@ -580,6 +755,17 @@ pub(crate) struct DeviceAboutInfo {
     pub(crate) caps_word_ruleset: Option<u8>,
     pub(crate) layer_lock: bool,
     pub(crate) qmk_settings: bool,
+    /// What a Rynk board told about itself; `None` over Vial.
+    pub(crate) rynk: Option<RynkAboutInfo>,
+}
+
+/// A Rynk board's `GetErgohavenInfo` as About Device shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RynkAboutInfo {
+    /// The firmware's Ergohaven revision of the Rynk table.
+    pub(crate) revision: u16,
+    /// `ErgohavenInfo::caps` bits.
+    pub(crate) caps: u32,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -712,8 +898,10 @@ pub(crate) struct DeferredDeviceLoadContext {
     pub(crate) rgb_supported: bool,
     pub(crate) lighting_mode: Option<String>,
     pub(crate) supports_rmk_native_key_actions: bool,
+    pub(crate) supports_universal_numero: bool,
     pub(crate) supports_universal_symbols: bool,
     pub(crate) supports_universal_russian_letters: bool,
+    pub(crate) supports_extended_russian_letters: bool,
     pub(crate) supports_rmk_native_combo_output: bool,
     pub(crate) supports_rmk_native_tap_dance_actions: bool,
     pub(crate) supports_rmk_combo_layers: bool,
@@ -760,8 +948,10 @@ impl DeferredDeviceLoadContext {
             && self.rgb_supported == other.rgb_supported
             && self.lighting_mode == other.lighting_mode
             && self.supports_rmk_native_key_actions == other.supports_rmk_native_key_actions
+            && self.supports_universal_numero == other.supports_universal_numero
             && self.supports_universal_symbols == other.supports_universal_symbols
             && self.supports_universal_russian_letters == other.supports_universal_russian_letters
+            && self.supports_extended_russian_letters == other.supports_extended_russian_letters
             && self.supports_rmk_native_combo_output == other.supports_rmk_native_combo_output
             && self.supports_rmk_native_tap_dance_actions
                 == other.supports_rmk_native_tap_dance_actions
@@ -775,6 +965,9 @@ pub(crate) struct DeferredDeviceLoadState {
     pub(crate) context: Option<std::sync::Arc<DeferredDeviceLoadContext>>,
     section_statuses: std::collections::BTreeMap<DeferredLoadSection, DeferredLoadStatus>,
     layer_statuses: Vec<DeferredLoadStatus>,
+    // Failed full imports may have mutated firmware while preserving host drafts.
+    unconfirmed_import_sections: std::collections::BTreeSet<DeferredLoadSection>,
+    unconfirmed_import_layers: std::collections::BTreeSet<usize>,
     background_layer_progress: Option<BackgroundLayerProgress>,
     background_layer_resume_at: Option<std::time::Instant>,
 }
@@ -808,6 +1001,8 @@ impl DeferredDeviceLoadState {
             context: Some(context),
             section_statuses,
             layer_statuses,
+            unconfirmed_import_sections: Default::default(),
+            unconfirmed_import_layers: Default::default(),
             background_layer_progress: None,
             background_layer_resume_at: Some(
                 std::time::Instant::now() + BACKGROUND_LAYER_INITIAL_IDLE,
@@ -823,6 +1018,8 @@ impl DeferredDeviceLoadState {
                 .map(|section| (section, DeferredLoadStatus::Loaded))
                 .collect(),
             layer_statuses: vec![DeferredLoadStatus::Loaded; layer_count.max(1)],
+            unconfirmed_import_sections: Default::default(),
+            unconfirmed_import_layers: Default::default(),
             background_layer_progress: None,
             background_layer_resume_at: None,
         }
@@ -844,7 +1041,53 @@ impl DeferredDeviceLoadState {
         section: DeferredLoadSection,
         status: DeferredLoadStatus,
     ) {
+        if matches!(status, DeferredLoadStatus::Loaded) {
+            self.unconfirmed_import_sections.remove(&section);
+        }
         self.section_statuses.insert(section, status);
+    }
+
+    pub(crate) fn mark_import_section_unconfirmed(&mut self, section: DeferredLoadSection) {
+        self.unconfirmed_import_sections.insert(section);
+        self.set_section_status(section, DeferredLoadStatus::NotLoaded);
+    }
+
+    pub(crate) fn import_section_unconfirmed(&self, section: DeferredLoadSection) -> bool {
+        self.unconfirmed_import_sections.contains(&section)
+    }
+
+    pub(crate) fn mark_import_layer_unconfirmed(&mut self, layer: usize) {
+        self.unconfirmed_import_layers.insert(layer);
+        if self.layer_statuses.len() <= layer {
+            self.layer_statuses.resize(layer + 1, DeferredLoadStatus::Loaded);
+        }
+        self.set_layer_status(layer, DeferredLoadStatus::NotLoaded);
+    }
+
+    pub(crate) fn import_layer_unconfirmed(&self, layer: usize) -> bool {
+        self.unconfirmed_import_layers.contains(&layer)
+    }
+
+    pub(crate) fn has_unconfirmed_import_data(&self) -> bool {
+        !self.unconfirmed_import_sections.is_empty() || !self.unconfirmed_import_layers.is_empty()
+    }
+
+    pub(crate) fn confirm_import_publication(&mut self) {
+        // Eager USB loads have no deferred context to repair invalidated caches.
+        // Only the fully verified, locally applied import may restore readiness.
+        // Staged loads intentionally reread these caches through their scheduler.
+        if !self.is_staged() {
+            for section in &self.unconfirmed_import_sections {
+                self.section_statuses.insert(*section, DeferredLoadStatus::Loaded);
+            }
+            for layer in &self.unconfirmed_import_layers {
+                if let Some(status) = self.layer_statuses.get_mut(*layer) {
+                    *status = DeferredLoadStatus::Loaded;
+                }
+            }
+        }
+        self.unconfirmed_import_sections.clear();
+        self.unconfirmed_import_layers.clear();
     }
 
     pub(crate) fn section_supported(&self, section: DeferredLoadSection) -> bool {
@@ -862,6 +1105,9 @@ impl DeferredDeviceLoadState {
     }
 
     pub(crate) fn set_layer_status(&mut self, layer: usize, status: DeferredLoadStatus) {
+        if matches!(status, DeferredLoadStatus::Loaded) {
+            self.unconfirmed_import_layers.remove(&layer);
+        }
         if !matches!(&status, DeferredLoadStatus::NotLoaded)
             && self
                 .background_layer_progress
@@ -1134,13 +1380,15 @@ impl DeferredDeviceLoadState {
 /// Result sent back from the background connect thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ConnectResult {
+    /// Matched against both saved storage and each live getter during connect.
+    pub(crate) ak820_key_behavior: Option<crate::ak820_qs_versioned_offline::SettingsRecord>,
     pub(crate) device_name: String,
     /// Stable Vial keyboard definition id used for per-keyboard local settings.
     pub(crate) keyboard_id: u64,
     /// Lock state and physical unlock keys reported by Vial during connect.
     pub(crate) vial_unlock_status: Option<(bool, Vec<(u8, u8)>)>,
     /// Open HID connection used during loading; kept for live writes just like vial-gui.
-    pub(crate) hid_device: Option<crate::hid::HidDevice>,
+    pub(crate) hid_device: Option<crate::device_session::DeviceSession>,
     pub(crate) layout: KeyboardLayout,
     pub(crate) layer_count: usize,
     /// Device/protocol summary shown by the About Device page.
@@ -1152,13 +1400,17 @@ pub(crate) struct ConnectResult {
     /// Firmware exposes the lossless RMK KeyAction Get/Set extension.
     pub(crate) supports_rmk_native_key_actions: bool,
     /// Firmware implements native EN/RU Universal Symbols actions.
+    pub(crate) supports_universal_numero: bool,
     pub(crate) supports_universal_symbols: bool,
     /// Firmware implements native Russian-letter Universal Symbols actions.
     pub(crate) supports_universal_russian_letters: bool,
+    pub(crate) supports_extended_russian_letters: bool,
     /// Firmware accepts native RMK actions as Combo outputs.
     pub(crate) supports_rmk_native_combo_output: bool,
     /// Firmware accepts native RMK actions in Tap Dance fields.
     pub(crate) supports_rmk_native_tap_dance_actions: bool,
+    /// QMK Magic actions accepted by this target; bit index is keycode - 0x7000.
+    pub(crate) magic_keycodes: u64,
     /// Firmware can restrict each Combo to one active layer.
     pub(crate) supports_rmk_combo_layers: bool,
     pub(crate) macro_ext_keycodes_disabled_reason: Option<MacroExtKeycodesDisabledReason>,
@@ -1211,7 +1463,25 @@ pub(crate) struct ConnectResult {
     /// Readiness and immutable metadata for Bluetooth data loaded after the
     /// first usable layer is shown.
     pub(crate) deferred_load: DeferredDeviceLoadState,
+    /// What the editor cannot show of the entries a Rynk board holds.
+    pub(crate) rynk_read_losses: Vec<(
+        crate::rynk::dynamic::DynamicSlot,
+        u8,
+        crate::rynk::dynamic::DynamicLoss,
+    )>,
 }
+
+impl ConnectResult {
+    /// A partially read snapshot is not a connection after its owner retires.
+    pub(crate) fn require_live_transport(self) -> Result<Self, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hid_device.as_ref().is_none_or(|hid| !hid.is_transport_available()) {
+            return Err("HID transport retired or unavailable during connection setup; reconnect the device and retry".to_owned());
+        }
+        Ok(self)
+    }
+}
+
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum ConnectTaskMessage {
@@ -1341,7 +1611,9 @@ pub(crate) fn toggle_handed_modifier(value: u16) -> Option<u16> {
 }
 
 pub(crate) fn vial_layer_target(kc: u16) -> Option<usize> {
-    if (0x5200..0x5300).contains(&kc) {
+    if let Some((layer, _)) = crate::action_support::layer_mod_parts(kc) {
+        Some(usize::from(layer))
+    } else if (0x5200..0x5300).contains(&kc) {
         let op = (kc >> 5) & 0x7;
         // QK_ONE_SHOT_MOD also lives in the 0x52xx range (op=5), but it is a
         // modifier keycode, not a layer key. Do not preview/jump layers for OSM.
@@ -1363,26 +1635,31 @@ pub(crate) fn vial_layer_op_target(kc: u16) -> Option<(u16, usize)> {
 }
 
 pub(crate) fn vial_layer_retarget_base(kc: u16) -> Option<u16> {
-    if (0x5200..0x5300).contains(&kc) {
-        let op = (kc >> 5) & 0x7;
-        (op != 5).then_some(kc & 0xFFE0)
-    } else if kc & 0xF000 == 0x4000 {
-        Some(kc & 0xF0FF)
-    } else {
-        None
-    }
+    crate::action_support::layer_builder_value(kc, 0)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ComboEntry {
-    pub(crate) keys: [u16; 4],
+    pub(crate) keys: [crate::keyboard::KeyBinding; 4],
+    /// Ordered firmware triggers beyond the four editable positions.
+    pub(crate) extra_keys: Vec<crate::keyboard::KeyBinding>,
     pub(crate) output: crate::keyboard::KeyBinding,
     pub(crate) layer: Option<u8>,
 }
 
+impl ComboEntry {
+    pub(crate) fn from_vial(keys: [u16; 4], output: u16, layer: Option<u8>) -> Self {
+        Self { keys: keys.map(Into::into), output: output.into(), layer, ..Self::default() }
+    }
+
+    pub(crate) fn trigger_bindings(&self) -> impl Iterator<Item = crate::keyboard::KeyBinding> + '_ {
+        self.keys.into_iter().chain(self.extra_keys.iter().copied())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Ak820OfflineProfileProject {
-    pub(crate) profile: super::ak820_beta1_profiles::ProfileId,
+    pub(crate) profile: super::ak820_profile::ProfileId,
     pub(crate) layout: crate::keyboard::KeyboardLayout,
     pub(crate) macro_texts: Vec<Vec<u8>>,
     pub(crate) macro_actions: Vec<Vec<crate::keycode_picker::MacroAction>>,
@@ -1392,6 +1669,11 @@ pub(crate) struct Ak820OfflineProfileProject {
     pub(crate) combo_names: Vec<String>,
     pub(crate) combo_colors: Vec<u32>,
     pub(crate) combo_term: Option<u16>,
+    pub(crate) combo_descriptions: Vec<String>,
+    pub(crate) tap_dance_names: Vec<String>,
+    pub(crate) tap_dance_descriptions: Vec<String>,
+    pub(crate) key_override_names: Vec<String>,
+    pub(crate) key_override_descriptions: Vec<String>,
     pub(crate) layer_names: Vec<String>,
     pub(crate) rgb_settings: RgbSettingsState,
     pub(crate) extensions: Option<crate::app::ak820_offline_extensions::OfflineExtensions>,
@@ -1413,10 +1695,19 @@ pub(crate) enum StickyLayoutTapDanceState {
     },
 }
 
+/// Only an explicit whole-slot Clear checkpoints the description. This is
+/// slot-scoped so undoing an action never rewinds newer edits in other slots.
+#[derive(Clone, Debug)]
+pub(crate) struct RuleMetadataUndo {
+    pub(crate) slot: usize,
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ComboUndoSnapshot {
     pub(crate) entries: Vec<ComboEntry>,
-    pub(crate) names: Vec<String>,
+    pub(crate) metadata: Option<RuleMetadataUndo>,
     pub(crate) colors: Vec<u32>,
     pub(crate) term: Option<u16>,
     pub(crate) selected: usize,
@@ -1558,16 +1849,34 @@ impl KeyOverrideOptionsState {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct KeyOverrideEntry {
-    pub(crate) trigger: u16,
-    pub(crate) replacement: u16,
+    pub(crate) trigger: crate::keyboard::KeyBinding,
+    pub(crate) replacement: crate::keyboard::KeyBinding,
+    /// Original native Fork backing for fields not exposed by the Vial-shaped
+    /// editor. Edits merge into this source; snapshots and backups retain it.
+    pub(crate) native: Option<rmk_types_rynk::fork::Fork>,
     pub(crate) layers: u16,
     pub(crate) trigger_mods: u8,
     pub(crate) negative_mod_mask: u8,
     pub(crate) suppressed_mods: u8,
     pub(crate) options: KeyOverrideOptionsState,
 }
+
+impl PartialEq for KeyOverrideEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.trigger == other.trigger && self.replacement == other.replacement
+            && self.layers == other.layers && self.trigger_mods == other.trigger_mods
+            && self.negative_mod_mask == other.negative_mod_mask
+            && self.suppressed_mods == other.suppressed_mods && self.options == other.options
+            && match (&self.native, &other.native) {
+                (None, None) => true,
+                (Some(a), Some(b)) => crate::rynk::dynamic::identical_fork(a, b),
+                _ => false,
+            }
+    }
+}
+impl Eq for KeyOverrideEntry {}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AltRepeatKeyOptionsState {
@@ -1745,6 +2054,8 @@ impl TouchpadSettingsState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BluetoothSelectSetting {
+    pub(crate) loaded: bool,
+    pub(crate) portable: bool,
     pub(crate) qsid: u16,
     pub(crate) width: u8,
     pub(crate) value: u16,
@@ -1881,6 +2192,27 @@ pub(crate) struct ModuleSettingsGroup {
 }
 
 impl ModuleSettingsGroup {
+    pub(crate) fn is_global_encoder_settings(&self) -> bool {
+        if self.is_k03_global_encoder_step() { return true; }
+        self.kind == ModuleSettingsGroupKind::Other
+            && self.title.eq_ignore_ascii_case("Encoders")
+            && self.fields.len() == 2
+            && ["Encoder interval", "Encoder steps"].iter().all(|title| {
+                self.fields.iter().any(|field| {
+                    field.title.eq_ignore_ascii_case(title)
+                        && field.kind == ModuleSettingKind::Select
+                })
+            })
+    }
+
+    pub(crate) fn is_k03_global_encoder_step(&self) -> bool {
+        self.kind == ModuleSettingsGroupKind::Other && self.title == "Encoders"
+            && self.fields.len() == 1 && self.fields[0].qsid == 352
+            && self.fields[0].title == "Encoder steps"
+            && self.fields[0].kind == ModuleSettingKind::Select && self.fields[0].width == 1
+            && self.fields[0].variants == ["1", "2", "3", "4", "5", "6", "7", "8"]
+    }
+
     pub(crate) fn module_selector_field(&self) -> Option<&ModuleSettingField> {
         self.fields.iter().find(|field| {
             matches!(field.kind, ModuleSettingKind::Select)
@@ -2060,20 +2392,33 @@ impl std::fmt::Display for ModuleSettingWritebackError {
 
 impl ModuleSettingsState {
     pub(crate) fn is_trackball_page(&self) -> bool {
-        let mut has_trackball_group = false;
-        let only_trackball_groups = self.groups.iter().all(|group| match group.kind {
+        self.is_pointing_page(&["trackball"])
+    }
+
+    pub(crate) fn is_touchpad_page(&self) -> bool {
+        self.is_pointing_page(&["touchpad", "trackpad"])
+    }
+
+    fn is_pointing_page(&self, names: &[&str]) -> bool {
+        let mut has_pointing_group = false;
+        let only_pointing_groups = self.groups.iter().all(|group| match group.kind {
             ModuleSettingsGroupKind::AutoLayer => true,
             ModuleSettingsGroupKind::Other => {
-                let is_trackball = group
+                // These controls have their own Encoders route and do not
+                // turn a dedicated pointing page into a mixed module page.
+                if group.is_global_encoder_settings() {
+                    return true;
+                }
+                let is_pointing = group
                     .title
                     .split(|character: char| !character.is_ascii_alphanumeric())
-                    .any(|word| word.eq_ignore_ascii_case("trackball"));
-                has_trackball_group |= is_trackball;
-                is_trackball
+                    .any(|word| names.iter().any(|name| word.eq_ignore_ascii_case(name)));
+                has_pointing_group |= is_pointing;
+                is_pointing
             }
             ModuleSettingsGroupKind::Left | ModuleSettingsGroupKind::Right => false,
         });
-        has_trackball_group && only_trackball_groups
+        has_pointing_group && only_pointing_groups
     }
 
     pub(crate) fn selected_module_group(&self) -> Option<usize> {
@@ -2281,25 +2626,37 @@ pub(crate) struct BehaviorSettingsState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LayerLedColorSetting {
+    /// Firmware layer identity, present only for a verified U8 palette contract.
+    /// Legacy reads have no portable layer contract.
+    pub(crate) portable_layer: Option<usize>,
+    pub(crate) portable_profile: Option<usize>,
     pub(crate) qsid: u16,
     pub(crate) linked_qsids: Vec<u16>,
     pub(crate) value: u8,
+    /// False when the displayed fallback did not come from a successful read.
+    pub(crate) loaded: bool,
 }
 
 impl LayerLedColorSetting {
     pub(crate) fn new(qsid: u16, value: u8) -> Self {
         Self {
+            portable_layer: None,
+            portable_profile: None,
             qsid,
             linked_qsids: Vec::new(),
             value,
+            loaded: true,
         }
     }
 
     pub(crate) fn with_linked_qsids(qsid: u16, linked_qsids: Vec<u16>, value: u8) -> Self {
         Self {
+            portable_layer: None,
+            portable_profile: None,
             qsid,
             linked_qsids,
             value,
+            loaded: true,
         }
     }
 
@@ -2316,6 +2673,8 @@ pub(crate) enum LayerLedTimeoutUnit {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LayerLedNumericSetting {
+    pub(crate) min: u16,
+    pub(crate) loaded: bool,
     pub(crate) qsid: u16,
     pub(crate) width: u8,
     pub(crate) value: u16,
@@ -2346,10 +2705,12 @@ impl LayerLedSettingsState {
             .filter(|setting| setting.qsid == qsid)
         {
             setting.value = value.min(setting.max);
+            setting.loaded = true;
             return true;
         }
         if let Some(setting) = self.timeout.as_mut().filter(|setting| setting.qsid == qsid) {
             setting.value = value.min(setting.max);
+            setting.loaded = true;
             return true;
         }
 
@@ -2361,6 +2722,7 @@ impl LayerLedSettingsState {
         {
             if setting.qsid == qsid || setting.linked_qsids.contains(&qsid) {
                 setting.value = color;
+                setting.loaded = true;
                 return true;
             }
         }
@@ -2519,6 +2881,8 @@ pub(crate) enum RgbSupportKind {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RgbSettingsState {
+    /// Every exported channel came from a successful device read.
+    pub(crate) loaded: bool,
     pub(crate) supported: bool,
     pub(crate) kind: RgbSupportKind,
     pub(crate) effect: u16,
@@ -2534,6 +2898,9 @@ pub(crate) struct RgbSettingsState {
 pub(crate) const DISPLAY_COLOR_QSIDS: [u16; 3] = [320, 321, 322];
 pub(crate) const DISPLAY_BUTTON_STYLE_QSID: u16 = 323;
 pub(crate) const DISPLAY_BRIGHTNESS_QSID: u16 = 318;
+pub(crate) const SM62_DISPLAY_BRIGHTNESS_QSID: u16 = 250;
+pub(crate) const SM62_DISPLAY_SCHEME_QSID: u16 = 251;
+pub(crate) const SPLIT_DISPLAY_SCHEME_COUNT: u8 = 4;
 pub(crate) const DISPLAY_TIMEOUT_QSID: u16 = 319;
 pub(crate) const DISPLAY_BACKGROUND_COLOR_QSIDS: [u16; 3] = [330, 331, 332];
 pub(crate) const CLOCK_TEXT_COLOR_QSIDS: [u16; 3] = [333, 334, 335];
@@ -2552,6 +2919,12 @@ pub(crate) const CLOCK_INFO_OPACITY_QSID: u16 = 351;
 pub(crate) const CLOCK_MODIFIERS_VISIBLE_QSID: u16 = 352;
 pub(crate) const CLOCK_MODIFIERS_COLOR_QSIDS: [u16; 3] = [353, 354, 355];
 pub(crate) const CLOCK_MODIFIERS_OPACITY_QSID: u16 = 356;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const CLOCK_COLORS_FOLLOWING_ACCENT: [[u16; 3]; 3] = [
+    CLOCK_TEXT_COLOR_QSIDS,
+    CLOCK_INFO_COLOR_QSIDS,
+    CLOCK_MODIFIERS_COLOR_QSIDS,
+];
 
 pub(crate) const DATE_QSIDS: [u16; 15] = [
     357, 358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371,
@@ -2561,6 +2934,7 @@ pub(crate) const DATE_DEFAULT: [u8; 15] =
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DisplaySettingsState {
+    pub(crate) unconfirmed_qsids: std::collections::BTreeSet<u16>,
     pub(crate) sm62_supported: bool,
     pub(crate) sm62_values: [u8; 10],
     pub(crate) confirmed_sm62_values: [u8; 10],
@@ -2589,6 +2963,7 @@ pub(crate) struct DisplaySettingsState {
     pub(crate) background_color_supported: bool,
     pub(crate) background_color: [u8; 3],
     pub(crate) confirmed_background_color: [u8; 3],
+    pub(crate) sm62_color_scheme: Option<u8>,
     pub(crate) brightness_supported: bool,
     pub(crate) brightness: u8,
     pub(crate) confirmed_brightness: u8,
@@ -2634,9 +3009,8 @@ pub(crate) struct DisplaySettingsState {
     pub(crate) confirmed_clock_background_speed_percent: u16,
     pub(crate) clock_background_speed_write_due: Option<std::time::Instant>,
     pub(crate) clock_background_file_name: Option<String>,
-    pub(crate) clock_background_preview_rgba: Vec<u8>,
-    pub(crate) clock_background_preview_frames_rgba: Vec<Vec<u8>>,
-    pub(crate) clock_background_preview_delays_ms: Vec<u16>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) clock_background_preview: Option<standby_background::BackgroundPreview>,
     pub(crate) clock_background_preview_revision: u64,
     pub(crate) clock_background_dim_supported: bool,
     pub(crate) clock_background_dim: u8,
@@ -2661,9 +3035,153 @@ pub(crate) struct DisplaySettingsState {
     pub(crate) pictograms: PictogramSettingsState,
 }
 
+impl DisplaySettingsState {
+    pub(in crate::app) fn reconcile_display_readback(&mut self, qsid: u16, readback: u16) {
+        self.unconfirmed_qsids.remove(&qsid);
+        if (246..=247).contains(&qsid) && self.sm62_stars_supported {
+            let side = (qsid - 246) as usize;
+            self.sm62_stars_values[side] = readback.min(1) as u8;
+            self.confirmed_sm62_stars_values[side] = readback.min(1) as u8;
+            return;
+        }
+        if (248..=249).contains(&qsid) && self.sm62_screens_off_supported {
+            let side = (qsid - 248) as usize;
+            self.sm62_screens_off_values[side] = readback.min(1) as u8;
+            self.confirmed_sm62_screens_off_values[side] = readback.min(1) as u8;
+            return;
+        }
+        if (244..=245).contains(&qsid) && self.sm62_language_supported {
+            let side = (qsid - 244) as usize;
+            self.sm62_language_values[side] = readback.min(1) as u8;
+            self.confirmed_sm62_language_values[side] = readback.min(1) as u8;
+            return;
+        }
+        if (242..=243).contains(&qsid) && self.sm62_hold_supported {
+            let side = (qsid - 242) as usize;
+            self.sm62_hold_ms[side] = readback.min(10_000);
+            self.confirmed_sm62_hold_ms[side] = readback.min(10_000);
+            return;
+        }
+        if (240..=241).contains(&qsid) && self.sm62_date_supported {
+            let side = (qsid - 240) as usize;
+            self.sm62_date_values[side] = readback.min(1) as u8;
+            self.confirmed_sm62_date_values[side] = readback.min(1) as u8;
+            return;
+        }
+        if (230..=239).contains(&qsid) && self.sm62_supported {
+            let index = (qsid - 230) as usize;
+            self.sm62_values[index] = readback.min(255) as u8;
+            self.confirmed_sm62_values[index] = readback.min(255) as u8;
+            return;
+        }
+        if qsid == SM62_DISPLAY_SCHEME_QSID && self.sm62_supported {
+            self.sm62_color_scheme = u8::try_from(readback).ok().filter(|v| *v < SPLIT_DISPLAY_SCHEME_COUNT);
+            return;
+        }
+        let value = readback.min(u8::MAX as u16) as u8;
+        if let Some(index) = DATE_QSIDS.iter().position(|q| *q == qsid) {
+            self.date[index] = value;
+            self.confirmed_date[index] = value;
+        } else if let Some(index) = DISPLAY_COLOR_QSIDS
+            .iter()
+            .position(|candidate| *candidate == qsid)
+        {
+            self.color[index] = value;
+            self.confirmed_color[index] = value;
+        } else if let Some(index) = DISPLAY_BACKGROUND_COLOR_QSIDS
+            .iter()
+            .position(|candidate| *candidate == qsid)
+        {
+            self.background_color[index] = value;
+            self.confirmed_background_color[index] = value;
+        } else if qsid == DISPLAY_BRIGHTNESS_QSID
+            || (self.sm62_supported && qsid == SM62_DISPLAY_BRIGHTNESS_QSID)
+        {
+            self.brightness = value.min(100);
+            self.confirmed_brightness = value.min(100);
+        } else if qsid == DISPLAY_BUTTON_STYLE_QSID {
+            self.button_style = value.min(32);
+            self.confirmed_button_style = value.min(32);
+        } else if let Some(index) = CLOCK_TEXT_COLOR_QSIDS
+            .iter()
+            .position(|candidate| *candidate == qsid)
+        {
+            self.clock_text_color[index] = value;
+            self.confirmed_clock_text_color[index] = value;
+        } else if let Some(index) = CLOCK_BACKGROUND_COLOR_QSIDS
+            .iter()
+            .position(|candidate| *candidate == qsid)
+        {
+            self.clock_background_color[index] = value;
+            self.confirmed_clock_background_color[index] = value;
+        } else if let Some(index) = CLOCK_INFO_COLOR_QSIDS
+            .iter()
+            .position(|candidate| *candidate == qsid)
+        {
+            self.clock_info_color[index] = value;
+            self.confirmed_clock_info_color[index] = value;
+        } else if let Some(index) = CLOCK_MODIFIERS_COLOR_QSIDS
+            .iter()
+            .position(|candidate| *candidate == qsid)
+        {
+            self.clock_modifiers_color[index] = value;
+            self.confirmed_clock_modifiers_color[index] = value;
+        } else if qsid == CLOCK_VISIBLE_QSID {
+            self.clock_visible = value != 0;
+            self.confirmed_clock_visible = value != 0;
+        } else if qsid == CLOCK_OPACITY_QSID {
+            self.clock_opacity = value.min(100);
+            self.confirmed_clock_opacity = value.min(100);
+        } else if qsid == CLOCK_INFO_VISIBLE_QSID {
+            self.clock_info_visible = value != 0;
+            self.confirmed_clock_info_visible = value != 0;
+        } else if qsid == CLOCK_INFO_OPACITY_QSID {
+            self.clock_info_opacity = value.min(100);
+            self.confirmed_clock_info_opacity = value.min(100);
+        } else if qsid == CLOCK_MODIFIERS_VISIBLE_QSID {
+            self.clock_modifiers_visible = value != 0;
+            self.confirmed_clock_modifiers_visible = value != 0;
+        } else if qsid == CLOCK_MODIFIERS_OPACITY_QSID {
+            self.clock_modifiers_opacity = value.min(100);
+            self.confirmed_clock_modifiers_opacity = value.min(100);
+        } else if qsid == CLOCK_STYLE_QSID {
+            self.clock_style = value.min(9);
+            self.confirmed_clock_style = value.min(9);
+        } else if qsid == CLOCK_SIZE_QSID {
+            self.clock_size = value.min(3);
+            self.confirmed_clock_size = value.min(3);
+        } else if qsid == CLOCK_ALIGNMENT_QSID {
+            self.clock_alignment = value.min(2);
+            self.confirmed_clock_alignment = value.min(2);
+        } else if qsid == CLOCK_DELAY_QSID {
+            self.clock_delay = value.min(7);
+            self.confirmed_clock_delay = value.min(7);
+        } else if qsid == CLOCK_COLON_BLINK_QSID {
+            self.clock_colon_blink = value != 0;
+            self.confirmed_clock_colon_blink = value != 0;
+        } else if qsid == CLOCK_BACKGROUND_DIM_QSID {
+            self.clock_background_dim = value.min(100);
+            self.confirmed_clock_background_dim = value.min(100);
+        } else if qsid == DISPLAY_TIMEOUT_QSID {
+            self.display_timeout = value.min(7);
+            self.confirmed_display_timeout = value.min(7);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::app) fn invalidate_macropad_accent_dependents(&mut self, accent_qsid: u16) {
+        if let Some(channel) = DISPLAY_COLOR_QSIDS.iter().position(|&qsid| qsid == accent_qsid) {
+            self.unconfirmed_qsids.extend(
+                CLOCK_COLORS_FOLLOWING_ACCENT.iter().map(|qsids| qsids[channel]),
+            );
+        }
+    }
+}
+
 impl Default for DisplaySettingsState {
     fn default() -> Self {
         Self {
+            unconfirmed_qsids: Default::default(),
             sm62_supported: false,
             sm62_values: [0, 0, 20, 1, 1, 2, 1, 20, 1, 1],
             confirmed_sm62_values: [0, 0, 20, 1, 1, 2, 1, 20, 1, 1],
@@ -2678,8 +3196,8 @@ impl Default for DisplaySettingsState {
             confirmed_sm62_language_values: [1, 1],
             sm62_date_supported: false,
             sm62_hold_supported: false,
-            sm62_hold_ms: [200; 2],
-            confirmed_sm62_hold_ms: [200; 2],
+            sm62_hold_ms: [350; 2],
+            confirmed_sm62_hold_ms: [350; 2],
             sm62_date_values: [1, 1],
             confirmed_sm62_date_values: [1, 1],
             date_supported: false,
@@ -2692,6 +3210,7 @@ impl Default for DisplaySettingsState {
             background_color_supported: false,
             background_color: [0, 0, 0],
             confirmed_background_color: [0, 0, 0],
+            sm62_color_scheme: None,
             brightness_supported: false,
             brightness: 100,
             confirmed_brightness: 100,
@@ -2737,9 +3256,8 @@ impl Default for DisplaySettingsState {
             confirmed_clock_background_speed_percent: 100,
             clock_background_speed_write_due: None,
             clock_background_file_name: None,
-            clock_background_preview_rgba: Vec::new(),
-            clock_background_preview_frames_rgba: Vec::new(),
-            clock_background_preview_delays_ms: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            clock_background_preview: None,
             clock_background_preview_revision: 0,
             clock_background_dim_supported: false,
             clock_background_dim: 30,
@@ -2785,12 +3303,22 @@ pub(crate) fn load_display_settings(
     supported_qmk_settings: &[u16],
 ) -> anyhow::Result<DisplaySettingsState> {
     if (230..=239).all(|qsid| supported_qmk_settings.contains(&qsid)) {
-        let mut state = DisplaySettingsState {
-            sm62_supported: true,
-            supported: true,
-            display_timeout_supported: supported_qmk_settings.contains(&DISPLAY_TIMEOUT_QSID),
-            ..Default::default()
-        };
+        let mut state = DisplaySettingsState::default();
+        state.sm62_supported = true;
+        state.supported = true;
+        if supported_qmk_settings.contains(&SM62_DISPLAY_BRIGHTNESS_QSID) {
+            let brightness = read_display_setting_u8(dev_conn, SM62_DISPLAY_BRIGHTNESS_QSID)?;
+            anyhow::ensure!(brightness <= 100, "Invalid SM62 display brightness: {brightness}");
+            state.brightness_supported = true;
+            state.brightness = brightness;
+            state.confirmed_brightness = brightness;
+        }
+        if supported_qmk_settings.contains(&SM62_DISPLAY_SCHEME_QSID) {
+            let scheme = read_display_setting_u8(dev_conn, SM62_DISPLAY_SCHEME_QSID)?;
+            anyhow::ensure!(scheme < SPLIT_DISPLAY_SCHEME_COUNT, "Invalid SM62 color scheme: {scheme}");
+            state.sm62_color_scheme = Some(scheme);
+        }
+        state.display_timeout_supported = supported_qmk_settings.contains(&DISPLAY_TIMEOUT_QSID);
         if state.display_timeout_supported {
             let timeout = read_display_setting_u8(dev_conn, DISPLAY_TIMEOUT_QSID)?;
             anyhow::ensure!(
@@ -3081,6 +3609,7 @@ pub(crate) fn load_display_settings(
         }
     }
     let mut state = DisplaySettingsState {
+        unconfirmed_qsids: Default::default(),
         sm62_supported: false,
         sm62_values: [0, 0, 20, 1, 1, 2, 1, 20, 1, 1],
         confirmed_sm62_values: [0, 0, 20, 1, 1, 2, 1, 20, 1, 1],
@@ -3095,8 +3624,8 @@ pub(crate) fn load_display_settings(
         confirmed_sm62_language_values: [1, 1],
         sm62_date_supported: false,
         sm62_hold_supported: false,
-        sm62_hold_ms: [200; 2],
-        confirmed_sm62_hold_ms: [200; 2],
+        sm62_hold_ms: [350; 2],
+        confirmed_sm62_hold_ms: [350; 2],
         sm62_date_values: [1, 1],
         confirmed_sm62_date_values: [1, 1],
         date_supported,
@@ -3111,6 +3640,7 @@ pub(crate) fn load_display_settings(
         background_color_supported,
         background_color,
         confirmed_background_color: background_color,
+        sm62_color_scheme: None,
         brightness_supported,
         brightness,
         confirmed_brightness: brightness,
@@ -3156,9 +3686,8 @@ pub(crate) fn load_display_settings(
         confirmed_clock_background_speed_percent: clock_background_speed_percent,
         clock_background_speed_write_due: None,
         clock_background_file_name: None,
-        clock_background_preview_rgba: Vec::new(),
-        clock_background_preview_frames_rgba: Vec::new(),
-        clock_background_preview_delays_ms: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        clock_background_preview: None,
         clock_background_preview_revision: 0,
         clock_background_dim_supported,
         clock_background_dim,
@@ -3184,9 +3713,7 @@ pub(crate) fn load_display_settings(
     };
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(preview) = cached_background {
-        state.clock_background_preview_rgba = preview.preview_rgba;
-        state.clock_background_preview_frames_rgba = preview.preview_frames_rgba;
-        state.clock_background_preview_delays_ms = preview.preview_delays_ms;
+        state.clock_background_preview = Some(preview.preview);
         state.clock_background_file_name =
             (!preview.file_name.is_empty()).then_some(preview.file_name);
         state.clock_background_preview_revision = 1;
@@ -3211,13 +3738,14 @@ mod display_settings_load_tests {
     }
 
     #[test]
-    fn sm62_defaults_layout_hold_to_200ms_on_both_halves() {
+    fn sm62_defaults_layout_hold_to_350ms_on_both_halves() {
         let state = DisplaySettingsState::default();
-        assert_eq!(state.sm62_hold_ms, [200; 2]);
-        assert_eq!(state.confirmed_sm62_hold_ms, [200; 2]);
+        assert_eq!(state.sm62_hold_ms, [350; 2]);
+        assert_eq!(state.confirmed_sm62_hold_ms, [350; 2]);
         let (hid, _) = crate::hid::HidDevice::test_device();
         let state = load_display_settings(&hid, &(230..=239).collect::<Vec<_>>()).unwrap();
-        assert_eq!(state.sm62_hold_ms, [200; 2]);
+        assert_eq!(state.sm62_hold_ms, [350; 2]);
+        assert_eq!(state.confirmed_sm62_hold_ms, [350; 2]);
         assert!(!state.sm62_hold_supported);
     }
 
@@ -3418,10 +3946,14 @@ pub(crate) fn load_rgb_settings_for_mode(
         _ => return RgbSettingsState::default(),
     }
 
+    // A failed preferred-protocol read must not turn echoed fallback packets
+    // into confirmed backup values.
+    let mut probe_failed = false;
     for kind in candidates {
         match kind {
             RgbSupportKind::VialRgb => {
                 let Ok((version, max_brightness)) = dev_conn.get_vialrgb_info() else {
+                    probe_failed = true;
                     continue;
                 };
                 if version != 1 {
@@ -3429,14 +3961,17 @@ pub(crate) fn load_rgb_settings_for_mode(
                 }
                 let Ok((effect, speed, hue, saturation, brightness)) = dev_conn.get_vialrgb_mode()
                 else {
+                    probe_failed = true;
                     continue;
                 };
-                let mut supported_effects =
-                    dev_conn.get_vialrgb_supported_effects().unwrap_or_default();
+                let effects_result = dev_conn.get_vialrgb_supported_effects();
+                let loaded = effects_result.is_ok();
+                let mut supported_effects = effects_result.unwrap_or_default();
                 if !supported_effects.contains(&0) {
                     supported_effects.insert(0, 0);
                 }
                 let mut state = RgbSettingsState {
+                    loaded: loaded && !probe_failed,
                     supported: true,
                     kind,
                     effect,
@@ -3455,14 +3990,20 @@ pub(crate) fn load_rgb_settings_for_mode(
             }
             RgbSupportKind::QmkRgblight => {
                 let Ok(brightness) = dev_conn.get_qmk_rgblight_brightness() else {
+                    probe_failed = true;
                     continue;
                 };
                 let Ok(effect) = dev_conn.get_qmk_rgblight_effect() else {
+                    probe_failed = true;
                     continue;
                 };
-                let speed = dev_conn.get_qmk_rgblight_effect_speed().unwrap_or(0);
-                let (hue, saturation) = dev_conn.get_qmk_rgblight_color().unwrap_or((0, 0));
+                let speed_result = dev_conn.get_qmk_rgblight_effect_speed();
+                let color_result = dev_conn.get_qmk_rgblight_color();
+                let loaded = speed_result.is_ok() && color_result.is_ok();
+                let speed = speed_result.unwrap_or(0);
+                let (hue, saturation) = color_result.unwrap_or((0, 0));
                 let mut state = RgbSettingsState {
+                    loaded: loaded && !probe_failed,
                     supported: true,
                     kind,
                     effect: effect as u16,
@@ -3501,14 +4042,14 @@ pub(super) enum UndoAction {
         device_key: String,
         layout_id: String,
         layer: usize,
-        old_keycodes: [u16; crate::application_layouts::APPLICATION_LAYOUT_CONTROL_COUNT],
+        old_keycodes: Vec<crate::keyboard::KeyBinding>,
     },
     ApplicationLayoutControl {
         device_key: String,
         layout_id: String,
         layer: usize,
         control: usize,
-        old_keycode: u16,
+        old_keycode: crate::keyboard::KeyBinding,
     },
     Key {
         layer: usize,
@@ -3577,10 +4118,26 @@ pub(crate) enum TextExpanderRuleField {
     Replacement,
 }
 
+/// The Text Expander dialog about getting IBus to use the Entropy engine.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TextExpanderIbusModal {
+    /// What to do on this desktop, step by step.
+    Steps,
+    /// Asks before GNOME's English and Russian become the Entropy sources.
+    UseGnomeSources,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SettingsTab {
     AppSettings,
-    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    Backups,
+    #[cfg(not(target_arch = "wasm32"))]
+    OfflineProject,
+    #[cfg(not(target_arch = "wasm32"))]
+    KeyBehavior,
+    #[cfg(not(target_arch = "wasm32"))]
     OsIndicator,
     ApplicationLayouts,
     MatrixTester,
@@ -5402,23 +5959,24 @@ pub(crate) const LAYOUT_TOP_RESERVED_H: f32 = 32.0_f32 + 4.0_f32 + 68.0_f32;
 pub(crate) const LAYOUT_BOTTOM_RESERVED_H: f32 = 76.0_f32;
 
 pub struct EntropyApp {
+    #[cfg(target_os = "linux")]
+    pub(super) portal_theme: Option<super::portal_theme::Subscription>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) ak820_os_indicator_runtime: super::ak820_os_indicator::Runtime,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) ak820_rgb_runtime: super::ak820_rgb_runtime::Runtime,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) ak820_install_runtime: super::ak820_install::Runtime,
+    /// Display only. The session itself authorizes every device operation.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) ak820_connected_image: Option<super::ak820_status::ConnectedImage>,
     pub(crate) ak820_demo: bool,
-    pub(crate) ak820_demo_profile: Option<super::ak820_beta1_profiles::ProfileId>,
-    pub(crate) ak820_demo_seed: Option<crate::keyboard::KeyboardLayout>,
-    pub(crate) ak820_demo_projects: Vec<Ak820OfflineProfileProject>,
-    pub(crate) ak820_offline_import_undo: Option<(
-        Ak820OfflineProfileProject,
-        super::ak820_beta1_profiles::ProfileId,
-        Option<Ak820OfflineProfileProject>,
-    )>,
+    pub(crate) ak820_demo_profile: Option<super::ak820_profile::ProfileId>,
+    pub(crate) ak820_offline_import_undo: Option<Ak820OfflineProfileProject>,
     pub(crate) ak820_offline_extensions:
         Option<crate::app::ak820_offline_extensions::OfflineExtensions>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) import_backup_namespace: Result<entlayout::backup_durability::BackupNamespace, String>,
     pub(crate) device_manager: DeviceManager,
     pub(crate) selected_device: Option<usize>,
     pub(crate) selected_layer: usize,
@@ -5433,6 +5991,10 @@ pub struct EntropyApp {
     pub(crate) import_report_body: String,
     /// In-flight native file dialog running on a background thread so the UI
     /// thread never blocks on the (portal/D-Bus) picker. Only one at a time.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) pending_entlayout_dialog_target: Option<(crate::device::Device, Option<u64>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) gui_entlayout_preparation: Option<crate::app::entlayout::GuiEntlayoutPreparation>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending_file_dialog: Option<(
         super::file_dialog::FileDialogAction,
@@ -5461,6 +6023,16 @@ pub struct EntropyApp {
     /// device B that connected in the meantime.
     pub(crate) pending_entlayout_import_path: Option<(std::path::PathBuf, u64)>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cross_keyboard_import: Option<super::entlayout::CrossKeyboardImport>,
+    #[cfg(not(target_arch = "wasm32"))]
+    /// An `.entlayout` import a Rynk board would lose part of, waiting for the
+    /// user: the path and connection generation as pending, and what goes.
+    pub(crate) entlayout_losses_prompt: Option<(std::path::PathBuf, u64, String)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    /// The file whose losses the user accepted: its next import goes on
+    /// without them.
+    pub(crate) entlayout_losses_accepted: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) pending_entsettings_import_path: Option<std::path::PathBuf>,
     /// Cached result of scanning the IBus component directories, which the Text
     /// Expander setup page would otherwise redo on every frame. Refreshes on
@@ -5468,10 +6040,27 @@ pub struct EntropyApp {
     /// invalidated outright after any action of ours that can change it.
     #[cfg(target_os = "linux")]
     pub(crate) ibus_registration: crate::linux_setup::IbusRegistrationCache,
-    /// In-flight `ibus write-cache` + `ibus restart`, run off the UI thread so
-    /// a slow or wedged daemon cannot freeze the window.
+    /// In-flight `ibus write-cache` and restart of a running daemon, run off
+    /// the UI thread so a slow or wedged daemon cannot freeze the window.
     #[cfg(target_os = "linux")]
-    pub(crate) pending_ibus_reload: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    pub(crate) pending_ibus_reload:
+        Option<std::sync::mpsc::Receiver<Result<crate::smart_input::IbusReload, String>>>,
+    /// Last look at where Text Expander stands in this session, and when it
+    /// was started; refreshed off the UI thread while the page is open.
+    #[cfg(target_os = "linux")]
+    pub(crate) text_expander_probe: Option<(
+        std::time::Instant,
+        crate::linux_text_expander::TextExpanderProbe,
+    )>,
+    /// The look under way, with when it was started. Dropped when an action
+    /// of ours outdates it, so its answer is never taken for a newer one.
+    #[cfg(target_os = "linux")]
+    pub(crate) pending_text_expander_probe: Option<(
+        std::time::Instant,
+        std::sync::mpsc::Receiver<crate::linux_text_expander::TextExpanderProbe>,
+    )>,
+    #[cfg(target_os = "linux")]
+    pub(crate) text_expander_ibus_modal: Option<TextExpanderIbusModal>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) import_progress_started_at: Option<f64>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -5496,15 +6085,18 @@ pub struct EntropyApp {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) test_connect_requests:
         Option<mpsc::Sender<(Device, mpsc::Sender<ConnectTaskMessage>)>>,
-    /// Scripted HID handle for the next real connect worker, in place of
-    /// opening the device.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) test_connect_hid: Option<crate::hid::HidDevice>,
+    /// An open transport the next connect uses in place of opening the
+    /// device: a scripted keyboard in tests, or the read-only view a running
+    /// instance lends to a console export.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) connect_hid: Option<crate::hid::HidDevice>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) test_device_scan_udev_access: Option<super::app_settings_ui::UdevAccess>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) device_scan_state: DeviceScanState,
     /// Persistent open HID device for real-time writes (Vial)
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) hid_device: Option<crate::hid::HidDevice>,
+    pub(crate) hid_device: Option<crate::device_session::DeviceSession>,
     /// Non-owning output path into the persistent HID owner. Live host data
     /// uses it without opening a competing Windows Bluetooth handle.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5531,6 +6123,8 @@ pub struct EntropyApp {
     pub(super) rgb_uncertain: Option<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) rgb_request_id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) sm62_fps: Option<sm62_fps::Session>,
     /// Undo intent captured while a low-priority Bluetooth layer read owns the
     /// HID handle. It is started before another automatic layer read.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5541,14 +6135,34 @@ pub struct EntropyApp {
     /// User action waiting for every staged Bluetooth layer to become complete.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) deferred_full_layout_action: Option<DeferredFullLayoutAction>,
+    /// Listens for `--export-layout` runs while this instance owns the keyboards.
+    #[cfg(all(test, unix))]
+    pub(super) console_export_server: Option<super::headless_export::ExportServer>,
+    #[cfg(all(test, unix))]
+    pub(super) pending_console_export: Option<super::headless_export::PendingConsoleExport>,
     pub(super) settings_write_queue: SettingsWriteQueueState,
     pub(super) settings_write_generation: u64,
     pub(super) qmk_settings_write_queue: QmkSettingsWriteQueue,
     pub(super) pending_device_connect: Option<DeviceIdentity>,
+    /// The board the user picked last: it is connected again when it comes
+    /// back, however many others are listed. Picking another replaces it.
+    pub(super) remembered_device: Option<DeviceIdentity>,
+    /// Pending startup selection. Consumed by the first connect or manual pick.
+    pub(super) startup_device: Option<StartupDeviceTarget>,
+    /// The remembered board's takeover while it waits in
+    /// `pending_device_connect`: it lapses with the memory.
+    pub(super) pending_takeover: Option<DeviceIdentity>,
     /// Built-in qmk-hid-host bridges for displays/presets that need host data
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) qmk_hid_hosts:
         std::collections::HashMap<String, crate::qmk_hid_host::QmkHidHostBridge>,
+    /// Host-data bridges of Rynk boards, posting on their links.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) rynk_hosts: std::collections::HashMap<String, crate::qmk_hid_host::RynkHostBridge>,
+    /// Links being opened for remembered Rynk boards that have no bridge yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) rynk_host_opens:
+        std::collections::HashMap<String, crate::qmk_hid_host::RynkHostOpen>,
     /// True while the normal keyboard canvas edits the selected application
     /// layout instead of writing the permanent Vial keymap.
     pub(crate) application_layout_editor_active: bool,
@@ -5561,8 +6175,22 @@ pub struct EntropyApp {
     pub(crate) gnome_integration_install_result:
         Option<Result<crate::app_discovery::GnomeIntegrationInstallReport, String>>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) foreground_repaint_subscription:
+        Option<crate::app_discovery::ForegroundRepaintSubscription>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) application_layout_foreground:
         Option<crate::application_layouts::DetectedApplication>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) persisted_application_libraries: std::collections::HashMap<String,
+        application_layout_runtime::PersistedApplicationLibrary>,
+    /// Last observed authorship counters; restored disk counters are baselines,
+    /// never publication grants. Grants are ephemeral and owner-generation scoped.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) application_layout_observed_edits: std::collections::BTreeMap<(String, String), u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) application_layout_edit_owners: std::collections::BTreeMap<String, std::collections::BTreeSet<(String, u64, u64)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) application_layout_owner_intents: std::collections::BTreeMap<(String, u64, u64), std::collections::BTreeSet<String>>,
     /// A layout selected from the main Layout page stays active until focus
     /// moves to a different application. Store both the device and foreground
     /// application captured at selection time so polling the same window
@@ -5614,6 +6242,8 @@ pub struct EntropyApp {
     /// Next low-frequency battery refresh for supported devices.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) next_battery_refresh_at: Option<std::time::Instant>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) battery_view_visible: bool,
     /// Layer to preview on hover (None = show selected_layer)
     pub(crate) hover_layer: Option<usize>,
     /// Last main keyboard layout geometry: offset_x, offset_y, unit, padding
@@ -5634,7 +6264,16 @@ pub struct EntropyApp {
     pub(crate) jump_back_stack: Vec<usize>,
     pub(crate) dark_mode: bool,
     pub(crate) last_applied_theme: Option<(bool, AppAccentColor)>,
+    pub(crate) native_time_offset: f64,
     pub(crate) app_settings: AppSettings,
+    /// Monotonic app clock, independent of painted egui input time. The
+    /// text-expander save debounce and external rules-file reload schedule on
+    /// this clock so they keep advancing while the window is hidden and only
+    /// `run_logic` runs (the painted `ctx.input()` time is frozen then).
+    pub(crate) app_clock: std::time::Instant,
+    /// Scripted test time stays fixed until the test advances it explicitly.
+    #[cfg(test)]
+    pub(crate) test_app_clock: Option<f64>,
     pub(crate) text_expander_rules_signature: Vec<(String, Option<std::time::SystemTime>)>,
     pub(crate) text_expander_rules_last_check_at: f64,
     pub(crate) text_expander_settings_save_pending: bool,
@@ -5659,6 +6298,16 @@ pub struct EntropyApp {
     pub(crate) macos_app_was_hidden: bool,
     #[cfg(target_os = "macos")]
     pub(crate) macos_hidden_to_menu_bar_at: Option<std::time::Instant>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_background_since: Option<f64>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_background_focus_left: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_tray: Option<crate::linux_tray::LinuxTray>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_hidden_to_tray: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_start_hidden_to_tray_pending: bool,
     pub(crate) close_to_tray_prompt_open: bool,
     pub(crate) close_to_tray_prompt_remember: bool,
     pub(crate) force_close_requested: bool,
@@ -5673,10 +6322,13 @@ pub struct EntropyApp {
     pub(crate) combo_synced_entries: Vec<ComboEntry>,
     pub(crate) supports_rmk_combo_layers: bool,
     pub(crate) combo_names: Vec<String>,
+    pub(crate) combo_descriptions: Vec<String>,
     pub(crate) combo_colors: Vec<u32>,
     pub(crate) selected_combo: usize,
     pub(crate) combo_dirty: bool,
     pub(crate) combo_edit_revision: u64,
+    /// Exact fields restored by explicit Undo, valid only for this queued revision.
+    pub(crate) combo_undo_recovery: Option<(u64, Vec<(usize, ComboPickField, crate::keyboard::KeyBinding)>)>,
     pub(crate) combo_attempted_revision: Option<u64>,
     pub(crate) combo_names_dirty: bool,
     pub(crate) combo_colors_dirty: bool,
@@ -5697,7 +6349,8 @@ pub struct EntropyApp {
     pub(crate) layer_led_settings: LayerLedSettingsState,
     pub(crate) alt_repeat_entries: Vec<AltRepeatKeyEntry>,
     pub(crate) alt_repeat_names: Vec<String>,
-    pub(crate) alt_repeat_undo_stack: Vec<(Vec<AltRepeatKeyEntry>, Vec<String>, usize)>,
+    pub(crate) alt_repeat_descriptions: Vec<String>,
+    pub(crate) alt_repeat_undo_stack: Vec<(Vec<AltRepeatKeyEntry>, Option<RuleMetadataUndo>, usize)>,
     pub(crate) selected_alt_repeat: usize,
     pub(crate) alt_repeat_visible_count: usize,
     pub(crate) alt_repeat_pick_target: Option<AltRepeatPickField>,
@@ -5712,9 +6365,13 @@ pub struct EntropyApp {
     pub(crate) combo_pick_target: Option<(usize, ComboPickField)>,
     pub(crate) key_override_entries: Vec<KeyOverrideEntry>,
     pub(crate) key_override_names: Vec<String>,
+    pub(crate) key_override_descriptions: Vec<String>,
     pub(crate) key_override_dirty: bool,
+    /// Recovery intent belongs to this queued draft, not to action capability.
+    /// Pending Override slots and whether each is an exact Undo recovery.
+    pub(crate) key_override_pending_slots: std::collections::BTreeMap<usize, bool>,
     pub(crate) key_override_visible_count: usize,
-    pub(crate) key_override_undo_stack: Vec<(Vec<KeyOverrideEntry>, Vec<String>, usize, usize)>,
+    pub(crate) key_override_undo_stack: Vec<(Vec<KeyOverrideEntry>, Option<RuleMetadataUndo>, usize, usize)>,
     pub(crate) text_expander_deleted_rules: Vec<(usize, crate::text_expander::TextExpansionRule)>,
     pub(crate) text_expander_rule_editor: Option<(usize, TextExpanderRuleField)>,
     pub(crate) text_expander_rule_editor_focus_pending: bool,
@@ -5749,6 +6406,9 @@ pub struct EntropyApp {
     pub(crate) macro_auto_unlock_cancelled: bool,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) layer_names: Vec<String>,
+    // Connection-local authority: names actually read from persistent firmware.
+    pub(crate) confirmed_firmware_layer_names: u16,
+    pub(crate) layer_names_from_firmware: Vec<bool>,
     pub(crate) editing_layer: Option<usize>, // layer being renamed
     pub(crate) editing_layer_text: String,
     pub(crate) editing_layer_focus_requested: bool,
@@ -5761,6 +6421,8 @@ pub struct EntropyApp {
     pub(crate) editing_layer_generation: Option<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) pending_layer_name_writes: std::collections::VecDeque<vial_hid_task::LayerNameWrite>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) pending_universal_geometry: Option<vial_hid_task::UniversalGeometryWrite>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) uncertain_layer_names: Vec<vial_hid_task::LayerNameWrite>,
     /// Current connected device name (for per-device layer names)
@@ -5779,6 +6441,8 @@ pub struct EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) app_update_runtime: super::app_updates::Runtime,
     pub(crate) firmware_update_check: FirmwareUpdateCheckState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) update_notifications: super::update_notifications::UpdateNotifications,
     pub(crate) tour_state: TourState,
     pub(crate) tour_target_rects: Vec<(TourTarget, egui::Rect)>,
     /// Vial unlock dialog open
@@ -5788,6 +6452,10 @@ pub struct EntropyApp {
     pub(crate) vial_unlock_keys: Vec<(u8, u8)>,
     /// An unlock-start task has been submitted; the HID command may already be in flight.
     pub(crate) vial_unlock_session_started: bool,
+    /// Owner-scoped pause covering the entire physical unlock, including gaps
+    /// between asynchronous START/POLL workers. QMK gates E6 until completion.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) vial_unlock_event_pause: Option<crate::qmk_hid_host::ApplicationEventPollPause>,
     pub(crate) vial_unlock_polling: bool,
     pub(crate) vial_unlock_counter: u8,
     pub(crate) vial_unlock_best: u8,

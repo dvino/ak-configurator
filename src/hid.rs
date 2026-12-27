@@ -4,7 +4,6 @@ use anyhow::{bail, Context, Result};
 #[cfg(not(test))]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(any(not(test), target_os = "linux"))]
 use std::time::Duration;
 
 #[path = "hid_proxy.rs"]
@@ -195,6 +194,7 @@ fn is_unsafe_bluetooth_report_map(error: &anyhow::Error) -> bool {
 
 #[path = "hid_parse.rs"]
 mod hid_parse;
+pub(crate) use hid_parse::macro_buffer_len;
 
 #[path = "hid_dynamic.rs"]
 mod hid_dynamic;
@@ -209,10 +209,11 @@ pub(crate) use hid_keymap::keycode_writeback_readback;
 
 #[path = "hid_settings.rs"]
 mod hid_settings;
-pub(crate) use hid_settings::BatteryHalves;
+pub(crate) use hid_settings::{qmk_setting_string_value, BatteryHalves};
 
 #[path = "hid_vial.rs"]
 mod hid_vial;
+pub(crate) use hid_vial::decode_vial_definition;
 
 #[path = "hid_ak820.rs"]
 pub(crate) mod hid_ak820;
@@ -222,6 +223,8 @@ pub(crate) use hid_ak820::{Ak820RgbRestoreResult, Ak820RgbStream, Ak820RgbStream
 #[cfg(not(target_arch = "wasm32"))]
 pub struct HidDevice {
     backend: HidBackend,
+    pub(crate) native_capabilities:
+        std::sync::Mutex<Option<crate::rmk_native::RmkNativeCapabilities>>,
     unlock_confirmation_pending: std::sync::atomic::AtomicBool,
     read_only: Option<ReadOnlyHidSession>,
     // Allocate optional protocol state only for an AK820 handle, not inline in every handle.
@@ -245,6 +248,7 @@ struct ReadOnlyHidLedger {
     trace: crate::mcp::trace::Recorder,
     refused: Vec<[u8; MSG_LEN]>,
     failed_reads: Vec<[u8; MSG_LEN]>,
+    closed: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -283,6 +287,9 @@ impl ReadOnlyHidSession {
         data: &[u8],
         send: impl FnOnce() -> Result<[u8; MSG_LEN]>,
     ) -> Result<[u8; MSG_LEN]> {
+        if self.ledger().closed {
+            bail!("The read-only HID session has ended");
+        }
         if !is_read_request(data) {
             return Err(self.refuse(data));
         }
@@ -290,9 +297,9 @@ impl ReadOnlyHidSession {
         let started = std::time::Instant::now();
         let result = send();
         #[cfg(feature = "mcp")]
-        self.ledger()
-            .trace
-            .record(data, started.elapsed(), result.is_ok());
+        if !crate::mcp::boundary::tracing() {
+            self.ledger().trace.record(data, started.elapsed(), result.is_ok());
+        }
         if result.is_err() {
             self.ledger().failed_reads.push(padded_request(data));
         }
@@ -322,10 +329,21 @@ impl ReadOnlyHidSession {
         self.ledger().trace.page(id, page)
     }
     #[cfg(feature = "mcp")]
+    pub(crate) fn trace_control_packet(&self, data:&[u8], elapsed:std::time::Duration, ok:bool) {
+        self.ledger().trace.record(data,elapsed,ok);
+    }
+
+    #[cfg(feature = "mcp")]
     pub(crate) fn trace_synthetic_status(&self) {
         self.ledger()
             .trace
             .record(&[0xfd, 1], std::time::Duration::ZERO, true);
+    }
+
+    /// From now on every handle in this session fails before the transport,
+    /// so a worker left behind cannot reach a keyboard lent back to its owner.
+    pub(crate) fn close(&self) {
+        self.ledger().closed = true;
     }
 }
 
@@ -344,6 +362,11 @@ type TestHidResponder =
 type TestOutputHook = Box<dyn FnMut(&[u8]) + Send>;
 
 #[cfg(test)]
+mod test_read_completion;
+#[cfg(test)]
+pub(crate) use test_read_completion::TestReadCompletionGuard;
+
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct TestHidRecorder {
     bound_device: std::sync::Arc<std::sync::Mutex<Option<crate::device::Device>>>,
@@ -354,6 +377,8 @@ pub(crate) struct TestHidRecorder {
     responder: std::sync::Arc<std::sync::Mutex<Option<TestHidResponder>>>,
     output_connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     output_hook: std::sync::Arc<std::sync::Mutex<Option<TestOutputHook>>>,
+    retired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    bluetooth: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -382,9 +407,26 @@ impl TestHidRecorder {
         *self.responder.lock().unwrap() = Some(Box::new(responder));
     }
 
+    /// Makes the scripted keyboard a Bluetooth one, which connects staged.
+    pub(crate) fn set_bluetooth(&self) {
+        self.bluetooth
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn disconnect_output(&self) {
         self.output_connected
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Retires the scripted connection as a timed-out helper retires its
+    /// proxy: every later request fails, and the transport reports it.
+    pub(crate) fn retire_transport(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn ensure_output_connected(&self) -> Result<()> {
@@ -395,6 +437,17 @@ impl TestHidRecorder {
             bail!("HID device disconnected");
         }
         Ok(())
+    }
+
+    /// Latest archive work cursor; unrelated settings polls do not imply progress.
+    pub(crate) fn profile_read_cursor(&self) -> Option<[u8; MSG_LEN]> {
+        self.requests
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .rev()
+            .find(|packet| packet[..2] == [0xef, 9] && matches!(packet[2], 3 | 6 | 7))
+            .copied()
     }
 
     pub(crate) fn requests(&self) -> Vec<[u8; MSG_LEN]> {
@@ -430,10 +483,10 @@ enum HidBackend {
     LinuxBle(Box<crate::linux_ble::LinuxBleDevice>),
     #[cfg(test)]
     Test {
-        recorder: Box<TestHidRecorder>,
-        combo: std::sync::Mutex<([u16; 4], u16)>,
-        qmk_settings: std::sync::Mutex<std::collections::BTreeMap<u16, u16>>,
-        fault_after_requests: std::sync::Mutex<Option<(usize, TestHidFault)>>,
+        recorder: TestHidRecorder,
+        combo: std::sync::Arc<std::sync::Mutex<([u16; 4], u16)>>,
+        qmk_settings: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u16, u16>>>,
+        fault_after_requests: std::sync::Arc<std::sync::Mutex<Option<(usize, TestHidFault)>>>,
     },
 }
 
@@ -546,6 +599,7 @@ impl HidDevice {
         Ok(Self {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
             read_only: None,
+            native_capabilities: std::sync::Mutex::new(None),
             ak820: Some(Default::default()),
             backend: HidBackend::Proxy(std::sync::Arc::new(proxy)),
         })
@@ -559,7 +613,9 @@ impl HidDevice {
             #[cfg(not(test))]
             HidBackend::LinuxBle(_) => true,
             #[cfg(test)]
-            HidBackend::Test { .. } => false,
+            HidBackend::Test { recorder, .. } => recorder
+                .bluetooth
+                .load(std::sync::atomic::Ordering::Acquire),
         }
     }
 
@@ -595,6 +651,10 @@ enum SharedHidOutputBackend {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SharedHidOutput {
+    pub(crate) fn with_host_output_paused<T>(&self, operation: impl FnOnce() -> T) -> T {
+        self.host_output.with_output_paused(operation)
+    }
+
     pub(crate) fn shares_owner_with(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.host_output, &other.host_output)
     }
@@ -638,7 +698,6 @@ impl SharedHidOutput {
         output
     }
 
-    #[cfg(test)]
     pub(crate) fn host_session_is_current(&self) -> bool {
         self.host_lease
             .as_ref()
@@ -660,6 +719,36 @@ impl SharedHidOutput {
             return lease.write(data, |payload| self.write_output_report_unordered(payload));
         }
         self.write_output_report_unordered(data)
+    }
+
+    pub(crate) fn write_application_layout_event_state(&self, data: &[u8]) -> Result<bool> {
+        anyhow::ensure!(matches!(data, [0xe8, 7 | 8 | 9, _, _, _, _, _, _, 0..=3]), "Invalid execution state");
+        if let Some(lease)=self.host_lease.as_ref() {
+            lease.try_request(|| self.write_output_report_unordered(data)).map(|sent| sent.is_some())
+        } else { self.write_output_report_unordered(data).map(|_|true) }
+    }
+
+    /// Request/reply on the existing serialized owner, never a second HID open.
+    pub(crate) fn poll_application_layout_event(&self, data: &[u8]) -> Result<Option<[u8; MSG_LEN]>> {
+        anyhow::ensure!(matches!(data, [0xe6, 7 | 8 | 9, 0xa5, _, _]) ||
+            (data.len() == 32 && (matches!(data[..4], [0xeb, 8, 0xa5, 1 | 2 | 3]) || data[..4] == [0xeb, 9, 0xa5, 1]) && data[8..].iter().all(|b| *b == 0)) ||
+            is_resident09_request(data) ||
+            matches!(data, [0xef, 8, 0..=2, 0..=2, ..] if data.len() == 32), "Invalid runtime query");
+        let request = || match &self.backend {
+            SharedHidOutputBackend::Proxy(proxy) => proxy.upgrade()
+                .context("Shared HID output owner is no longer available")?.usb_send(data),
+            #[cfg(test)]
+            SharedHidOutputBackend::Test(recorder) => {
+                let request=padded_request(data);
+                recorder.requests.lock().unwrap().push(request);
+                if let Some(responder)=recorder.responder.lock().unwrap().as_mut() {
+                    if let Some(reply)=responder(&request) { return reply.map_err(anyhow::Error::msg); }
+                }
+                Ok([0; MSG_LEN])
+            }
+        };
+        if let Some(lease)=self.host_lease.as_ref() { lease.try_request(request) }
+        else { request().map(Some) }
     }
 
     fn write_output_report_unordered(&self, data: &[u8]) -> Result<()> {
@@ -720,7 +809,46 @@ fn device_info_matches(info: &hidapi::DeviceInfo, device: &crate::device::Device
         && device.permits_hid_target(&device_from_info(info))
 }
 
-#[cfg(not(test))]
+/// The usage page and usage of a Rynk board's vendor report, which the OS HID
+/// stack lists for a board paired over Bluetooth.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_rynk_report(info: &hidapi::DeviceInfo) -> bool {
+    info.usage_page() == 0xFF14 && info.usage() == 0x61
+}
+
+/// A Rynk report endpoint as its helper opens it: the endpoint's own path, so
+/// the helper checks the same identity a Vial helper does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn rynk_report_device(info: &hidapi::DeviceInfo) -> crate::device::Device {
+    crate::device::Device {
+        firmware: crate::firmware::FirmwareProtocol::Rynk,
+        ..device_from_info(info)
+    }
+}
+
+/// A Rynk board's report endpoint, held by a helper as a Vial endpoint is.
+/// Reports carry the link's bytes; the protocol stays with the caller.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct RawReportChannel(HidProxy);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RawReportChannel {
+    pub(crate) fn open(_device: &crate::device::Device) -> Result<Self> {
+        bail!("AK Configurator supports only the wired AK820 Raw HID interface")
+    }
+
+    /// One output report of at most 32 bytes; the helper pads it.
+    pub(crate) fn write(&self, data: &[u8]) -> Result<()> {
+        self.0.write_output_report(data)
+    }
+
+    /// One input report, empty when none came within `timeout`.
+    pub(crate) fn read(&self, timeout: Duration) -> Result<Vec<u8>> {
+        self.0.read_raw_report(timeout)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn device_from_info(info: &hidapi::DeviceInfo) -> crate::device::Device {
     let path = info.path().to_string_lossy().into_owned();
     crate::device::Device {
@@ -756,16 +884,21 @@ impl HidDevice {
             responder: Default::default(),
             output_hook: Default::default(),
             output_connected: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            retired: Default::default(),
+            bluetooth: Default::default(),
         };
         let device = Self {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: None,
             ak820: None,
             backend: HidBackend::Test {
-                recorder: Box::new(recorder.clone()),
-                combo: std::sync::Mutex::new(([0; 4], 0)),
-                qmk_settings: std::sync::Mutex::new(std::collections::BTreeMap::new()),
-                fault_after_requests: std::sync::Mutex::new(fault_after_requests),
+                recorder: recorder.clone(),
+                combo: Default::default(),
+                qmk_settings: Default::default(),
+                fault_after_requests: std::sync::Arc::new(std::sync::Mutex::new(
+                    fault_after_requests,
+                )),
             },
         };
         (device, recorder)
@@ -778,6 +911,39 @@ impl HidDevice {
         let (mut device, recorder) = Self::test_device();
         device.read_only = Some(session);
         (device, recorder)
+    }
+
+    /// Another handle on this transport that goes through `session`, so it
+    /// can only read whatever asks: a running instance lends it to a console
+    /// export. `None` for a transport only its owner can use.
+    pub(crate) fn read_only_view(&self, session: ReadOnlyHidSession) -> Option<Self> {
+        if self.ak820.is_some() {
+            return None;
+        }
+        let backend = match &self.backend {
+            HidBackend::Proxy(proxy) => HidBackend::Proxy(proxy.clone()),
+            #[cfg(test)]
+            HidBackend::Test {
+                recorder,
+                combo,
+                qmk_settings,
+                fault_after_requests,
+            } => HidBackend::Test {
+                recorder: recorder.clone(),
+                combo: combo.clone(),
+                qmk_settings: qmk_settings.clone(),
+                fault_after_requests: fault_after_requests.clone(),
+            },
+            #[cfg(not(test))]
+            _ => return None,
+        };
+        Some(Self {
+            backend,
+            unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            read_only: Some(session),
+            native_capabilities: std::sync::Mutex::new(*self.native_capabilities.lock().unwrap()),
+            ak820: None,
+        })
     }
 
     #[cfg(test)]
@@ -793,6 +959,16 @@ impl HidDevice {
                 .context("Scripted pictogram upload requires a per-test backup directory");
         }
         Ok(None)
+    }
+
+    pub(crate) fn pause_application_event_polling(&self) -> Option<crate::qmk_hid_host::ApplicationEventPollPause> {
+        match &self.backend {
+            HidBackend::Proxy(proxy) => Some(proxy.host_output.pause_application_events()),
+            #[cfg(test)]
+            HidBackend::Test { recorder, .. } => Some(recorder.host_output.pause_application_events()),
+            #[cfg(not(test))]
+            _ => None,
+        }
     }
 
     pub fn open_fresh_for(device: &crate::device::Device) -> Result<Self> {
@@ -812,6 +988,37 @@ impl HidDevice {
             }
             Self::open_proxy_for(device)
         }
+    }
+
+    /// A Rynk board's report endpoint, opened by its helper only as listed now
+    /// and claimed from the UI process, as a Vial endpoint is.
+    #[cfg(not(test))]
+    fn open_rynk_reports_in_helper(device: &crate::device::Device) -> Result<hidapi::HidDevice> {
+        let open = || -> Result<hidapi::HidDevice> {
+            #[cfg(target_os = "macos")]
+            let _hid_lock = macos_hid_operation_lock();
+            let api = hidapi::HidApi::new().context("Failed to init hidapi")?;
+            let info = api
+                .device_list()
+                .find(|info| is_rynk_report(info) && info.path().to_string_lossy() == device.path)
+                .context("HID device disconnected before it opened")?;
+            let listed = device_from_info(info);
+            if !device.permits_hid_target(&listed) {
+                bail!("HID device disconnected or endpoint identity changed during open");
+            }
+            claim_open_target(&listed)?;
+            info.open_device(&api)
+                .context("Failed to open the Rynk HID endpoint")
+        };
+        #[cfg(target_os = "macos")]
+        return with_macos_bluetooth_hid_access(
+            device.is_bluetooth_transport(),
+            crate::smart_input::input_monitoring_access_granted,
+            crate::smart_input::request_input_monitoring_access,
+            open,
+        );
+        #[cfg(not(target_os = "macos"))]
+        open()
     }
 
     // Called only by the helper on its main thread, never by the UI process.
@@ -834,6 +1041,7 @@ impl HidDevice {
                         return Ok(Self {
                             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
                             read_only: read_only_hid_session(),
+                            native_capabilities: std::sync::Mutex::new(None),
                             ak820: None,
                             backend: HidBackend::LinuxBle(Box::new(bluez_device)),
                         })
@@ -859,6 +1067,9 @@ impl HidDevice {
     pub(crate) fn is_transport_available(&self) -> bool {
         match &self.backend {
             HidBackend::Proxy(proxy) => proxy.is_available(),
+            #[cfg(test)]
+            HidBackend::Test { recorder, .. } => !recorder.is_retired(),
+            #[cfg(not(test))]
             _ => true,
         }
     }
@@ -868,10 +1079,10 @@ impl HidDevice {
         operation: impl FnOnce() -> T,
     ) -> T {
         match &self.backend {
-            HidBackend::Proxy(proxy) => proxy.host_output.with_settings_write_paused(operation),
+            HidBackend::Proxy(proxy) => proxy.host_output.with_output_paused(operation),
             #[cfg(test)]
             HidBackend::Test { recorder, .. } => {
-                recorder.host_output.with_settings_write_paused(operation)
+                recorder.host_output.with_output_paused(operation)
             }
             #[cfg(not(test))]
             _ => operation(),
@@ -893,7 +1104,7 @@ impl HidDevice {
             HidBackend::Test { recorder, .. } => Some(SharedHidOutput {
                 host_output: recorder.host_output.clone(),
                 host_lease: None,
-                backend: SharedHidOutputBackend::Test(recorder.as_ref().clone()),
+                backend: SharedHidOutputBackend::Test(recorder.clone()),
             }),
             #[cfg(not(test))]
             _ => None,
@@ -901,6 +1112,10 @@ impl HidDevice {
     }
 
     fn open_fresh_for_local(device: &crate::device::Device) -> Result<Self> {
+        #[cfg(not(test))]
+        if !device.is_ak820() || crate::isolated_runtime() {
+            bail!("Live HID is restricted to the wired AK820 outside isolated modes");
+        }
         #[cfg(test)]
         {
             let _ = device;
@@ -952,6 +1167,7 @@ impl HidDevice {
     fn open_proxy_for(device: &crate::device::Device) -> Result<Self> {
         Ok(Self {
             unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+            native_capabilities: std::sync::Mutex::new(None),
             read_only: read_only_hid_session(),
             ak820: device.is_ak820().then(Default::default),
             backend: HidBackend::Proxy(std::sync::Arc::new(HidProxy::open(device)?)),
@@ -1006,6 +1222,7 @@ impl HidDevice {
             let write_framing = detect_hid_write_framing(&hid_device, transport)?;
             return Ok(Self {
                 unlock_confirmation_pending: std::sync::atomic::AtomicBool::new(false),
+                native_capabilities: std::sync::Mutex::new(None),
                 read_only: read_only_hid_session(),
                 ak820: None,
                 backend: HidBackend::Local {
@@ -1083,6 +1300,20 @@ impl HidDevice {
     }
 
     fn usb_send_untraced(&self, data: &[u8]) -> Result<[u8; MSG_LEN]> {
+        #[cfg(feature = "mcp")]
+        {
+            crate::mcp::boundary::check()?;
+            if crate::mcp::boundary::tracing(){
+                let started=std::time::Instant::now();
+                let result=self.usb_send_transport(data);
+                crate::mcp::boundary::record(data,started.elapsed(),result.is_ok(),!is_read_request(data));
+                return result;
+            }
+        }
+        self.usb_send_transport(data)
+    }
+
+    fn usb_send_transport(&self, data: &[u8]) -> Result<[u8; MSG_LEN]> {
         match &self.backend {
             #[cfg(not(test))]
             HidBackend::Local {
@@ -1120,6 +1351,9 @@ impl HidDevice {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .push(request);
+                if recorder.is_retired() {
+                    bail!("HID helper timed out or disconnected");
+                }
 
                 let fault = {
                     let mut pending = fault_after_requests
@@ -1318,14 +1552,22 @@ fn is_keymap_read_request(data: &[u8]) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_resident09_request(p: &[u8]) -> bool {
+    if p.len() != 32 || p[..2] != [0xef,9] || p[2] > 7
+        || p[3] >= crate::application_layouts::SM62_RESIDENT_SLOT_LIMIT { return false; }
+    match p[2] {
+        3 => p[8..].iter().all(|b|*b==0),
+        6 => (1..=20).contains(&p[10]) && p[11..].iter().all(|b|*b==0),
+        7 => p[3] == 0 && p[8..].iter().all(|b| *b == 0),
+        0 => true,
+        _ => false,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn is_application_layout_capability_probe(data: &[u8]) -> bool {
-    data.starts_with(&[
-        0xE6,
-        crate::application_layouts::APPLICATION_LAYOUT_PROTOCOL_VERSION,
-        0xA5,
-        0,
-        0,
-    ])
+    matches!(data, [0xE6, 7 | 8 | 9, 0xA5, 0, 0, rest @ ..] if rest.iter().all(|b| *b == 0))
+        || (data.len() == 32 && (matches!(data[..4], [0xeb, 8, 0xa5, 1 | 2 | 3]) || data[..4] == [0xeb, 9, 0xa5, 1]) && data[8..].iter().all(|b| *b == 0))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1387,6 +1629,9 @@ fn usb_send_max_attempts(transport: HidTransport, data: &[u8]) -> usize {
             // A missing write ACK is an uncertain result, never permission to resend.
             (0xB0..=0xB7).contains(command)
                 || matches!(command, 0xC2 | 0xC3 | 0xC4 | 0xC7 | 0xC8 | 0xC9)
+                // Resident STORE/SELECT require explicit acknowledgement;
+                // uncertainty is recovered by a new QUERY, never blind replay.
+                || *command == 0xEF
                 || (0xD0..=0xD5).contains(command)
         })
     {
@@ -1465,6 +1710,10 @@ fn usb_send_local(
         );
     }
 
+    if data.first() == Some(&0xd7) {
+        ensure_hid_path_present(path)?;
+        return hid_fps::exchange_local(device, transport, write_framing, data);
+    }
     let mut write_buf = [0u8; MSG_LEN + 1];
     write_buf[1..1 + data.len()].copy_from_slice(data);
     let write_frame = local_hid_write_frame(&mut write_buf, write_framing);
@@ -1573,6 +1822,10 @@ fn usb_send_local(
 
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("failed to communicate with the device")))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "hid_fps.rs"]
+mod hid_fps;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn local_hid_write_frame(
@@ -2001,10 +2254,40 @@ fn response_matches_command(command: &[u8], resp: &[u8; MSG_LEN]) -> bool {
         | CMD_VIA_LIGHTING_SAVE
         | CMD_VIA_MACRO_SET_BUFFER => resp[0] == cmd,
         CMD_VIA_VIAL_PREFIX => response_matches_vial_command(command, resp),
-        0xE6 if is_application_layout_capability_probe(command) => {
-            resp[0] == 0xE6
-                && resp[1] == crate::application_layouts::APPLICATION_LAYOUT_PROTOCOL_VERSION
-                && resp[2] == 0x5A
+        0xEB if command.len() == 32 && command[..4] == [0xeb,9,0xa5,1] => {
+            resp[..4] == [0xeb,9,0x5a,1] && resp[4..8] == command[4..8]
+                || resp.as_slice() == command // old echo is rejected by capability validation
+        }
+        0xEF => {
+            if is_resident09_request(command) {
+                return resp[..2]==command[..2] && resp[2]==command[2]|128
+                    && if command[2]==6 {resp[3..10]==command[3..10] && resp[10]<=command[10] && resp[11]<=8 && resp[12+usize::from(resp[10])..].iter().all(|b|*b==0)}
+                    else {resp[3]<=8 && resp[4..8]==command[4..8] && (matches!(command[2],3|7) || resp[8..]==command[8..])};
+            }
+            matches!(command, [0xef, 8, 0..=2, 0..=2, ..] if command.len() == MSG_LEN)
+                && resp[..2] == command[..2]
+                && resp[2] == command[2] | 0x80 && resp[3] <= 1
+                && resp[4..] == command[4..]
+        }
+        0xE6 if matches!(command, [0xe6, 7 | 8 | 9, 0xa5, _, _, ..]) => {
+            (resp[0] == 0xE6 && resp[1] == command[1] && resp[2] == 0x5A)
+                // Legacy firmware echoes an unknown command, or changes only
+                // its opcode to VIA's 0xff. This is a correlated negative reply
+                // to a read-only capability probe, not a broken HID stream.
+                // Runtime event requests must still receive the live 0x5a ACK.
+                || (is_application_layout_capability_probe(command)
+                    && command.len() <= MSG_LEN
+                    && matches!(resp[0], 0xe6 | 0xff)
+                    && resp[1..command.len()] == command[1..]
+                    && resp[command.len()..].iter().all(|byte| *byte == 0))
+        }
+        0xD7 => {
+            command.len() == MSG_LEN && command[..3] == [0xd7, 0x62, 3]
+                && resp[..4] == command[..4] && resp[4] == command[5]
+                && resp[5] == command[6]
+                && resp[6] >> 4 == if command[4] == 0 { 1 } else { 2 }
+                && (1..=2).contains(&(resp[6] & 15))
+                && resp[7] == command[3]
         }
         // Keep reading for this command within the original deadline when a
         // delayed response from another pictogram command arrives. Never resend.
@@ -2160,6 +2443,41 @@ fn macos_hid_open_not_permitted(error: &hidapi::HidError) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn resident_three_matcher_filters_late_packets_and_exact_request_echoes() {
+        let mut request = [0x42; 32];
+        request[..4].copy_from_slice(&[0xef, 8, 2, 2]);
+        let mut response = request;
+        response[2] |= 0x80;
+        response[3] = 1;
+        assert!(response_matches_command(&request, &response));
+        assert!(!response_matches_command(&request, &request), "unlock-denied echo is not an ACK");
+        response[3] = 0;
+        assert!(response_matches_command(&request, &response));
+        response[3] = 2;
+        assert!(!response_matches_command(&request, &response));
+        response[3] = 1;
+        for i in (0..3).chain(4..32) {
+            response[i] ^= 1;
+            assert!(!response_matches_command(&request, &response), "field {i}");
+            response[i] ^= 1;
+        }
+        for op in [0xeb, 0xe6, 0xee] {
+            response[0] = op;
+            assert!(!response_matches_command(&request, &response));
+        }
+    }
+
+    #[test]
+    fn resident_three_uncertain_commands_are_never_retransmitted() {
+        for command in 0..=2 {
+            let mut request = [0; 32];
+            request[..4].copy_from_slice(&[0xef, 8, command, 0]);
+            assert_eq!(usb_send_max_attempts(HidTransport::Usb, &request), 1);
+            assert!(usb_read_timeout_ms(HidTransport::Usb, &request) <= 500);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn stale_input_monitoring_preflight_does_not_block_bluetooth_hid_open() {
@@ -2182,6 +2500,18 @@ mod tests {
         assert!(requested.get());
         assert!(opened.get());
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn sm62_fps_request_echo_is_not_a_diagnostic_response() {
+        let mut q = [0u8; MSG_LEN];
+        q[..8].copy_from_slice(&[0xd7, 0x62, 3, 1, 1, 23, 0, 0]);
+        assert!(!response_matches_command(&q, &q), "VIA echo accepted as FPS acknowledgement");
+        let mut r = [0u8; MSG_LEN];
+        r[..8].copy_from_slice(&[0xd7, 0x62, 3, 1, 23, 0, 0x21, 1]);
+        assert!(response_matches_command(&q, &r));
+        r[4] = 22;
+        assert!(!response_matches_command(&q, &r), "stale FPS sequence accepted");
     }
 
     #[cfg(target_os = "macos")]
@@ -2602,6 +2932,10 @@ mod tests {
             .err()
             .expect("helper live open must fail");
         assert!(helper_error.to_string().contains("disabled in unit tests"));
+        let raw_error = RawReportChannel::open(&device)
+            .err()
+            .expect("raw report live open must fail");
+        assert!(raw_error.to_string().contains("only the wired AK820"));
     }
 
     #[test]
@@ -2623,6 +2957,70 @@ mod tests {
         assert!(response_matches_command(&request, &response));
         response[2] = 0;
         assert!(!response_matches_command(&request, &response));
+    }
+
+    #[test]
+    fn application_layout_legacy_echo_is_exact_read_only_and_never_a_capability_grant() {
+        for version in [7, 8, 9] {
+            let request = [0xe6, version, 0xa5, 0, 0];
+            let mut echo = [0; MSG_LEN];
+            echo[..request.len()].copy_from_slice(&request);
+            assert!(response_matches_command(&request, &echo));
+            assert_ne!(echo[..3], [0xe6, version, 0x5a]);
+            assert!(response_matches_command(&echo, &echo));
+            // Poll acknowledgements may consume events; never treat their echo as absence.
+            let mut consuming = request;
+            consuming[3] = 1;
+            let mut consuming_echo = [0; MSG_LEN];
+            consuming_echo[..consuming.len()].copy_from_slice(&consuming);
+            assert!(!response_matches_command(&consuming, &consuming_echo));
+            for index in 0..MSG_LEN {
+                let mut unrelated = echo;
+                unrelated[index] ^= 1;
+                assert!(
+                    !response_matches_command(&request, &unrelated),
+                    "accepted mutated byte {index}"
+                );
+            }
+            let mut supported = [0; MSG_LEN];
+            supported[..3].copy_from_slice(&[0xe6, version, 0x5a]);
+            assert!(response_matches_command(&request, &supported));
+            supported[1] = 42;
+            assert!(!response_matches_command(&request, &supported));
+        }
+        let mut unrelated = [0; MSG_LEN];
+        unrelated[..5].copy_from_slice(&[0xe6, 9, 0xa5, 0, 0]);
+        assert!(!response_matches_command(
+            &[CMD_VIA_GET_PROTOCOL_VERSION],
+            &unrelated
+        ));
+        assert!(!response_matches_command(
+            &[CMD_VIA_VIAL_PREFIX, CMD_VIAL_GET_SIZE],
+            &unrelated
+        ));
+    }
+
+    #[test]
+    fn legacy_application_layout_probe_rejection_is_correlated_not_a_timeout() {
+        for version in [7, 8, 9] {
+            let request = [0xe6, version, 0xa5, 0, 0];
+            for opcode in [0xe6, 0xff] {
+                let mut reply = [0; MSG_LEN];
+                reply[..request.len()].copy_from_slice(&request);
+                reply[0] = opcode;
+                assert!(response_matches_command(&request, &reply), "legacy response {opcode:#x}, protocol {version}");
+                reply[1] = version + 1;
+                assert!(!response_matches_command(&request, &reply));
+                reply[1] = version;
+                reply[31] = 1;
+                assert!(!response_matches_command(&request, &reply));
+            }
+            let runtime_request = [0xe6, version, 0xa5, 1, 0];
+            let mut runtime_echo = [0; MSG_LEN];
+            runtime_echo[..runtime_request.len()].copy_from_slice(&runtime_request);
+            assert!(!response_matches_command(&runtime_request, &runtime_echo));
+            assert!(!response_matches_command(&request, &[0; MSG_LEN]));
+        }
     }
 
     #[test]

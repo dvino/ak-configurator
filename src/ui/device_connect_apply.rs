@@ -1,21 +1,14 @@
 use super::*;
 
-fn is_default_layer_name(index: usize, name: &str) -> bool {
-    let trimmed = name.trim();
-    trimmed.is_empty()
-        || trimmed == index.to_string()
-        || (index == 0 && trimmed.eq_ignore_ascii_case("main"))
-        || trimmed.eq_ignore_ascii_case(&format!("layer {index}"))
-}
-
 /// Merge firmware-read layer names with locally saved ones.
 ///
 /// A name the firmware actually stored (`from_firmware[i]`) is authoritative,
 /// even when it looks like a default such as "Main". A locally saved name only
-/// fills a layer the firmware left as a generated descriptor placeholder, so
-/// provenance — not the string — decides. One real firmware name therefore no
-/// longer suppresses saved names for the other layers.
-fn resolve_layer_names(
+/// overrides names from the keyboard definition, including named factory
+/// defaults such as "Base" or "Fn". Provenance, rather than the text of a name,
+/// decides whether a locally saved rename can be restored. An empty name is an
+/// explicit unnamed layer; only a missing entry falls back to a definition name.
+pub(super) fn resolve_layer_names(
     firmware_names: &[String],
     from_firmware: &[bool],
     local_names: Option<&[String]>,
@@ -30,8 +23,7 @@ fn resolve_layer_names(
     if let Some(local) = local_names {
         for (idx, name) in local.iter().enumerate().take(layer_count) {
             let from_firmware = from_firmware.get(idx).copied().unwrap_or(false);
-            if !name.trim().is_empty() && !from_firmware && is_default_layer_name(idx, &names[idx])
-            {
+            if !from_firmware {
                 names[idx] = name.clone();
             }
         }
@@ -220,12 +212,112 @@ mod tests {
         );
     }
 
+    #[test]
+    fn denied_bluetooth_connect_keeps_picker_readable_and_usb_selection_reachable() {
+        let (mut app, ctx, requests) = connection_app();
+        let mut bt = connection_device("K04 BT");
+        bt.bus_type = "Bluetooth".into();
+        bt.path = "bluez-gatt:/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/service0010".into();
+        let usb = connection_device("SM62 USB");
+        app.device_manager
+            .replace_devices(vec![bt.clone(), usb.clone()]);
+        app.start_connect(0);
+        let (_, tx) = requests.try_recv().unwrap();
+        let error = "VIA protocol read failed: Bluetooth Vial request failed over all advertised write modes: request: Failed to write the BlueZ Vial request: org.bluez.Error.NotAuthorized: Operation Not Authorized; command: Failed to write the BlueZ Vial request: org.bluez.Error.NotAuthorized: Operation Not Authorized";
+        tx.send(ConnectTaskMessage::Done(Box::new(Err(error.into()))))
+            .unwrap();
+        app.poll_connect(&ctx);
+        assert!(
+            app.selected_device.is_none(),
+            "failed target hides the picker"
+        );
+        assert!(matches!(app.connect_state, ConnectState::SelectingDevice));
+        for _ in 0..3 {
+            app.apply_device_scan_result(vec![bt.clone(), usb.clone()]);
+            assert!(
+                requests.try_recv().is_err(),
+                "discovery retried denied device without a click"
+            );
+            assert!(
+                app.status_msg.contains("NotAuthorized"),
+                "discovery discarded failure details"
+            );
+        }
+        let frame = |app: &mut EntropyApp, events| {
+            crate::app::discard_texture_deltas(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+                },
+            ))
+        };
+        frame(&mut app, vec![]);
+        let output = frame(&mut app, vec![]);
+        let usb_pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text.contains("SM62 USB") => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("USB alternative is absent from actual application UI");
+        for s in &output.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                if t.galley.job.text.contains("NotAuthorized") {
+                    assert!(
+                        t.galley.rows.len() > 1,
+                        "failure text is a single overflowing line"
+                    );
+                    assert!(
+                        t.galley.size().x <= 520.0,
+                        "failure text escapes panel width"
+                    );
+                }
+            }
+        }
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(usb_pos),
+                egui::Event::PointerButton {
+                    pos: usb_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        frame(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: usb_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        let (target, _) = requests
+            .try_recv()
+            .expect("click did not launch USB connection");
+        assert_eq!(target.path, usb.path);
+    }
+
     fn connection_result(name: &str) -> ConnectResult {
         ConnectResult {
+            ak820_key_behavior: None,
             device_name: name.to_owned(),
             keyboard_id: 0xDEAD165,
             vial_unlock_status: Default::default(),
-            hid_device: Some(crate::hid::HidDevice::test_device().0),
+            hid_device: Some(crate::hid::HidDevice::test_device().0.into()),
             layout: KeyboardLayout::from_vial_json(&serde_json::json!({
                 "name": name, "matrix": {"rows": 1, "cols": 1},
                 "layouts": {"keymap": [["0,0"]]}
@@ -236,10 +328,13 @@ mod tests {
             macro_texts: Default::default(),
             supports_macro_ext_keycodes: Default::default(),
             supports_rmk_native_key_actions: Default::default(),
+            supports_universal_numero: false,
             supports_universal_symbols: Default::default(),
             supports_universal_russian_letters: Default::default(),
+            supports_extended_russian_letters: false,
             supports_rmk_native_combo_output: Default::default(),
             supports_rmk_native_tap_dance_actions: Default::default(),
+            magic_keycodes: crate::keycode::QMK_MAGIC_KEYCODE_ALL_MASK,
             supports_rmk_combo_layers: Default::default(),
             macro_ext_keycodes_disabled_reason: Default::default(),
             tap_dance_entries: Default::default(),
@@ -265,6 +360,132 @@ mod tests {
             layer_names_from_firmware: Default::default(),
             supported_qmk_settings: Default::default(),
             deferred_load: Default::default(),
+            rynk_read_losses: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bootstrap_diagnostic_retired_transport_is_not_applied_as_connected() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let (mut app, ctx, requests) = connection_app();
+        app.start_connect(0);
+        let (_, tx) = requests.try_recv().unwrap();
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let mut result = connection_result("A");
+        result.hid_device = Some(hid.into());
+        recorder.retire_transport();
+        tx.send(ConnectTaskMessage::Done(Box::new(Ok(result))))
+            .unwrap();
+        app.poll_connect(&ctx);
+        assert_no_applied_connection(&app);
+        // The disconnect branch reports the original reason without a
+        // second connection prefix. No layout or transport can survive it.
+        assert!(app.status_msg.contains("retired"), "{}", app.status_msg);
+        assert!(
+            requests.try_recv().is_err(),
+            "retired connection was automatically retried"
+        );
+    }
+
+    #[test]
+    fn bootstrap_diagnostic_live_transport_still_connects() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let (mut app, ctx, requests) = connection_app();
+        app.start_connect(0);
+        let (_, tx) = requests.try_recv().unwrap();
+        tx.send(ConnectTaskMessage::Done(Box::new(Ok(connection_result(
+            "A",
+        )))))
+        .unwrap();
+        app.poll_connect(&ctx);
+        assert!(app.layout.is_some());
+        assert!(app.hid_device.as_ref().unwrap().is_transport_available());
+        assert!(
+            app.status_msg.starts_with("Connected:"),
+            "{}",
+            app.status_msg
+        );
+    }
+
+    #[test]
+    fn phenom_universal_live_ui_connect_auto_os_reads_before_writing_and_keeps_macros() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let desired = u8::from(cfg!(target_os = "macos"));
+        // New app/transport, same device storage: second connection must only GET.
+        for name in [
+            "Phenom",
+            "Phenom Mini",
+            "Phenom Micro",
+            "SM62",
+            "Macropad v2",
+            "Macropad v3",
+        ] {
+            let value = std::sync::Arc::new(std::sync::Mutex::new(1 - desired));
+            for reconnect in [false, true] {
+                let (mut app, ctx, requests) = connection_app();
+                app.app_settings.layout_sync_enabled = false;
+                app.start_connect(0);
+                let (_, tx) = requests.try_recv().unwrap();
+                let definition: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../tests/fixtures/phenom-universal-symbols-test1.json"
+                ))
+                .unwrap();
+                let mut result = connection_result(name);
+                result.layout = KeyboardLayout::from_vial_json(&definition).unwrap();
+                result.layout.name = name.into();
+                result.layout.custom_keycodes.clear(); // No live bridge: isolate settings connection path.
+                result.supported_qmk_settings = vec![100, 101, 102, 103];
+                result.module_settings = EntropyApp::module_settings_from_definition(
+                    &definition,
+                    &result.supported_qmk_settings,
+                );
+                result
+                    .module_settings
+                    .values
+                    .extend([(100, 2), (101, 0), (102, 3), (103, 1)]);
+                result.macro_texts = vec![vec![1, 2, 3]; 85];
+                let (hid, recorder) = crate::hid::HidDevice::test_device();
+                let wire = value.clone();
+                recorder.respond_by(move |r| {
+                    if r[..4] == [0xfe, 0x0a, 101, 0] {
+                        let mut reply = [0; 32];
+                        reply[1] = *wire.lock().unwrap();
+                        Some(Ok(reply))
+                    } else if r[..4] == [0xfe, 0x0b, 101, 0] {
+                        *wire.lock().unwrap() = r[4];
+                        Some(Ok(*r))
+                    } else {
+                        None
+                    }
+                });
+                result.hid_device = Some(hid.into());
+                tx.send(ConnectTaskMessage::Done(Box::new(Ok(result))))
+                    .unwrap();
+                app.poll_connect(&ctx);
+                for _ in 0..500 {
+                    app.poll_settings_write(&ctx);
+                    if !app.hid_write_task_active() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let writes = recorder.requests();
+                assert_eq!(
+                    writes.iter().map(|r| r[1]).collect::<Vec<_>>(),
+                    if reconnect {
+                        vec![0x0a]
+                    } else {
+                        vec![0x0a, 0x0b, 0x0a]
+                    },
+                    "must GET, SET only if different, verified GET; {writes:?}"
+                );
+                assert_eq!(*value.lock().unwrap(), desired);
+                assert_eq!(app.module_settings.value(101), u16::from(desired));
+                assert_eq!(app.module_settings.value(100), 2);
+                assert_eq!(app.module_settings.value(102), 3);
+                assert_eq!(app.keycode_picker.macro_texts, vec![vec![1, 2, 3]; 85]);
+                assert!(!app.app_settings.layout_sync_enabled);
+            }
         }
     }
 
@@ -370,6 +591,31 @@ mod tests {
             requests.try_recv().is_err(),
             "unexpected automatic reconnect"
         );
+    }
+
+    #[test]
+    fn active_usb_timeout_does_not_retry_until_user_picks() {
+        let (mut app, ctx, requests) = connection_app();
+        let device = connection_device("A");
+        app.device_manager.replace_devices(vec![device.clone()]);
+        let (scan_tx, scans) = mpsc::channel();
+        app.test_device_scan_requests = Some(scan_tx);
+        app.start_connect(0);
+        let (_, tx) = requests.try_recv().unwrap();
+        let error = "HID helper timed out or disconnected during command";
+        tx.send(ConnectTaskMessage::Done(Box::new(Err(error.into()))))
+            .unwrap();
+        app.poll_connect(&ctx);
+        let (_, scan_result) = scans.try_recv().unwrap();
+        scan_result.send(Ok(vec![device.clone()])).unwrap();
+        app.poll_device_scan(&ctx);
+        assert_eq!(app.selected_device, None);
+        assert_eq!(app.status_msg, error);
+        assert!(requests.try_recv().is_err());
+        app.apply_device_scan_result(vec![device.clone()]);
+        assert!(requests.try_recv().is_err());
+        app.pick_device(0);
+        assert_eq!(requests.try_recv().unwrap().0.path, device.path);
     }
 
     #[test]
@@ -720,7 +966,12 @@ mod tests {
             .send(Ok(vec![connection_device("B"), connection_device("A")]))
             .unwrap();
         app.poll_device_scan(&ctx);
-        assert_eq!(app.selected_device, Some(0));
+        // The scan lists B first; the list keeps its rows and the selection B.
+        assert_eq!(
+            app.selected_device
+                .map(|index| app.device_manager.devices()[index].stable_identity()),
+            Some(connection_device("B").stable_identity())
+        );
         assert_eq!(app.current_device_name, "Current B");
         assert!(app.hid_device.is_some());
         assert!(requests.try_recv().is_err());
@@ -729,7 +980,11 @@ mod tests {
         app.poll_connect(&ctx);
         let (target, _new_a_tx) = requests.try_recv().unwrap();
         assert_eq!(target.serial_number, "A");
-        assert_eq!(app.selected_device, Some(1));
+        assert_eq!(
+            app.selected_device
+                .map(|index| app.device_manager.devices()[index].stable_identity()),
+            Some(target.stable_identity())
+        );
         assert!(app.hid_device.is_none());
         assert!(app.layout.is_none());
     }
@@ -959,6 +1214,22 @@ mod tests {
     }
 
     #[test]
+    fn cleared_local_layer_name_overrides_definition_but_missing_name_does_not() {
+        assert_eq!(
+            resolve_layer_names(&s(&["Base", "Fn"]), &[false, false], Some(&s(&[""])), 2),
+            s(&["", "Fn"]),
+        );
+    }
+
+    #[test]
+    fn cleared_firmware_layer_name_overrides_stale_local_name() {
+        assert_eq!(
+            resolve_layer_names(&s(&[""]), &[true], Some(&s(&["Old"])), 1),
+            s(&[""]),
+        );
+    }
+
+    #[test]
     fn resolve_prefers_firmware_names_even_when_default_looking() {
         // Firmware stored "Main" for layer 0; a stale local name must not win.
         let names = resolve_layer_names(
@@ -979,8 +1250,25 @@ mod tests {
             Some(&s(&["BASE", "LOWER", ""])),
             3,
         );
-        // Empty local name leaves the placeholder untouched.
-        assert_eq!(names, s(&["BASE", "LOWER", "2"]));
+        assert_eq!(names, s(&["BASE", "LOWER", ""]));
+    }
+
+    #[test]
+    fn resolve_restores_saved_names_over_named_definition_defaults() {
+        let definition = serde_json::json!({
+            "name": "Named layers",
+            "matrix": {"rows": 1, "cols": 1},
+            "layouts": {"keymap": [["0,0"]]},
+            "layer_names": ["Base", "Fn", "Symbols"]
+        });
+        let layout = crate::keyboard::KeyboardLayout::from_vial_json(&definition).unwrap();
+        let names = resolve_layer_names(
+            &layout.layer_names,
+            &[false, false, false],
+            Some(&s(&["Работа", "Навигация"])),
+            3,
+        );
+        assert_eq!(names, s(&["Работа", "Навигация", "Symbols"]));
     }
 
     #[test]
@@ -1126,12 +1414,23 @@ mod tests {
     }
 
     #[test]
-    fn sync_skips_matching_and_empty_names() {
+    fn cleared_imported_layer_name_is_written_to_firmware() {
+        let store = MockStore::new(&[200]).with_stored(200, "Old");
+        assert!(sync_layer_names_to_store(&store, &s(&[""]), 1).is_empty());
+        assert_eq!(store.writes.borrow().as_slice(), &[(200, String::new())]);
+        assert_eq!(store.stored.borrow()[&200], "");
+        store.writes.borrow_mut().clear();
+        assert!(sync_layer_names_to_store(&store, &s(&[""]), 1).is_empty());
+        assert!(store.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn sync_skips_matching_names_including_empty() {
         let store = MockStore::new(&[200, 201]).with_stored(201, "LOWER");
-        // Layer 0 empty (skipped, no read); layer 1 already matches (no write).
+        // Both already match, including the explicitly unnamed layer.
         let failed = sync_layer_names_to_store(&store, &s(&["", "LOWER"]), 2);
         assert!(failed.is_empty());
-        assert_eq!(store.reads.borrow().as_slice(), &[201]);
+        assert_eq!(store.reads.borrow().as_slice(), &[200, 201]);
         assert!(store.writes.borrow().is_empty());
     }
 
@@ -1216,9 +1515,8 @@ impl EntropyApp {
                 } else {
                     self.status_msg.clone()
                 };
-                let error = format!(
-                    "Connect timeout — RMK/Vial device did not finish loading while: {stage}"
-                );
+                let error =
+                    format!("Connect timeout — device did not finish loading while: {stage}");
                 log::warn!("{error}; retiring worker");
                 let reconnect = reconnect.clone();
                 let pending = self.pending_device_connect.take();
@@ -1242,7 +1540,7 @@ impl EntropyApp {
             }
         }
 
-        let (result, startup_failure, reconnect, obsolete) = match &mut self.connect_state {
+        let (result, startup_failure, reconnect, obsolete, request) = match &mut self.connect_state {
             ConnectState::Loading {
                 device,
                 rx,
@@ -1292,7 +1590,7 @@ impl EntropyApp {
                     }
                     ConnectTaskChannelState::Disconnected => Err("Connect thread died".to_owned()),
                 };
-                (result, startup_failure, reconnect.clone(), obsolete)
+                (result, startup_failure, reconnect.clone(), obsolete, cancel.clone())
             }
             ConnectState::Idle | ConnectState::SelectingDevice | ConnectState::Reconnecting(_) => {
                 return;
@@ -1323,8 +1621,9 @@ impl EntropyApp {
             return;
         }
 
-        match result {
+        match result.and_then(ConnectResult::require_live_transport) {
             Ok(mut r) => {
+                self.complete_indicator_reread(&request, r.hid_device.as_ref());
                 if let Some(reconnect) = reconnect.as_ref().filter(|_| self.layout.is_some()) {
                     self.preserve_deferred_snapshot_on_reconnect(&mut r, reconnect);
                 }
@@ -1359,10 +1658,11 @@ impl EntropyApp {
                     );
                 }
                 self.device_about_info = Some(r.about_info.clone());
+                self.battery_view_visible = false;
                 if !self.headless {
                     self.remember_connected_application_layout_device();
                 }
-                if staged_bluetooth_load {
+                if staged_bluetooth_load || r.about_info.battery_refresh_mode.is_view_driven() {
                     self.schedule_initial_battery_refresh();
                 } else {
                     self.schedule_battery_refresh_for_result(r.about_info.battery_halves);
@@ -1373,34 +1673,49 @@ impl EntropyApp {
                     .selected_device
                     .and_then(|idx| self.device_manager.devices().get(idx))
                 {
-                    self.device_display_names
-                        .insert(dev.display_name_cache_key(), r.device_name.clone());
+                    self.device_display_names.insert(
+                        dev.display_name_cache_key(),
+                        r.about_info
+                            .definition_product_name
+                            .unwrap_or(&r.device_name)
+                            .to_owned(),
+                    );
                 }
                 self.keycode_picker.tap_dance_entries = r.tap_dance_entries.clone();
                 self.keycode_picker.tap_dance_synced_entries = r.tap_dance_entries.clone();
                 self.combo_entries = r.combo_entries.clone();
                 self.combo_synced_entries = r.combo_entries.clone();
+                self.combo_undo_recovery = None;
                 self.combo_dirty = false;
                 self.combo_edit_revision = self.combo_edit_revision.wrapping_add(1);
                 self.combo_attempted_revision = None;
                 self.key_override_entries = r.key_override_entries.clone();
-                let mut invalid_modifier_triggers = 0;
-                for entry in &mut self.key_override_entries {
-                    if matches!(entry.trigger, 0x00E0..=0x00E7) && entry.options.enabled {
+                self.key_override_pending_slots.clear();
+                for (slot, entry) in self.key_override_entries.iter_mut().enumerate() {
+                    if entry.native.is_none()
+                        && matches!(
+                            entry.trigger,
+                            crate::keyboard::KeyBinding::Vial(0x00E0..=0x00E7)
+                        )
+                        && entry.options.enabled
+                    {
                         Self::normalize_key_override_entry(entry);
-                        invalid_modifier_triggers += 1;
+                        self.key_override_pending_slots.insert(slot, false);
                     }
                 }
-                if invalid_modifier_triggers > 0 {
+                self.key_override_dirty = !self.key_override_pending_slots.is_empty();
+                if self.key_override_dirty {
                     log::warn!(
-                        "Disabled {invalid_modifier_triggers} invalid Key Override modifier trigger(s)"
+                        "Disabled {} invalid Key Override modifier trigger(s)",
+                        self.key_override_pending_slots.len()
                     );
-                    self.key_override_dirty = true;
                 }
                 self.alt_repeat_entries = r.alt_repeat_entries.clone();
                 self.alt_repeat_names = load_alt_repeat_names(&self.current_device_name);
-                self.alt_repeat_names
-                    .resize(self.alt_repeat_entries.len(), String::new());
+                self.alt_repeat_descriptions = load_rule_descriptions(
+                    RuleMetadataFeature::AltRepeat,
+                    &self.current_device_name,
+                );
                 self.alt_repeat_undo_stack.clear();
                 self.selected_alt_repeat = 0;
                 self.alt_repeat_visible_count = if self.alt_repeat_entries.is_empty() {
@@ -1409,14 +1724,16 @@ impl EntropyApp {
                     1.min(self.alt_repeat_entries.len())
                 };
                 self.key_override_names = load_key_override_names(&self.current_device_name);
-                self.key_override_names
-                    .resize(self.key_override_entries.len(), String::new());
+                self.key_override_descriptions = load_rule_descriptions(
+                    RuleMetadataFeature::KeyOverride,
+                    &self.current_device_name,
+                );
                 self.key_override_visible_count = 1;
                 self.key_override_undo_stack.clear();
                 self.selected_key_override = 0;
                 self.combo_names = load_combo_names(&self.current_device_name);
-                self.combo_names
-                    .resize(self.combo_entries.len(), String::new());
+                self.combo_descriptions =
+                    load_rule_descriptions(RuleMetadataFeature::Combo, &self.current_device_name);
                 self.combo_colors = load_combo_colors(&self.current_device_name);
                 migrate_legacy_combo_default_colors(&mut self.combo_colors);
                 normalize_combo_colors(&mut self.combo_colors, self.combo_entries.len());
@@ -1445,7 +1762,7 @@ impl EntropyApp {
                     .enumerate()
                     .filter(|(i, combo)| {
                         !combo.output.is_no()
-                            || combo.keys.iter().any(|&k| k != 0)
+                            || combo.trigger_bindings().any(|binding| !binding.is_no())
                             || combo.layer.is_some()
                             || self
                                 .combo_names
@@ -1460,6 +1777,7 @@ impl EntropyApp {
                 self.selected_combo = self
                     .selected_combo
                     .min(self.combo_visible_count.saturating_sub(1));
+                self.keycode_picker.reset_macro_editor();
                 self.keycode_picker.macro_count = r.macro_texts.len();
                 self.keycode_picker.macro_texts = r.macro_texts.clone();
                 let mut macro_metadata = load_macro_metadata(&self.current_device_name);
@@ -1468,15 +1786,20 @@ impl EntropyApp {
                 self.keycode_picker.macro_descriptions = macro_metadata.descriptions;
                 self.keycode_picker.macro_metadata_dirty = false;
                 self.keycode_picker.supports_macro_ext_keycodes = r.supports_macro_ext_keycodes;
+                self.keycode_picker.supports_universal_macros = r.vial_features.universal_macros;
                 self.keycode_picker.supports_rmk_native_key_actions =
                     r.supports_rmk_native_key_actions;
+                self.keycode_picker.supports_universal_numero = r.supports_universal_numero;
                 self.keycode_picker.supports_universal_symbols = r.supports_universal_symbols;
                 self.keycode_picker.supports_universal_russian_letters =
                     r.supports_universal_russian_letters;
+                self.keycode_picker.supports_extended_russian_letters =
+                    r.supports_extended_russian_letters;
                 self.keycode_picker.supports_rmk_native_combo_output =
                     r.supports_rmk_native_combo_output;
                 self.keycode_picker.supports_rmk_native_tap_dance_actions =
                     r.supports_rmk_native_tap_dance_actions;
+                self.keycode_picker.magic_keycodes = r.magic_keycodes;
                 self.supports_rmk_combo_layers = r.supports_rmk_combo_layers;
                 self.keycode_picker.macro_ext_keycodes_disabled_reason =
                     r.macro_ext_keycodes_disabled_reason;
@@ -1490,13 +1813,29 @@ impl EntropyApp {
                 let connected_display_name = self
                     .selected_device
                     .and_then(|idx| self.device_manager.devices().get(idx))
-                    .map(|device| device.display_name_with_transport(&r.device_name))
+                    .map(|device| {
+                        device.display_name_with_transport(
+                            r.about_info
+                                .definition_product_name
+                                .unwrap_or(&r.device_name),
+                        )
+                    })
                     .unwrap_or_else(|| r.device_name.clone());
                 self.status_msg = format!("Connected: {connected_display_name}");
+
+                self.confirmed_firmware_layer_names = r
+                    .layer_names_from_firmware
+                    .iter()
+                    .take(16)
+                    .enumerate()
+                    .fold(0u16, |mask, (layer, confirmed)| {
+                        mask | if *confirmed { 1u16 << layer } else { 0 }
+                    });
 
                 // Load per-device layer names.
                 let device_name = r.device_name.clone();
                 let local_layer_names = load_saved_layer_names(&device_name);
+                self.layer_names_from_firmware = r.layer_names_from_firmware.clone();
                 self.layer_names = resolve_layer_names(
                     &r.layout.layer_names,
                     &r.layer_names_from_firmware,
@@ -1523,58 +1862,65 @@ impl EntropyApp {
                 let ak820_profile = r
                     .hid_device
                     .as_ref()
-                    .is_some_and(crate::hid::HidDevice::is_ak820_session);
+                    .is_some_and(crate::device_session::DeviceSession::is_ak820_session);
                 self.keycode_picker.ak820_profile = ak820_profile;
                 self.keycode_picker.ak820_combo_caps_word = r
                     .hid_device
                     .as_ref()
-                    .and_then(crate::hid::HidDevice::ak820_image)
+                    .and_then(crate::device_session::DeviceSession::ak820_image)
                     .is_some_and(|i| i.valid_combo([4, 5, 0, 0], 0x7c73));
                 let ak820_image = r
                     .hid_device
                     .as_ref()
-                    .and_then(crate::hid::HidDevice::ak820_image);
-                let current_profile = ak820_image.and_then(crate::ak820::ImageContract::profile);
-                self.keycode_picker.ak820_beta1_keycodes = current_profile.map(|_| {
-                    use crate::app::ak820_beta1_profiles::KeycodeSource as Source;
-                    use crate::keycode_picker::Ak820Beta1KeycodeSource as Picker;
-                    [
-                        (Source::Matrix, Picker::Matrix),
-                        (Source::Encoder, Picker::Encoder),
-                        (Source::Macro, Picker::Macro),
-                        (Source::MacroTap, Picker::MacroTap),
-                        (Source::MacroDown, Picker::MacroDown),
-                        (Source::MacroUp, Picker::MacroUp),
-                    ]
-                    .into_iter()
-                    .map(|(source, picker)| {
-                        let codes = (u16::MIN..=u16::MAX)
-                            .filter(|&code| {
-                                ak820_image.is_some_and(|image| image.assignable(code, source))
-                            })
-                            .collect();
-                        (picker, codes)
+                    .and_then(crate::device_session::DeviceSession::ak820_image);
+                self.ak820_connected_image = ak820_image.and_then(|image| {
+                    let device = self.device_manager.devices().get(self.selected_device?)?;
+                    Some(super::ak820_status::ConnectedImage {
+                        generation: self.connection_generation,
+                        device: device.clone(),
+                        image,
+                        key_behavior: r.ak820_key_behavior.take(),
                     })
-                    .collect()
                 });
+                self.keycode_picker.ak820_key_overrides_supported = ak820_image
+                    .and_then(crate::ak820::ImageContract::matrix_profile)
+                    .is_some_and(|matrix| matrix.capabilities.dynamic_entries.key_overrides > 0)
+                    && !self.key_override_entries.is_empty();
+                self.keycode_picker.ak820_image = ak820_image;
                 self.keycode_picker
-                    .set_ak820_beta1_source(crate::keycode_picker::Ak820Beta1KeycodeSource::Matrix);
-                self.keycode_picker.ak820_beta1_profile_revision = self
+                    .set_ak820_source(crate::keycode_picker::Ak820KeycodeSource::Matrix);
+                self.keycode_picker.ak820_contract_revision = self
                     .keycode_picker
-                    .ak820_beta1_profile_revision
+                    .ak820_contract_revision
                     .wrapping_add(1);
                 self.keycode_picker.supports_compact_leader =
                     ak820_image.is_some_and(|image| image.has_feature("leader"));
                 self.keycode_picker.supports_compact_dynamic_macros =
                     ak820_image.is_some_and(|image| image.has_feature("dynamic-macros"));
+                // Populate picker from this connection's evidence only.
+                self.keycode_picker.action_firmware = r.vial_features.action_firmware;
+                self.keycode_picker.action_evidence = r.vial_features.action_evidence;
+                self.keycode_picker.rynk_board = r.layout.firmware == FirmwareProtocol::Rynk;
+                self.keycode_picker.lighting_backend =
+                    crate::action_support::LightingBackend::from_descriptor(
+                        r.layout.lighting_mode.as_deref(),
+                    );
                 self.keycode_picker.supports_rgb =
                     r.layout.supports_rgb || self.rgb_settings.supported;
                 self.keycode_picker.supports_macro = self.keycode_picker.macro_count > 0;
                 self.keycode_picker.supports_tap_dance = !r.tap_dance_entries.is_empty();
                 // Mouse keycodes are assignable through the keymap even when a
                 // firmware does not expose Vial/QMK mouse-key settings.
-                self.keycode_picker.supports_mouse_keys = !ak820_profile
-                    || ak820_image.is_some_and(|image| image.has_feature("mouse-keys"));
+                self.keycode_picker.supports_mouse_keys = if ak820_profile {
+                    ak820_image.is_some_and(|image| image.has_feature("mouse-keys"))
+                } else {
+                    self.mouse_keys_settings.supported
+                        || matches!(
+                            r.vial_features.action_firmware,
+                            crate::action_support::FirmwareFamily::Rmk
+                                | crate::action_support::FirmwareFamily::Rynk
+                        )
+                };
                 self.keycode_picker.supports_combo = !self.combo_entries.is_empty();
                 self.keycode_picker.supports_auto_shift = r.supported_qmk_settings.contains(&4);
                 self.keycode_picker.supports_caps_word = r.vial_features.caps_word;
@@ -1585,6 +1931,9 @@ impl EntropyApp {
                     r.vial_features.persistent_default_layer;
                 self.keycode_picker.layer_count = r.layout.layers.len().max(1);
                 self.keycode_picker.tap_dance_names = load_tap_dance_names(&device_name);
+                self.keycode_picker.tap_dance_descriptions =
+                    load_tap_dance_descriptions(&device_name);
+                self.keycode_picker.tap_dance_metadata_dirty = false;
                 // Vial GUI maps customKeycodes to USER00.. at QK_KB + index.
                 // Protocol v6: QK_KB = 0x7E00. Do not use QK_USER (0x7E40):
                 // assigning those values writes the wrong keycodes to firmware.
@@ -1622,10 +1971,21 @@ impl EntropyApp {
                 self.shared_hid_output = r
                     .hid_device
                     .as_ref()
+                    .and_then(crate::device_session::DeviceSession::as_vial)
                     .and_then(crate::hid::HidDevice::shared_output);
                 self.hid_device = r.hid_device;
                 self.supported_qmk_settings = r.supported_qmk_settings;
                 self.deferred_device_load = r.deferred_load;
+                if !r.rynk_read_losses.is_empty() {
+                    let language = self.app_settings.language;
+                    self.import_report_title =
+                        crate::i18n::tr_catalog(language, "rynk_read.title").into();
+                    self.import_report_body = crate::rynk::dynamic::describe_dynamic_losses(
+                        language,
+                        &r.rynk_read_losses,
+                    );
+                    self.import_report_open = true;
+                }
 
                 // A headless export only reads: no display preset write-back,
                 // no clock/layout bridges left running on the keyboard.
@@ -1639,6 +1999,15 @@ impl EntropyApp {
                         // the current snapshot and explicitly request a full resend.
                         self.update_application_layout_runtime();
                         self.force_current_application_layout_resend();
+                        // Lend the HID owner only after normal connection setup has finished.
+                        if let Some((group, field)) = self.qmk_universal_field(101) {
+                            // Device setting, not a Live EN/RU toggle or global Ctrl/GUI swap.
+                            self.write_module_setting_value(
+                                group,
+                                &field,
+                                u16::from(cfg!(target_os = "macos")),
+                            );
+                        }
                     }
                 }
 
@@ -1650,6 +2019,10 @@ impl EntropyApp {
                 );
             }
             Err(e) => {
+                if super::device_connection::connection_permission_denied(&e) {
+                    self.show_connection_failure(e);
+                    return;
+                }
                 if let Some(reconnect) = reconnect {
                     self.schedule_bluetooth_reconnect_retry(reconnect, &e);
                     return;
@@ -1678,6 +2051,8 @@ impl EntropyApp {
                 if crate::hid::is_disconnect_error_message(&e) {
                     self.selected_device = None;
                     self.clear_connected_keyboard_state(e);
+                    self.connection_failure =
+                        Some((self.connection_generation, ConnectionFailure::Failed));
                     self.start_device_scan();
                     return;
                 }
@@ -1706,7 +2081,10 @@ impl EntropyApp {
     /// never a masked transport error.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn write_layer_names_to_firmware(&self, names: &[String]) -> Vec<usize> {
-        if self.firmware != FirmwareProtocol::Vial {
+        if !matches!(
+            self.firmware,
+            FirmwareProtocol::Vial | FirmwareProtocol::Rynk
+        ) {
             return Vec::new();
         }
         let Some(dev) = &self.hid_device else {
@@ -1735,7 +2113,7 @@ pub(super) trait LayerNameStore {
 /// setting ids the firmware advertised during connect.
 #[cfg(not(target_arch = "wasm32"))]
 struct HidLayerNameStore<'a> {
-    dev: &'a crate::hid::HidDevice,
+    dev: &'a crate::device_session::DeviceSession,
     supported: &'a [u16],
 }
 
@@ -1766,9 +2144,6 @@ pub(super) fn sync_layer_names_to_store<S: LayerNameStore>(
     for (layer, name) in names.iter().enumerate().take(layer_count) {
         let qsid = 200 + layer as u16;
         let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
         if !store.is_supported(qsid) {
             // Firmware exposes no storage for this layer name; nothing to persist.
             continue;
@@ -1777,16 +2152,14 @@ pub(super) fn sync_layer_names_to_store<S: LayerNameStore>(
             Ok(current) if current == name => {}
             Ok(_) => {
                 if let Err(e) = store.set_string(qsid, name) {
-                    log::warn!(
-                        "Vial set_qmk_setting_string failed while syncing layer {layer}: {e}"
-                    );
+                    log::warn!("set_qmk_setting_string failed while syncing layer {layer}: {e}");
                     failed.push(layer);
                 }
             }
             Err(e) => {
                 // The id is advertised as supported, so a read error is a real
                 // transport failure, not missing storage — surface it.
-                log::warn!("Vial get_qmk_setting_string failed while syncing layer {layer}: {e}");
+                log::warn!("get_qmk_setting_string failed while syncing layer {layer}: {e}");
                 failed.push(layer);
             }
         }
@@ -1796,6 +2169,7 @@ pub(super) fn sync_layer_names_to_store<S: LayerNameStore>(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod qa_followup_reconnect {
+    use super::super::device_deferred_load::DeferredLoadPayload;
     use super::super::vial_hid_task::{VialHidOperation, VialHidTaskStart};
     use super::*;
 
@@ -1822,10 +2196,11 @@ mod qa_followup_reconnect {
     fn result(device: &crate::device::Device, keyboard_id: u64) -> ConnectResult {
         let (hid, _) = crate::hid::HidDevice::test_device();
         ConnectResult {
+            ak820_key_behavior: None,
             device_name: device.name.clone(),
             keyboard_id,
             vial_unlock_status: Default::default(),
-            hid_device: Some(hid),
+            hid_device: Some(hid.into()),
             layout: layout(),
             layer_count: 1,
             about_info: DeviceAboutInfo {
@@ -1836,10 +2211,13 @@ mod qa_followup_reconnect {
             macro_texts: Default::default(),
             supports_macro_ext_keycodes: Default::default(),
             supports_rmk_native_key_actions: Default::default(),
+            supports_universal_numero: false,
             supports_universal_symbols: Default::default(),
             supports_universal_russian_letters: Default::default(),
+            supports_extended_russian_letters: false,
             supports_rmk_native_combo_output: Default::default(),
             supports_rmk_native_tap_dance_actions: Default::default(),
+            magic_keycodes: crate::keycode::QMK_MAGIC_KEYCODE_ALL_MASK,
             supports_rmk_combo_layers: Default::default(),
             macro_ext_keycodes_disabled_reason: Default::default(),
             tap_dance_entries: Default::default(),
@@ -1865,6 +2243,7 @@ mod qa_followup_reconnect {
             layer_names_from_firmware: Default::default(),
             supported_qmk_settings: Default::default(),
             deferred_load: Default::default(),
+            rynk_read_losses: Vec::new(),
         }
     }
     fn poll_upload(app: &mut EntropyApp, ctx: &egui::Context) {
@@ -1887,7 +2266,7 @@ mod qa_followup_reconnect {
             0,
             crate::hid::TestHidFault::Disconnect,
         )));
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         let p = &mut app.display_settings.pictograms;
         p.loaded = true;
         p.supported = Some(true);
@@ -1931,12 +2310,8 @@ mod qa_followup_reconnect {
         assert!(matches!(app.connect_state, ConnectState::Idle));
     }
 
-    #[test]
-    fn uncertain_layer_name_is_not_reused_by_reconnect_snapshot() {
-        let _storage = crate::app::app_storage::ScopedTempConfig::new();
-        let ctx = egui::Context::default();
-        let (mut app, reconnect) = failed_upload(&ctx);
-        let context = DeferredDeviceLoadContext {
+    fn reconnect_layer_context() -> DeferredDeviceLoadContext {
+        DeferredDeviceLoadContext {
             json: std::sync::Arc::new(serde_json::json!({})),
             supported_qmk_settings: std::sync::Arc::new(vec![201]),
             definition_fingerprint: 7,
@@ -1957,12 +2332,63 @@ mod qa_followup_reconnect {
             rgb_supported: false,
             lighting_mode: None,
             supports_rmk_native_key_actions: false,
+            supports_universal_numero: false,
             supports_universal_symbols: false,
             supports_universal_russian_letters: false,
+            supports_extended_russian_letters: false,
             supports_rmk_native_combo_output: false,
             supports_rmk_native_tap_dance_actions: false,
             supports_rmk_combo_layers: false,
-        };
+        }
+    }
+
+    #[test]
+    fn staged_reconnect_preserves_confirmed_layer_name_provenance() {
+        for firmware_name in [Some("FirmwareCustom"), Some(""), None] {
+            let _storage = crate::app::app_storage::ScopedTempConfig::new();
+            let ctx = egui::Context::default();
+            let mut app = EntropyApp::new_inert_for_test();
+            let keyboard = device("a");
+            app.device_manager.replace_devices(vec![keyboard.clone()]);
+            app.selected_device = Some(0);
+            app.current_keyboard_id = Some(7);
+            let mut initial = result(&keyboard, 7);
+            initial.layout.layers.resize(2, vec![0u16.into()]);
+            initial.layout.layer_names = vec!["Zero".into(), "Definition".into()];
+            app.layer_names = initial.layout.layer_names.clone();
+            app.layout = Some(initial.layout);
+            app.deferred_device_load = DeferredDeviceLoadState::staged(reconnect_layer_context());
+            app.finish_deferred_device_load(DeferredLoadPayload::Layer {
+                layer: 1,
+                keymap: vec![0],
+                native_actions: vec![],
+                encoders: vec![],
+                firmware_name: firmware_name.map(str::to_owned),
+            });
+            save_layer_names(&["Zero".into(), "Old".into()], &keyboard.name);
+            let mut fresh = result(&keyboard, 7);
+            fresh.layer_count = 2;
+            fresh.layout.layers.resize(2, vec![0u16.into()]);
+            fresh.layout.layer_names = vec!["Zero".into(), "Definition".into()];
+            fresh.layer_names_from_firmware = vec![true, false];
+            fresh.deferred_load = DeferredDeviceLoadState::staged(reconnect_layer_context());
+            let reconnect = BluetoothReconnectState::new(keyboard.stable_identity(), keyboard.name);
+            complete(&mut app, &ctx, fresh, Some(reconnect));
+            assert_eq!(app.layer_names[1], firmware_name.unwrap_or("Old"));
+            assert_eq!(app.layer_names_from_firmware[1], firmware_name.is_some());
+            assert_eq!(
+                app.deferred_device_load.layer_status(1),
+                DeferredLoadStatus::Loaded
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_layer_name_is_not_reused_by_reconnect_snapshot() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let ctx = egui::Context::default();
+        let (mut app, reconnect) = failed_upload(&ctx);
+        let context = reconnect_layer_context();
         app.deferred_device_load = DeferredDeviceLoadState::staged(context.clone());
         app.deferred_device_load
             .set_layer_status(1, DeferredLoadStatus::Loaded);
@@ -1977,7 +2403,7 @@ mod qa_followup_reconnect {
                 None
             }
         });
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         let request = super::super::vial_hid_task::LayerNameWrite {
             device: device("a"),
             device_key: "reconnect-name".into(),
@@ -2032,7 +2458,7 @@ mod qa_followup_reconnect {
         let confirmed = PictogramLibrary::default();
         let (hid, recorder) = crate::hid::HidDevice::test_device();
         recorder.respond_with(test_pictogram_read_responses(&confirmed));
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         assert!(matches!(
             app.start_vial_hid_operation(
                 &ctx,

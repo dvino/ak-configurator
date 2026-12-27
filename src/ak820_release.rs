@@ -3,22 +3,33 @@
 //! implied: fresh per-operation confirmation belongs to the installer.
 use crate::ak820_image_pack::{default_nvm, read_symbols, EntryMode};
 use crate::ak820_settings_backup::{sha256, BackupResult};
-use crate::app::ak820_beta1_profiles::{self as beta, ProfileId};
+#[cfg(test)]
+use crate::app::ak820_profile as beta;
+use crate::app::ak820_profile::ProfileId;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 const RELEASE_CATALOG: &str = include_str!("../assets/ak820/beta3-release-catalog.json");
+#[cfg(test)]
 const RELEASE_SHA256: &str = "bf1ce6f0287131bbe9a2d80dbb245c6be9eda3d31436451cda91a4b29e82bb42";
 #[cfg(test)]
 const RELEASE_PAGE: &str = "https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.3";
+#[cfg(test)]
 const MANIFEST_SHA256: &str = "6495d6c075807362453a4831600b58779da98b0dc1d38f37cff9e9227a6b6159";
+#[cfg(test)]
 const BETA4_1_RELEASE: &str = beta::BETA4_1_RELEASE;
+#[cfg(test)]
 const BETA4_1_CATALOG: &str = include_str!("../assets/ak820/beta4.1-release-catalog.json");
+#[cfg(test)]
 const BETA4_1_CATALOG_SHA256: &str =
     "5ec2dbddfb2d66d2afa13a408f0365d2474d8f94866f700d65d124eeb13f05c1";
+#[cfg(test)]
 const BETA5_CATALOG: &str = include_str!("../assets/ak820/beta5-release-catalog.json");
+#[cfg(test)]
 const BETA5_CATALOG_SHA256: &str =
     "9a033d944db3282120df5b68c0c0c2a3c3a370d103e9482b95c66d673a43882d";
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum InstallerRelease {
     Beta3,
@@ -27,6 +38,7 @@ pub(crate) enum InstallerRelease {
     Beta5,
 }
 
+#[cfg(test)]
 impl InstallerRelease {
     pub(crate) fn image(self, profile: ProfileId) -> crate::ak820::ImageContract {
         match self {
@@ -56,9 +68,9 @@ impl InstallerRelease {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleaseObservation {
-    #[serde(default = "legacy_release")]
+    #[serde(default)]
     pub(crate) release: String,
-    #[serde(default = "legacy_catalog")]
+    #[serde(default)]
     pub(crate) catalog_sha256: String,
     #[serde(default)]
     pub(crate) published: bool,
@@ -68,20 +80,29 @@ pub(crate) struct ReleaseObservation {
     #[serde(default)]
     blocked_pins: std::collections::BTreeMap<String, String>,
 }
-fn legacy_release() -> String {
-    "v0.6.0-beta.2".into()
-}
-fn legacy_catalog() -> String {
-    "2ede283a4bf1acfaca237b80d221fc23ba81426ed647aeb4d62474f82e221a73".into()
-}
 impl ReleaseObservation {
     #[cfg(test)]
     pub(crate) fn blocks_current_release(&self) -> bool {
         self.blocks(beta::BETA_RELEASE, RELEASE_SHA256)
     }
+    #[cfg(test)]
     pub(crate) fn blocks_selected(&self, selected: InstallerRelease) -> bool {
         self.blocks(selected.version(), selected.catalog_sha256())
     }
+    /// Display only. A successful old check is never authority for a new build.
+    #[cfg(test)]
+    pub(crate) fn checked_date(&self, selected: InstallerRelease) -> Option<chrono::NaiveDate> {
+        if self.release != selected.version()
+            || self.catalog_sha256 != selected.catalog_sha256()
+            || !self.published
+            || self.blocks_selected(selected)
+        {
+            return None;
+        }
+        let at = chrono::DateTime::parse_from_rfc3339(self.checked_at.as_deref()?).ok()?;
+        Some(at.with_timezone(&chrono::Utc).date_naive())
+    }
+
     fn blocks(&self, release: &str, catalog: &str) -> bool {
         (self.release == release
             && self.catalog_sha256 == catalog
@@ -107,6 +128,7 @@ impl ReleaseObservation {
             }
         }
         // This bundled tag is independently known to be published; absence is withdrawal.
+        #[cfg(test)]
         if newer.release == beta::BETA_RELEASE && newer.catalog_sha256 == RELEASE_SHA256 {
             newer.published = true;
         }
@@ -132,6 +154,78 @@ pub(crate) struct ReleaseAdmission {
     packed_code_sha256: String,
 }
 
+/// Every live update requires a reviewed, directed pair. Entries are compiled
+/// from the approved release, never from USB, user files or network metadata.
+/// The single beta.6 candidate has no approved successor or transfer path.
+struct ApprovedUpdate {
+    source: crate::ak820::ImageContract,
+    target: crate::ak820::ImageContract,
+    version: &'static str,
+    catalog_sha256: &'static str,
+    ihx: &'static str,
+    symbols: &'static str,
+}
+const APPROVED_UPDATES: &[ApprovedUpdate] = &[];
+
+pub(crate) fn transition_allowed(
+    from: crate::ak820::ImageContract,
+    to: crate::ak820::ImageContract,
+) -> bool {
+    from != to && ReleaseAdmission::update(from).is_ok_and(|entry| entry.image() == to)
+}
+
+impl ReleaseAdmission {
+    pub(crate) fn update(source: crate::ak820::ImageContract) -> BackupResult<Self> {
+        use crate::ak820::ImageContract;
+        if source != ImageContract::Beta6
+            || !source.backup_authorized()
+            || !crate::ak820_current::FLASHING_AUTHORIZED
+        {
+            return Err("No approved update for this keyboard".into());
+        }
+        let mut matches = APPROVED_UPDATES
+            .iter()
+            .filter(|entry| entry.source == source);
+        let entry = matches
+            .next()
+            .ok_or("No approved update for this keyboard")?;
+        if matches.next().is_some()
+            || entry.target == source
+            || entry.target.profile() != Some(ProfileId::Main)
+        {
+            return Err("No unique approved update".into());
+        }
+        let row = entry
+            .target
+            .matrix_profile()
+            .ok_or("Missing exact target")?;
+        let identity = row
+            .settings_identity
+            .as_ref()
+            .ok_or("Missing exact target settings")?;
+        if !row.release_approved
+            || !row.installable
+            || identity.ihx_sha256 != row.identity.ihx_sha256
+            || sha256(entry.ihx.as_bytes()) != identity.ihx_sha256
+            || sha256(entry.symbols.as_bytes()) != row.identity.map_sha256
+            || entry.catalog_sha256.len() != 64
+            || !entry.catalog_sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("Unapproved or inconsistent update metadata".into());
+        }
+        Ok(Self {
+            profile: ProfileId::Main,
+            image: entry.target,
+            version: entry.version,
+            metadata_sha256: entry.catalog_sha256,
+            ihx_sha256: identity.ihx_sha256.clone(),
+            packed_code_sha256: identity.code_sha256.clone(),
+        })
+    }
+}
+
+/// Historical, offline catalog fixtures are kept out of the shipped application.
+#[cfg(test)]
 /// Proof that a future beta.4.1 descriptor explicitly authorizes this exact
 /// image. The current pinned beta.4 catalog is intentionally not admitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +239,7 @@ pub(crate) struct Beta4InstallAuthorization {
 /// Validate a separately pinned beta.4.1 release catalog against the image
 /// selected from its pinned matrix. Callers must supply the expected catalog
 /// digest from the source pin; test fixtures use synthetic metadata only.
+#[cfg(test)]
 pub(crate) fn authorize_beta4_1_image(
     catalog_bytes: &[u8],
     expected_catalog_sha256: &str,
@@ -197,6 +292,7 @@ pub(crate) fn authorize_beta4_1_image(
     })
 }
 
+#[cfg(test)]
 impl ReleaseAdmission {
     pub(crate) fn selected(
         release: InstallerRelease,
@@ -367,6 +463,8 @@ impl ReleaseAdmission {
             packed_code_sha256: exact.code_sha256.clone(),
         })
     }
+}
+impl ReleaseAdmission {
     pub(crate) fn image(&self) -> crate::ak820::ImageContract {
         self.image
     }
@@ -414,12 +512,30 @@ impl ReleaseAdmission {
     }
 }
 
+pub(crate) fn sources_for_image(
+    image: crate::ak820::ImageContract,
+) -> BackupResult<(&'static str, &'static str)> {
+    if let Some(release) = APPROVED_UPDATES
+        .iter()
+        .find(|r| r.target == image && transition_allowed(r.source, image))
+    {
+        return Ok((release.ihx, release.symbols));
+    }
+    #[cfg(test)]
+    if image != crate::ak820::ImageContract::Beta6 {
+        return archived_sources(image);
+    }
+    Err("No approved public source for this image".into())
+}
+
 /// Only these immutable public linked sources are bundled. OEM reference bytes
 /// are supplied locally by the user and never included in the application.
+#[cfg(test)]
 pub(crate) fn bundled_sources(profile: ProfileId) -> BackupResult<(&'static str, &'static str)> {
     sources_for_image(crate::ak820::ImageContract::Beta3(profile))
 }
-pub(crate) fn sources_for_image(
+#[cfg(test)]
+fn archived_sources(
     image: crate::ak820::ImageContract,
 ) -> BackupResult<(&'static str, &'static str)> {
     let profile = image
@@ -507,6 +623,7 @@ pub(crate) fn sources_for_image(
     }
     Ok((ihx, map))
 }
+#[cfg(test)]
 pub(crate) fn bundled_defaults(profile: ProfileId) -> BackupResult<Vec<u8>> {
     defaults_for_image(crate::ak820::ImageContract::Beta3(profile))
 }
@@ -517,7 +634,20 @@ pub(crate) fn bundled_defaults_for_image(
 }
 pub(crate) fn defaults_for_image(image: crate::ak820::ImageContract) -> BackupResult<Vec<u8>> {
     let (ihx, map) = sources_for_image(image)?;
-    let mut nvm = default_nvm(ihx, &read_symbols(map)?)?;
+    let nvm = default_nvm(ihx, &read_symbols(map)?)?;
+    #[cfg(test)]
+    let nvm = {
+        let mut nvm = nvm;
+        if image != crate::ak820::ImageContract::Beta6 {
+            // Historical packer vectors used reversed encoder storage. Keep
+            // those original hashes without changing the current defaults.
+            for pair in nvm[0x640..0x648].as_chunks_mut::<4>().0 {
+                pair.rotate_left(2);
+            }
+        }
+        nvm
+    };
+    #[cfg(test)]
     if matches!(image, crate::ak820::ImageContract::Beta5(_)) {
         // The pinned official schema02-to-03 migration calls settings_record()
         // with its default version 2. The target may subsequently model its
@@ -525,7 +655,9 @@ pub(crate) fn defaults_for_image(image: crate::ak820::ImageContract) -> BackupRe
         let record = crate::ak820_qs_versioned_offline::SettingsRecord::defaults(
             crate::ak820_qs_versioned_offline::RecordVersion::V2,
         )?;
+        let mut nvm = nvm;
         nvm[0x6a8..0x6c0].copy_from_slice(&record.encode());
+        return Ok(nvm);
     }
     Ok(nvm)
 }
@@ -597,6 +729,7 @@ pub(crate) fn bundled_payload_from_project(
     Ok(candidate.bytes().to_vec())
 }
 
+#[cfg(test)]
 #[derive(Deserialize)]
 struct ApiRelease {
     tag_name: String,
@@ -605,6 +738,7 @@ struct ApiRelease {
     prerelease: bool,
     assets: Vec<ApiAsset>,
 }
+#[cfg(test)]
 #[derive(Deserialize)]
 struct ApiAsset {
     name: String,
@@ -617,6 +751,7 @@ struct ApiAsset {
 fn observe_api(bytes: &[u8], checked_at: String) -> BackupResult<ReleaseObservation> {
     observe_selected_api(InstallerRelease::Beta3, bytes, checked_at)
 }
+#[cfg(test)]
 fn observe_selected_api(
     selected: InstallerRelease,
     bytes: &[u8],
@@ -708,58 +843,6 @@ fn observe_selected_api(
     })
 }
 
-/// Explicit user-triggered metadata request. Never sends ROM, settings, device
-/// identifiers or credentials; never downloads/runs firmware or opens HID.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn check_bundled_release(
-    selected: InstallerRelease,
-) -> BackupResult<ReleaseObservation> {
-    use std::io::Read;
-    let checked_at = chrono::Utc::now().to_rfc3339();
-    let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(15))
-        .redirects(0)
-        .build();
-    let response = match agent
-        .get(&format!(
-            "https://api.github.com/repos/dvino/ak820/releases/tags/{}",
-            selected.version()
-        ))
-        .set("Accept", "application/vnd.github+json")
-        .set("User-Agent", "AK-Configurator-release-check")
-        .call()
-    {
-        Ok(response) => response,
-        Err(ureq::Error::Status(404 | 410, _)) => {
-            return Ok(ReleaseObservation {
-                release: selected.version().into(),
-                catalog_sha256: match selected {
-                    InstallerRelease::Beta3 => RELEASE_SHA256,
-                    InstallerRelease::Beta4_1 => BETA4_1_CATALOG_SHA256,
-                    InstallerRelease::Beta5 => BETA5_CATALOG_SHA256,
-                }
-                .into(),
-                published: true,
-                checked_at: Some(checked_at),
-                blocked: true,
-                reason: Some("Bundled published release is no longer available".into()),
-                blocked_pins: Default::default(),
-            });
-        }
-        Err(_) => return Err("Release check is unavailable; last known status is retained".into()),
-    };
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(512 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Release response read failed")?;
-    if bytes.len() > 512 * 1024 {
-        return Err("Release response exceeds the allowed size".into());
-    }
-    observe_selected_api(selected, &bytes, checked_at)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,6 +861,33 @@ mod tests {
             );
             assert_eq!(admitted.metadata_sha256(), BETA5_CATALOG_SHA256);
         }
+    }
+
+    #[test]
+    fn status_date_only_describes_a_matching_unblocked_release() {
+        let target = InstallerRelease::Beta5;
+        let mut observation = ReleaseObservation {
+            release: target.version().to_owned(),
+            catalog_sha256: target.catalog_sha256().to_owned(),
+            published: true,
+            checked_at: Some("2026-11-02T00:31:53Z".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            observation.checked_date(target).unwrap().to_string(),
+            "2026-11-02"
+        );
+        assert!(observation
+            .checked_date(InstallerRelease::Beta4_1)
+            .is_none());
+        observation.blocked = true;
+        assert!(observation.checked_date(target).is_none());
+        observation.blocked = false;
+        observation.checked_at = Some("invalid".into());
+        assert!(observation.checked_date(target).is_none());
+        observation.checked_at = Some("2026-11-02T00:31:53Z".into());
+        observation.catalog_sha256.clear();
+        assert!(observation.checked_date(target).is_none());
     }
 
     #[test]

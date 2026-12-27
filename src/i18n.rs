@@ -1,3 +1,9 @@
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Language {
@@ -78,28 +84,55 @@ fn windows_user_locale_tag() -> Option<String> {
     String::from_utf16(&buffer[..len as usize - 1]).ok()
 }
 
-// Stable references identify the only two catalogs eligible for indexing.
-static EN_CATALOG: &str = include_str!("../i18n/en.toml");
-static RU_CATALOG: &str = include_str!("../i18n/ru.toml");
+type Catalog = HashMap<String, &'static str>;
+
+static EN_CATALOG: LazyLock<Catalog> =
+    LazyLock::new(|| index_catalog(include_str!("../i18n/en.toml")));
+static RU_CATALOG: LazyLock<Catalog> =
+    LazyLock::new(|| index_catalog(include_str!("../i18n/ru.toml")));
 
 pub fn tr_catalog(language: Language, key: &'static str) -> &'static str {
     let lookup_key = static_catalog_key(key).unwrap_or(key);
     let translated = match language {
-        Language::English => catalog_lookup(EN_CATALOG, lookup_key),
-        Language::Russian => catalog_lookup(RU_CATALOG, lookup_key),
+        Language::English => catalog_lookup(&EN_CATALOG, lookup_key),
+        Language::Russian => catalog_lookup(&RU_CATALOG, lookup_key),
     };
 
     translated
-        .or_else(|| catalog_lookup(EN_CATALOG, lookup_key))
+        .or_else(|| catalog_lookup(&EN_CATALOG, lookup_key))
         .unwrap_or(key)
 }
 
+/// A catalog string with its placeholders filled. Its escapes (`\n`) become
+/// the characters they stand for, as in `tr_text`; plain `tr_catalog` keeps
+/// them as written.
 pub fn tr_catalog_format(language: Language, key: &'static str, vars: &[(&str, &str)]) -> String {
-    let mut text = tr_catalog(language, key).to_owned();
-    for (name, value) in vars {
-        text = text.replace(&format!("{{{name}}}"), value);
+    tr_catalog_string_format(language, key, vars)
+}
+
+#[cfg(test)]
+mod formatted_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn formatted_catalog_strings_turn_escapes_into_characters() {
+        for language in [Language::English, Language::Russian] {
+            let report = tr_catalog_format(
+                language,
+                "entsettings.import_complete_report",
+                &[
+                    ("path", "dir/a.entsettings"),
+                    ("backup", "dir/b.entsettings"),
+                ],
+            );
+            assert!(
+                report.contains("\n\n") && !report.contains("\\n"),
+                "{report}"
+            );
+            assert!(report.contains("dir/a.entsettings") && report.contains("dir/b.entsettings"));
+        }
+        assert!(tr_catalog(Language::English, "text_expander.replacement_hint").contains("\\n"));
     }
-    text
 }
 
 fn tr_catalog_string_format(
@@ -117,141 +150,54 @@ fn tr_catalog_string_format(
 fn tr_catalog_string(language: Language, key: &'static str) -> String {
     let lookup_key = static_catalog_key(key).unwrap_or(key);
     let translated = match language {
-        Language::English => catalog_lookup_owned(EN_CATALOG, lookup_key),
-        Language::Russian => catalog_lookup_owned(RU_CATALOG, lookup_key),
+        Language::English => catalog_lookup_owned(&EN_CATALOG, lookup_key),
+        Language::Russian => catalog_lookup_owned(&RU_CATALOG, lookup_key),
     };
 
     translated
-        .or_else(|| catalog_lookup_owned(EN_CATALOG, lookup_key))
+        .or_else(|| catalog_lookup_owned(&EN_CATALOG, lookup_key))
         .unwrap_or_else(|| key.to_owned())
 }
 
-type CatalogIndex = std::collections::BTreeMap<
-    &'static str,
-    std::collections::BTreeMap<&'static str, &'static str>,
->;
-
-fn build_catalog_index(catalog: &'static str) -> CatalogIndex {
-    let mut index = CatalogIndex::new();
+fn index_catalog(catalog: &'static str) -> Catalog {
+    let mut index = Catalog::new();
     let mut section = "";
+
     for raw_line in catalog.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+
         if line.starts_with('[') && line.ends_with(']') {
             section = line[1..line.len() - 1].trim();
             continue;
         }
+
         let Some((name, value)) = line.split_once('=') else {
             continue;
         };
-        let value = value.trim();
-        if value.len() >= 2
-            && ((value.starts_with('"') && value.ends_with('"'))
-                || (value.starts_with('\'') && value.ends_with('\'')))
-        {
-            // The original scanner returns the first quoted match, without
-            // unescaping its contents. Preserve both details, including when
-            // a section or key occurs more than once.
-            index
-                .entry(section)
-                .or_default()
-                .entry(name.trim())
-                .or_insert(&value[1..value.len() - 1]);
-        }
+        index
+            .entry(format!("{section}.{}", name.trim()))
+            .or_insert(value.trim());
     }
+
     index
 }
 
-fn catalog_lookup_indexed(index: &CatalogIndex, key: &str) -> Option<&'static str> {
-    let (section, name) = key.rsplit_once('.')?;
-    index.get(section)?.get(name).copied()
-}
-
-fn catalog_lookup(catalog: &'static str, key: &str) -> Option<&'static str> {
-    // Exactly two immutable built-in catalogs, never an unbounded cache of
-    // caller-provided strings. Other catalogs retain the original scanner.
-    static EN_INDEX: std::sync::OnceLock<CatalogIndex> = std::sync::OnceLock::new();
-    static RU_INDEX: std::sync::OnceLock<CatalogIndex> = std::sync::OnceLock::new();
-    let index = if std::ptr::eq(catalog, EN_CATALOG) {
-        EN_INDEX.get_or_init(|| build_catalog_index(EN_CATALOG))
-    } else if std::ptr::eq(catalog, RU_CATALOG) {
-        RU_INDEX.get_or_init(|| build_catalog_index(RU_CATALOG))
-    } else {
-        return catalog_lookup_linear(catalog, key);
-    };
-    catalog_lookup_indexed(index, key)
-}
-
-fn catalog_lookup_linear(catalog: &'static str, key: &str) -> Option<&'static str> {
-    let (wanted_section, wanted_name) = key.rsplit_once('.')?;
-    let mut section = "";
-
-    for raw_line in catalog.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim();
-            continue;
-        }
-
-        if section != wanted_section {
-            continue;
-        }
-
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if name.trim() != wanted_name {
-            continue;
-        }
-
-        let value = value.trim();
-        if value.len() >= 2
-            && ((value.starts_with('"') && value.ends_with('"'))
-                || (value.starts_with('\'') && value.ends_with('\'')))
-        {
-            return Some(&value[1..value.len() - 1]);
-        }
+fn catalog_lookup(catalog: &Catalog, key: &str) -> Option<&'static str> {
+    let value = catalog.get(key)?;
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        return Some(&value[1..value.len() - 1]);
     }
-
     None
 }
 
-fn catalog_lookup_owned(catalog: &'static str, key: &str) -> Option<String> {
-    let (wanted_section, wanted_name) = key.rsplit_once('.')?;
-    let mut section = "";
-
-    for raw_line in catalog.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim();
-            continue;
-        }
-
-        if section != wanted_section {
-            continue;
-        }
-
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if name.trim() != wanted_name {
-            continue;
-        }
-
-        return parse_catalog_value(value.trim());
-    }
-
-    None
+fn catalog_lookup_owned(catalog: &Catalog, key: &str) -> Option<String> {
+    parse_catalog_value(catalog.get(key)?)
 }
 
 fn parse_catalog_value(value: &str) -> Option<String> {
@@ -300,7 +246,7 @@ pub enum Key {
     NoDevicesFound,
     ComboTitle,
     AutoShiftTitle,
-    OverridesTitle,
+    KeyOverridesTitle,
     MouseKeysTitle,
     MatrixTesterTitle,
     MatrixTesterDescription,
@@ -315,30 +261,21 @@ pub enum Key {
     AltRepeatTitle,
     AltRepeatDescription,
     AltRepeatUnavailable,
-    #[cfg(test)]
     GraveEscapeTitle,
     RgbUnavailableTooltip,
     AppSettingsTitle,
     AppSettingsDescription,
     LanguageLabel,
     LanguageTooltip,
-    #[cfg(not(target_os = "linux"))]
     CloseToTrayLabel,
-    #[cfg(not(target_os = "linux"))]
     CloseToTrayTooltip,
-    #[cfg(target_os = "linux")]
     RunInBackgroundLabel,
-    #[cfg(target_os = "linux")]
     RunInBackgroundTooltip,
     LaunchAtStartupLabel,
     LaunchAtStartupTooltip,
-    #[cfg(not(target_os = "windows"))]
     LaunchMinimizedLabel,
-    #[cfg(not(target_os = "windows"))]
     LaunchMinimizedTooltip,
-    #[cfg(target_os = "windows")]
     LaunchInTrayLabel,
-    #[cfg(target_os = "windows")]
     LaunchInTrayTooltip,
     ShiftedNumberSymbolsLabel,
     ShiftedNumberSymbolsTooltip,
@@ -353,7 +290,7 @@ pub enum Key {
     MouseKeysEnableHint,
     RgbDescription,
     RgbConnect,
-    OverridesDescription,
+    KeyOverridesDescription,
     ComboDescription,
     EncodersDescription,
     EncodersUnavailable,
@@ -369,13 +306,9 @@ pub enum Key {
     LayerLedsUnavailable,
     LayerLedsEnableHint,
     LayerLedsConnect,
-    #[cfg(test)]
     GraveEscapeDescription,
-    #[cfg(test)]
     GraveEscapeUnavailable,
-    #[cfg(test)]
     GraveEscapeEnableHint,
-    #[cfg(test)]
     GraveEscapeConnect,
     MagicDescription,
     MagicUnavailable,
@@ -403,7 +336,7 @@ impl Key {
             Key::NoDevicesFound => "ui.no_devices_found",
             Key::ComboTitle => "ui.combo_title",
             Key::AutoShiftTitle => "ui.auto_shift_title",
-            Key::OverridesTitle => "ui.key_overrides_title",
+            Key::KeyOverridesTitle => "ui.key_overrides_title",
             Key::MouseKeysTitle => "ui.mouse_keys_title",
             Key::MatrixTesterTitle => "ui.matrix_tester_title",
             Key::MatrixTesterDescription => "ui.matrix_tester_description",
@@ -418,30 +351,21 @@ impl Key {
             Key::AltRepeatTitle => "ui.alt_repeat_title",
             Key::AltRepeatDescription => "ui.alt_repeat_description",
             Key::AltRepeatUnavailable => "ui.alt_repeat_unavailable",
-            #[cfg(test)]
             Key::GraveEscapeTitle => "ui.grave_escape_title",
             Key::RgbUnavailableTooltip => "ui.rgb_unavailable_tooltip",
             Key::AppSettingsTitle => "ui.app_settings_title",
             Key::AppSettingsDescription => "ui.app_settings_description",
             Key::LanguageLabel => "ui.language_label",
             Key::LanguageTooltip => "ui.language_tooltip",
-            #[cfg(not(target_os = "linux"))]
             Key::CloseToTrayLabel => "ui.close_to_tray_label",
-            #[cfg(not(target_os = "linux"))]
             Key::CloseToTrayTooltip => "ui.close_to_tray_tooltip",
-            #[cfg(target_os = "linux")]
             Key::RunInBackgroundLabel => "ui.run_in_background_label",
-            #[cfg(target_os = "linux")]
             Key::RunInBackgroundTooltip => "ui.run_in_background_tooltip",
             Key::LaunchAtStartupLabel => "ui.launch_at_startup_label",
             Key::LaunchAtStartupTooltip => "ui.launch_at_startup_tooltip",
-            #[cfg(not(target_os = "windows"))]
             Key::LaunchMinimizedLabel => "ui.launch_minimized_label",
-            #[cfg(not(target_os = "windows"))]
             Key::LaunchMinimizedTooltip => "ui.launch_minimized_tooltip",
-            #[cfg(target_os = "windows")]
             Key::LaunchInTrayLabel => "ui.launch_in_tray_label",
-            #[cfg(target_os = "windows")]
             Key::LaunchInTrayTooltip => "ui.launch_in_tray_tooltip",
             Key::ShiftedNumberSymbolsLabel => "ui.shifted_number_symbols_label",
             Key::ShiftedNumberSymbolsTooltip => "ui.shifted_number_symbols_tooltip",
@@ -456,7 +380,7 @@ impl Key {
             Key::MouseKeysEnableHint => "ui.mouse_keys_enable_hint",
             Key::RgbDescription => "ui.rgb_description",
             Key::RgbConnect => "ui.rgb_connect",
-            Key::OverridesDescription => "ui.key_overrides_description",
+            Key::KeyOverridesDescription => "ui.key_overrides_description",
             Key::ComboDescription => "ui.combo_description",
             Key::EncodersDescription => "ui.encoders_description",
             Key::EncodersUnavailable => "ui.encoders_unavailable",
@@ -472,13 +396,9 @@ impl Key {
             Key::LayerLedsUnavailable => "ui.layer_leds_unavailable",
             Key::LayerLedsEnableHint => "ui.layer_leds_enable_hint",
             Key::LayerLedsConnect => "ui.layer_leds_connect",
-            #[cfg(test)]
             Key::GraveEscapeDescription => "ui.grave_escape_description",
-            #[cfg(test)]
             Key::GraveEscapeUnavailable => "ui.grave_escape_unavailable",
-            #[cfg(test)]
             Key::GraveEscapeEnableHint => "ui.grave_escape_enable_hint",
-            #[cfg(test)]
             Key::GraveEscapeConnect => "ui.grave_escape_connect",
             Key::MagicDescription => "ui.magic_description",
             Key::MagicUnavailable => "ui.magic_unavailable",
@@ -746,12 +666,15 @@ fn static_catalog_key(text: &str) -> Option<&'static str> {
         "Device is locked, unlock it to use Matrix Tester" => Some("matrix_tester.keyboard_is_locked_unlock_it_to_use_matrix_tester"),
         "Click to reset Matrix Tester" => Some("matrix_tester.click_to_reset_matrix_tester"),
         "Matrix Tester is currently available only for Vial devices" => Some("matrix_tester.matrix_tester_is_currently_available_only_for_vial_keyboards"),
-        "Connect a Vial device to start live switch testing" => Some("matrix_tester.connect_a_vial_keyboard_to_start_live_switch_testing"),
+        "Connect a Vial or Rynk device to start live switch testing" => Some("matrix_tester.connect_a_vial_keyboard_to_start_live_switch_testing"),
+        "Matrix Tester requires compatible device firmware" => Some("matrix_tester.matrix_tester_requires_supported_firmware"),
+        "Connect a device to Entropy to start live switch testing" => Some("matrix_tester.connect_device_to_start_live_switch_testing"),
         "Click Tested to reset progress" => Some("matrix_tester.click_tested_to_reset_progress"),
         "Tested" => Some("matrix_tester.tested"),
         "Toggle firmware layout/display option" => Some("auto_shift_settings.toggle_firmware_layout_display_option"),
         "Choose firmware preset" => Some("auto_shift_settings.choose_firmware_preset"),
-        "Connect a Vial device to edit Auto Shift settings" => Some("auto_shift_settings.connect_a_vial_keyboard_to_edit_auto_shift_settings"),
+        "Connect a Vial or Rynk device to edit Auto Shift settings" => Some("auto_shift_settings.connect_a_vial_keyboard_to_edit_auto_shift_settings"),
+        "Connect a device to Entropy to edit Auto Shift settings" => Some("auto_shift_settings.connect_device_to_edit_auto_shift_settings"),
         "Enable" => Some("auto_shift_settings.enable"),
         "Turn Auto Shift on or off" => Some("auto_shift_settings.turn_auto_shift_on_or_off"),
         "Enable for modifiers" => Some("auto_shift_settings.enable_for_modifiers"),
@@ -1069,6 +992,7 @@ Lock"# => Some("keycode_tooltips.lock_lock"),
 Toggle"# => Some("keycode_tooltips.combo_toggle"),
         "KC_NO — disables this key completely, it sends nothing when pressed" => Some("keycode_tooltips.kc_no_disables_this_key_completely_it_sends_nothing_when_pressed"),
         "KC_TRNS — inherits the key from the layer below" => Some("keycode_tooltips.kc_trns_inherits_the_key_from_the_layer_below"),
+        "Reset saved key assignments and settings to factory defaults and restart the keyboard" => Some("keycode_tooltips.clear_eeprom"),
         "Bootloader — put device into flash mode" => Some("keycode_tooltips.bootloader_put_keyboard_into_flash_mode"),
         "Debug toggle — enable/disable debug output" => Some("keycode_tooltips.debug_toggle_enable_disable_debug_output"),
         "Lock — lock a key in pressed state until pressed again" => Some("keycode_tooltips.lock_lock_a_key_in_pressed_state_until_pressed_again"),
@@ -1286,7 +1210,7 @@ pub fn tr_text(language: Language, text: &str) -> String {
         }
         "✓ Saved" => tr_catalog_string(language, "dynamic_status.saved_check"),
         "Device locked" => tr_catalog_string(language, "dynamic_status.device_locked"),
-        "Entropy refreshed from a repeated launch" => {
+        "AK Configurator reopened" => {
             tr_catalog_string(language, "dynamic_status.entropy_refreshed")
         }
         "Universal Symbols: toggle English/Russian layout" => {
@@ -2063,132 +1987,5 @@ pub fn tr_text(language: Language, text: &str) -> String {
                 )
         }
         other => other.to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod catalog_index_tests {
-    use super::*;
-
-    fn declared_keys(catalog: &str) -> std::collections::BTreeSet<String> {
-        let mut keys = std::collections::BTreeSet::new();
-        let mut section = "";
-        for raw in catalog.lines() {
-            let line = raw.trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim();
-            } else if !line.starts_with('#') {
-                if let Some((name, _)) = line.split_once('=') {
-                    keys.insert(format!("{section}.{}", name.trim()));
-                }
-            }
-        }
-        keys
-    }
-
-    #[test]
-    fn builtin_indexes_match_the_original_scanner_for_every_declared_key() {
-        for catalog in [EN_CATALOG, RU_CATALOG] {
-            let index = build_catalog_index(catalog);
-            let keys = declared_keys(catalog);
-            assert!(keys.len() > 1000, "full built-in catalog must be exercised");
-            for key in keys {
-                let expected = catalog_lookup_linear(catalog, &key);
-                assert_eq!(catalog_lookup_indexed(&index, &key), expected, "{key}");
-                assert_eq!(catalog_lookup(catalog, &key), expected, "{key}");
-            }
-            for key in [
-                "",
-                "no-dot",
-                ".unknown",
-                "unknown.field",
-                "display_settings.unknown",
-                "display_settings.",
-            ] {
-                assert_eq!(
-                    catalog_lookup_indexed(&index, key),
-                    catalog_lookup_linear(catalog, key)
-                );
-                assert_eq!(
-                    catalog_lookup(catalog, key),
-                    catalog_lookup_linear(catalog, key)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn index_preserves_first_quoted_match_and_literal_contents() {
-        const CATALOG: &str = r#"
-root = ' global '
-[ section ]
-first = "one"
-first = 'two'
-later = not-quoted
-later = 'usable'
-escaped = "a\nb"
-empty = ""
-invalid = 'mismatched"
-[other]
-first = "elsewhere"
-[section]
-first = "three"
-invalid = 'valid later'
-"#;
-        let index = build_catalog_index(CATALOG);
-        for key in declared_keys(CATALOG) {
-            assert_eq!(
-                catalog_lookup_indexed(&index, &key),
-                catalog_lookup_linear(CATALOG, &key),
-                "{key}"
-            );
-            // An arbitrary static catalog must still take the linear fallback.
-            assert_eq!(
-                catalog_lookup(CATALOG, &key),
-                catalog_lookup_linear(CATALOG, &key)
-            );
-        }
-        assert_eq!(catalog_lookup_indexed(&index, ".root"), Some(" global "));
-        assert_eq!(catalog_lookup_indexed(&index, "section.first"), Some("one"));
-        assert_eq!(
-            catalog_lookup_indexed(&index, "section.later"),
-            Some("usable")
-        );
-        assert_eq!(
-            catalog_lookup_indexed(&index, "section.escaped"),
-            Some(r"a\nb")
-        );
-        assert_eq!(catalog_lookup_indexed(&index, "section.empty"), Some(""));
-        assert_eq!(
-            catalog_lookup_indexed(&index, "section.invalid"),
-            Some("valid later")
-        );
-    }
-
-    #[test]
-    fn immutable_builtin_indexes_support_concurrent_readers() {
-        let expected = [
-            catalog_lookup_linear(EN_CATALOG, "display_settings.display_timeout"),
-            catalog_lookup_linear(RU_CATALOG, "display_settings.display_timeout"),
-        ];
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                std::thread::spawn(move || {
-                    for _ in 0..64 {
-                        assert_eq!(
-                            catalog_lookup(EN_CATALOG, "display_settings.display_timeout"),
-                            expected[0]
-                        );
-                        assert_eq!(
-                            catalog_lookup(RU_CATALOG, "display_settings.display_timeout"),
-                            expected[1]
-                        );
-                    }
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
     }
 }

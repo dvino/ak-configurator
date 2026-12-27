@@ -11,6 +11,8 @@ import subprocess
 import tempfile
 import uuid
 
+from ak820_package_metadata import runtime_identity
+
 KEY = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\{98D90734-FF33-4BCE-9E69-5434767DD69B}_is1'
 
 
@@ -143,7 +145,10 @@ def execute(setup, report, signing_thumbprint=None, signtool=None):
     check = root / 'self-check.json'
     subprocess.run([str(executable), '--self-check', '--output', str(check)], env=env, check=True, timeout=60)
     result = json.loads(check.read_text(encoding='utf-8'))
-    if result.get('status') != 'passed' or result.get('hardware_access') is not False or result.get('network_access') is not False:
+    expected = {'format': 'ak-configurator-self-check-2', 'platform': build['platform'],
+                'application_version': build['application_version'], 'status': 'passed', **runtime_identity()}
+    if (not isinstance(result, dict) or any(result.get(key) != value for key, value in expected.items())
+            or result.get('hardware_access') is not False or result.get('network_access') is not False):
         raise ValueError('Installed self-check did not pass offline')
     binary_hash = hashlib.sha256(executable.read_bytes()).hexdigest()
     guard(root, install, install)

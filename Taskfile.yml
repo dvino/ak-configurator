@@ -11,23 +11,15 @@ vars:
   # артефактов и версии пакетов совпадали с релизным тегом, а не с ещё не
   # поднятой версией крейта. Всё, что приезжает снаружи, проверяется в
   # linux:validate до того, как попадёт в имя файла или в пакет.
-  # Разбор Cargo.toml без awk/sed: встроенный интерпретатор go-task внешних утилит
-  # не подменяет, и на хосте без них не читался бы весь Taskfile, включая `task build`.
+  # Public release label and tool-required Cargo SemVer share one manifest;
+  # the reader also supports historical manifests without public metadata.
   VERSION:
     sh: |
       if [ -n "${VERSION:-}" ]; then
         printf '%s\n' "$VERSION"
         exit 0
       fi
-      while read -r line; do
-        case "$line" in
-        version\ =\ *)
-          v="${line#*\"}"
-          printf '%s\n' "${v%%\"*}"
-          break
-          ;;
-        esac
-      done < Cargo.toml
+      sh scripts/public_version.sh
   # Арка берётся у хоста, а не считается равной amd64: пакет с меткой amd64 и
   # arm64-бинарником внутри ставится и не запускается.
   HOST_ARCH:
@@ -50,6 +42,7 @@ vars:
   # системе: PATH дополняется только на время команды, и то, что уже стоит у
   # разработчика, имеет приоритет.
   TOOLS: '{{.ROOT_DIR}}/.cache/tools'
+  RELEASE_BIN: '{{default "target" .CARGO_TARGET_DIR}}/release/entropy'
 
 # Значения из внешнего мира ходят по задачам окружением, а не подстановкой в
 # текст команды: подставленная строка с кавычкой или `;` выполнилась бы как код.
@@ -90,14 +83,15 @@ tasks:
       - rm -rf dist target/appimage target/nfpm target/repro
 
   icons:
-    desc: Regenerate the hicolor icon set from assets/entropy.ico (run when the logo changes)
+    desc: Generate Windows, macOS and Linux icons from assets/entropy.png (requires Pillow)
     cmds:
       - scripts/generate_icons.sh
 
   build:
     desc: Release binary for this host
+    run: once
     cmds:
-      - cargo build --release --locked
+      - cargo build --release --locked --bin entropy
 
   # Всё, что может приехать снаружи, проверяется один раз и до сборки: неверная
   # версия иначе всплывает уже именем артефакта, а неверный DIST — удалённым
@@ -144,7 +138,7 @@ tasks:
   linux:check-arch:
     internal: true
     env:
-      ENTROPY_BIN: '{{default "target/release/entropy" .ENTROPY_BIN}}'
+      ENTROPY_BIN: '{{default .RELEASE_BIN .ENTROPY_BIN}}'
     cmds:
       - |
         set -eu
@@ -169,7 +163,7 @@ tasks:
     internal: true
     deps: [build]
     env:
-      ENTROPY_BIN: '{{default "target/release/entropy" .ENTROPY_BIN}}'
+      ENTROPY_BIN: '{{default .RELEASE_BIN .ENTROPY_BIN}}'
     vars:
       FORMATS: '{{.FORMATS}}'
     cmds:
@@ -220,36 +214,21 @@ tasks:
     deps: [build]
     env:
       ARCH: '{{.APPIMAGE_ARCH}}'
+      RELEASE_BIN: '{{.RELEASE_BIN}}'
     cmds:
       - task: linux:validate
-      - task: linux:check-arch
-      # Пин в appimagetool_pin.sh — x86_64-сборка самого инструмента, на другой
-      # арке он просто не запустится. Пакеты nfpm при этом собираются нормально,
-      # поэтому падаем только здесь и с объяснением.
+      - mkdir -p "$DIST/linux"
       - |
         set -eu
-        if [ "$APPIMAGE_ARCH" != x86_64 ]; then
-          echo "AppImage packaging is pinned to the x86_64 appimagetool; $APPIMAGE_ARCH is not supported yet" >&2
-          echo "deb/rpm/arch packages for this host: task linux:pkg" >&2
-          exit 1
-        fi
-      - mkdir -p "$DIST/linux"
-      - scripts/build_linux_appimage.sh "v$VERSION" "$DIST/linux/{{.APP}}-v$VERSION-$APPIMAGE_ARCH.AppImage"
-
-  linux:appimage-skipped:
-    internal: true
-    cmds:
-      - |
-        echo "AppImage skipped: appimagetool is pinned to x86_64 and this host is $APPIMAGE_ARCH" >&2
-        echo "deb/rpm/arch packages were built as usual" >&2
+        digest="$(sha256sum < "$RELEASE_BIN")"
+        scripts/build_linux_appimage.sh "v$VERSION" "$DIST/linux/{{.APP}}-v$VERSION-$APPIMAGE_ARCH.AppImage" \
+          --from-binary "$RELEASE_BIN" "${digest%% *}"
 
   linux:all:
-    desc: All Linux artifacts (deb/rpm/arch + AppImage on x86_64)
+    desc: All Linux artifacts (deb/rpm/arch + AppImage)
     cmds:
       - task: linux:pkg
-      # На arm64 нет пиннутого appimagetool, и «собери всё» не должно означать
-      # «упади в конце»: пакеты там полноценны, а AppImage пропускается вслух.
-      - task: '{{if eq .APPIMAGE_ARCH "x86_64"}}linux:appimage{{else}}linux:appimage-skipped{{end}}'
+      - task: linux:appimage
 
   linux:test:
     desc: Verify the built artifacts in dist/linux
@@ -300,6 +279,13 @@ tasks:
         -e VERSION -e SOURCE_DATE_EPOCH -e DIST
         -v "$PWD":/work -w /work "$IMAGE"
         task {{.TASKS}}
+
+  docker:appimage:
+    desc: Linux AppImage from the pinned toolchain container
+    deps: [docker:image]
+    cmds:
+      - task: docker:run
+        vars: {TASKS: linux:appimage}
 
   docker:linux:
     desc: All Linux artifacts from the toolchain container

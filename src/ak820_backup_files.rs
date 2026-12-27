@@ -4,14 +4,12 @@
 //! at firmware revision `bef20f89d3da01d770767919bc7c8fc3c3a1a808`. This module
 //! handles local bytes only: it does not capture a device or perform HID I/O.
 use crate::ak820_settings_backup::{
-    canonical, parse_json, sha256, BackupResult, ImageIdentity, ValidatedArchive, FILES, FORMAT,
-    FORMAT_V2, FORMAT_V3,
+    canonical, parse_json, sha256, BackupResult, ImageIdentity, ValidatedArchive, FILES, FORMAT_V3,
 };
 use crate::ak820_settings_model::{
-    profile_image_for_identity, validate_historical_archive, validate_image_archive,
-    validate_profile_archive,
+    profile_image_for_identity, validate_image_archive, validate_profile_archive,
 };
-use crate::app::ak820_beta1_profiles::{historical_settings_identity, ProfileId};
+use crate::app::ak820_profile::ProfileId;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 #[cfg(all(test, target_os = "linux"))]
@@ -525,6 +523,7 @@ pub fn read_validated_archive(path: &Path, profile: ProfileId) -> BackupResult<V
         .map_err(|_| "Backup validation failed".to_owned())
 }
 
+#[cfg(test)]
 const PROFILES: [ProfileId; 10] = [
     ProfileId::Main,
     ProfileId::Game,
@@ -561,7 +560,7 @@ impl BackupInspectionError {
     }
 }
 
-/// Reopen and fully validate a current-profile or exact historical backup.
+/// Reopen and fully validate an archive for the current image.
 /// The optional digest pins the manifest across catalog listing and use.
 pub(crate) fn read_backup_auto(
     path: &Path,
@@ -611,54 +610,22 @@ fn inspect_loaded_bytes(
     let ihx = text_field("source_ihx_sha256")?;
     let code = text_field("code_sha256")?;
     let definition = text_field("definition_sha256")?;
-    if !matches!(schema, 0x082002 | 0x082003)
-        || !matches!(format, FORMAT | FORMAT_V2 | FORMAT_V3)
-        || (format != FORMAT_V3
-            && format
-                != if schema == 0x082003 {
-                    FORMAT_V2
-                } else {
-                    FORMAT
-                })
-    {
+    if schema != crate::ak820_typed_storage::SCHEMA || format != FORMAT_V3 {
         return Err(E::Version);
     }
-    let mut found: Option<(ValidatedArchive, Option<ProfileId>)> = None;
     let identity = ImageIdentity {
         ihx_sha256: ihx.into(),
         code_sha256: code.into(),
         definition_sha256: definition.into(),
         schema,
     };
-    for profile in PROFILES {
-        if let Some(
-            image @ (crate::ak820::ImageContract::Beta3(_)
-            | crate::ak820::ImageContract::Beta4(_)
-            | crate::ak820::ImageContract::Beta5(_)),
-        ) = profile_image_for_identity(profile, &identity)
-        {
-            if matches!(image, crate::ak820::ImageContract::Beta5(_)) && format != FORMAT_V3 {
-                return Err(E::Policy);
-            }
-            let archive = validate_profile_archive(&raw, &files, profile, expected_manifest)
-                .map_err(|_| E::Invalid)?;
-            found = Some((archive, Some(profile)));
-            break;
-        }
+    let image = profile_image_for_identity(ProfileId::Main, &identity).ok_or(E::Image)?;
+    if !image.backup_authorized() {
+        return Err(E::Policy);
     }
-    if found.is_none() {
-        let historical = historical_settings_identity(ihx, code, schema).ok_or(E::Image)?;
-        let identity = ImageIdentity {
-            ihx_sha256: historical.ihx_sha256.into(),
-            code_sha256: historical.code_sha256.into(),
-            definition_sha256: definition.into(),
-            schema,
-        };
-        let archive = validate_historical_archive(&raw, &files, &identity, expected_manifest)
-            .map_err(|_| E::Invalid)?;
-        found = Some((archive, None));
-    }
-    let (archive, source_profile) = found.expect("validated branch sets result");
+    let archive =
+        validate_image_archive(&raw, &files, image, expected_manifest).map_err(|_| E::Invalid)?;
+    let source_profile = Some(ProfileId::Main);
     Ok(LoadedBackup {
         archive: Arc::new(archive),
         manifest_raw: Arc::new(raw),
@@ -733,6 +700,9 @@ fn make_manifest(profile: ProfileId, files: &BTreeMap<String, Vec<u8>>) -> Backu
             .map_err(|_| "Invalid capture manifest")?;
     let image = crate::ak820::contract_for_hash(parsed.schema, &sha256(&rom[0x2800..0xc700]))
         .ok_or("Unknown exact capture image")?;
+    if !image.backup_authorized() {
+        return Err("Backup is unavailable for this image".into());
+    }
     if image.profile() != Some(profile) {
         return Err("Capture profile mismatch".into());
     }
@@ -752,12 +722,8 @@ fn make_manifest(profile: ProfileId, files: &BTreeMap<String, Vec<u8>>) -> Backu
             )
         })
         .collect();
-    let versioned = matches!(
-        image,
-        crate::ak820::ImageContract::Beta4(_) | crate::ak820::ImageContract::Beta5(_)
-    );
     let mut manifest = json!({
-        "format": if versioned { FORMAT_V3 } else if schema == 0x082003 { FORMAT_V2 } else { FORMAT },
+        "format": FORMAT_V3,
         "created_utc": chrono::Utc::now().to_rfc3339(),
         "device": {"vid": 0x320f, "pid": 0x505b, "vial_uid": "0470ff9001b915d3"},
         "definition_sha256": identity.definition_sha256,
@@ -770,12 +736,10 @@ fn make_manifest(profile: ProfileId, files: &BTreeMap<String, Vec<u8>>) -> Backu
         "scope": "saved supported settings and exposed RGB values; not all current RAM",
         "files": records,
     });
-    if versioned {
-        manifest["metadata"] = crate::ak820_settings_backup::versioned_metadata(
-            image,
-            files.get("saved-nvm.bin").ok_or("Missing saved NVM")?,
-        )?;
-    }
+    manifest["metadata"] = crate::ak820_settings_backup::versioned_metadata(
+        image,
+        files.get("saved-nvm.bin").ok_or("Missing saved NVM")?,
+    )?;
     canonical(&manifest)
 }
 
@@ -887,42 +851,54 @@ fn mcp_backup_private_container_rejects_unknown_and_duplicate_schema() {
 
 #[cfg(all(test, feature = "mcp"))]
 #[test]
-#[ignore = "requires private trusted 65536-byte ROM in AK820_C03_FULL_ROM_PATH"]
-fn mcp_backup_private_exact_fixture_matches_native_files() {
-    use base64::Engine as _;
-    let path = std::env::var_os("AK820_C03_FULL_ROM_PATH").expect("private full ROM path required");
-    let rom = std::fs::read(path).expect("cannot read private ROM");
+#[ignore = "requires the isolated, synthetic beta.6 ROM model in AK820_BETA6_MODEL_ROM"]
+fn private_current_model_decodes_without_granting_archive_authority() {
+    use crate::ak820::ImageContract;
+    use crate::ak820_backup_capture::CapturedBackup;
+    use crate::ak820_installer::{classify_snapshot, SnapshotKind};
+    let path = std::env::var_os("AK820_BETA6_MODEL_ROM").expect("private model path required");
+    let rom = std::fs::read(path).expect("cannot read isolated ROM model");
     assert_eq!(rom.len(), 65536);
-    let capture = crate::ak820_backup_capture::CapturedBackup::from_rom(ProfileId::Main, rom, true)
-        .expect("trusted exact ROM required");
-    assert!(matches!(
-        capture.image(),
-        crate::ak820::ImageContract::Beta5(ProfileId::Main)
-    ));
-    let (payload, native) = encode_private_capture(&capture).unwrap();
-    let value = crate::ak820_settings_backup::parse_json(&payload).unwrap();
-    let decode = |value: &Value| {
-        base64::engine::general_purpose::STANDARD
-            .decode(value.as_str().unwrap())
-            .unwrap()
-    };
-    let raw_manifest = decode(&value["manifest"]);
-    assert_eq!(sha256(&raw_manifest), native.manifest_sha256);
-    for (name, bytes) in capture.files() {
-        assert_eq!(&decode(&value["files"][name]), bytes);
-    }
     assert_eq!(
-        decode_private_capture(&payload, capture.image())
-            .unwrap()
-            .manifest_sha256,
-        native.manifest_sha256
+        classify_snapshot(&rom).unwrap(),
+        SnapshotKind::Project(ImageContract::Beta6)
     );
-    assert_eq!(native.manifest["metadata"]["qs"]["image_version"], 3);
-    assert!(native.manifest["metadata"]["qs"]["runtime_ids"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|id| id == 23));
+    let capture = CapturedBackup::from_rom(ProfileId::Main, rom.clone(), true)
+        .expect("exact beta.6 model must decode offline");
+    assert_eq!(capture.image(), ImageContract::Beta6);
+    assert_eq!(
+        capture.identity().definition_sha256,
+        crate::ak820_current::matrix()
+            .settings_identity
+            .as_ref()
+            .unwrap()
+            .definition_sha256
+    );
+    assert!(capture.nvm() == &rom[0xc700..0xef00]);
+    // The local decoder is useful for verification. A device operation or
+    // export still needs independent admission for this exact image.
+    assert!(!capture.image().backup_authorized());
+    assert!(validate_captured(&capture).is_err());
+    assert!(encode_private_capture(&capture).is_err());
+    for off in [
+        0x100,
+        0x27c1,
+        0x2800,
+        0x6800,
+        0xc700 + 0x6a8 + 2,
+        0xef42,
+        0xef80,
+        0xef90,
+        0xf000,
+    ] {
+        let mut bad = rom.clone();
+        bad[off] ^= 1;
+        assert!(
+            classify_snapshot(&bad).is_err(),
+            "unexpected acceptance at offset {off:x}"
+        );
+        assert!(CapturedBackup::from_rom(ProfileId::Main, bad, true).is_err());
+    }
 }
 
 /// Durable complete ROM safety copy for installation, including OEM sources.
@@ -1170,7 +1146,7 @@ mod inspection_tests {
     #[test]
     fn ak820_backup_inspection_legacy_denials_are_bounded() {
         use crate::ak820::ImageContract;
-        let identity = ImageContract::Beta3(ProfileId::Main)
+        let identity = ImageContract::Beta6
             .matrix_profile()
             .unwrap()
             .settings_identity
@@ -1186,7 +1162,7 @@ mod inspection_tests {
             .iter()
             .map(|(k, v)| (k.clone(), json!({"size": v.len(), "sha256": sha256(v)})))
             .collect();
-        let manifest = json!({"format":FORMAT_V2,"created_utc":"2026-10-25T09:00:00+00:00",
+        let manifest = json!({"format":FORMAT_V3,"created_utc":"2026-10-25T09:00:00+00:00",
             "scope":"saved supported settings and exposed RGB values; not all current RAM",
             "device":{"vid":0x320f,"pid":0x505b,"vial_uid":"0470ff9001b915d3"},
             "definition_sha256":identity.definition_sha256,"nvm_schema":identity.nvm_schema,
@@ -1211,7 +1187,7 @@ mod inspection_tests {
             }
         };
         let raw = canonical(&manifest).unwrap();
-        check(&raw, BackupInspectionError::Invalid); // Qualified identity does not authorize fake ROM.
+        check(&raw, BackupInspectionError::Policy); // Exact identity never grants backup permission.
         let mut changed = manifest.clone();
         changed["code_sha256"] = json!("00".repeat(32));
         check(&canonical(&changed).unwrap(), BackupInspectionError::Image);
@@ -1226,10 +1202,10 @@ mod inspection_tests {
         changed["code_sha256"] = json!(beta5.code_sha256);
         changed["definition_sha256"] = json!(beta5.definition_sha256);
         changed["nvm_schema"] = json!(beta5.nvm_schema);
-        check(&canonical(&changed).unwrap(), BackupInspectionError::Policy);
+        check(&canonical(&changed).unwrap(), BackupInspectionError::Image);
         for (field, value) in [
             ("format", json!("ak820-settings-backup-99")),
-            ("format", json!(FORMAT)),
+            ("format", json!(crate::ak820_settings_backup::FORMAT)),
             ("nvm_schema", json!(0x082099)),
         ] {
             changed = manifest.clone();
@@ -1246,10 +1222,7 @@ mod inspection_tests {
         );
         changed = manifest.clone();
         changed["files"]["settings.json"]["sha256"] = json!("00".repeat(32));
-        check(
-            &canonical(&changed).unwrap(),
-            BackupInspectionError::Invalid,
-        );
+        check(&canonical(&changed).unwrap(), BackupInspectionError::Policy);
         std::fs::write(path.join(MANIFEST), &raw).unwrap();
         assert!(matches!(
             read_backup_inspection(&path, Some(&"00".repeat(32))),
@@ -1262,9 +1235,17 @@ mod inspection_tests {
 mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    // A group-writable parent is rejected even when the process inherits umask 0002.
+    fn private_parent() -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        temp
+    }
+
     #[test]
     fn installation_snapshots_are_private_verified_and_never_replace_or_mint_ownership() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_parent();
         let path = temp.path().join("snapshot");
         let rom = vec![0x55; 65536]; // public synthetic filesystem bytes, not an accepted device image
         let receipt = publish_install_snapshot(&path, &rom, None).unwrap();
@@ -1436,7 +1417,7 @@ mod tests {
     }
     #[test]
     fn staging_permissions_and_reread_are_explicit() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_parent();
         let stage = anchored::Stage::new(anchored::directory(temp.path()).unwrap()).unwrap();
         assert_eq!(
             stage.dir.metadata().unwrap().permissions().mode() & 0o777,
@@ -1485,7 +1466,7 @@ mod tests {
         }
         assert_ne!(unsafe { libc::geteuid() }, 0);
         for mask in [0o000, 0o200, 0o400, 0o700] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = private_parent();
             let parent = anchored::directory(temp.path()).unwrap();
             let old_mask = unsafe { libc::umask(mask) };
             let result = anchored::Stage::new(parent);
@@ -1549,7 +1530,7 @@ mod tests {
     }
     #[test]
     fn failed_staging_removes_only_its_private_files() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_parent();
         fs::write(temp.path().join("sentinel"), b"keep").unwrap();
         {
             let stage = anchored::Stage::new(anchored::directory(temp.path()).unwrap()).unwrap();
@@ -1573,14 +1554,16 @@ mod tests {
     #[test]
     fn staging_rejects_a_parent_writable_by_other_users() {
         let temp = tempfile::tempdir().unwrap();
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(anchored::Stage::new(anchored::directory(temp.path()).unwrap()).is_err());
-        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        for mode in [0o775, 0o777] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert!(anchored::Stage::new(anchored::directory(temp.path()).unwrap()).is_err());
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+        }
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn publication_never_replaces_empty_nonempty_file_or_link_targets() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = private_parent();
         for kind in 0..4 {
             let target = temp.path().join(format!("target-{kind}"));
             match kind {

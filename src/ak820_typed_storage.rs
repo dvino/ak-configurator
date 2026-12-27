@@ -2,7 +2,8 @@
 //! Offline schema03 codec ported from ak820 bef20f89d3da01d770767919bc7c8fc3c3a1a808
 //! util/ak820_extension_settings.py and keyboards/ajazz/ak820/ak820_settings.c.
 //! No transport, authorization, migration or live-write implementation.
-use crate::app::ak820_beta1_profiles::{matrix_profile, ProfileId};
+#[cfg(test)]
+use crate::app::ak820_profile::{matrix_profile, ProfileId};
 
 pub(crate) const SCHEMA: u32 = 0x082003;
 const SETTINGS: usize = 0x6a8;
@@ -242,13 +243,14 @@ impl Extensions {
     }
     /// Produce an offline candidate, preserving every byte outside changed records.
     /// Exact image admission and device writes remain the caller's separate gates.
+    #[cfg(test)]
     pub(crate) fn apply_to_nvm(&self, before: &[u8], profile: ProfileId) -> CodecResult<Vec<u8>> {
         self.apply_to_nvm_for_contract(before, matrix_profile(profile))
     }
     pub(crate) fn apply_to_nvm_for_contract(
         &self,
         before: &[u8],
-        contract: &crate::app::ak820_beta1_profiles::MatrixProfile,
+        contract: &crate::app::ak820_profile::MatrixProfile,
     ) -> CodecResult<Vec<u8>> {
         let old = Self::decode_nvm(before)?;
         if contract.identity.nvm_schema != SCHEMA {

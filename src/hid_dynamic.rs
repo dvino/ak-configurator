@@ -74,13 +74,19 @@ impl HidDevice {
     /// Get Vial dynamic entry counts and optional feature bits.
     /// Returns (tap_dance, combo, key_override, alt_repeat, feature_bits).
     pub fn get_dynamic_entry_counts(&self) -> Result<(u8, u8, u8, u8, u8)> {
+        self.get_dynamic_entry_report().map(|(counts, _)| counts)
+    }
+
+    /// Read counts and explicit action evidence atomically from the same reply.
+    pub(crate) fn get_dynamic_entry_report(&self) -> Result<((u8, u8, u8, u8, u8), crate::firmware_action_evidence::FirmwareActionEvidence)> {
         let command = [
             CMD_VIA_VIAL_PREFIX,
             CMD_VIAL_DYNAMIC_ENTRY_OP,
             DYNAMIC_VIAL_GET_NUM_ENTRIES,
         ];
         let resp = self.usb_send(&command)?;
-        parse_dynamic_entry_counts_response(&command, &resp)
+        let counts = parse_dynamic_entry_counts_response(&command, &resp)?;
+        Ok((counts, crate::firmware_action_evidence::FirmwareActionEvidence::from_vial_dynamic_entries(&resp)))
     }
 
     /// Get number of combo entries available
@@ -103,6 +109,9 @@ impl HidDevice {
 
     /// Set combo entry
     pub fn set_combo(&self, idx: u8, keys: [u16; 4], output: u16) -> Result<()> {
+        for keycode in keys.into_iter().chain([output]) {
+            self.validate_vial_magic_keycode(keycode)?;
+        }
         let requested = (keys, output);
         let mut cmd = [0u8; 32];
         cmd[0] = CMD_VIA_VIAL_PREFIX;
@@ -135,9 +144,18 @@ impl HidDevice {
         keys: [u16; 4],
         output: crate::keyboard::KeyBinding,
     ) -> Result<()> {
+        for keycode in keys {
+            self.validate_vial_magic_keycode(keycode)?;
+        }
+        if let crate::keyboard::KeyBinding::Vial(keycode) = output {
+            self.validate_vial_magic_keycode(keycode)?;
+        }
+        if output.is_vial_native() {
+            self.preflight_vial_dynamic(output, false)?;
+        }
         self.set_combo(idx, keys, output.vial_keycode())?;
-        if let Some(action) = output.rmk_action() {
-            self.set_rmk_combo_output(idx, action)?;
+        if output.is_vial_native() {
+            self.set_rmk_combo_output(idx, output)?;
         }
         Ok(())
     }
@@ -179,6 +197,8 @@ impl HidDevice {
             suppressed_mods,
             options,
         } = record;
+        self.validate_vial_magic_keycode(trigger)?;
+        self.validate_vial_magic_keycode(replacement)?;
         let mut cmd = [0u8; 32];
         cmd[0] = CMD_VIA_VIAL_PREFIX;
         cmd[1] = CMD_VIAL_DYNAMIC_ENTRY_OP;
@@ -218,6 +238,8 @@ impl HidDevice {
         allowed_mods: u8,
         options: u8,
     ) -> Result<()> {
+        self.validate_vial_magic_keycode(keycode)?;
+        self.validate_vial_magic_keycode(alt_keycode)?;
         let mut cmd = [0u8; 32];
         cmd[0] = CMD_VIA_VIAL_PREFIX;
         cmd[1] = CMD_VIAL_DYNAMIC_ENTRY_OP;
@@ -263,6 +285,9 @@ impl HidDevice {
         on_tap_hold: u16,
         tapping_term: u16,
     ) -> Result<()> {
+        for keycode in [on_tap, on_hold, on_double_tap, on_tap_hold] {
+            self.validate_vial_magic_keycode(keycode)?;
+        }
         let requested = (on_tap, on_hold, on_double_tap, on_tap_hold, tapping_term);
         let mut cmd = [0u8; 32];
         cmd[0] = CMD_VIA_VIAL_PREFIX;
@@ -293,6 +318,14 @@ impl HidDevice {
         actions: [crate::keyboard::KeyBinding; 4],
         tapping_term: u16,
     ) -> Result<()> {
+        for binding in actions {
+            if let crate::keyboard::KeyBinding::Vial(keycode) = binding {
+                self.validate_vial_magic_keycode(keycode)?;
+            }
+            if binding.is_vial_native() {
+                self.preflight_vial_dynamic(binding, true)?;
+            }
+        }
         self.set_tap_dance(
             idx,
             actions[0].vial_keycode(),
@@ -302,8 +335,8 @@ impl HidDevice {
             tapping_term,
         )?;
         for (field, binding) in actions.into_iter().enumerate() {
-            if let Some(action) = binding.rmk_action() {
-                self.set_rmk_tap_dance_action(idx, field as u8, action)?;
+            if binding.is_vial_native() {
+                self.set_rmk_tap_dance_action(idx, field as u8, binding)?;
             }
         }
         Ok(())

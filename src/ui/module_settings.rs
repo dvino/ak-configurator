@@ -2,7 +2,22 @@ use super::*;
 
 fn module_setting_catalog_keys(title: &str) -> Option<(&'static str, &'static str)> {
     match title.to_ascii_lowercase().as_str() {
-        "module" => Some(("modules_settings.module", "modules_settings.module_tooltip")),
+        "display brightness" => Some((
+            "modules_settings.display_brightness",
+            "modules_settings.display_brightness_tooltip",
+        )),
+        "display background" => Some((
+            "modules_settings.display_background",
+            "modules_settings.display_background_tooltip",
+        )),
+        "display text size" => Some((
+            "modules_settings.display_text_size",
+            "modules_settings.display_text_size_tooltip",
+        )),
+        "module" => Some((
+            "modules_settings.phenom_module_type",
+            "modules_settings.phenom_module_type_tooltip",
+        )),
         "mode" => Some(("modules_settings.mode", "modules_settings.mode_tooltip")),
         "ball axis" => Some((
             "modules_settings.ball_axis",
@@ -39,6 +54,10 @@ fn module_setting_catalog_keys(title: &str) -> Option<(&'static str, &'static st
         "text sens" => Some((
             "modules_settings.text_sens",
             "modules_settings.text_sens_tooltip",
+        )),
+        "touchpad power saving" => Some((
+            "modules_settings.touchpad_power_saving",
+            "modules_settings.touchpad_power_saving_tooltip",
         )),
         "touch gestures" => Some((
             "modules_settings.touch_gestures",
@@ -122,6 +141,10 @@ fn module_setting_catalog_keys(title: &str) -> Option<(&'static str, &'static st
 
 fn module_setting_variant_label(language: crate::i18n::Language, variant: &str) -> String {
     let key = match variant.to_ascii_lowercase().as_str() {
+        "black" => Some("modules_settings.display_black"),
+        "blue" => Some("modules_settings.display_blue"),
+        "compact" => Some("modules_settings.display_compact"),
+        "large" => Some("modules_settings.display_large"),
         "none" => Some("modules_settings.none"),
         "normal" => Some("modules_settings.normal"),
         "sniper" => Some("modules_settings.sniper"),
@@ -186,8 +209,371 @@ pub(super) fn fixed_encoder_field_number(title: &str, side_size: usize) -> Optio
 }
 
 impl EntropyApp {
+    // Presentation references only: descriptor ownership, preset contracts and values stay intact.
+    pub(super) fn qube_display_fields(&self) -> Vec<(usize, usize)> {
+        self.module_settings.groups.iter().enumerate().flat_map(|(group_idx, group)| {
+            group.fields.iter().enumerate().filter_map(move |(field_idx, field)| {
+                let valid = super::qube_display_contract::recognize(&group.title, field).is_some();
+                valid.then_some((group_idx, field_idx))
+            })
+        }).collect()
+    }
+
+    fn qube_display_brightness_field(&self, group_idx: usize, field: &ModuleSettingField) -> bool {
+        self.module_settings.groups.get(group_idx).is_some_and(|group|
+            super::qube_display_contract::recognize(&group.title, field)
+                == Some(super::qube_display_contract::DisplayField::Brightness))
+    }
+
+    fn phenom_vial_model(&self) -> bool {
+        let Some(layout) = self.layout.as_ref() else {
+            return false;
+        };
+        let name: String = layout
+            .name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if layout.firmware != FirmwareProtocol::Vial
+            || !matches!(
+                name.as_str(),
+                "phenom"
+                    | "ergohavenphenom"
+                    | "phenommini"
+                    | "ergohavenphenommini"
+                    | "phenommicro"
+                    | "ergohavenphenommicro"
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    // Velvet's fixed trackball lives in a dedicated descriptor group (not Left).
+    // Resolve its actual side from the advertised mode/axis/DPI QSIDs; never
+    // rewrite the descriptor or choose a half by the UI's default selection.
+    fn velvet_fixed_trackball_group(&self) -> Option<(usize, ModuleSettingsGroupKind)> {
+        let velvet_layout = self.layout.as_ref().is_some_and(|layout| {
+            crate::qube_profile::layout_profile(&layout.name, layout.firmware)
+                .is_some_and(|(profile, _)| profile.modules == crate::qube_profile::ModulesPage::Trackball)
+        });
+        if !velvet_layout && !self.velvet_qube_trackball_page() {
+            return None;
+        }
+        let groups = self.module_settings.groups.iter().enumerate().filter_map(|(idx, group)| {
+            if !group.title.eq_ignore_ascii_case("Trackball") { return None; }
+            let mode = group.mode_selector_field()?;
+            if mode.width != 1 || mode.min != 0 || mode.max != 3
+                || mode.variants != ["Normal", "Sniper", "Scroll", "Text"] { return None; }
+            let (side, axis, dpi) = match mode.qsid {
+                134 => (ModuleSettingsGroupKind::Left, 130, 120),
+                135 => (ModuleSettingsGroupKind::Right, 131, 121),
+                _ => return None,
+            };
+            let has = |title: &str, qsid| group.fields.iter().any(|f| f.title == title
+                && f.qsid == qsid && f.kind == ModuleSettingKind::Select && f.width == 1);
+            (has("Ball axis", axis) && has("Ball DPI", dpi)).then_some((idx, side))
+        }).collect::<Vec<_>>();
+        (groups.len() == 1).then(|| groups[0])
+    }
+
+    fn bound_qube_definition(&self) -> Option<crate::qube_profile::BoundDefinition<'_>> {
+        self.device_about_info.as_ref().map(|info| crate::qube_profile::BoundDefinition {
+            path: &info.path, vendor: info.vendor_id, product: info.product_id,
+            caption: info.definition_product_name,
+        })
+    }
+
+    fn selected_qube_profile(&self) -> Option<&'static crate::qube_profile::QubeProfile> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let device = self.selected_device.and_then(|idx| self.device_manager.devices().get(idx))?;
+            crate::qube_profile::selected_profile(device, self.bound_qube_definition())
+        }
+        #[cfg(target_arch = "wasm32")]
+        { None }
+    }
+
+    pub(super) fn velvet_qube_trackball_page(&self) -> bool {
+        use crate::qube_profile::{layout_profile, ModulesPage};
+        let definition = self.layout.as_ref().and_then(|layout| layout_profile(&layout.name, layout.firmware))
+            .is_some_and(|(profile, explicit)| profile.modules == ModulesPage::Trackball
+                && (explicit || !self.qube_display_fields().is_empty()));
+        definition || self.selected_qube_profile().is_some_and(|p| p.modules == ModulesPage::Trackball)
+    }
+
+    // Desktop presentation is independent of Qube identity. Standalone must
+    // advertise the fixed trackball contract; preserve the existing Qube route.
+    fn velvet_trackball_presentation(&self) -> bool {
+        self.velvet_qube_trackball_page() || self.velvet_fixed_trackball_group().is_some()
+    }
+
+    fn module_presentation_model(&self) -> bool {
+        self.phenom_vial_model() || self.velvet_trackball_presentation()
+            || self.layout.as_ref().and_then(|layout| crate::qube_profile::layout_profile(&layout.name, layout.firmware))
+                .is_some_and(|(p, _)| p.modules == crate::qube_profile::ModulesPage::Modular)
+    }
+
+    // Presentation parity does not opt RMK into Phenom wire/value projections.
+    fn module_presentation_pointing_group(&self, kind: ModuleSettingsGroupKind) -> bool {
+        if kind == ModuleSettingsGroupKind::Other && self.velvet_fixed_trackball_group().is_some() {
+            return true;
+        }
+        if !self.module_presentation_model() {
+            return false;
+        }
+        let Some(idx) = self
+            .module_settings
+            .groups
+            .iter()
+            .position(|g| g.kind == kind)
+        else {
+            return false;
+        };
+        matches!(
+            kind,
+            ModuleSettingsGroupKind::Left | ModuleSettingsGroupKind::Right
+        ) && (self.module_settings.groups[idx]
+            .module_selector_field()
+            .is_none()
+            || matches!(
+                self.selected_module_kind(idx),
+                Some(ModuleDeviceKind::Trackball | ModuleDeviceKind::Touchpad)
+            ))
+    }
+
+    fn phenom_pointing_module_group(&self, kind: ModuleSettingsGroupKind) -> bool {
+        self.phenom_vial_model() && self.module_presentation_pointing_group(kind)
+    }
+
+    fn module_presentation_trackball_group(&self, kind: ModuleSettingsGroupKind) -> bool {
+        self.module_presentation_pointing_group(kind)
+            && self
+                .module_settings
+                .groups
+                .iter()
+                .position(|g| g.kind == kind)
+                .is_some_and(|idx| {
+                    self.module_settings.groups[idx]
+                        .module_selector_field()
+                        .is_none()
+                        || self.selected_module_kind(idx) == Some(ModuleDeviceKind::Trackball)
+                })
+    }
+
+    fn phenom_trackball_catalog_keys(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        title: &str,
+    ) -> Option<(&'static str, &'static str)> {
+        if !self.module_presentation_pointing_group(kind) {
+            return None;
+        }
+        if self.module_presentation_trackball_group(kind) {
+            let keys = match kind.field_base_title(title).to_ascii_lowercase().as_str() {
+                "module" => Some((
+                    "modules_settings.phenom_module_type",
+                    "modules_settings.phenom_module_type_tooltip",
+                )),
+                "mode" => Some((
+                    "modules_settings.phenom_module_mode",
+                    "modules_settings.mode_tooltip",
+                )),
+                "ball dpi" => Some((
+                    "modules_settings.phenom_ball_dpi",
+                    "modules_settings.phenom_ball_dpi_tooltip",
+                )),
+                "acceleration" => Some((
+                    "modules_settings.acceleration",
+                    "modules_settings.phenom_acceleration_tooltip",
+                )),
+                _ => None,
+            };
+            if keys.is_some() {
+                return keys;
+            }
+        }
+        if !self.module_presentation_trackball_group(kind) {
+            let keys = match kind.field_base_title(title).to_ascii_lowercase().as_str() {
+                "mode" => Some((
+                    "modules_settings.phenom_module_mode",
+                    "modules_settings.mode_tooltip",
+                )),
+                "touch dpi" => Some((
+                    "modules_settings.phenom_touch_dpi",
+                    "modules_settings.phenom_touch_dpi_tooltip",
+                )),
+                "acceleration" => Some((
+                    "modules_settings.acceleration",
+                    "modules_settings.phenom_touch_acceleration_tooltip",
+                )),
+                "touch axis" => Some((
+                    "modules_settings.phenom_touch_rotation",
+                    "modules_settings.phenom_touch_rotation_tooltip",
+                )),
+                "touch gestures" => Some((
+                    "modules_settings.touch_gestures",
+                    "modules_settings.phenom_touch_gestures_tooltip",
+                )),
+                _ => None,
+            };
+            if keys.is_some() {
+                return keys;
+            }
+        }
+        match kind.field_base_title(title).to_ascii_lowercase().as_str() {
+            "ball axis" => Some((
+                "modules_settings.trackball_rotation",
+                "modules_settings.trackball_rotation_tooltip",
+            )),
+            "sniper sens" => Some((
+                "modules_settings.precise_speed",
+                "modules_settings.precise_speed_tooltip",
+            )),
+            "scroll sens" => Some((
+                "modules_settings.trackball_scroll_speed",
+                "modules_settings.trackball_scroll_speed_tooltip",
+            )),
+            "text sens" => Some((
+                "modules_settings.caret_speed",
+                "modules_settings.caret_speed_tooltip",
+            )),
+            _ => None,
+        }
+    }
+
+    fn phenom_ball_rotation_field(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        field: &ModuleSettingField,
+    ) -> bool {
+        // QMK stores an orientation enum, not degrees. Restrict this display
+        // convention to the exact Phenom per-side Ball axis contract.
+        self.phenom_pointing_module_group(kind)
+            && matches!(
+                (kind, field.qsid),
+                (ModuleSettingsGroupKind::Left, 130) | (ModuleSettingsGroupKind::Right, 131)
+            )
+            && kind
+                .field_base_title(&field.title)
+                .eq_ignore_ascii_case("Ball axis")
+            && field.kind == ModuleSettingKind::Select
+            && field.width == 1
+            && field.min == 0
+            && field.max == 3
+            && field.variants == ["0°", "90°", "180°", "270°"]
+    }
+
+    fn phenom_left_touch_rotation_field(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        field: &ModuleSettingField,
+    ) -> bool {
+        // Touch axis uses enum indices 0..3, not degrees. Only the left
+        // touchpad has a 180-degree UI origin; the right remains identity.
+        self.phenom_pointing_module_group(kind)
+            && self
+                .module_settings
+                .groups
+                .iter()
+                .position(|g| g.kind == kind)
+                .is_some_and(|idx| {
+                    self.selected_module_kind(idx) == Some(ModuleDeviceKind::Touchpad)
+                })
+            && kind == ModuleSettingsGroupKind::Left
+            && field.qsid == 132
+            && kind
+                .field_base_title(&field.title)
+                .eq_ignore_ascii_case("Touch axis")
+            && field.kind == ModuleSettingKind::Select
+            && field.width == 1
+            && field.min == 0
+            && field.max == 3
+            && field.variants == ["0°", "90°", "180°", "270°"]
+    }
+
+    fn phenom_mode_speed_field(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        field: &ModuleSettingField,
+    ) -> bool {
+        let side = if kind == ModuleSettingsGroupKind::Other {
+            self.velvet_fixed_trackball_group().map(|(_, side)| side).unwrap_or(kind)
+        } else { kind };
+        let expected = match (
+            side,
+            kind.field_base_title(&field.title)
+                .to_ascii_lowercase()
+                .as_str(),
+        ) {
+            (ModuleSettingsGroupKind::Left, "sniper sens") => 124,
+            (ModuleSettingsGroupKind::Left, "scroll sens") => 125,
+            (ModuleSettingsGroupKind::Left, "text sens") => 126,
+            (ModuleSettingsGroupKind::Right, "sniper sens") => 127,
+            (ModuleSettingsGroupKind::Right, "scroll sens") => 128,
+            (ModuleSettingsGroupKind::Right, "text sens") => 129,
+            _ => return false,
+        };
+        // K04 RMK uses the same per-side divisor contract, but not Phenom's
+        // independent rotation origins. Keep those predicates separate.
+        self.module_presentation_pointing_group(kind)
+            && field.qsid == expected
+            && field.kind == ModuleSettingKind::Integer
+            && field.width == 1
+            && field.min >= 1
+            && field.min < field.max
+            && field.max <= 255
+    }
+
+    pub(super) fn global_encoder_settings_group(&self) -> Option<usize> {
+        if !self.module_settings.supported {
+            return None;
+        }
+        self.module_settings
+            .groups
+            .iter()
+            .position(ModuleSettingsGroup::is_global_encoder_settings)
+    }
+
+    // Navigation only: Qube's display/global encoder rows retain the shared
+    // Modules storage and deferred reader. Legacy USB products need the exact
+    // connected-definition qualification; the shared K03 PID is insufficient.
+    pub(super) fn encoder_qube_module_route_retired(&self) -> bool {
+        self.selected_qube_profile().is_some_and(|p| p.modules == crate::qube_profile::ModulesPage::GlobalEncoders)
+    }
+
+    // OP36 has no interchangeable modules, including its standalone profile.
+    // Do not infer this from PID alone: other products can share USB IDs.
+    pub(super) fn selected_op36_without_modules(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.selected_device.and_then(|idx| self.device_manager.devices().get(idx))
+                .is_some_and(|device| crate::qube_profile::selected_without_modules(device, self.bound_qube_definition()))
+        }
+        #[cfg(target_arch = "wasm32")]
+        { false }
+    }
+
+    pub(super) fn module_settings_route_available(&self, layout: &KeyboardLayout) -> bool {
+        !self.selected_op36_without_modules()
+            && !self.encoder_qube_module_route_retired()
+            && !self.encoder_only_module_settings(layout)
+            && !self.modules_page_retired_for_universal_symbols()
+    }
+
+    pub(super) fn modules_page_retired_for_universal_symbols(&self) -> bool {
+        // The group remains in the device settings store for Live Features,
+        // background reads and backups, but has no rows on the Modules page.
+        self.module_settings.groups.len() == 1 && self.qmk_universal_field(103).is_some()
+    }
+
     // Never move a real module selector (K:04) or a mixed module page.
     pub(super) fn encoder_only_module_settings(&self, layout: &KeyboardLayout) -> bool {
+        if self.global_encoder_settings_group().is_some() {
+            return self.module_settings.groups.len() == 1 && layout.encoder_count() > 0;
+        }
         let Some(side_size) = fixed_encoder_side_size(layout) else {
             return false;
         };
@@ -229,7 +615,7 @@ impl EntropyApp {
         let Some(layout) = self.layout.as_ref() else {
             return false;
         };
-        if !self.encoder_only_module_settings(layout) {
+        if self.global_encoder_settings_group().is_some() || !self.encoder_only_module_settings(layout) {
             return false;
         }
         let count = fixed_encoder_side_size(layout).unwrap_or(0) * 2;
@@ -246,23 +632,165 @@ impl EntropyApp {
     }
 
     pub(super) fn module_settings_title_key(&self) -> &'static str {
-        if self.module_settings.is_trackball_page() {
+        if self.velvet_trackball_presentation() || self.module_settings.is_trackball_page() {
             "modules_settings.trackball_title"
+        } else if self.module_settings.is_touchpad_page() {
+            "modules_settings.touchpad_title"
         } else {
             "modules_settings.title"
         }
     }
 
     fn module_settings_description_key(&self) -> &'static str {
-        if self.module_settings.is_trackball_page() {
+        if self.velvet_trackball_presentation() {
+            "modules_settings.velvet_trackball_description"
+        } else if self.module_settings.is_trackball_page() {
             "modules_settings.trackball_description"
+        } else if self.module_settings.is_touchpad_page() {
+            "modules_settings.touchpad_description"
         } else {
             "modules_settings.description"
         }
     }
 
+    fn phenom_auto_layer_catalog_keys(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        title: &str,
+    ) -> Option<(&'static str, &'static str)> {
+        if !self.module_presentation_model() {
+            return None;
+        }
+        let base = kind.field_base_title(title).to_ascii_lowercase();
+        if kind == ModuleSettingsGroupKind::AutoLayer {
+            match base.as_str() {
+                "auto layer in normal" => Some((
+                    "modules_settings.phenom_auto_enabled",
+                    "modules_settings.phenom_auto_enabled_tooltip",
+                )),
+                "auto layer in sniper" => Some((
+                    "modules_settings.phenom_auto_sniper",
+                    "modules_settings.phenom_auto_sniper_tooltip",
+                )),
+                "auto layer in scroll" => Some((
+                    "modules_settings.phenom_auto_scroll",
+                    "modules_settings.phenom_auto_scroll_tooltip",
+                )),
+                "auto layer in text" => Some((
+                    "modules_settings.phenom_auto_text",
+                    "modules_settings.phenom_auto_text_tooltip",
+                )),
+                "auto layer" => Some((
+                    "modules_settings.phenom_auto_number",
+                    "modules_settings.phenom_auto_number_tooltip",
+                )),
+                "auto layer timeout" => Some((
+                    "modules_settings.auto_layer_timeout",
+                    "modules_settings.phenom_auto_timeout_tooltip",
+                )),
+                "auto layer deactivate on key" => Some((
+                    "modules_settings.auto_layer_deactivate_on_key",
+                    "modules_settings.phenom_auto_key_tooltip",
+                )),
+                _ => None,
+            }
+        } else if self.module_presentation_pointing_group(kind) && base == "sticky mode" {
+            Some((
+                "modules_settings.phenom_sticky_mode",
+                "modules_settings.phenom_sticky_mode_tooltip",
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn k04_threshold_field(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        field: &ModuleSettingField,
+    ) -> bool {
+        self.module_presentation_model()
+            && !self.phenom_vial_model()
+            && kind == ModuleSettingsGroupKind::AutoLayer
+            && (if self.velvet_trackball_presentation() { field.qsid == 339 } else { field.qsid == 334 })
+            && field.title.eq_ignore_ascii_case("Auto layer threshold")
+            && field.kind == ModuleSettingKind::Integer
+            && field.width == 1
+            && field.min == 0
+            && field.max == 100
+    }
+
+    fn phenom_threshold_field(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        field: &ModuleSettingField,
+    ) -> bool {
+        kind == ModuleSettingsGroupKind::AutoLayer
+            && field.qsid == 374
+            && field.kind == ModuleSettingKind::Integer
+            && field.width == 1
+            && field.min == 1
+            && field.max == 127
+            && field.title.eq_ignore_ascii_case("Auto layer threshold")
+            && self.phenom_vial_model()
+    }
+
+    fn module_threshold_slider_field(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        field: &ModuleSettingField,
+    ) -> bool {
+        self.phenom_threshold_field(kind, field) || self.k04_threshold_field(kind, field)
+    }
+
+    fn phenom_auto_timeout_field(
+        &self,
+        kind: ModuleSettingsGroupKind,
+        field: &ModuleSettingField,
+    ) -> bool {
+        self.module_presentation_model()
+            && kind == ModuleSettingsGroupKind::AutoLayer
+            && field.qsid == 324
+            && field.title.eq_ignore_ascii_case("Auto layer timeout")
+            && field.kind == ModuleSettingKind::Select
+            && field.width == 1
+            && field.min == 0
+            && usize::from(field.max) + 1 == field.variants.len()
+            && field.variants.len() >= 2
+            && (field.variants.iter().map(|v| v.strip_suffix(" ms").and_then(|s| s.parse::<u16>().ok()))
+                .collect::<Option<Vec<_>>>()
+                .is_some_and(|values| values[0] > 0 && values.windows(2).all(|p| p[0] < p[1]))
+                || (self.velvet_trackball_presentation() && field.variants ==
+                    [250,500,750,1000,1250,1500,50,100,150,200,300,350,400,450,1750,2000,2250,2500,2750,3000]
+                        .map(|ms| format!("{ms} ms"))))
+    }
+
     fn module_setting_label(&self, group_kind: ModuleSettingsGroupKind, title: &str) -> String {
         let lang = self.app_settings.language;
+        if self.velvet_fixed_trackball_group().is_some() && group_kind == ModuleSettingsGroupKind::Other {
+            let key = match title {
+                "Mode" => Some("modules_settings.velvet_trackball_mode"),
+                "Sticky mode" => Some("modules_settings.velvet_trackball_sticky"),
+                _ => None,
+            };
+            if let Some(key) = key { return crate::i18n::tr_catalog(lang, key).to_owned(); }
+        }
+        if group_kind == ModuleSettingsGroupKind::Other && title == "Encoder steps"
+            && self.global_encoder_settings_group().is_some_and(|index|
+                self.module_settings.groups[index].is_k03_global_encoder_step())
+        {
+            return crate::i18n::tr_catalog(lang, "modules_settings.global_encoder_step").to_owned();
+        }
+        if self
+            .module_settings
+            .groups
+            .iter()
+            .filter(|g| g.kind == group_kind)
+            .flat_map(|g| &g.fields)
+            .any(|f| f.title == title && self.module_threshold_slider_field(group_kind, f))
+        {
+            return crate::i18n::tr_catalog(lang, "modules_settings.k04_threshold").to_owned();
+        }
         let display_title = group_kind.field_base_title(title);
         if self
             .layout
@@ -280,7 +808,9 @@ impl EntropyApp {
                 return crate::i18n::tr_catalog(lang, key).to_owned();
             }
         }
-        module_setting_catalog_keys(display_title)
+        self.phenom_auto_layer_catalog_keys(group_kind, display_title)
+            .or_else(|| self.phenom_trackball_catalog_keys(group_kind, display_title))
+            .or_else(|| module_setting_catalog_keys(display_title))
             .map(|(label_key, _)| crate::i18n::tr_catalog(lang, label_key).to_owned())
             .unwrap_or_else(|| crate::i18n::tr_text(lang, display_title))
     }
@@ -291,6 +821,10 @@ impl EntropyApp {
         field: &ModuleSettingField,
     ) -> String {
         let lang = self.app_settings.language;
+        if self.module_threshold_slider_field(group_kind, field) {
+            return crate::i18n::tr_catalog(lang, "modules_settings.k04_threshold_tooltip")
+                .to_owned();
+        }
         let display_title = group_kind.field_base_title(&field.title);
         let base_title = if self
             .layout
@@ -307,7 +841,10 @@ impl EntropyApp {
         } else {
             display_title
         };
-        let key = module_setting_catalog_keys(base_title)
+        let key = self
+            .phenom_auto_layer_catalog_keys(group_kind, base_title)
+            .or_else(|| self.phenom_trackball_catalog_keys(group_kind, base_title))
+            .or_else(|| module_setting_catalog_keys(base_title))
             .map(|(_, tooltip_key)| tooltip_key)
             .unwrap_or("modules_settings.generic_tooltip");
         let field_label = self.module_setting_label(group_kind, &field.title);
@@ -322,7 +859,63 @@ impl EntropyApp {
         }
     }
 
-    fn write_module_setting_value(
+    pub(super) fn qmk_universal_field(&self, qsid: u16) -> Option<(usize, ModuleSettingField)> {
+        use crate::action_support::FirmwareFamily;
+
+        if self.layout.as_ref()?.firmware != FirmwareProtocol::Vial
+            || matches!(self.keycode_picker.action_firmware, FirmwareFamily::Rmk | FirmwareFamily::Rynk)
+            || self.selected_device.and_then(|i| self.device_manager.devices().get(i))
+                .is_some_and(|device| device.firmware != FirmwareProtocol::Vial)
+        {
+            return None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.hid_device.as_ref().is_some_and(|session| session.as_vial().is_none()) {
+            return None;
+        }
+
+        let lookup = |id| {
+            if !self.supported_qmk_settings.contains(&id) {
+                return None;
+            }
+            let mut fields = self.module_settings.groups.iter().enumerate().flat_map(|(idx, group)| {
+                group.fields.iter().filter(move |field| field.qsid == id)
+                    .map(move |field| (idx, group, field))
+            });
+            let (idx, group, field) = fields.next()?;
+            (fields.next().is_none()
+                && group.title == "Universal Symbols"
+                && field.width == 1
+                && field.bit == 0
+                && field.layout_option.is_none())
+                .then_some((idx, field))
+        };
+        // Geometry is the rollout marker. Legacy firmware can advertise 101
+        // without implementing this contract; never auto-write on that basis.
+        let (group, geometry) = lookup(103)?;
+        if geometry.kind != ModuleSettingKind::Select
+            || geometry.title != "Universal grave/tilde position (does not configure macOS)"
+            || geometry.min != 0
+            || geometry.max != 1
+            || geometry.variants != ["Grave position (default)", "Non-US position (macOS ISO)"]
+        {
+            return None;
+        }
+        match qsid {
+            103 => Some((group, geometry.clone())),
+            101 => {
+                let (host_group, host_os) = lookup(101)?;
+                (host_group == group
+                    && host_os.kind == ModuleSettingKind::Boolean
+                    && host_os.title == "Universal macOS (Ctrl+Space and Russian symbols)"
+                    && host_os.variants.is_empty())
+                    .then(|| (group, host_os.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn write_module_setting_value(
         &mut self,
         group_idx: usize,
         field: &ModuleSettingField,
@@ -331,7 +924,9 @@ impl EntropyApp {
         // K:03 and Imperial44 expose per-encoder QSIDs in firmware. One UI
         // control must update every encoder, including hidden ones on both halves.
         if let Some(layout) = self.layout.as_ref() {
-            if self.encoder_only_module_settings(layout) {
+            if self.global_encoder_settings_group().is_none()
+                && self.encoder_only_module_settings(layout)
+            {
                 let side_size = fixed_encoder_side_size(layout).expect("fixed encoder model");
                 let selected_title = self
                     .module_settings
@@ -397,6 +992,14 @@ impl EntropyApp {
         let display_label = self.module_setting_label(group_kind, &field_title);
         let old_value = self.module_settings.value(field.qsid);
         let requested = Self::module_setting_transport_value(field, value);
+        if self.phenom_mode_speed_field(group_kind, field)
+            || self.phenom_auto_timeout_field(group_kind, field)
+            || self.module_threshold_slider_field(group_kind, field)
+            || self.qube_display_brightness_field(group_idx, field)
+            || (field.qsid == 103 && self.qmk_universal_field(103).is_some())
+        {
+            self.coalesce_pending_module_setting(field.qsid);
+        }
 
         self.queue_module_setting_write(
             super::settings_write_queue::ModuleSettingMetadata {
@@ -410,6 +1013,43 @@ impl EntropyApp {
             requested,
         );
         self.sync_firmware_managed_layout_options();
+    }
+
+    // Anchor every module slider to the existing Text navigation track. Reserve
+    // the widest localized endpoint, right-aligned, without moving that track.
+    fn module_slider_columns(
+        ui: &egui::Ui,
+        lang: crate::i18n::Language,
+        metrics: crate::ui_style::ResponsiveMetrics,
+        content_width: f32,
+    ) -> (f32, f32, f32, f32) {
+        let text_width = |key| {
+            egui::WidgetText::from(crate::i18n::tr_catalog(lang, key))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    egui::FontSelection::Default,
+                )
+                .size()
+                .x
+        };
+        let reference = text_width("modules_settings.speed_slower");
+        let left = reference
+            .max(text_width("modules_settings.speed_more_precise"))
+            .max(text_width("modules_settings.speed_smoother"));
+        let extra = left - reference;
+        // The adaptive list may be wider than a very narrow viewport. Keep
+        // these controls inside the visible row rather than painting past it.
+        let right_edge = ui.clip_rect().right().min(ui.ctx().content_rect().right());
+        let overflow = (ui.max_rect().left() + content_width - right_edge).max(0.0);
+        let control = (metrics.value(250.0) + extra + overflow).min(content_width);
+        let gap = ui.spacing().item_spacing.x;
+        let right = text_width("modules_settings.speed_faster");
+        let track = metrics
+            .value(110.0)
+            .min((control - overflow - left - right - 2.0 * gap).max(1.0));
+        (content_width, control, left, track)
     }
 
     pub(super) fn draw_module_settings_field_row(
@@ -447,7 +1087,7 @@ impl EntropyApp {
                 let mut checked = raw_value & mask != 0;
                 crate::ui_style::settings_list_row_with_tooltip(
                     ui,
-                    egui::vec2(content_width, row_height),
+                    content_width, row_height,
                     label.as_str(),
                     true,
                     tooltip.as_deref(),
@@ -470,17 +1110,185 @@ impl EntropyApp {
                     },
                 );
             }
+            ModuleSettingKind::Integer if self.qube_display_brightness_field(group_idx, &field) => {
+                let mut value = raw_value;
+                let (content_width, control_width, left_width, track_width) =
+                    Self::module_slider_columns(ui, self.app_settings.language, metrics, content_width);
+                // Reserve the entire byte-sized readout, including unknown loaded
+                // values, with the actual font. Never let digit count resize a row.
+                let readout_width = (0..=u8::MAX).map(|v| {
+                    egui::WidgetText::from(format!("{v}%"))
+                        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY,
+                            egui::FontSelection::Default).size().x
+                }).fold(0.0_f32, f32::max);
+                crate::ui_style::settings_list_row_with_tooltip(
+                    ui, content_width, row_height, label.as_str(), true,
+                    tooltip.as_deref(), control_width,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.allocate_exact_size(egui::vec2(left_width, 0.0), egui::Sense::hover());
+                            let right = ui.clip_rect().right().min(ui.ctx().content_rect().right());
+                            let track_width = track_width.min((right - ui.next_widget_position().x
+                                - readout_width - ui.spacing().item_spacing.x).max(1.0));
+                            ui.spacing_mut().slider_width = track_width;
+                            let response = ui.add(
+                                egui::Slider::new(&mut value, field.min..=field.max)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .step_by(1.0).show_value(false).trailing_fill(true),
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(value), &label)
+                            });
+                            let height = ui.text_style_height(&egui::TextStyle::Body)
+                                .max(ui.spacing().interact_size.y);
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(readout_width, height), egui::Sense::hover());
+                            let galley = egui::WidgetText::from(format!("{value}%"))
+                                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY,
+                                    egui::FontSelection::Default);
+                            ui.painter().galley(egui::pos2(rect.right() - galley.size().x,
+                                rect.center().y - galley.size().y / 2.0), galley, ui.visuals().text_color());
+                            if response.changed() && value <= field.max && value != raw_value {
+                                self.write_module_setting_value(group_idx, &field, value);
+                            }
+                        });
+                    },
+                );
+            }
+            ModuleSettingKind::Integer if self.module_threshold_slider_field(group_kind, &field) => {
+                let lang = self.app_settings.language;
+                let mut value = raw_value;
+                let (content_width, control_width, left_width, track_width) =
+                    Self::module_slider_columns(
+                        ui,
+                        self.app_settings.language,
+                        metrics,
+                        content_width,
+                    );
+                crate::ui_style::settings_list_row_with_tooltip(
+                    ui,
+                    content_width,
+                    row_height,
+                    label.as_str(),
+                    true,
+                    tooltip.as_deref(),
+                    control_width,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let height = ui
+                                .text_style_height(&egui::TextStyle::Body)
+                                .max(ui.spacing().interact_size.y);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_width, height),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(crate::i18n::tr_catalog(
+                                        lang,
+                                        "modules_settings.k04_threshold_less",
+                                    ));
+                                },
+                            );
+                            ui.spacing_mut().slider_width = track_width;
+                            let response = ui.add(
+                                egui::Slider::new(&mut value, field.min..=field.max)
+                                    .clamping(egui::SliderClamping::Never)
+                                    .step_by(1.0)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(value), &label)
+                            });
+                            // A numeric suffix overflows this fixed control slot and
+                            // expands the centered parent, shifting following rows.
+                            ui.label(crate::i18n::tr_catalog(
+                                lang,
+                                "modules_settings.k04_threshold_more",
+                            ));
+                            if response.changed()
+                                && (field.min..=field.max).contains(&value)
+                                && value != raw_value
+                            {
+                                self.write_module_setting_value(group_idx, &field, value);
+                            }
+                        });
+                    },
+                );
+            }
+            ModuleSettingKind::Integer if self.phenom_mode_speed_field(group_kind, &field) => {
+                let lang = self.app_settings.language;
+                let (content_width, control_width, left_width, track_width) =
+                    Self::module_slider_columns(ui, lang, metrics, content_width);
+                // Integer reflection is lossless for every advertised divisor, not
+                // a quantized percentage or a new firmware/storage representation.
+                let sum = u32::from(field.min) + u32::from(field.max);
+                let mut speed = (sum - u32::from(raw_value.clamp(field.min, field.max))) as u16;
+                crate::ui_style::settings_list_row_with_tooltip(
+                    ui,
+                    content_width,
+                    row_height,
+                    label.as_str(),
+                    true,
+                    tooltip.as_deref(),
+                    control_width,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            let height = ui
+                                .text_style_height(&egui::TextStyle::Body)
+                                .max(ui.spacing().interact_size.y);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(left_width, height),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(crate::i18n::tr_catalog(
+                                        lang,
+                                        match field.qsid {
+                                            124 | 127 => "modules_settings.speed_more_precise",
+                                            125 | 128 => "modules_settings.speed_smoother",
+                                            _ => "modules_settings.speed_slower",
+                                        },
+                                    ));
+                                },
+                            );
+                            ui.spacing_mut().slider_width = track_width;
+                            let response = ui
+                                .push_id(("phenom_speed", group_idx, field.qsid), |ui| {
+                                    ui.add(
+                                        egui::Slider::new(&mut speed, field.min..=field.max)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    )
+                                })
+                                .inner;
+                            response.widget_info(|| {
+                                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(speed), &label)
+                            });
+                            ui.label(crate::i18n::tr_catalog(
+                                lang,
+                                "modules_settings.speed_faster",
+                            ));
+                            if response.changed() {
+                                let value = (sum - u32::from(speed)) as u16;
+                                if value != raw_value {
+                                    self.write_module_setting_value(group_idx, &field, value);
+                                }
+                            }
+                        });
+                    },
+                );
+            }
             ModuleSettingKind::Integer => {
                 let field_width = metrics.value(86.0);
                 crate::ui_style::settings_list_row_with_tooltip(
                     ui,
-                    egui::vec2(content_width, row_height),
+                    content_width, row_height,
                     label.as_str(),
                     true,
                     tooltip.as_deref(),
                     field_width,
                     |ui| {
-                        let edit_id = egui::Id::new(("module_setting_edit", group_idx, field.qsid));
+                        let edit_id =
+                            egui::Id::unique(("module_setting_edit", group_idx, field.qsid));
                         let current = raw_value.clamp(field.min, field.max);
                         let mut text = ui.ctx().data_mut(|d| {
                             d.get_temp::<String>(edit_id)
@@ -518,15 +1326,105 @@ impl EntropyApp {
                     },
                 );
             }
+            ModuleSettingKind::Select if self.phenom_auto_timeout_field(group_kind, &field) => {
+                // Positions are advertised wire indices, not rounded milliseconds.
+                // Keep an unknown loaded index untouched until an explicit edit.
+                let mut positions: Vec<_> = (0..field.variants.len()).collect();
+                if self.velvet_trackball_presentation() {
+                    positions.sort_by_key(|i| field.variants[*i].strip_suffix(" ms").and_then(|s|s.parse::<u16>().ok()).unwrap_or(u16::MAX));
+                }
+                let mut index = positions.iter().position(|i| *i == usize::from(raw_value)).map(|i|i as u16).unwrap_or(raw_value);
+                let (content_width, control_width, left_width, track_width) =
+                    Self::module_slider_columns(
+                        ui,
+                        self.app_settings.language,
+                        metrics,
+                        content_width,
+                    );
+                crate::ui_style::settings_list_row_with_tooltip(
+                    ui,
+                    content_width,
+                    row_height,
+                    label.as_str(),
+                    true,
+                    tooltip.as_deref(),
+                    control_width,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.allocate_exact_size(
+                                egui::vec2(left_width, 0.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.spacing_mut().slider_width = track_width;
+                            let response = ui
+                                .push_id(("phenom_auto_timeout", group_idx, field.qsid), |ui| {
+                                    ui.add(
+                                        egui::Slider::new(&mut index, field.min..=field.max)
+                                            .clamping(egui::SliderClamping::Never)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    )
+                                })
+                                .inner;
+                            response.widget_info(|| {
+                                egui::WidgetInfo::slider(ui.is_enabled(), f64::from(index), &label)
+                            });
+                            let shown = field
+                                .variants
+                                .get(usize::from(raw_value))
+                                .cloned()
+                                .unwrap_or_else(|| format!("? ({raw_value})"));
+                            ui.label(shown);
+                            if response.changed() && index <= field.max {
+                                if let Some(wire) = positions.get(usize::from(index)).map(|i|*i as u16) {
+                                    if wire != raw_value { self.write_module_setting_value(group_idx, &field, wire); }
+                                }
+                            }
+                        });
+                    },
+                );
+            }
             ModuleSettingKind::Select => {
                 let dropdown_width = metrics.value(120.0);
                 let mixed = self.shared_encoder_values_mixed(field.qsid);
-                let mut selected_idx =
-                    (raw_value as usize).min(field.variants.len().saturating_sub(1));
-                let mut variants = field
+                let display_side = self.phenom_display_module_selector(group_idx, &field);
+                let rotation_shift = if self.phenom_ball_rotation_field(group_kind, &field) {
+                    3 // UI = (firmware - 90°) mod 360°, both trackball sides.
+                } else if self.phenom_left_touch_rotation_field(group_kind, &field) {
+                    2 // UI = (firmware - 180°) mod 360°, left touchpad only.
+                } else {
+                    0
+                };
+                let mut choices = field
                     .variants
                     .iter()
-                    .map(|variant| {
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        *idx >= usize::from(field.min) && *idx <= usize::from(field.max)
+                    })
+                    .map(|(idx, variant)| {
+                        // Keep the original wire index paired with its projected
+                        // label: a UI choice writes the inverse mapping, never degrees.
+                        (
+                            idx,
+                            if rotation_shift != 0 {
+                                &field.variants[(idx + rotation_shift) % 4]
+                            } else {
+                                variant
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if rotation_shift != 0 {
+                    choices.sort_by_key(|(idx, _)| (idx + rotation_shift) % 4);
+                }
+                let mut selected_idx = choices
+                    .iter()
+                    .position(|(value, _)| *value == usize::from(raw_value))
+                    .unwrap_or(0);
+                let mut variants = choices
+                    .iter()
+                    .map(|(_, variant)| {
                         module_setting_variant_label(self.app_settings.language, variant)
                     })
                     .collect::<Vec<_>>();
@@ -540,9 +1438,17 @@ impl EntropyApp {
                         .to_owned(),
                     );
                 }
+                let display_choice = display_side.map(|side| {
+                    let index = variants.len();
+                    variants.push(crate::i18n::tr_catalog(self.app_settings.language, "display_settings.title").to_owned());
+                    if self.phenom_display_view_selected(side) {
+                        selected_idx = index;
+                    }
+                    index
+                });
                 crate::ui_style::settings_list_row_with_tooltip(
                     ui,
-                    egui::vec2(content_width, row_height),
+                    content_width, row_height,
                     label.as_str(),
                     true,
                     tooltip.as_deref(),
@@ -561,8 +1467,17 @@ impl EntropyApp {
                             &variants,
                             dropdown_width,
                         );
-                        if let Some(picked) = picked.filter(|idx| *idx < field.variants.len()) {
-                            self.write_module_setting_value(group_idx, &field, picked as u16);
+                        if let Some(picked) = picked {
+                            if let Some(side) = display_side.filter(|_| display_choice == Some(picked)) {
+                                // The firmware auto-detects the LCD; this is a view, not a QSID value.
+                                self.set_phenom_display_view(side, true);
+                            } else if let Some((value, _)) = choices.get(picked) {
+                                let leaving_display = display_side
+                                    .is_some_and(|side| self.set_phenom_display_view(side, false));
+                                if !leaving_display || *value as u16 != raw_value {
+                                    self.write_module_setting_value(group_idx, &field, *value as u16);
+                                }
+                            }
                         }
                     },
                 );
@@ -572,19 +1487,77 @@ impl EntropyApp {
 
     fn module_settings_rows(&self) -> Vec<ModuleSettingsRow> {
         let mut rows = Vec::new();
+        let fixed_trackball = self.velvet_fixed_trackball_group();
         let side_groups = self.module_settings_side_group_indices();
-        let selected_side_group = self.module_settings.selected_module_group();
+        let selected_side_group = fixed_trackball.map(|(idx, _)| idx)
+            .or_else(|| self.module_settings.selected_module_group());
         let selected_module =
-            selected_side_group.and_then(|group_idx| self.selected_module_kind(group_idx));
+            if fixed_trackball.is_some() { Some(ModuleDeviceKind::Trackball) }
+            else { selected_side_group.and_then(|group_idx| self.selected_module_kind(group_idx)) };
         let selected_mode =
             selected_side_group.and_then(|group_idx| self.selected_pointer_mode(group_idx));
-        if side_groups.len() > 1 {
+        if side_groups.len() > 1 && fixed_trackball.is_none() {
             rows.push(ModuleSettingsRow::SideSelector);
         }
+        // Placement only: keep the original side group, field and QSID so the
+        // saved value and existing read/write path remain independent of auto-layer flags.
+        let auto_group = self
+            .module_settings
+            .groups
+            .iter()
+            .position(|group| group.kind == ModuleSettingsGroupKind::AutoLayer);
+        let sticky_field = selected_side_group.and_then(|group_idx| {
+            let group = &self.module_settings.groups[group_idx];
+            (auto_group.is_some() && self.module_presentation_pointing_group(group.kind))
+                .then(|| {
+                    group.fields.iter().position(|field| {
+                        matches!(
+                            (fixed_trackball.map(|(_, side)| side).unwrap_or(group.kind), field.qsid),
+                            (ModuleSettingsGroupKind::Left, 140)
+                                | (ModuleSettingsGroupKind::Right, 141)
+                        ) && group
+                            .kind
+                            .field_base_title(&field.title)
+                            .eq_ignore_ascii_case("Sticky mode")
+                    })
+                })
+                .flatten()
+                .map(|field_idx| (group_idx, field_idx))
+        });
         if let Some(group_idx) = selected_side_group {
-            rows.extend(self.module_settings_field_rows(group_idx, selected_module, selected_mode));
+            rows.extend(
+                self.module_settings_field_rows(group_idx, selected_module, selected_mode)
+                    .into_iter()
+                    .filter(|row| {
+                        !matches!(row,
+                    ModuleSettingsRow::Field { group_idx, field_idx }
+                        if Some((*group_idx, *field_idx)) == sticky_field)
+                    }),
+            );
         }
+        let moved = self.qube_display_fields();
+        let visible_field = |row: &ModuleSettingsRow| match row {
+            ModuleSettingsRow::Field {
+                group_idx,
+                field_idx,
+            } => !moved.contains(&(*group_idx, *field_idx))
+                && !(self.phenom_vial_model() && super::display_settings_ui::phenom_display_module_field(
+                    &self.module_settings.groups[*group_idx],
+                    &self.module_settings.groups[*group_idx].fields[*field_idx],
+                )),
+            _ => true,
+        };
+        rows.retain(visible_field);
+        let universal_group = self.qmk_universal_field(103).map(|(index, _)| index);
         for (group_idx, group) in self.module_settings.groups.iter().enumerate() {
+            // Presentation only: keep legacy QSIDs and values for presets/import/export.
+            if universal_group == Some(group_idx) {
+                continue;
+            }
+            if fixed_trackball.is_some_and(|(idx, _)| idx == group_idx) { continue; }
+            if Some(group_idx) == self.global_encoder_settings_group() {
+                continue;
+            }
             if matches!(
                 group.kind,
                 ModuleSettingsGroupKind::Left | ModuleSettingsGroupKind::Right
@@ -599,8 +1572,41 @@ impl EntropyApp {
             {
                 continue;
             }
-            rows.push(ModuleSettingsRow::Section(group_idx));
-            rows.extend(self.module_settings_field_rows(group_idx, selected_module, selected_mode));
+            let mut fields =
+                self.module_settings_field_rows(group_idx, selected_module, selected_mode);
+            if Some(group_idx) == auto_group && self.module_presentation_model() {
+                // Preserve selected-mode visibility and every original field owner.
+                fields.retain(|row| !matches!(row, ModuleSettingsRow::Field { field_idx, .. }
+                    if self.phenom_vial_model() && group.fields[*field_idx].qsid == 374
+                        && group.fields[*field_idx].title.eq_ignore_ascii_case("Auto layer threshold")
+                        && !self.phenom_threshold_field(group.kind, &group.fields[*field_idx])));
+                fields.sort_by_key(|row| match row {
+                    ModuleSettingsRow::Field { field_idx, .. } => {
+                        let field = &group.fields[*field_idx];
+                        match field.qsid {
+                            142 | 144 | 145 | 146 => 0,
+                            143 => 1,
+                            324 => 2,
+                            374 if self.phenom_threshold_field(group.kind, field) => 3,
+                            339 if self.velvet_trackball_presentation() => 4,
+                            375 => 4,
+                            _ => 5,
+                        }
+                    }
+                    _ => 5,
+                });
+                if let Some((group_idx, field_idx)) = sticky_field {
+                    fields.push(ModuleSettingsRow::Field {
+                        group_idx,
+                        field_idx,
+                    });
+                }
+            }
+            fields.retain(visible_field);
+            if !fields.is_empty() {
+                rows.push(ModuleSettingsRow::Section(group_idx));
+                rows.extend(fields);
+            }
         }
         rows
     }
@@ -632,18 +1638,75 @@ impl EntropyApp {
         let Some(group) = self.module_settings.groups.get(group_idx) else {
             return Vec::new();
         };
-        group
+        let mut fields = group
             .fields
             .iter()
             .enumerate()
             .filter(|(_, field)| {
+                if group.kind.field_base_title(&field.title).eq_ignore_ascii_case("Touchpad power saving") {
+                    return selected_module == Some(ModuleDeviceKind::Touchpad)
+                        && self.layout.as_ref().is_some_and(|layout| layout.firmware == FirmwareProtocol::Rynk)
+                        && matches!((group.kind, field.qsid),
+                            (ModuleSettingsGroupKind::Left, 153) | (ModuleSettingsGroupKind::Right, 154))
+                        && field.kind == ModuleSettingKind::Boolean
+                        && field.bit == 0
+                        && field.width == 1;
+                }
                 group.field_visible_for_selection(field, selected_module, selected_mode)
+                    && !(self.velvet_fixed_trackball_group().is_some_and(|(idx, _)| idx == group_idx)
+                        && (group.module_selector_field().is_some_and(|selector| selector.qsid == field.qsid)
+                            || selected_mode.is_some_and(|mode| !group.field_visible_for_pointer_mode(field, mode))))
+                    && !(self.module_presentation_model()
+                        && !self.phenom_vial_model()
+                        && matches!(field.qsid, 325 | 326)
+                        && group
+                            .kind
+                            .field_base_title(&field.title)
+                            .eq_ignore_ascii_case("Encoder interval"))
             })
             .map(|(field_idx, _)| ModuleSettingsRow::Field {
                 group_idx,
                 field_idx,
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if self.module_presentation_pointing_group(group.kind) {
+            // Reorder rendered rows only; descriptor indices, saved values and
+            // QSID ownership remain untouched. Mode-local rows retain their order.
+            let touchpad = !self.module_presentation_trackball_group(group.kind);
+            fields.sort_by_key(|row| match row {
+                ModuleSettingsRow::Field { field_idx, .. } => match group
+                    .kind
+                    .field_base_title(&group.fields[*field_idx].title)
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "trackball enabled" if self.velvet_trackball_presentation() => 0,
+                    "module" => 0,
+                    "ball dpi" | "touch dpi" => 1,
+                    "acceleration" => 2,
+                    "ball axis" => 3,
+                    "touch gestures" => {
+                        if touchpad {
+                            3
+                        } else {
+                            4
+                        }
+                    }
+                    "touchpad power saving" if touchpad => 4,
+                    "touch axis" => {
+                        if touchpad {
+                            5
+                        } else {
+                            3
+                        }
+                    }
+                    "mode" => 6,
+                    _ => 7,
+                },
+                _ => 5,
+            });
+        }
+        fields
     }
 
     fn module_settings_side_group_indices(&self) -> Vec<usize> {
@@ -705,8 +1768,17 @@ impl EntropyApp {
             ModuleSettingsGroupKind::Right => {
                 crate::i18n::tr_catalog(lang, "modules_settings.right_half").to_owned()
             }
-            ModuleSettingsGroupKind::AutoLayer => {
-                crate::i18n::tr_catalog(lang, "modules_settings.auto_layer_section").to_owned()
+            ModuleSettingsGroupKind::AutoLayer => crate::i18n::tr_catalog(
+                lang,
+                if self.module_presentation_model() {
+                    "modules_settings.phenom_auto_section"
+                } else {
+                    "modules_settings.auto_layer_section"
+                },
+            )
+            .to_owned(),
+            ModuleSettingsGroupKind::Other if group.title.eq_ignore_ascii_case("Qube display") => {
+                crate::i18n::tr_catalog(lang, "modules_settings.qube_display").to_owned()
             }
             ModuleSettingsGroupKind::Other => crate::i18n::tr_text(lang, &group.title),
         }
@@ -722,23 +1794,8 @@ impl EntropyApp {
         let Some(group) = self.module_settings.groups.get(group_idx) else {
             return;
         };
-        let dark = ui.visuals().dark_mode;
         let title = self.module_settings_group_label(group);
-        let (row_rect, _) =
-            ui.allocate_exact_size(egui::vec2(content_width, row_height), egui::Sense::hover());
-        let separator =
-            crate::ui_style::border_color(dark).gamma_multiply(if dark { 0.72 } else { 0.9 });
-        ui.painter().line_segment(
-            [row_rect.left_bottom(), row_rect.right_bottom()],
-            egui::Stroke::new(1.0_f32, separator),
-        );
-        ui.painter().text(
-            row_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            title,
-            egui::FontId::proportional(12.5),
-            app_muted_text(dark),
-        );
+        crate::ui_style::settings_list_group_heading(ui, content_width, row_height, &title);
     }
 
     fn draw_module_settings_side_selector(
@@ -766,15 +1823,25 @@ impl EntropyApp {
         let labels = side_groups
             .iter()
             .filter_map(|group_idx| self.module_settings.groups.get(*group_idx))
-            .map(|group| self.module_settings_group_label(group))
+            .map(|group| {
+                crate::i18n::tr_catalog(
+                    lang,
+                    if group.kind == ModuleSettingsGroupKind::Left {
+                        "modules_settings.phenom_left"
+                    } else {
+                        "modules_settings.phenom_right"
+                    },
+                )
+                .to_owned()
+            })
             .collect::<Vec<_>>();
-        let dropdown_width = metrics.value(156.0);
+        let dropdown_width = metrics.value(120.0);
         let tooltip = (!suppress_tooltips).then(|| {
             crate::i18n::tr_catalog(lang, "modules_settings.module_side_tooltip").to_owned()
         });
         crate::ui_style::settings_list_row_with_tooltip(
             ui,
-            egui::vec2(content_width, row_height),
+            content_width, row_height,
             crate::i18n::tr_catalog(lang, "modules_settings.module_side"),
             true,
             tooltip.as_deref(),
@@ -828,36 +1895,78 @@ impl EntropyApp {
         }
     }
 
+    fn phenom_display_view_selected(&self, side: usize) -> bool {
+        self.layout_element_visibility_device_key()
+            .and_then(|key| self.app_settings.phenom_display_views.get(&key))
+            .is_some_and(|views| views[side])
+    }
+
+    /// Returns whether an explicit navigation change was made.
+    fn set_phenom_display_view(&mut self, side: usize, show_display: bool) -> bool {
+        let Some(key) = self.layout_element_visibility_device_key() else {
+            return false;
+        };
+        let views = &mut self.app_settings.phenom_display_views;
+        let mut selected = views.get(&key).copied().unwrap_or_default();
+        if selected[side] == show_display {
+            return false;
+        }
+        selected[side] = show_display;
+        if selected == [false; 2] {
+            views.remove(&key);
+        } else {
+            views.insert(key, selected);
+        }
+        save_app_settings(&self.app_settings);
+        true
+    }
+
+    fn phenom_display_module_selector(&self, group_idx: usize, field: &ModuleSettingField) -> Option<usize> {
+        let group = self.module_settings.groups.get(group_idx)?;
+        let side = match group.kind {
+            ModuleSettingsGroupKind::Left => 0,
+            ModuleSettingsGroupKind::Right => 1,
+            _ => return None,
+        };
+        (self.phenom_vial_model() && field.qsid == 372 + side as u16
+            && group.module_selector_field().is_some_and(|selector| selector.qsid == field.qsid)
+            && self.phenom_display_advertised(side)).then_some(side)
+    }
+
+    fn selected_phenom_display(&self) -> Option<(usize, usize, usize)> {
+        let group_idx = self.module_settings.selected_module_group()?;
+        let group = self.module_settings.groups.get(group_idx)?;
+        let selector = group.module_selector_field()?;
+        let side = self.phenom_display_module_selector(group_idx, selector)?;
+        let index = group.fields.iter().position(|field| field.qsid == selector.qsid)?;
+        self.phenom_display_view_selected(side).then_some((group_idx, index, side))
+    }
+
     pub(super) fn draw_module_settings_page(
         &mut self,
         ui: &mut egui::Ui,
         content_rect: egui::Rect,
     ) {
         let lang = self.app_settings.language;
-        let dark = ui.visuals().dark_mode;
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr_catalog(
-                        lang,
-                        self.module_settings_title_key(),
-                    ))
-                    .size(18.0)
-                    .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr_catalog(
-                        lang,
-                        self.module_settings_description_key(),
-                    ))
-                    .size(13.0)
-                    .color(app_muted_text(dark)),
-                );
-                ui.add_space(24.0);
-
+        let title = crate::i18n::tr_catalog(lang, self.module_settings_title_key());
+        let description = if self.selected_phenom_display().is_some() {
+            if lang == crate::i18n::Language::Russian {
+                "Настройки дисплеев сохраняются в клавиатуре"
+            } else {
+                "Display settings are saved on the keyboard"
+            }
+        } else if self.velvet_trackball_presentation() {
+            ""
+        } else {
+            crate::i18n::tr_catalog(lang, self.module_settings_description_key())
+        };
+        settings_page(
+            ui,
+            content_rect,
+            title,
+            description,
+            |ui| {
                 if !self.module_settings.supported {
                     crate::ui_style::modal_empty_state(
                         ui,
@@ -870,6 +1979,19 @@ impl EntropyApp {
                     return;
                 }
 
+                if let Some((_, _, side)) = self.selected_phenom_display() {
+                    let preview = self.phenom_display_preview(side);
+                    super::display_settings_ui::split_display_body(ui, preview, |ui| {
+                        let width = ui.available_width();
+                        self.draw_module_settings_side_selector(ui, width, metrics.settings_row_height(), false);
+                        let Some((group, field, side)) = self.selected_phenom_display() else { return; };
+                        self.draw_module_settings_field_row(ui, group, field, width, metrics.settings_row_height(), false);
+                        if self.selected_phenom_display().is_some() {
+                            self.draw_phenom_display_controls(ui, side);
+                        }
+                    });
+                    return;
+                }
                 let rows = self.module_settings_rows();
                 let list = allocate_adaptive_settings_list_viewport(
                     ui,
@@ -904,14 +2026,355 @@ impl EntropyApp {
                         list.track_hovered,
                     );
                 }
-            });
-        });
+            },
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("module_ui_series_tests.inc");
+    include!("velvet_trackball_tests.inc");
+    include!("velvet_final_tests.inc");
+    include!("velvet_auto_layer_tests.inc");
+    include!("k04_sliders_tests.inc");
+    include!("module_scope_regression.inc");
+    include!("phenom_trackball_speed_tests.inc");
+    include!("phenom_auto_layer_tests.inc");
+    include!("phenom_timeout20_tests.inc");
+    include!("phenom_slider_alignment_tests.inc");
+    include!("phenom_sticky_section_tests.inc");
+    include!("phenom_rotation_offset_tests.inc");
+    include!("phenom_trackball_page_tests.inc");
+    include!("module_side_selector_tests.inc");
+    include!("k03_global_encoder_tests.inc");
+    include!("imperial_global_encoder_tests.inc");
+    include!("imperial_display_contract_tests.inc");
+    include!("op36_display_contract_tests.inc");
+
+    #[test]
+    fn qube_profile_bound_velvet_definition_retains_legacy_transport_policy() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = test_app();
+        let dev = crate::device::Device {
+            name: "Velvet".into(), vendor_id: 0xE126, product_id: 0x00BE,
+            manufacturer: String::new(), serial_number: String::new(), bus_type: "Bluetooth".into(),
+            path: "bound-velvet".into(), instance_token: String::new(), firmware: FirmwareProtocol::Rynk,
+        };
+        app.device_about_info = Some(DeviceAboutInfo { path: dev.path.clone(),
+            vendor_id: dev.vendor_id, product_id: dev.product_id,
+            definition_product_name: Some("Velvet (Qube)"), ..Default::default() });
+        app.device_manager.replace_devices(vec![dev]); app.selected_device = Some(0);
+        assert!(app.velvet_qube_trackball_page());
+        app.device_about_info.as_mut().unwrap().path = "other-endpoint".into();
+        assert!(!app.velvet_qube_trackball_page());
+        app.device_about_info = None;
+        assert!(!app.velvet_qube_trackball_page());
+    }
+
+
+    #[test]
+    fn hpd_touchpad_groups_keep_dynamic_fields_and_own_the_touchpad_route() {
+        let mut definition = serde_json::json!({
+            "matrix": {"rows": 12, "cols": 7},
+            "layouts": {"keymap": [["0,0", "0,0\n\n\n\n\n\n\n\n\ne", "0,1\n\n\n\n\n\n\n\n\ne"]]},
+            "settings": [
+                {"name": "Encoders", "fields": [
+                    {"type": "select", "title": "Encoder interval", "qsid": 325, "variants": ["0 ms", "5 ms"]},
+                    {"type": "select", "title": "Encoder steps", "qsid": 332, "variants": ["1", "2"]}
+                ]},
+                {"name": "Touchpad settings", "fields": [
+                    {"type": "select", "title": "DPI", "qsid": 120, "variants": ["100", "200"]},
+                    {"type": "integer", "title": "Sniper sens", "qsid": 121, "min": 1, "max": 255},
+                    {"type": "integer", "title": "Scroll sens", "qsid": 122, "min": 1, "max": 255},
+                    {"type": "integer", "title": "Text sens", "qsid": 123, "min": 1, "max": 255},
+                    {"type": "boolean", "title": "Touch gestures", "qsid": 327, "bit": 0},
+                    {"type": "boolean", "title": "Invert scroll vertical", "qsid": 124, "bit": 0},
+                    {"type": "boolean", "title": "Invert scroll horizontal", "qsid": 124, "bit": 4},
+                    {"type": "boolean", "title": "Invert text vertical", "qsid": 124, "bit": 3},
+                    {"type": "boolean", "title": "Invert text horizontal", "qsid": 124, "bit": 5},
+                    {"type": "boolean", "title": "Acceleration", "qsid": 124, "bit": 1},
+                    {"type": "boolean", "title": "Sticky mode", "qsid": 124, "bit": 2},
+                    {"type": "boolean", "title": "Auto layer enable", "qsid": 142, "bit": 0},
+                    {"type": "select", "title": "Auto layer", "qsid": 143, "variants": ["0", "1"]},
+                    {"type": "select", "title": "Auto layer timeout", "qsid": 324, "variants": ["250 ms", "500 ms"]}
+                ]}
+            ]
+        });
+        let supported = [120, 121, 122, 123, 124, 142, 143, 324, 325, 327, 332];
+        for name in ["HPD v2 enc/touch", "HPD v2 touch/enc"] {
+            definition["name"] = name.into();
+            let layout = KeyboardLayout::from_vial_json(&definition).unwrap();
+            let mut app = test_app();
+            app.module_settings =
+                EntropyApp::module_settings_from_definition(&definition, &supported);
+            assert!(!EntropyApp::layout_json_has_touchpad_settings(&definition));
+            assert!(app.module_settings.is_touchpad_page());
+            assert!(!app.encoder_only_module_settings(&layout));
+            assert!(app.global_encoder_settings_group().is_some());
+            assert_eq!(
+                app.module_settings_title_key(),
+                "modules_settings.touchpad_title"
+            );
+            assert_eq!(
+                crate::i18n::tr_catalog(
+                    crate::i18n::Language::English,
+                    app.module_settings_title_key()
+                ),
+                "Touchpad Settings"
+            );
+            let fields = app
+                .module_settings_rows()
+                .into_iter()
+                .filter_map(|row| {
+                    if let ModuleSettingsRow::Field {
+                        group_idx,
+                        field_idx,
+                    } = row
+                    {
+                        Some(&app.module_settings.groups[group_idx].fields[field_idx])
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields.len(),
+                definition["settings"][1]["fields"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            );
+            assert_eq!(fields.iter().filter(|field| field.qsid == 124).count(), 6);
+            assert!(fields.iter().any(|field| field.qsid == 327));
+            assert!(fields.iter().any(|field| field.qsid == 324));
+            assert!(!fields.iter().any(|field| matches!(field.qsid, 325 | 332)));
+        }
+        let partial = EntropyApp::module_settings_from_definition(&definition, &[120, 325, 332]);
+        assert!(partial.is_touchpad_page());
+        assert!(!partial.fields.iter().any(|field| field.qsid == 327));
+        let encoders_only = EntropyApp::module_settings_from_definition(&definition, &[325, 332]);
+        assert!(!encoders_only.is_touchpad_page());
+    }
+
+    #[test]
+    fn mixed_module_groups_do_not_claim_a_touchpad_only_title() {
+        let mut app = test_app();
+        app.module_settings = EntropyApp::module_settings_from_definition(
+            &serde_json::json!({"settings": [
+                {"name": "Touchpad settings", "fields": [
+                    {"type": "select", "title": "DPI", "qsid": 120, "variants": ["100"]}
+                ]},
+                {"name": "Left module", "fields": [
+                    {"type": "select", "title": "Module", "qsid": 140, "variants": ["None", "Encoder", "Trackball", "Touchpad"]}
+                ]}
+            ]}),
+            &[120, 140],
+        );
+        assert!(!app.module_settings.is_touchpad_page());
+        assert_eq!(app.module_settings_title_key(), "modules_settings.title");
+    }
+
+    include!("qube_display_style_tests.inc");
+
+    #[test]
+    fn qube_display_moves_to_display_without_changing_owned_values() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.module_settings = EntropyApp::module_settings_from_definition(
+            &qube_display_definition(), &[336, 337, 338]);
+        app.module_settings.set_value(336, 37);
+        app.module_settings.set_value(337, 1);
+        app.module_settings.set_value(338, 0);
+        let before = app.module_settings.values.clone();
+        assert!(visible_module_qsids(&app).is_empty(), "display rows must leave Modules");
+        for language in [crate::i18n::Language::Russian, crate::i18n::Language::English] {
+            app.app_settings.language = language;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.draw_display_settings_page(ui, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0)));
+            });
+            output.textures_delta.clear();
+            fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(shapes) => for shape in shapes { texts(shape, out); },
+                    _ => {}
+                }
+            }
+            let mut labels = Vec::new();
+            for shape in output.shapes { texts(&shape.shape, &mut labels); }
+            for key in ["modules_settings.display_brightness", "modules_settings.display_background", "modules_settings.display_text_size"] {
+                let expected = crate::i18n::tr_catalog(language, key);
+                assert_eq!(labels.iter().filter(|label| label.as_str() == expected).count(), 1, "{labels:?}");
+            }
+            assert_eq!(app.module_settings.values, before, "painting must not edit settings");
+        }
+    }
+
+    #[test]
+    fn qube_display_real_rynk_write_reload_and_legacy_guards() {
+        use crate::rynk::session::testing::{board, link, Stored};
+        use rmk_types_rynk::protocol::rynk::Cmd;
+        let definition = qube_display_definition();
+        let mut app = test_app();
+        app.module_settings = EntropyApp::module_settings_from_definition(&definition, &[336, 337, 338]);
+        let mut stored = Stored::new(1, 1, 1);
+        for (id, value) in [(336, 37), (337, 1), (338, 0)] {
+            app.module_settings.set_value(id, value);
+            stored.settings.insert(id, vec![value as u8]);
+        }
+        let (board, state) = board(stored);
+        app.hid_device = Some(crate::rynk::session::RynkSession::new(link("qube-display", &board)).into());
+        for (id, value) in [(336, 61), (337, 0), (338, 1)] {
+            let field = app.module_settings.groups[0].fields.iter().find(|f| f.qsid == id).unwrap().clone();
+            app.write_module_setting_value(0, &field, value);
+            drain_hid_writes(&mut app, &egui::Context::default());
+            let session = app.hid_device.as_ref().unwrap().as_rynk().unwrap();
+            let loaded = EntropyApp::read_module_settings(&definition, &[336, 337, 338], session);
+            assert_eq!(loaded.value(id), value);
+            assert_eq!(state.lock().unwrap().settings.get(&id), Some(&vec![value as u8]));
+        }
+        assert_eq!(state.lock().unwrap().writes(), vec![Cmd::SetSetting; 3]);
+        app.module_settings = EntropyApp::module_settings_from_definition(&definition, &[]);
+        assert!(app.qube_display_fields().is_empty(), "old firmware without advertised IDs");
+        app.module_settings = EntropyApp::module_settings_from_definition(&definition, &[336]);
+        assert_eq!(app.qube_display_fields(), vec![(0, 0)]);
+        app.module_settings.groups[0].fields[0].max = 255;
+        assert!(app.qube_display_fields().is_empty(), "unknown contract stays in Modules");
+        assert_eq!(visible_module_qsids(&app), vec![336]);
+    }
+
+    #[test]
+    fn qube_display_painted_edits_reach_real_rynk_owner() {
+        use crate::rynk::session::testing::{board, link, Stored};
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let definition = qube_display_definition();
+        let mut app = test_app();
+        app.app_settings.language = crate::i18n::Language::English;
+        app.module_settings = EntropyApp::module_settings_from_definition(&definition, &[336, 337, 338]);
+        let mut stored = Stored::new(1, 1, 1);
+        for (id, value) in [(336, 37), (337, 1), (338, 0)] {
+            app.module_settings.set_value(id, value);
+            stored.settings.insert(id, vec![value as u8]);
+        }
+        let (board, state) = board(stored);
+        app.hid_device = Some(crate::rynk::session::RynkSession::new(link("qube-ui", &board)).into());
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 800.0))
+            .with_accessibility_check(false).allow_missing_glyphs().build_ui_state(
+                |ui, app: &mut EntropyApp| app.draw_display_settings_page(ui, ui.max_rect()), app);
+        h.run();
+        assert!(state.lock().unwrap().writes().is_empty());
+        assert!(h.query_by_role(Role::TextInput).is_none());
+        for value in [0u16, 9, 10, 99, 100, 61] {
+            h.get_by_role(Role::Slider).set_value_accesskit(f64::from(value));
+            h.run_steps(1);
+            drain_hid_writes(h.state_mut(), &egui::Context::default());
+            let loaded = EntropyApp::read_module_settings(&definition, &[336, 337, 338],
+                h.state().hid_device.as_ref().unwrap().as_rynk().unwrap());
+            assert_eq!(loaded.value(336), value, "percentage must be written without reflection");
+        }
+        let track = h.get_by_role(Role::Slider).rect();
+        for (pos, value) in [(track.left_center(), 0), (track.right_center(), 100)] {
+            h.hover_at(pos); h.run_steps(1);
+            h.drag_at(pos); h.run_steps(1);
+            h.drop_at(pos); h.run_steps(1);
+            drain_hid_writes(h.state_mut(), &egui::Context::default());
+            let loaded = EntropyApp::read_module_settings(&definition, &[336, 337, 338],
+                h.state().hid_device.as_ref().unwrap().as_rynk().unwrap());
+            assert_eq!(loaded.value(336), value);
+        }
+        h.get_by_role(Role::Slider).set_value_accesskit(61.0); h.run_steps(1);
+        drain_hid_writes(h.state_mut(), &egui::Context::default());
+        fn text_position(shapes: &[egui::epaint::ClippedShape], label: &str) -> egui::Pos2 {
+            fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|s| find(&s.shape, label)).unwrap_or_else(|| panic!("missing painted {label}"))
+        }
+        for label in ["Blue", "Black", "Compact", "Large"] {
+            let pos = text_position(&h.output().shapes, label);
+            h.hover_at(pos); h.run_steps(1);
+            h.drag_at(pos); h.run_steps(1);
+            h.drop_at(pos); h.run();
+            drain_hid_writes(h.state_mut(), &egui::Context::default());
+        }
+        let session = h.state().hid_device.as_ref().unwrap().as_rynk().unwrap();
+        let loaded = EntropyApp::read_module_settings(&definition, &[336, 337, 338], session);
+        assert_eq!([loaded.value(336), loaded.value(337), loaded.value(338)], [61, 0, 1]);
+        assert_eq!(state.lock().unwrap().writes().len(), 11);
+    }
+
+    fn qube_display_definition() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/qube-display-settings.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn qube_display_controls_require_firmware_fields_and_capabilities() {
+        let json = qube_display_definition();
+        let groups = EntropyApp::module_settings_groups(&json, &[336, 337, 338]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title, "Qube display");
+        assert_eq!(groups[0].kind, ModuleSettingsGroupKind::Other);
+        assert_eq!(
+            groups[0]
+                .fields
+                .iter()
+                .map(|f| (f.qsid, f.width, f.max))
+                .collect::<Vec<_>>(),
+            vec![(336, 1, 100), (337, 1, 1), (338, 1, 1)]
+        );
+        assert!(EntropyApp::module_settings_groups(&json, &[316, 318, 330]).is_empty());
+        assert!(
+            EntropyApp::module_settings_groups(&serde_json::json!({}), &[336, 337, 338]).is_empty()
+        );
+        let partial = EntropyApp::module_settings_groups(&json, &[336]);
+        assert_eq!(partial[0].fields.len(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn qube_display_writes_use_declared_byte_settings_and_stay_visible_without_modules() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        add_filterable_module_groups(&mut app);
+        app.module_settings
+            .groups
+            .extend(EntropyApp::module_settings_groups(
+                &qube_display_definition(),
+                &[336, 337, 338],
+            ));
+        let group_idx = app.module_settings.groups.len() - 1;
+        for module in 0..=3 {
+            app.module_settings.set_value(149, module);
+            let qsids = visible_module_qsids(&app);
+            for qsid in [336, 337, 338] {
+                assert!(!qsids.contains(&qsid));
+            }
+        }
+        let (device, recorder) = crate::hid::HidDevice::test_device();
+        app.hid_device = Some(device.into());
+        for (field_idx, value) in [35, 1, 0].into_iter().enumerate() {
+            let field = app.module_settings.groups[group_idx].fields[field_idx].clone();
+            app.write_module_setting_value(group_idx, &field, value);
+            drain_hid_writes(&mut app, &ctx);
+            assert_eq!(app.module_settings.value(field.qsid), value);
+        }
+        let requests = recorder.requests();
+        assert_eq!(requests.len(), 3);
+        for (request, (qsid, value)) in requests.iter().zip([(336u16, 35), (337, 1), (338, 0)]) {
+            assert_eq!(&request[2..4], &qsid.to_le_bytes());
+            assert_eq!(request[4], value);
+        }
+    }
 
     fn test_app() -> EntropyApp {
         let ctx = egui::Context::default();
@@ -1043,6 +2506,7 @@ mod tests {
                 .collect(),
             layers: Vec::new(),
             encoder_layers: Vec::new(),
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: Vec::new(),
             custom_keycodes: Vec::new(),
             layout_options: vec![
@@ -1226,7 +2690,7 @@ mod tests {
             assert!(app.shared_encoder_values_mixed(340));
             assert!(app.shared_encoder_values_mixed(341));
             let (hid, recorder) = crate::hid::HidDevice::test_device();
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             for (group, field) in fields {
                 app.write_module_setting_value(group, &field, 1);
             }
@@ -1534,6 +2998,128 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn editing_inactive_mode_does_not_change_active_mode() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        add_filterable_module_groups(&mut app);
+        app.module_settings.set_value(149, 2);
+        let (device, recorder) = crate::hid::HidDevice::test_device();
+        app.hid_device = Some(device.into());
+        let group = 0;
+        let field = app.module_settings.groups[group]
+            .fields
+            .iter()
+            .find(|field| field.qsid == 125)
+            .unwrap()
+            .clone();
+        app.write_module_setting_value(group, &field, 2);
+        drain_hid_writes(&mut app, &ctx);
+        assert_eq!(app.module_settings.value(125), 2);
+        assert_eq!(app.module_settings.value(134), 0);
+        let requests = recorder.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(&requests[0][2..4], &125u16.to_le_bytes());
+    }
+
+    #[test]
+    fn module_page_shows_selected_mode_in_one_settings_list() {
+        fn collect_visible_text(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            found: &mut Vec<(String, egui::Pos2)>,
+        ) {
+            match shape {
+                egui::Shape::Text(text) if clip.contains(text.pos) => {
+                    found.push((text.galley.job.text.clone(), text.pos));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_visible_text(shape, clip, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for language in [
+            crate::i18n::Language::English,
+            crate::i18n::Language::Russian,
+        ] {
+            for width in [1400.0, 600.0] {
+                for mode in 0..=3 {
+                    let ctx = egui::Context::default();
+                    let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
+                    let mut app = EntropyApp::new(&creation_context);
+                    app.app_settings.language = language;
+                    add_filterable_module_groups(&mut app);
+                    app.module_settings.supported = true;
+                    app.module_settings.set_value(149, 2);
+                    app.module_settings.set_value(134, mode);
+                    let label_for = |qsid| {
+                        let group = &app.module_settings.groups[0];
+                        let field = group
+                            .fields
+                            .iter()
+                            .find(|field| field.qsid == qsid)
+                            .unwrap();
+                        app.module_setting_label(group.kind, &field.title)
+                    };
+                    let mode_labels = [label_for(124), label_for(125), label_for(126)];
+                    let mut common_labels = vec![label_for(149), label_for(134), label_for(120)];
+                    let mut found = Vec::new();
+                    for _ in 0..6 {
+                        let output = crate::app::discard_texture_deltas(ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    egui::vec2(width, 1200.0),
+                                )),
+                                ..Default::default()
+                            },
+                            |ui| app.draw_module_settings_page(ui, ui.max_rect()),
+                        ));
+                        found.clear();
+                        for shape in &output.shapes {
+                            collect_visible_text(&shape.shape, shape.clip_rect, &mut found);
+                        }
+                    }
+                    for (index, label) in mode_labels.iter().enumerate() {
+                        let visible = found.iter().any(|(text, _)| text == label);
+                        assert_eq!(
+                            visible,
+                            mode as usize == index + 1,
+                            "mode {mode}, width {width}, language {language:?}: {label}"
+                        );
+                    }
+                    if mode > 0 {
+                        common_labels.push(mode_labels[mode as usize - 1].clone());
+                    }
+                    let positions = common_labels
+                        .iter()
+                        .map(|label| found.iter().find(|(text, _)| text == label).unwrap().1)
+                        .collect::<Vec<_>>();
+                    assert!(positions
+                        .iter()
+                        .all(|pos| (pos.x - positions[0].x).abs() < 1.0));
+                    // The shared adaptive list widens at 1400 points; its left
+                    // edge is no longer necessarily past one quarter of the page.
+                    let screen = ctx.content_rect();
+                    let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx);
+                    let list_width = metrics.settings_page_content_width(screen.width());
+                    let expected_label_x = screen.center().x - list_width / 2.0 + 2.0;
+                    assert!(
+                        (positions[0].x - expected_label_x).abs() < 1.0,
+                        "settings list stays centered: label at {}, expected {expected_label_x}",
+                        positions[0].x,
+                    );
+                    assert_eq!(app.module_settings.value(134), mode);
+                    assert!(app.settings_write_task.is_none());
+                }
+            }
+        }
+    }
+
     #[test]
     fn selected_pointer_mode_filters_rows_to_relevant_settings() {
         let mut app = test_app();
@@ -1586,7 +3172,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = test_app();
         let (hid_device, _) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         add_filterable_module_groups(&mut app);
         let selector = app.module_settings.groups[0].fields[0].clone();
 
@@ -1607,7 +3193,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = test_app();
         let (hid_device, _) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         add_filterable_module_groups(&mut app);
         app.module_settings.set_value(149, 3);
         let mode = app.module_settings.groups[0].fields[3].clone();
@@ -1624,12 +3210,17 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    include!("phenom_universal_settings_tests.inc");
+    #[cfg(not(target_arch = "wasm32"))]
+    include!("phenom_universal_live_ui_tests.inc");
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn module_setting_write_matches_vial_set_without_readback_or_debounce() {
         let ctx = egui::Context::default();
         let mut app = test_app();
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         let field = test_module_field();
         add_test_module_group(&mut app, &field);
         app.status_msg = "unchanged".to_owned();
@@ -1665,11 +3256,12 @@ mod tests {
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.combo_entries = vec![ComboEntry {
-            keys: [0x0004, 0x0005, 0, 0],
+            keys: [0x0004, 0x0005, 0, 0].map(crate::keyboard::KeyBinding::Vial),
             output: 0x0006.into(),
             layer: None,
+            ..Default::default()
         }];
         app.combo_synced_entries = vec![ComboEntry::default()];
         app.mark_combo_dirty();

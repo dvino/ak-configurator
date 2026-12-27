@@ -13,14 +13,12 @@ __pycache__/
 entropy.exe
 entropy-linux
 entropy-x86_64.AppImage
+entropy-aarch64.AppImage
 
 # Local release binaries (keep in repo root locally, do not push)
 entropy-v*.exe
 entropy-v*.AppImage
 entropy-v*-macos-*
-
-# Local design notes
-DESIGN_LANGUAGE.md
 
 # Local MCP interoperability dependencies
 /scripts/mcp-interop/node_modules/

@@ -16,6 +16,8 @@ import time
 def verify(binary):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
+        config_home = root / 'config-home'
+        config_home.mkdir()
         fifo = root / 'pcm'
         os.mkfifo(fifo)
         config = root / 'config'
@@ -93,6 +95,7 @@ noise_reduction = 0.1
                 process.wait(timeout=2)
             thread.join(timeout=2)
             selector.close()
+        assert not list(config_home.iterdir()), 'raw helper created per-user CAVA files'
         return {'frames': len(frames), 'bars': 16, 'capture': 'synthetic sine and silence FIFO only', 'status': 'passed'}
 
 

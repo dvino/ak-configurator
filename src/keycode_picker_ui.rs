@@ -1,4 +1,177 @@
 use super::*;
+use crate::keyboard::{KeyBinding, KeyboardLayout};
+use egui::Sense;
+use std::borrow::Cow;
+
+/// Ephemeral projection of the same layout/layer shown by the app. It has no
+/// selection, persistence or device-write authority of its own.
+pub(crate) struct PickerKeyboard<'a> {
+    pub(crate) layout: Cow<'a, KeyboardLayout>,
+    pub(crate) layer_names: Cow<'a, [String]>,
+    pub(crate) layer: usize,
+    pub(crate) visible: Vec<bool>,
+}
+
+fn current_keyboard_binding(layout: &KeyboardLayout, layer: usize, index: usize) -> KeyBinding {
+    (0..=layer)
+        .rev()
+        .map(|layer| layout.get_key_binding(layer, index))
+        .find(|binding| !binding.is_transparent())
+        .unwrap_or_default()
+}
+
+impl KeycodePicker {
+    pub(super) fn show_current_keyboard(
+        &mut self,
+        ui: &mut egui::Ui,
+        keyboard: &PickerKeyboard<'_>,
+        height: f32,
+    ) {
+        use crate::app::layout_shared::{
+            draw_key_label, layout_geometry_with_reserved_and_filter, layout_physical_key_rect,
+            number_row_shifted_label, paint_layout_keycap, LayoutFit,
+        };
+
+        let PickerKeyboard {
+            layout,
+            layer_names,
+            layer,
+            visible,
+        } = keyboard;
+        let number = layer.to_string();
+        let name = layer_names
+            .get(*layer)
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty() && *name != number);
+        let caption = name.map_or(number.clone(), |name| format!("{number} — {name}"));
+        let help = crate::i18n::tr_catalog_format(
+            self.language,
+            "key_picker.current_keyboard_hint",
+            &[("layer", &caption)],
+        );
+        ui.vertical_centered(|ui| ui.label(egui::RichText::new(help).size(12.5).weak()));
+        ui.add_space(8.0);
+        // Fit to both the picker panel and the actual available screen size.
+        let screen = ui.ctx().content_rect().size();
+        let size = egui::vec2(
+            ui.available_width().min((screen.x - 40.0).max(64.0)),
+            (height - 44.0).min((screen.y - 190.0).max(96.0)),
+        );
+        let viewport = ui
+            .vertical_centered(|ui| ui.allocate_exact_size(size, Sense::hover()).0)
+            .inner;
+        // Keep exact descriptor identity: alternate keys can share a matrix address.
+        let visible_keys: std::collections::HashSet<_> = layout
+            .keys
+            .iter()
+            .zip(visible)
+            .filter_map(|(key, shown)| shown.then_some(std::ptr::from_ref(key)))
+            .collect();
+        let geometry = layout_geometry_with_reserved_and_filter(
+            ui.ctx(),
+            layout,
+            viewport,
+            LayoutFit { ui_scale: 1.0, top_reserved: 0.0, bottom_reserved: 0.0, fit_margin: 20.0, max_scale_override: Some(1.0) },
+            |key| visible_keys.contains(&std::ptr::from_ref(key)),
+            |_| false,
+        );
+        if geometry.unit <= 0.0 {
+            return;
+        }
+        let dark = ui.visuals().dark_mode;
+        let painter = ui
+            .painter()
+            .with_clip_rect(viewport.intersect(ui.clip_rect()));
+        let mut picked = None;
+        for (index, key) in layout.keys.iter().enumerate() {
+            if !visible[index] {
+                continue;
+            }
+            let rect = layout_physical_key_rect(key, geometry);
+            if !rect.is_positive() || !rect.intersects(painter.clip_rect()) {
+                continue;
+            }
+            let binding = current_keyboard_binding(layout, *layer, index);
+            let empty = binding.is_no();
+            let enabled = !empty && self.picker_binding_in_context(binding).is_some();
+            let label = if empty {
+                String::new()
+            } else {
+                number_row_shifted_label(
+                    crate::app::key_binding_label_with_macro_names(
+                        binding,
+                        &layout.custom_keycodes,
+                        layer_names,
+                        &self.macro_names,
+                        &self.tap_dance_names,
+                        self.key_legend_layout,
+                    ),
+                    self.show_shifted_number_symbols,
+                    self.key_legend_layout,
+                    binding,
+                )
+            };
+            let empty_label = tr_picker(self.language, "key_picker.current_keyboard_empty");
+            let response = ui.interact(
+                rect,
+                ui.scope_id().with(("current_keyboard", index)),
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let accessible = if empty {
+                empty_label.to_owned()
+            } else {
+                label.replace('\n', " ")
+            };
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible.as_str())
+            });
+            let mut key_painter = painter.clone();
+            if !enabled {
+                key_painter.set_opacity(ui.opacity() * if empty { 0.34 } else { 0.62 });
+            }
+            let emphasized = enabled && (response.hovered() || response.has_focus());
+            let fill = if emphasized {
+                crate::ui_style::hover_fill(dark)
+            } else {
+                picker_keycap_fill(dark)
+            };
+            let border = if emphasized {
+                egui::Stroke::new(1.5, crate::ui_style::accent())
+            } else {
+                crate::ui_style::modal_outline_stroke(dark)
+            };
+            paint_layout_keycap(&key_painter, rect, key.rotation, fill, border);
+            if !empty {
+                draw_key_label(&key_painter, rect, &label, dark, key.rotation.to_radians());
+            }
+            let tooltip = if empty {
+                empty_label.to_owned()
+            } else if enabled {
+                label
+            } else {
+                format!(
+                    "{}\n{}",
+                    label,
+                    tr_picker(self.language, "key_picker.current_keyboard_unavailable")
+                )
+            };
+            let response = response.on_hover_text(tooltip);
+            if enabled && response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if enabled && response.clicked() {
+                picked = Some(binding);
+            }
+        }
+        if let Some(binding) = picked {
+            self.assign_picker_binding(binding);
+        }
+    }
+}
 
 fn inactive_picker_entry_text(dark: bool) -> egui::Color32 {
     if dark {
@@ -66,8 +239,30 @@ pub(super) fn apply_picker_button_visuals(ui: &mut egui::Ui) {
     }
 }
 
-pub(super) fn popup_key_button_size(ui: &egui::Ui, _label: &str) -> Vec2 {
-    responsive_picker_key_size(ui.ctx())
+
+
+/// Fit only overflowing legends to the keycap's inner width. Measure with the
+/// actual font instead of estimating from character counts; short labels keep
+/// their normal typography and no caption content is elided.
+pub(super) fn picker_keycap_line_galley(
+    ui: &egui::Ui,
+    text: &str,
+    font_size: f32,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let width = width.max(1.0);
+    let mut font_size = font_size;
+    let mut galley = ui.painter().layout_no_wrap(
+        text.to_owned(), egui::FontId::proportional(font_size), color,
+    );
+    while galley.size().x > width {
+        font_size *= (width / galley.size().x).min(0.98);
+        galley = ui.painter().layout_no_wrap(
+            text.to_owned(), egui::FontId::proportional(font_size), color,
+        );
+    }
+    galley
 }
 
 pub(super) fn picker_keycap_button_in_rect(
@@ -84,7 +279,7 @@ pub(super) fn picker_keycap_button_in_rect(
     };
     let resp = ui.allocate_rect(rect, sense);
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.replace('\n', " "))
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.replace('\n', " "))
     });
     let dark = ui.visuals().dark_mode;
     let hovered = enabled && resp.hovered();
@@ -117,6 +312,7 @@ pub(super) fn picker_keycap_button_in_rect(
     let (top_size, bottom_size) = key_label_font_sizes(label);
     let top_size = top_size.map(|size| size * label_scale);
     let bottom_size = bottom_size * label_scale;
+    let text_width = (rect.width() - 8.0 * label_scale).max(1.0);
     if let Some((top, bottom)) = label.split_once('\n') {
         let top_color = if active {
             text_color.gamma_multiply(0.75)
@@ -125,15 +321,11 @@ pub(super) fn picker_keycap_button_in_rect(
         } else {
             crate::ui_style::muted_text(dark).gamma_multiply(0.75)
         };
-        let top_galley = ui.painter().layout_no_wrap(
-            top.to_owned(),
-            egui::FontId::proportional(top_size.unwrap_or(9.0)),
-            top_color,
+        let top_galley = picker_keycap_line_galley(
+            ui, top, top_size.unwrap_or(9.0), top_color, text_width,
         );
-        let bottom_galley = ui.painter().layout_no_wrap(
-            bottom.to_owned(),
-            egui::FontId::proportional(bottom_size),
-            text_color,
+        let bottom_galley = picker_keycap_line_galley(
+            ui, bottom, bottom_size, text_color, text_width,
         );
         ui.painter().galley(
             egui::pos2(
@@ -152,11 +344,7 @@ pub(super) fn picker_keycap_button_in_rect(
             text_color,
         );
     } else {
-        let galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            egui::FontId::proportional(bottom_size),
-            text_color,
-        );
+        let galley = picker_keycap_line_galley(ui, label, bottom_size, text_color, text_width);
         ui.painter().galley(
             egui::pos2(
                 rect.center().x - galley.size().x / 2.0,
@@ -220,22 +408,6 @@ pub(super) fn key_picker_main_content_height(picker_size: Vec2) -> f32 {
     }
 }
 
-pub(super) fn key_picker_popup_size(ctx: &egui::Context) -> Vec2 {
-    responsive_window_size(
-        ctx,
-        Vec2::new(KEY_PICKER_POPUP_WIDTH, KEY_PICKER_POPUP_HEIGHT),
-        Vec2::new(1_050.0, 760.0),
-    )
-}
-
-pub(super) fn key_picker_popup_scroll_height(popup_size: Vec2) -> f32 {
-    if popup_size.y >= KEY_PICKER_POPUP_HEIGHT {
-        (popup_size.y - 130.0).clamp(KEY_PICKER_SCROLL_HEIGHT, 620.0)
-    } else {
-        (popup_size.y - 155.0).clamp(120.0, KEY_PICKER_SCROLL_HEIGHT)
-    }
-}
-
 pub(super) fn responsive_picker_element_scale(ctx: &egui::Context) -> f32 {
     crate::ui_style::ResponsiveMetrics::from_ctx(ctx).scale
 }
@@ -296,7 +468,7 @@ pub(super) fn picker_button(
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     if !label.is_empty() {
         resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.replace('\n', " "))
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.replace('\n', " "))
         });
     }
     let dark = ui.visuals().dark_mode;
@@ -368,9 +540,7 @@ pub(super) fn picker_tab_button(
 ) -> egui::Response {
     let size = Vec2::new(picker_tab_width(label), 30.0);
     let resp = picker_button(ui, "", size, true, active);
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
-    });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
     // Announced as a tab with a selected state, not as a toggle button.
     ui.ctx().accesskit_node_builder(resp.id, |node| {
         node.set_role(egui::accesskit::Role::Tab);
@@ -446,9 +616,7 @@ pub(super) fn picker_keycap_row_button(
     row: &PickerRow,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, row.accessible_name())
-    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, row.accessible_name()));
     set_accessible_description(ui, &resp, &row.tooltip);
     if ui.is_rect_visible(rect) {
         let visuals = ui.style().interact(&resp);
@@ -484,7 +652,7 @@ pub(super) fn picker_slot_button(
         } else {
             id_text.to_owned()
         };
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, name)
+        egui::WidgetInfo::selected(egui::Role::Button, true, active, name)
     });
     let dark = ui.visuals().dark_mode;
     let hovered = resp.hovered();
@@ -550,7 +718,7 @@ mod tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |_| {});
+        let _ = crate::app::discard_texture_deltas(ctx.run_ui(input, |_| {}));
         ctx
     }
 
@@ -587,20 +755,15 @@ mod tests {
     fn picker_windows_fit_compact_viewport_and_keep_scroll_regions_bounded() {
         let ctx = context_for(Vec2::new(800.0, 500.0));
         let main = key_picker_main_size(&ctx);
-        let popup = key_picker_popup_size(&ctx);
         assert!(main.x <= 752.0 && main.y <= 420.0);
-        assert!(popup.x <= 752.0 && popup.y <= 420.0);
         assert!(key_picker_main_content_height(main) < main.y);
-        assert!(key_picker_popup_scroll_height(popup) < popup.y);
         assert!(key_picker_main_content_height(main) >= 180.0);
-        assert!(key_picker_popup_scroll_height(popup) >= 120.0);
     }
 
     #[test]
     fn picker_windows_keep_their_base_size_when_large_viewport_allows_it() {
         let ctx = context_for(Vec2::new(1200.0, 700.0));
         assert_eq!(key_picker_main_size(&ctx), Vec2::new(984.0, 560.0));
-        assert_eq!(key_picker_popup_size(&ctx), Vec2::new(984.0, 560.0));
         assert_eq!(
             key_picker_main_content_height(Vec2::new(920.0, 560.0)),
             455.0
@@ -608,14 +771,6 @@ mod tests {
         assert_eq!(
             key_picker_main_content_height(Vec2::new(1_260.0, 820.0)),
             700.0
-        );
-        assert_eq!(
-            key_picker_popup_scroll_height(Vec2::new(760.0, 560.0)),
-            430.0
-        );
-        assert_eq!(
-            key_picker_popup_scroll_height(Vec2::new(1_050.0, 760.0)),
-            620.0
         );
     }
 }

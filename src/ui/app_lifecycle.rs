@@ -1,12 +1,5 @@
 use super::*;
 
-fn should_poll_device_scan(main_window_hidden_to_tray: bool, _hid_lifecycle_busy: bool) -> bool {
-    // HID work belongs to one connection generation. Discovery must still run
-    // so an unplug can invalidate that generation instead of deadlocking scan
-    // behind a request which is waiting on the vanished device.
-    !main_window_hidden_to_tray
-}
-
 fn periodic_device_scan_allowed(
     selected_device_is_bluetooth: bool,
     hid_session_active: bool,
@@ -36,6 +29,9 @@ fn theme_application_required(
 ) -> bool {
     last_applied_theme != Some((dark_mode, accent_color))
 }
+
+#[cfg(test)]
+pub(super) fn audit_app_visuals(dark_mode: bool) -> egui::Visuals { app_visuals(dark_mode) }
 
 fn app_visuals(dark_mode: bool) -> egui::Visuals {
     let mut visuals = if dark_mode {
@@ -119,22 +115,140 @@ fn connection_replaces_layout_canvas(connect_state: &ConnectState, layout_loaded
 }
 
 impl EntropyApp {
+    fn sync_main_theme(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = root_ui.ctx();
+        ctx.options_mut(|options| {
+            options.theme_preference = self.app_settings.theme_preference;
+            options.fallback_theme = egui::Theme::Light;
+            // egui's SystemDefault command does not forward live portal colors
+            // to winit. Sync the resolved theme to the Linux title bar below.
+            // Leave other platforms' native appearance alone.
+            options.sync_window_theme = false;
+        });
+        self.dark_mode = ctx.theme() == egui::Theme::Dark;
+        #[cfg(target_os = "linux")]
+        if self.last_applied_theme.map(|(dark, _)| dark) != Some(self.dark_mode) {
+            let theme = if self.dark_mode {
+                egui::SystemTheme::Dark
+            } else {
+                egui::SystemTheme::Light
+            };
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::SetTheme(theme));
+        }
+        let accent = self.app_settings.accent_color;
+        if theme_application_required(self.last_applied_theme, self.dark_mode, accent) {
+            ctx.set_visuals(app_visuals(self.dark_mode));
+            self.last_applied_theme = Some((self.dark_mode, accent));
+        }
+        root_ui.set_style(ctx.global_style());
+    }
+
+    fn flush_tap_dance_metadata(&mut self) {
+        if !self.keycode_picker.tap_dance_metadata_dirty || self.current_device_name.is_empty() {
+            return;
+        }
+        save_tap_dance_names(
+            &self.keycode_picker.tap_dance_names,
+            &self.current_device_name,
+        );
+        save_tap_dance_descriptions(
+            &self.keycode_picker.tap_dance_descriptions,
+            &self.current_device_name,
+        );
+        self.keycode_picker.tap_dance_metadata_dirty = false;
+    }
+
+    /// Services shared by the renderer and the Windows windowless tray loop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn tick_background(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        self.handle_linux_start_hidden_to_tray(ctx);
+        #[cfg(target_os = "linux")]
+        self.sync_linux_tray(ctx);
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        self.handle_tray_quit_request(ctx);
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        self.handle_tray_restore_request(ctx);
+        self.handle_close_to_tray(ctx);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.poll_tray_events(ctx);
+        #[cfg(target_os = "macos")]
+        self.handle_macos_dock_reopen(ctx);
+
+        #[cfg(test)]
+        crate::app::poll_update_check(&mut self.update_check);
+        crate::app::poll_firmware_update_check(&mut self.firmware_update_check);
+        self.poll_update_notifications(ctx);
+        let main_window_hidden_to_tray = self.main_window_hidden_to_tray();
+        let selected_device_is_bluetooth = self
+            .selected_device
+            .and_then(|idx| self.device_manager.devices().get(idx))
+            .map(|device| device.is_bluetooth_transport())
+            .unwrap_or(false)
+            || self.bluetooth_reconnect_active();
+        let main_window_uses_wayland = matches!(
+            self.parent_display_handle,
+            Some(raw_window_handle::RawDisplayHandle::Wayland(_))
+        );
+        let main_window_attended = ctx.input(|i| i.focused || i.pointer.has_pointer());
+        let bluetooth_visible_interval = bluetooth_visible_repaint_interval(
+            selected_device_is_bluetooth,
+            main_window_uses_wayland,
+            main_window_attended,
+        );
+        let connect_pending = matches!(self.connect_state, ConnectState::Loading { .. });
+        let update_check_pending = self.app_update_runtime.busy()
+            || crate::app::firmware_update_check_pending(&self.firmware_update_check);
+        let layout_indicator_interval = self
+            .app_settings
+            .sticky_layout_window
+            .then(|| self.matrix_tester_poll_interval())
+            .into_iter()
+            .chain(self.ak820_os_indicator_repaint_interval())
+            .min();
+        #[cfg(target_os = "linux")]
+        self.track_linux_background_window(ctx);
+        ctx.request_repaint_after(native_repaint_interval(
+            self.main_window_in_background(),
+            bluetooth_visible_interval,
+            connect_pending,
+            update_check_pending,
+            layout_indicator_interval,
+        ));
+        // Wayland may keep painting a window requested to minimize. Retain its
+        // bounded cache until the backend confirms that painting has stopped.
+        if self.main_window_hidden_to_tray()
+            || ctx.input(|input| input.viewport().minimized == Some(true))
+        {
+            crate::ui_textures::clear(ctx);
+        }
+        // Native ROOT input preserves the adjusted windowless/painted epoch;
+        // child input must not replace it. Integrations without that hook still
+        // need a live clock during logic-only ticks, not frozen painted time.
+        let background_time = ctx.data(|data| {
+            data.get_temp::<f64>(egui::Id::new("entropy.native_background_time"))
+        }).unwrap_or_else(|| self.app_clock_now());
+        self.update_native_background(
+            ctx,
+            background_time,
+            main_window_hidden_to_tray,
+            selected_device_is_bluetooth,
+        );
+    }
+
     /// Shared ownership gate for shortcuts on pages behind app modals.
     pub(super) fn modal_or_popup_open(&self, ctx: &egui::Context) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        let import_pending = self.import_pending();
+        let import_pending = self.import_pending() || self.entlayout_losses_prompt.is_some()
+            || self.cross_keyboard_import.is_some();
         #[cfg(target_arch = "wasm32")]
         let import_pending = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let ak820_window_open = super::ak820_status::utility_window_open(ctx);
-        #[cfg(target_arch = "wasm32")]
-        let ak820_window_open = false;
-        self.application_categories_open
-            || ak820_window_open
+        self.tour_state.active
+            || self.application_categories_open
             || super::ak820_help_ui::is_open(ctx)
             || self.application_picker_open
             || self.text_expander_rule_editor.is_some()
-            || self.keycode_picker.open
+            || self.keycode_picker.has_open_modal()
             || self.unlock_open
             || self.vial_unlock_polling
             || self.close_to_tray_prompt_open
@@ -146,7 +260,9 @@ impl EntropyApp {
     }
 
     fn maybe_open_macro_unlock_preflight(&mut self) {
-        if !self.keycode_picker.open || self.keycode_picker.selected_tab != KeycodeTab::Macro {
+        if self.ak820_persistent_edits_blocked() || !self.keycode_picker.is_open()
+            || self.keycode_picker.selected_tab != KeycodeTab::Macro
+        {
             self.macro_auto_unlock_cancelled = false;
             return;
         }
@@ -183,6 +299,176 @@ impl EntropyApp {
         {
             false
         }
+    }
+
+    // On Linux the background window is minimized, or hidden to the tray where
+    // it can come back from there; device polling stays on either way, but
+    // nobody sees the window repaint.
+    fn main_window_in_background(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_background_since.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.main_window_hidden_to_tray()
+        }
+    }
+
+    /// Starts writing the edits waiting for the board: macros, key overrides,
+    /// the combo term, tap dance and combos. `ui` does it every pass; a root
+    /// hidden to the Linux tray gets no `ui` pass, so the tick does it there.
+    fn write_pending_dynamic_entries(&mut self, ctx: &egui::Context) {
+        let active_hid_is_bluetooth = self
+            .hid_device
+            .as_ref()
+            .map(|hid| hid.is_bluetooth_transport())
+            .unwrap_or(false);
+
+        self.flush_pending_key_override_writes();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        self.maybe_start_macro_write(ctx);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let hid_write_task_active = self.hid_write_task_active();
+        #[cfg(target_arch = "wasm32")]
+        let hid_write_task_active = false;
+
+        if self.combo_term_dirty
+            && !self.keycode_picker.is_open()
+            && !active_hid_is_bluetooth
+            && !hid_write_task_active
+        {
+            let mut term_save_ok = false;
+            if let (Some(hid), Some(value)) = (&self.hid_device, self.combo_term) {
+                match hid.set_qmk_setting_u16(2, value) {
+                    Ok(()) => term_save_ok = true,
+                    Err(e) => {
+                        self.status_msg = crate::i18n::tr_catalog_format(
+                            self.app_settings.language,
+                            "status_messages.combo_timeout_write_error",
+                            &[("error", &e.to_string())],
+                        );
+                    }
+                }
+            }
+            if term_save_ok {
+                self.combo_term_dirty = false;
+                self.status_msg = crate::i18n::tr_catalog(
+                    self.app_settings.language,
+                    "status_messages.combo_timeout_saved",
+                )
+                .into();
+            }
+        }
+
+        if self.combo_names_dirty {
+            save_combo_names(&self.combo_names, &self.current_device_name);
+            self.combo_names_dirty = false;
+        }
+
+        if self.keycode_picker.macro_metadata_dirty && !self.current_device_name.is_empty() {
+            save_macro_metadata(
+                &self.keycode_picker.macro_names,
+                &self.keycode_picker.macro_descriptions,
+                &self.current_device_name,
+            );
+            self.keycode_picker.macro_metadata_dirty = false;
+        }
+
+        self.flush_tap_dance_metadata();
+
+        if self.combo_colors_dirty {
+            save_combo_colors(&self.combo_colors, &self.current_device_name);
+            self.combo_colors_dirty = false;
+        }
+
+        if !hid_write_task_active {
+            self.flush_due_qmk_setting_writes();
+            self.flush_due_tap_hold_numeric_writes();
+        }
+
+        // Write tap dance to device if changed
+        if !self.is_vial_locked()
+            && !self.vial_unlock_polling
+            && should_write_dynamic_entries(
+                self.keycode_picker.tap_dance_dirty,
+                self.keycode_picker.is_open(),
+                active_hid_is_bluetooth,
+                hid_write_task_active,
+            )
+        {
+            let entries_to_write = tap_dance_entries_to_write(
+                &self.keycode_picker.tap_dance_entries,
+                &self.keycode_picker.tap_dance_synced_entries,
+            );
+            let admission = self.check_tap_dance_action_assignments();
+            let mut td_save_ok = true;
+            if let Err(reason) = admission {
+                self.status_msg = reason;
+                td_save_ok = false;
+            } else if entries_to_write.is_empty() {
+                // Names are local metadata; no device round-trip is needed.
+            } else if let Some(hid) = &self.hid_device {
+                for i in entries_to_write {
+                    let Some(td) = self.keycode_picker.tap_dance_entries.get(i).cloned() else {
+                        continue;
+                    };
+                    match hid.set_tap_dance_bindings(
+                        i as u8,
+                        [td.on_tap, td.on_hold, td.on_double_tap, td.on_tap_hold],
+                        td.tapping_term,
+                    ) {
+                        Ok(()) => {
+                            if self.keycode_picker.tap_dance_synced_entries.len() <= i {
+                                self.keycode_picker
+                                    .tap_dance_synced_entries
+                                    .resize(i + 1, Default::default());
+                            }
+                            self.keycode_picker.tap_dance_synced_entries[i] = td;
+                        }
+                        Err(e) => {
+                            self.status_msg = crate::i18n::tr_catalog_format(
+                                self.app_settings.language,
+                                "status_messages.tap_dance_write_error",
+                                &[("error", &e.to_string())],
+                            );
+                            td_save_ok = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                self.status_msg = crate::i18n::tr_catalog_format(
+                    self.app_settings.language,
+                    "status_messages.tap_dance_write_error",
+                    &[(
+                        "error",
+                        crate::i18n::tr_catalog(
+                            self.app_settings.language,
+                            "status_messages.device_unavailable",
+                        ),
+                    )],
+                );
+                td_save_ok = false;
+            }
+            // Consume this attempt. Failed device entries remain different from the
+            // synced snapshot and retry after the next edit or picker close.
+            self.keycode_picker.tap_dance_dirty = false;
+            if td_save_ok && (self.status_msg.is_empty() || self.status_msg.starts_with("✓")) {
+                self.status_msg = crate::i18n::tr_catalog(
+                    self.app_settings.language,
+                    "status_messages.tap_dance_saved",
+                )
+                .into();
+            }
+        }
+
+        // Start background combo I/O after synchronous dynamic-entry writes have finished
+        // using the shared HID handle for this frame.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.maybe_start_combo_write(ctx);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -226,70 +512,76 @@ impl EntropyApp {
         self.poll_ak820_rgb_task();
         self.poll_ak820_os_indicator_task();
         self.poll_vial_hid_task(ctx);
+        self.tick_sm62_fps(ctx);
         self.poll_sticky_layout_background(ctx);
         self.poll_settings_write(ctx);
         self.flush_due_qmk_setting_writes();
-        if should_poll_device_scan(main_window_hidden_to_tray, self.hid_write_lifecycle_busy()) {
-            if hid_lifecycle_writes_available(self.hid_write_lifecycle_busy()) {
-                self.handle_pending_imports(ctx, now);
-            }
-            // Discovery must keep progressing independently from device-scoped HID
-            // work. After an unplug that work can remain pending until a scan
-            // observes the missing endpoint and advances connection_generation.
-            self.poll_device_scan(ctx);
-            self.maybe_start_bluetooth_reconnect_scan(ctx);
+        if !main_window_hidden_to_tray
+            && hid_lifecycle_writes_available(self.hid_write_lifecycle_busy())
+        {
+            self.handle_pending_imports(ctx, now);
+        }
+        // Discovery must progress while hidden and during device-scoped HID
+        // work. After an unplug that work can remain pending until a scan
+        // observes the missing endpoint and advances connection_generation.
+        self.poll_device_scan(ctx);
+        if !self.rynk_host_opens.is_empty() {
+            // A background Rynk board's link opened, or its retry is due.
+            self.sync_rynk_host_bridges();
+        }
+        self.maybe_start_bluetooth_reconnect_scan(ctx);
 
-            // A worker temporarily borrows the handle; it is still the same
-            // active transport and must not authorize full Bluetooth enumeration.
-            let hid_session_active = self.hid_device.is_some()
-                || self.hid_write_task_owner_active()
-                || matches!(self.connect_state, ConnectState::Loading { .. });
-            let bluetooth_busy = (selected_device_is_bluetooth && hid_session_active)
-                || self.bluetooth_discovery_owner_active();
-            // USB-only metadata enumeration is implemented without Bluetooth
-            // device opens on these platforms. Keep the old fail-safe elsewhere.
-            let has_discovered_devices = !self.device_manager.devices().is_empty();
-            let full_interval =
-                periodic_device_scan_interval_secs(hid_session_active, has_discovered_devices);
-            // USB hotplug on every supported OS must not wait for global HID
-            // refresh even with no Bluetooth keyboards. Keep full discovery for
-            // cold startup/new Bluetooth devices, only when every owner allows it.
-            let usb_metadata_supported =
-                matches!(discovery_platform, "linux" | "windows" | "macos");
-            let full_due = self.last_full_device_scan_at == 0.0
-                || now - self.last_full_device_scan_at >= full_interval;
-            let usb_only = usb_metadata_supported && (bluetooth_busy || !full_due);
-            let interval = if usb_only || usb_metadata_supported {
-                2.0
-            } else {
-                full_interval
-            };
-            if usb_only
-                || periodic_device_scan_allowed(
-                    bluetooth_busy,
-                    hid_session_active || bluetooth_busy,
-                )
+        // A worker temporarily borrows the handle; it is still the same
+        // active transport and must not authorize full Bluetooth enumeration.
+        // A Rynk session whose link broke is over: the next full scan,
+        // which reopens its board, is not held back as for a live one.
+        let hid_session_active = self
+            .hid_device
+            .as_ref()
+            .is_some_and(|session| !session.link_lost())
+            || self.hid_write_task_owner_active()
+            || matches!(self.connect_state, ConnectState::Loading { .. });
+        let bluetooth_busy = (selected_device_is_bluetooth && hid_session_active)
+            || self.bluetooth_discovery_owner_active();
+        // USB-only metadata enumeration is implemented without Bluetooth
+        // device opens on these platforms. Keep the old fail-safe elsewhere.
+        let has_discovered_devices = !self.device_manager.devices().is_empty();
+        let full_interval =
+            periodic_device_scan_interval_secs(hid_session_active, has_discovered_devices);
+        // USB hotplug on every supported OS must not wait for global HID
+        // refresh even with no Bluetooth keyboards. Keep full discovery for
+        // cold startup/new Bluetooth devices, only when every owner allows it.
+        let usb_metadata_supported = matches!(discovery_platform, "linux" | "windows" | "macos");
+        let full_due = self.last_full_device_scan_at == 0.0
+            || now - self.last_full_device_scan_at >= full_interval;
+        let usb_only = usb_metadata_supported && (bluetooth_busy || !full_due);
+        let interval = if usb_only || usb_metadata_supported {
+            2.0
+        } else {
+            full_interval
+        };
+        if usb_only
+            || periodic_device_scan_allowed(bluetooth_busy, hid_session_active || bluetooth_busy)
+        {
+            if (self.last_device_scan_at == 0.0 || now - self.last_device_scan_at >= interval)
+                && (!usb_metadata_supported
+                    || matches!(self.device_scan_state, DeviceScanState::Idle))
             {
-                if (self.last_device_scan_at == 0.0 || now - self.last_device_scan_at >= interval)
-                    && (!usb_metadata_supported
-                        || matches!(self.device_scan_state, DeviceScanState::Idle))
-                {
-                    self.scan_frame = self.scan_frame.wrapping_add(1);
-                    self.last_device_scan_at = now;
-                    if !usb_only {
-                        self.last_full_device_scan_at = now;
-                    }
-                    if usb_only {
-                        self.start_usb_device_scan();
-                    } else {
-                        self.start_device_scan();
-                    }
+                self.scan_frame = self.scan_frame.wrapping_add(1);
+                self.last_device_scan_at = now;
+                if !usb_only {
+                    self.last_full_device_scan_at = now;
                 }
-                if usb_only || usb_metadata_supported {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                        (interval - (now - self.last_device_scan_at)).clamp(0.025, interval),
-                    ));
+                if usb_only {
+                    self.start_usb_device_scan();
+                } else {
+                    self.start_device_scan();
                 }
+            }
+            if usb_only || usb_metadata_supported {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    (interval - (now - self.last_device_scan_at)).clamp(0.025, interval),
+                ));
             }
         }
 
@@ -300,37 +592,51 @@ impl EntropyApp {
         self.maybe_start_pending_layout_undo(ctx);
         self.maybe_start_pending_layer_write();
         self.maybe_start_combo_write(ctx);
+        // Without a window the root gets no `ui` pass, where these start.
+        #[cfg(target_os = "linux")]
+        if self.linux_hidden_to_tray {
+            self.write_pending_dynamic_entries(ctx);
+        }
         self.finish_deferred_exit_after_hid_write(ctx);
-        self.poll_text_expander_deferred_save(now);
-        self.auto_reload_text_expander_rules_file(now);
+        self.poll_text_expander_deferred_save();
+        self.auto_reload_text_expander_rules_file();
         #[cfg(target_os = "linux")]
         self.poll_linux_universal_symbols_setup(ctx);
         self.poll_single_instance_signal(ctx);
         self.poll_connect(ctx);
         self.maybe_begin_bluetooth_reconnect();
-        self.finish_deferred_full_layout_action(ctx);
-        self.maybe_start_periodic_battery_refresh(ctx, main_window_hidden_to_tray);
+        #[cfg(all(test, unix))]
+        self.poll_console_export(ctx);
+        let battery_view_attended = !self.main_window_in_background()
+            && self.layout.is_some()
+            && (self.main_menu_tab == MainMenuTab::Keyboard
+                || (self.main_menu_tab == MainMenuTab::Settings && self.settings_tab == SettingsTab::AboutDevice))
+            && ctx.input(|i| i.focused && i.viewport().minimized != Some(true));
+        self.maybe_start_periodic_battery_refresh(ctx, main_window_hidden_to_tray, battery_view_attended);
         self.maybe_start_deferred_device_load(ctx, main_window_hidden_to_tray);
+        if self.application_layout_runtime_needed() {
+            self.foreground_repaint_subscription.get_or_insert_with(||
+                crate::app_discovery::subscribe_foreground_repaint(ctx));
+        } else {
+            self.foreground_repaint_subscription = None;
+        }
         self.update_application_layout_runtime();
         // eframe keeps App::logic alive while the GUI is hidden. Explicit RGB
         // sources keep their existing bounded tick; on_exit still stops them
         // when quitting or handing off to the lightweight layout helper.
         self.tick_ak820_rgb_scene(ctx);
         self.tick_ak820_os_indicator(ctx);
+        // A cold full read can complete in this frame. Reconcile native Default
+        // through its normal owner before an export freezes the profile library;
+        // otherwise its author-data guard compares yesterday's Default to the
+        // freshly read keys and the first request only warms the next attempt.
+        self.finish_deferred_full_layout_action(ctx);
         // Foreground application changes happen while Entropy itself is not
         // focused. Keep a lightweight runtime tick alive so auto-switching is
         // not accidentally tied to egui input/repaint events.
         if self.application_layouts_supported()
-            || self.qmk_hid_hosts.values().any(|bridge| {
-                super::application_layout_runtime::device_supports_application_layouts(
-                    bridge.device(),
-                ) && !self.app_settings.application_layouts.is_empty()
-                    && self
-                        .device_manager
-                        .devices()
-                        .iter()
-                        .any(|device| device.permits_hid_target(bridge.device()))
-            })
+            || (self.application_layout_bridge_connected()
+                && !self.app_settings.application_layouts.is_empty())
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
@@ -343,7 +649,21 @@ impl EntropyApp {
         // pretending the device is Bluetooth alone only suppresses scanning when
         // hid_device is Some. A real scan can invalidate this synthetic connection.
         self.last_device_scan_at = now.max(f64::EPSILON);
-        self.update_native_background(ctx, now, false, true);
+        // These synthetic import ticks do not model external rule-file edits.
+        // Keep their unrelated watcher from replacing the operation's status
+        // when an isolated test has no Text Expander rule files on disk.
+        self.text_expander_rules_last_check_at = self.app_clock_now() + 60.0;
+        crate::app_discovery::with_test_application_discovery_or_default(|| {
+            self.update_native_background(ctx, now, false, true);
+        });
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn tick_foreground_runtime_for_test(&mut self, ctx: &egui::Context, now: f64, hidden: bool) {
+        self.last_device_scan_at = now.max(f64::EPSILON);
+        self.last_full_device_scan_at = now.max(f64::EPSILON);
+        self.text_expander_rules_last_check_at = self.app_clock_now() + 60.0;
+        self.update_native_background(ctx, now, hidden, true);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -358,6 +678,14 @@ impl EntropyApp {
             self.import_progress_started_at = None;
             return;
         }
+        // Unlock owns the foreground and the transport until it completes.
+        // Leave the queued path (and its connection generation) intact.
+        if self.pending_entlayout_import_path.is_some()
+            && (self.unlock_open || self.vial_unlock_session_started || self.vial_unlock_polling)
+        {
+            self.import_progress_started_at = None;
+            return;
+        }
         let Some(started_at) = self.import_progress_started_at else {
             self.import_progress_started_at = Some(now);
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
@@ -368,22 +696,59 @@ impl EntropyApp {
             return;
         }
 
-        if let Some((path, opened_generation)) = self.pending_entlayout_import_path.take() {
+        if let Some((path, opened_generation)) = self.pending_entlayout_import_path.clone() {
             if super::file_dialog::device_generation_stale(
                 opened_generation,
                 self.connection_generation,
             ) {
                 // The device changed between choosing the file and this deferred
                 // write; do not program the new device with the old one's import.
-                self.status_msg = crate::i18n::tr_catalog(
-                    self.app_settings.language,
-                    "status_messages.file_dialog_device_changed",
-                )
-                .into();
+                self.pending_entlayout_import_path = None;
+                self.fail_gui_entlayout_preparation("Keyboard changed before import dispatch".into());
+                self.report_import_failure(
+                    "status_messages.layout_import_failed_title",
+                    crate::i18n::tr_catalog(
+                        self.app_settings.language,
+                        "status_messages.file_dialog_device_changed",
+                    )
+                    .into(),
+                );
                 self.import_progress_started_at = None;
                 return;
             }
-            match self.import_entlayout_from_path(&path) {
+            match self.prepare_pending_entlayout_import_backup(ctx, &path) {
+                Ok(false) => return, // Retain path while the existing owner worker reads.
+                Ok(true) => {}
+                Err(error) => {
+                    self.pending_entlayout_import_path = None;
+                    self.fail_gui_entlayout_preparation(format!("{error:#}"));
+                    self.report_import_failure("status_messages.layout_import_failed_title",
+                        format!("Layout import backup incomplete: {error:#}"));
+                    self.import_progress_started_at = None;
+                    return;
+                }
+            }
+            match self.maybe_open_cross_keyboard_import(&path) {
+                Ok(true) => {
+                    self.pending_entlayout_import_path = None;
+                    self.import_progress_started_at = None;
+                    return;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.pending_entlayout_import_path = None;
+                    self.gui_entlayout_preparation = None;
+                    self.cross_keyboard_import = None;
+                    self.report_import_failure("status_messages.layout_import_failed_title", format!("{error:#}"));
+                    self.import_progress_started_at = None;
+                    return;
+                }
+            }
+            self.pending_entlayout_import_path = None;
+            let result = self.import_entlayout_from_path(&path);
+            // A consented transfer is one attempt, never a reusable write token.
+            self.cross_keyboard_import = None;
+            match result {
                 Ok(report) => {
                     self.status_msg = crate::i18n::tr_catalog(
                         self.app_settings.language,
@@ -399,11 +764,21 @@ impl EntropyApp {
                     self.import_report_open = true;
                 }
                 Err(e) => {
-                    self.status_msg = crate::i18n::tr_catalog_format(
-                        self.app_settings.language,
-                        "status_messages.import_failed",
-                        &[("error", &e.to_string())],
-                    )
+                    match e.downcast::<crate::rynk::entlayout::EntLayoutLossesNeedConsent>() {
+                        // Nothing is written yet: the user decides on the list.
+                        Ok(losses) => {
+                            self.entlayout_losses_prompt =
+                                Some((path, opened_generation, losses.message));
+                        }
+                        Err(e) => self.report_import_failure(
+                            "status_messages.layout_import_failed_title",
+                            crate::i18n::tr_catalog_format(
+                                self.app_settings.language,
+                                "status_messages.import_failed",
+                                &[("error", &format!("{e:#}"))],
+                            ),
+                        ),
+                    }
                 }
             }
         }
@@ -423,145 +798,49 @@ impl EntropyApp {
                     self.import_report_body = report;
                     self.import_report_open = true;
                 }
-                Err(e) => {
-                    self.status_msg = crate::i18n::tr_catalog_format(
+                Err(e) => self.report_import_failure(
+                    "status_messages.app_settings_import_failed_title",
+                    crate::i18n::tr_catalog_format(
                         self.app_settings.language,
                         "status_messages.import_app_settings_failed",
-                        &[("error", &e.to_string())],
-                    )
-                }
+                        &[("error", &format!("{e:#}"))],
+                    ),
+                ),
             }
         }
         self.import_progress_started_at = None;
     }
 
+    /// A failed import says why in the report window and the log: with a
+    /// layout on screen the status message is drawn nowhere.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn report_import_failure(&mut self, title_key: &'static str, message: String) {
+        log::warn!("{message}");
+        self.import_report_title =
+            crate::i18n::tr_catalog(self.app_settings.language, title_key).into();
+        self.import_report_body = message.clone();
+        self.import_report_open = true;
+        self.status_msg = message;
+    }
+
     fn draw_import_report_text(ui: &mut egui::Ui, body: &str) {
-        let dark = ui.visuals().dark_mode;
-        let text = ui.visuals().text_color();
-        let muted = app_muted_text(dark);
-        let warning = if dark {
-            Color32::from_rgb(214, 160, 112)
-        } else {
-            Color32::from_rgb(154, 93, 48)
-        };
-        let success = if dark {
-            Color32::from_rgb(150, 190, 165)
-        } else {
-            Color32::from_rgb(78, 122, 92)
-        };
-
-        let mut intro_lines = Vec::new();
-        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-        let mut current_section: Option<(String, Vec<String>)> = None;
-
-        for raw_line in body.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.ends_with(':') {
-                if let Some(section) = current_section.take() {
-                    sections.push(section);
-                }
-                current_section = Some((line.trim_end_matches(':').to_owned(), Vec::new()));
-            } else if let Some((_, lines)) = current_section.as_mut() {
-                lines.push(line.to_owned());
-            } else {
-                intro_lines.push(line.to_owned());
-            }
-        }
-        if let Some(section) = current_section.take() {
-            sections.push(section);
-        }
-
-        ui.set_width(ui.available_width());
-
-        for line in intro_lines {
-            if line.ends_with("complete") {
-                ui.label(RichText::new(line).size(16.0).strong().color(success));
-            } else if let Some(value) = line.strip_prefix("Mode: ") {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(RichText::new("Mode:").size(12.0).color(muted));
-                    ui.label(RichText::new(value).size(12.0).strong().color(text));
-                });
-            } else {
-                ui.label(RichText::new(line).size(12.0).color(text));
-            }
-        }
-
-        ui.add_space(10.0);
-
-        for (title, lines) in sections {
-            let card_width = ui.available_width();
-            egui::Frame::new()
-                .fill(app_panel_fill(dark))
-                .stroke(crate::ui_style::modal_outline_stroke(dark))
-                .corner_radius(12.0)
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .show(ui, |ui| {
-                    ui.set_width(card_width - 28.0);
-                    ui.label(RichText::new(title).size(12.5).strong().color(text));
-                    ui.add_space(6.0);
-
-                    for line in lines {
-                        let line = line.strip_prefix("• ").unwrap_or(&line);
-                        let is_none = line == "none";
-                        let is_path = line.contains('\\')
-                            || line.starts_with('/')
-                            || line.starts_with("~/")
-                            || line.contains(":/");
-                        let is_warning = !is_none
-                            && (line.contains("failed")
-                                || line.contains("skipped")
-                                || line.contains("not available")
-                                || line.contains("safety mode")
-                                || line.contains("missing")
-                                || line.contains("unsupported"));
-                        let color = if is_none || is_path {
-                            muted
-                        } else if is_warning {
-                            warning
-                        } else {
-                            text
-                        };
-
-                        ui.horizontal_wrapped(|ui| {
-                            if !is_path && !is_none {
-                                ui.label(RichText::new("•").size(12.0).color(if is_warning {
-                                    warning
-                                } else {
-                                    muted
-                                }));
-                            }
-                            let mut rich = RichText::new(line)
-                                .size(if is_path { 11.0 } else { 12.0 })
-                                .color(color);
-                            if is_path {
-                                rich = rich.monospace();
-                            }
-                            ui.add(egui::Label::new(rich).wrap());
-                        });
-                    }
-                });
-            ui.add_space(8.0);
-        }
+        crate::ui_style::import_summary_text(ui, body);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn draw_import_progress_overlay(&mut self, ctx: &egui::Context) {
-        if !self.import_pending() {
+        if !self.import_pending() || self.unlock_open || self.vial_unlock_polling {
             return;
         }
         let screen_rect = ctx.content_rect();
-        egui::Area::new("import_progress_backdrop".into())
+        egui::Area::new(egui::Id::unique("import_progress_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
                 ui.interact(
                     rect,
-                    egui::Id::new("import_progress_backdrop_blocker"),
+                    egui::Id::unique("import_progress_backdrop_blocker"),
                     egui::Sense::click_and_drag(),
                 );
                 ui.painter().rect_filled(
@@ -577,7 +856,7 @@ impl EntropyApp {
         crate::ui_style::centered_modal_window(
             ctx,
             &self.import_progress_title,
-            egui::Id::new("import_progress_window"),
+            egui::Id::unique("import_progress_window"),
             &mut open,
             Vec2::new(420.0, 150.0),
         )
@@ -594,6 +873,117 @@ impl EntropyApp {
                 },
             );
         });
+    }
+
+    /// What a Rynk board would not take from an `.entlayout`, and the choice
+    /// to import without it or to leave the board as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn draw_entlayout_losses_prompt(&mut self, ctx: &egui::Context) {
+        let Some((_, _, message)) = &self.entlayout_losses_prompt else {
+            return;
+        };
+        let lang = self.app_settings.language;
+        let body = format!(
+            "{}\n{message}",
+            crate::i18n::tr_catalog(lang, "entlayout.rynk_losses_hint")
+        );
+        let screen_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("entlayout_losses_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen_rect.min)
+            .show(ctx, |ui| {
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
+                ui.interact(
+                    rect,
+                    egui::Id::unique("entlayout_losses_backdrop_blocker"),
+                    egui::Sense::click_and_drag(),
+                );
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_black_alpha(crate::ui_style::modal_backdrop_alpha(
+                        ctx.global_style().visuals.dark_mode,
+                    )),
+                );
+            });
+
+        let mut open = true;
+        let mut import_clicked = false;
+        let mut cancel_clicked = false;
+        crate::ui_style::centered_modal_window(
+            ctx,
+            crate::i18n::tr_catalog(lang, "entlayout.rynk_losses_title"),
+            egui::Id::unique("entlayout_losses_window"),
+            &mut open,
+            Vec2::new(680.0, 620.0),
+        )
+        .show(ctx, |ui| {
+            ui.set_min_size(Vec2::new(660.0, 560.0));
+            let rect = ui.max_rect();
+            let content_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 34.0, rect.top() + 18.0),
+                egui::pos2(rect.right() - 34.0, rect.bottom() - 74.0),
+            );
+            let button_size = crate::ui_style::modal_action_button_size();
+            let button_gap = 10.0;
+            let button_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.bottom() - 34.0),
+                egui::vec2(button_size.x * 2.0 + button_gap, button_size.y),
+            );
+
+            crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(content_rect.height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(content_rect.width() - 18.0);
+                        Self::draw_import_report_text(ui, &body);
+                    });
+            });
+
+            crate::ui_style::allocate_ui_at_rect(ui, button_rect, |ui| {
+                ui.allocate_ui_with_layout(
+                    button_rect.size(),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        if crate::ui_style::modern_button(
+                            ui,
+                            crate::i18n::tr_catalog(lang, "common.cancel"),
+                            button_size,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                        ui.add_space(button_gap);
+                        if crate::ui_style::modern_button(
+                            ui,
+                            crate::i18n::tr_catalog(lang, "entlayout.rynk_losses_import"),
+                            button_size,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            import_clicked = true;
+                        }
+                    },
+                );
+            });
+        });
+
+        if import_clicked {
+            if let Some((path, generation, _)) = self.entlayout_losses_prompt.take() {
+                self.begin_entlayout_import(path.clone());
+                // The retry belongs to the connection the file was chosen for.
+                self.pending_entlayout_import_path = Some((path.clone(), generation));
+                self.entlayout_losses_accepted = Some(path);
+            }
+        } else if cancel_clicked || !open {
+            self.entlayout_losses_prompt = None;
+            self.status_msg =
+                crate::i18n::tr_catalog(lang, "status_messages.import_cancelled").into();
+        }
     }
 }
 
@@ -632,8 +1022,370 @@ mod tests {
     use super::super::combo_write::ComboWritePlan;
     use super::super::layer_operations::LayerSnapshot;
     use super::super::settings_write_queue::SettingsWriteStatus;
+    #[cfg(target_os = "linux")]
+    use super::super::vial_hid_task::vial_macro_worker_fixture;
     use super::*;
     use crate::keyboard::{KeyboardLayout, LayoutOption, PhysicalKey};
+
+    #[cfg(target_os = "linux")]
+    type TestScanReceiver =
+        std::sync::mpsc::Receiver<(bool, std::sync::mpsc::Sender<Result<Vec<Device>, String>>)>;
+
+    #[cfg(target_os = "linux")]
+    fn intercept_macro_fixture_scans(app: &mut EntropyApp) -> TestScanReceiver {
+        assert!(matches!(app.update_check, UpdateCheckState::Idle));
+        assert!(app.device_manager.devices().is_empty());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.test_device_scan_requests = Some(sender);
+        receiver
+    }
+
+    fn start_screen_texts(app: &mut EntropyApp) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        { app.test_device_scan_udev_access = Some(super::super::app_settings_ui::UdevAccess {
+            vial: true, rynk: true,
+        }); }
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()),
+            ));
+            texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if shape.clip_rect.intersects(text.visual_bounding_rect()) =>
+                {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            }).collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn selected_keyboard_without_layout_shows_reconnecting_instead_of_fake_keys() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.language = crate::i18n::Language::English;
+        // A USB inventory refresh can retain the selected index before the
+        // full discovery pass has a chance to start the connection worker.
+        app.device_manager.replace_devices(vec![Device {
+            name: "Phenom".into(),
+            vendor_id: 0x1209,
+            product_id: 0x2327,
+            manufacturer: "Ergohaven".into(),
+            serial_number: "test".into(),
+            bus_type: "Usb".into(),
+            path: "test".into(),
+            instance_token: "test".into(),
+            firmware: FirmwareProtocol::Vial,
+        }]);
+        app.selected_device = Some(0);
+        assert!(app.layout.is_none());
+        assert!(matches!(app.connect_state, ConnectState::Idle));
+        assert!(app.status_msg.is_empty());
+
+        let texts = start_screen_texts(&mut app);
+        assert!(
+            texts.iter().any(|text| text == "Reconnecting keyboard…"),
+            "expected reconnect status, painted: {texts:?}",
+        );
+        assert!(!texts.iter().any(|text| text == "K0" || text == "K47"));
+    }
+
+    #[test]
+    fn start_screen_hides_application_layouts_with_cached_offline_device() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.language = crate::i18n::Language::Russian;
+        let key = "vial-0000000000000042".to_owned();
+        app.app_settings.application_layouts.insert(
+            key.clone(),
+            crate::application_layouts::DeviceApplicationLayouts::default(),
+        );
+        app.app_settings.last_application_layout_device_key = Some(key);
+        app.app_settings.last_application_layout_device_name = Some("Macropad v3".to_owned());
+        assert!(app.offline_application_layouts_available());
+        let texts = start_screen_texts(&mut app);
+        assert!(texts.iter().any(|text| text == crate::i18n::tr_catalog(
+            crate::i18n::Language::Russian, "connection.waiting_for_keyboard"
+        )), "must exercise the waiting screen: {texts:?}");
+        assert!(!texts.iter().any(|text| text == "Раскладки приложений"),
+            "disconnected start screen exposes cached application layouts: {texts:?}");
+    }
+
+    #[test]
+    fn start_screen_without_cached_device_hides_application_layouts() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.language = crate::i18n::Language::English;
+        let texts = start_screen_texts(&mut app);
+        assert!(texts.iter().any(|text| text == crate::i18n::tr_catalog(crate::i18n::Language::English, "connection.waiting_for_keyboard")), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Application layouts"), "{texts:?}");
+    }
+
+    #[test]
+    fn start_screen_disconnect_hides_layouts_and_connected_capability_keeps_menu() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.language = crate::i18n::Language::English;
+        let device = crate::device::Device {
+            name: "M4CR0Pad v3".into(), vendor_id: 0xE126, product_id: 0x0042,
+            manufacturer: "Ergohaven".into(), serial_number: "visibility-test".into(),
+            bus_type: "Usb".into(), path: "/dev/hidraw-visibility-test".into(),
+            instance_token: "visibility-test-instance".into(), firmware: FirmwareProtocol::Vial,
+        };
+        app.device_manager.replace_devices(vec![device.clone()]);
+        app.selected_device = Some(0);
+        app.current_keyboard_id = Some(0x42);
+        app.device_about_info = Some(DeviceAboutInfo {
+            vendor_id: device.vendor_id, product_id: device.product_id, path: device.path.clone(),
+            supports_application_layouts: true, ..Default::default()
+        });
+        app.remember_connected_application_layout_device();
+        let key = app.application_layout_device_key().unwrap();
+        app.app_settings.application_layouts.entry(key).or_default();
+        let ctx = egui::Context::default();
+        let menu = |app: &mut EntropyApp| {
+            let mut output = None;
+            for _ in 0..3 {
+                output = Some(crate::app::discard_texture_deltas(ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                        ..Default::default()
+                    },
+                    |ui| app.draw_layout_advanced_dropdown(ui, crate::i18n::Language::English,
+                        Some(egui::Rect::from_min_size(egui::pos2(400.0, 10.0), egui::vec2(100.0, 32.0))),
+                        false, true, false),
+                )));
+            }
+            output.unwrap().shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == "Autolayer"
+                    && shape.clip_rect.intersects(text.visual_bounding_rect())))
+        };
+        assert!(menu(&mut app), "live compatible device retains its application-layout menu");
+        app.device_about_info.as_mut().unwrap().supports_application_layouts = false;
+        assert!(!menu(&mut app), "cached profiles cannot enable an incompatible live device");
+        app.device_about_info.as_mut().unwrap().supports_application_layouts = true;
+        app.device_about_info.as_mut().unwrap().path = "different-device".into();
+        assert!(!menu(&mut app), "stale capability for another path cannot enable the menu");
+        app.selected_device = None;
+        app.device_manager.replace_devices(Vec::new());
+        app.clear_connected_keyboard_state("No device detected");
+        assert!(app.offline_application_layouts_available(), "disconnect retains the saved library");
+        let texts = start_screen_texts(&mut app);
+        assert!(texts.iter().any(|text| text == crate::i18n::tr_catalog(crate::i18n::Language::English, "connection.waiting_for_keyboard")), "{texts:?}");
+        assert!(!texts.iter().any(|text| text == "Application layouts" || text == "Autolayer"), "{texts:?}");
+    }
+
+    // Click the production reconnect banner, then render the real App dispatcher.
+    fn choose_device_from_autolayer(available: Vec<Device>) -> EntropyApp {
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.language = crate::i18n::Language::English;
+        let key = "vial-0000000000000042".to_owned();
+        app.app_settings.application_layouts.insert(
+            key.clone(), crate::application_layouts::DeviceApplicationLayouts::default());
+        app.app_settings.last_application_layout_device_key = Some(key);
+        app.app_settings.last_application_layout_device_name = Some("Macropad v3".into());
+        app.open_application_layouts_page();
+        assert!(app.settings_tab == SettingsTab::ApplicationLayouts);
+        let device = Device {
+            name: "K:04".into(), vendor_id: 0xE126, product_id: 0x0074,
+            manufacturer: "Ergohaven".into(), serial_number: "navigation-test".into(),
+            bus_type: "Bluetooth".into(), path: "/nonexistent/navigation-bt".into(),
+            instance_token: "navigation-bt".into(), firmware: FirmwareProtocol::Vial,
+        };
+        app.connect_state = ConnectState::Reconnecting(BluetoothReconnectState::new(
+            device.stable_identity(), device.name));
+        app.device_manager.replace_devices(available);
+        // Hold discovery completion under test control, never query physical HID.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        app.test_device_scan_requests = Some(tx);
+        let ctx = egui::Context::default();
+        let mut button = None;
+        for events in [Vec::new(), Vec::new(), Vec::new()] {
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                events, ..Default::default()
+            }, |_ui| app.draw_bluetooth_reconnect_status(&ctx)));
+            button = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == crate::i18n::tr_catalog(
+                    crate::i18n::Language::English, "connection.choose_another_device") =>
+                    Some(t.visual_bounding_rect().center()),
+                _ => None,
+            });
+        }
+        let pos = button.expect("production Choose device button must be visible");
+        for pressed in [true, false] {
+            let _ = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                events: vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }], ..Default::default()
+            }, |_ui| app.draw_bluetooth_reconnect_status(&ctx)));
+        }
+        assert!(matches!(app.connect_state, ConnectState::SelectingDevice), "button did not dispatch");
+        assert!(app.selected_device.is_none());
+        app
+    }
+
+    #[test]
+    fn choose_device_from_autolayer_without_devices_renders_neutral_waiting_screen() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = choose_device_from_autolayer(Vec::new());
+        let saved = app.app_settings.application_layouts.clone();
+        let mapping_title = crate::i18n::tr_catalog(
+            app.app_settings.language,
+            "autolayer_guide.mapping_title",
+        );
+        let texts = start_screen_texts(&mut app);
+        assert!(texts.iter().any(|t| t == crate::i18n::tr_catalog(
+            crate::i18n::Language::English, "connection.waiting_for_keyboard")),
+            "Choose device must show neutral waiting screen, not stale Autolayer: {texts:?}");
+        assert!(!texts.iter().any(|t| ["Application layouts", "Autolayer", "Back to connection"].contains(&t.as_str())), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == mapping_title), "{texts:?}");
+        assert_eq!(app.app_settings.application_layouts, saved, "saved profiles must survive navigation");
+        assert!(!texts.iter().any(|t| ["Enable", "Edit", "Categories", "Add", "Delete"].contains(&t.as_str())), "no stale page actions: {texts:?}");
+        // Navigation reset must not disable explicit offline library editing.
+        app.open_application_layouts_page();
+        let offline = start_screen_texts(&mut app);
+        assert!(offline.iter().any(|t| t == mapping_title), "{offline:?}");
+        assert!(offline.iter().any(|t| t == "Back to connection"), "{offline:?}");
+    }
+
+    #[test]
+    fn choose_device_from_autolayer_with_available_device_renders_actual_picker() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let device = Device {
+            name: "Navigation control USB".into(), vendor_id: 0xE126, product_id: 0x0042,
+            manufacturer: "Ergohaven".into(), serial_number: "navigation-usb".into(),
+            bus_type: "Usb".into(), path: "/nonexistent/navigation-usb".into(),
+            instance_token: "navigation-usb".into(), firmware: FirmwareProtocol::Vial,
+        };
+        let label = device.display_name_with_transport(&device.name);
+        let mut app = choose_device_from_autolayer(vec![device]);
+        let texts = start_screen_texts(&mut app);
+        assert!(texts.iter().any(|t| t == &label), "actual picker entry missing: {texts:?}");
+        assert!(!texts.iter().any(|t| ["Application layouts", "Autolayer", "Back to connection"].contains(&t.as_str())), "{texts:?}");
+        assert!(matches!(app.connect_state, ConnectState::SelectingDevice));
+        assert!(app.main_menu_tab == MainMenuTab::Keyboard);
+    }
+
+    #[test]
+    fn scripted_app_clock_does_not_advance_with_host_time() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.test_set_app_clock(11.5);
+        // Simulate a slow frame or a scheduler pause without sleeping.
+        app.app_clock -= std::time::Duration::from_secs(3);
+        assert_eq!(app.app_clock_now(), 11.5);
+    }
+
+    #[test]
+    fn logic_only_ticks_advance_device_discovery_with_frozen_painted_time() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        ctx.run_ui(
+            egui::RawInput {
+                time: Some(10.0),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .drop_without_applying_deltas();
+        let painted_time = ctx.input(|i| i.time);
+        let (tx, scans) = mpsc::channel();
+        app.test_device_scan_requests = Some(tx);
+        app.last_device_scan_at = 10.0;
+        app.last_full_device_scan_at = 10.0;
+        let mut frame = eframe::Frame::_new_kittest();
+        for (now, due) in [(11.5, false), (12.1, true), (12.2, false), (14.2, true)] {
+            app.test_set_app_clock(now);
+            let raw = egui::RawInput {
+                time: Some(now),
+                ..Default::default()
+            };
+            let _ = ctx.run_logic(&raw, |ctx| eframe::App::logic(&mut app, ctx, &mut frame));
+            assert_eq!(ctx.input(|i| i.time), painted_time);
+            if due {
+                let (usb_only, complete) = scans
+                    .try_recv()
+                    .expect("live deadline must dispatch discovery");
+                assert!(!usb_only, "an empty inventory needs full discovery");
+                complete.send(Ok(vec![])).unwrap();
+            } else {
+                assert!(
+                    scans.try_recv().is_err(),
+                    "keep the scan rate limit at scripted time {now}; last scan at {}",
+                    app.last_device_scan_at,
+                );
+            }
+        }
+        assert!(app.last_full_device_scan_at >= 14.2);
+    }
+
+    #[test]
+    fn hidden_window_keeps_text_expander_debounce_and_reload_progressing() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        let ctx = egui::Context::default();
+        let hi = crate::text_expander::TextExpansionRule {
+            enabled: true,
+            trigger: "hi".into(),
+            replacement: "hello".into(),
+        };
+        app.app_settings.text_expansion_rules.push(hi);
+        // An edit at t=10s queues a save. The window then hides, so every
+        // background tick below paints nothing: the painted egui input time
+        // stays frozen at 10.0 while the monotonic app clock keeps advancing.
+        app.test_set_app_clock(10.0);
+        app.queue_text_expander_settings_save();
+        assert!(app.text_expander_settings_save_pending);
+        // Hidden 0.2s later, before the 0.45s debounce deadline: no save yet.
+        app.test_set_app_clock(10.2);
+        app.update_native_background(&ctx, 10.0, true, false);
+        assert!(
+            app.text_expander_settings_save_pending,
+            "debounce must not fire before its deadline"
+        );
+        // Hidden past the deadline: the deferred save fires even though the
+        // painted time never moved (only `run_logic` ticked).
+        app.test_set_app_clock(10.5);
+        app.update_native_background(&ctx, 10.0, true, false);
+        assert!(
+            !app.text_expander_settings_save_pending,
+            "deferred save must fire while the window is hidden"
+        );
+        // External reload: rewrite the primary rules file (new content) and mark
+        // the stored signature stale, then tick hidden past the 1.0s interval.
+        let bye = crate::text_expander::TextExpansionRule {
+            enabled: true,
+            trigger: "bye".into(),
+            replacement: "goodbye".into(),
+        };
+        crate::app::app_storage::save_text_expansion_rules(&[bye.clone()]);
+        app.text_expander_rules_signature = Vec::new();
+        app.test_set_app_clock(12.0);
+        app.update_native_background(&ctx, 10.0, true, false);
+        assert!(
+            app.text_expander_rules_last_check_at > 10.5,
+            "the reload check must keep advancing on the app clock"
+        );
+        assert_eq!(
+            app.app_settings.text_expansion_rules,
+            vec![bye],
+            "the external reload must progress while the window is hidden"
+        );
+    }
 
     #[test]
     fn tray_background_tick_keeps_macropad_service_alive_with_k04_selected() {
@@ -661,7 +1413,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut delay = std::time::Duration::MAX;
         for frame in 0..4 {
-            let output = ctx.run_ui(
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     time: Some(f64::from(frame)),
                     ..Default::default()
@@ -669,7 +1421,7 @@ mod tests {
                 |ui| {
                     app.update_native_background(ui.ctx(), 1.0, true, true);
                 },
-            );
+            ));
             delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         }
         assert!(
@@ -677,6 +1429,108 @@ mod tests {
             "hidden tray runtime stopped ticking while Macropad is connected: {delay:?}"
         );
         assert_eq!(app.selected_device, Some(1));
+    }
+
+    #[test]
+    fn a_failed_layout_import_says_why_in_the_report_window() {
+        let storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        let ctx = egui::Context::default();
+        let title = crate::i18n::tr_catalog(
+            app.app_settings.language,
+            "status_messages.layout_import_failed_title",
+        );
+        // With a layout on screen the status message is drawn nowhere.
+        let missing = storage.path().join("missing.entlayout");
+        app.begin_entlayout_import(missing.clone());
+        app.handle_pending_imports(&ctx, 1.0);
+        app.handle_pending_imports(&ctx, 1.1);
+        assert!(!app.import_pending());
+        assert!(app.import_report_open);
+        assert_eq!(app.import_report_title, title);
+        assert!(
+            app.import_report_body
+                .contains(&missing.display().to_string()),
+            "{}",
+            app.import_report_body
+        );
+
+        app.import_report_open = false;
+        app.begin_entlayout_import(missing);
+        app.connection_generation += 1;
+        app.handle_pending_imports(&ctx, 2.0);
+        app.handle_pending_imports(&ctx, 2.1);
+        assert!(
+            app.import_report_open,
+            "a device change stops the import too"
+        );
+        assert_eq!(
+            app.import_report_body,
+            crate::i18n::tr_catalog(
+                app.app_settings.language,
+                "status_messages.file_dialog_device_changed"
+            )
+        );
+    }
+
+    #[test]
+    fn a_rynk_import_asks_about_its_losses_and_other_failures_say_why() {
+        let storage = crate::app::app_storage::ScopedTempConfig::new();
+        let mut app = EntropyApp::new_inert_for_test();
+        let ctx = egui::Context::default();
+        // A non-Magic key a Rynk board cannot hold: ordinary losses still ask
+        // for consent, while unsupported QMK Magic is a hard preflight error.
+        let mut layout = KeyboardLayout::from_vial_json(&serde_json::json!({
+            "name": "Rynk import fixture",
+            "matrix": { "rows": 1, "cols": 1 },
+            "layouts": { "keymap": [["0,0"]] }
+        }))
+        .unwrap();
+        // A same-keyboard Rynk document exercises the loss prompt. A Vial
+        // document instead goes through cross-keyboard transfer review.
+        layout.firmware = FirmwareProtocol::Rynk;
+        app.firmware = FirmwareProtocol::Rynk;
+        layout.layers = vec![vec![crate::keyboard::KeyBinding::Vial(0xFFFF)]];
+        app.layout = Some(layout);
+        let file = storage.path().join("lossy.entlayout");
+        std::fs::write(&file, app.entlayout_export_json().unwrap().unwrap()).unwrap();
+        app.layout.as_mut().unwrap().layers[0][0] = 0x0004.into();
+        let stored = crate::rynk::session::testing::Stored::new(1, 1, 1);
+        let (board, state) = crate::rynk::session::testing::board(stored);
+        let link = crate::rynk::session::testing::link("import-consent", &board);
+        app.hid_device = Some(crate::device_session::DeviceSession::Rynk(
+            crate::rynk::session::RynkSession::new(link),
+        ));
+
+        // What the board would lose waits for the user, before any write.
+        app.begin_entlayout_import(file.clone());
+        app.handle_pending_imports(&ctx, 1.0);
+        app.handle_pending_imports(&ctx, 1.1);
+        assert!(
+            app.entlayout_losses_prompt.as_ref().is_some_and(|(path, generation, message)|
+                *path == file && *generation == app.connection_generation && !message.is_empty()),
+            "{}", app.import_report_body
+        );
+        assert!(!app.import_report_open);
+        assert!(app.cross_keyboard_import.is_none());
+        assert_eq!(state.lock().unwrap().writes(), []);
+
+        // Any other failure says why in the report window.
+        app.entlayout_losses_prompt = None;
+        app.begin_entlayout_import(storage.path().join("missing.entlayout"));
+        app.handle_pending_imports(&ctx, 2.0);
+        app.handle_pending_imports(&ctx, 2.1);
+        assert!(app.entlayout_losses_prompt.is_none());
+        assert!(app.import_report_open);
+        assert_eq!(
+            app.import_report_title,
+            crate::i18n::tr_catalog(
+                app.app_settings.language,
+                "status_messages.layout_import_failed_title",
+            )
+        );
+        assert!(app.import_report_body.contains("missing.entlayout"));
+        assert_eq!(state.lock().unwrap().writes(), []);
     }
 
     #[test]
@@ -692,7 +1546,7 @@ mod tests {
             .unwrap(),
         );
         app.vial_unlocked = Some(false);
-        app.keycode_picker.open = true;
+        app.keycode_picker.open_full_key_picker(app.keycode_picker.selected_tab);
         app.keycode_picker.selected_tab = KeycodeTab::Macro;
 
         app.maybe_open_macro_unlock_preflight();
@@ -702,28 +1556,30 @@ mod tests {
         app.maybe_open_macro_unlock_preflight();
         assert!(!app.unlock_open);
 
-        app.keycode_picker.open = false;
+        app.keycode_picker.reset_picker_session();
         app.maybe_open_macro_unlock_preflight();
         app.keycode_picker.macros_dirty = true;
         app.maybe_start_macro_write(&egui::Context::default());
         assert!(!app.unlock_open);
         assert!(app.keycode_picker.macros_dirty);
-        app.keycode_picker.open = true;
+        app.keycode_picker.open_full_key_picker(app.keycode_picker.selected_tab);
         app.maybe_open_macro_unlock_preflight();
         assert!(app.unlock_open);
     }
 
     #[test]
     fn logic_never_paints_the_layout_indicator_viewport() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let mut frame = eframe::Frame::_new_kittest();
         app.app_settings.sticky_layout_window = true;
 
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            eframe::App::logic(&mut app, ui.ctx(), &mut frame);
-        });
+        let output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+                eframe::App::logic(&mut app, ui.ctx(), &mut frame);
+            }));
 
         assert!(output.shapes.is_empty());
     }
@@ -830,6 +1686,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn locked_vial_retains_pending_tap_dance_write_until_unlock() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
@@ -843,7 +1700,7 @@ mod tests {
             }))
             .unwrap(),
         );
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.vial_unlocked = Some(false);
         let entry = crate::keycode_picker::TapDanceEntry {
             on_tap: 0x0004.into(),
@@ -855,9 +1712,10 @@ mod tests {
         app.keycode_picker.tap_dance_dirty = true;
         let mut frame = eframe::Frame::_new_kittest();
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
             eframe::App::ui(&mut app, ui, &mut frame);
-        });
+        }))
+        .drop_without_applying_deltas();
         assert!(app.keycode_picker.tap_dance_dirty);
         assert!(recorder.requests().is_empty());
 
@@ -866,9 +1724,10 @@ mod tests {
         readback[9..11].copy_from_slice(&entry.tapping_term.to_le_bytes());
         recorder.respond_with([[0; 32], readback]);
         app.vial_unlocked = Some(true);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
             eframe::App::ui(&mut app, ui, &mut frame);
-        });
+        }))
+        .drop_without_applying_deltas();
         assert!(!app.keycode_picker.tap_dance_dirty);
         assert_eq!(app.keycode_picker.tap_dance_synced_entries[0], entry);
         assert!(!recorder.requests().is_empty());
@@ -877,15 +1736,29 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn settings_task_defers_and_drains_hid_writes_before_exit() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
-        let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&creation_context);
+        let (mut app, scans) = EntropyApp::new_isolated_hid_for_test();
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        let mut tap_dance = [0; 10];
+        recorder.respond_by(move |request| {
+            let mut reply = [0; 32];
+            match request[..4] {
+                // The built-in replies supply a 64-byte, empty macro buffer.
+                [0x0C, ..] => reply[..2].copy_from_slice(&[0x0C, 1]),
+                [0xFE, 0x0D, 0x02, 0] => tap_dance.copy_from_slice(&request[4..14]),
+                [0xFE, 0x0D, 0x01, 0] => reply[1..11].copy_from_slice(&tap_dance),
+                _ => return None,
+            }
+            Some(Ok(reply))
+        });
+        app.hid_device = Some(hid_device.into());
+        app.keycode_picker.supports_macro = true;
+        app.keycode_picker.macro_count = 1;
         app.queue_touchpad_setting_write("Sniper sensitivity".to_owned(), 121, 1, 1, 2);
         assert!(app.settings_write_task.is_some());
 
-        app.keycode_picker.macro_texts = vec![vec![1, 2, 3]];
+        app.keycode_picker.macro_texts = vec![b"abc".to_vec()];
         app.keycode_picker.mark_macros_dirty();
         app.combo_entries = vec![combo([0x0004, 0x0005, 0, 0], 0x0006)];
         app.combo_synced_entries = vec![ComboEntry::default()];
@@ -905,15 +1778,26 @@ mod tests {
         app.keycode_picker.result = Some(0x0004.into());
         app.pending_tap_hold_numeric_writes.insert(7, 175);
         app.tap_hold_numeric_write_due = Some(std::time::Instant::now());
-        app.exit_after_hid_write = true;
+        let deferred =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                assert!(app.defer_exit_until_hid_write_returns(&ctx));
+            }));
+        assert!(deferred.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.exit_after_hid_write);
+        assert!(app.keycode_picker.macros_dirty);
+        assert!(app.combo_dirty);
+        assert_eq!(app.pending_tap_hold_numeric_writes.get(&7), Some(&175));
 
         let mut frame = eframe::Frame::_new_kittest();
         let mut close_sent = false;
         for _ in 0..200 {
-            app.update_native_background(&ctx, 0.0, true, true);
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                eframe::App::ui(&mut app, ui, &mut frame);
-            });
+            let output =
+                crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.update_native_background(&ctx, 0.0, false, false);
+                    eframe::App::ui(&mut app, ui, &mut frame);
+                }));
             close_sent |= output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
@@ -924,15 +1808,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
 
-        assert!(close_sent);
+        // Keep this unrelated scan pending rather than publishing an empty
+        // inventory against the synthetic connection during writeback.
+        let _scan_completion = scans.try_recv().expect("discovery was intercepted").1;
+        assert!(close_sent, "{}", app.status_msg);
+        assert!(app.hid_device.is_some(), "Close must not rely on disconnect");
         assert!(!app.hid_write_task_active());
         assert!(!app.keycode_picker.macros_dirty);
         assert!(!app.combo_dirty);
         assert!(!app.combo_term_dirty);
         assert!(!app.keycode_picker.tap_dance_dirty);
+        assert_eq!(
+            app.keycode_picker.tap_dance_entries,
+            app.keycode_picker.tap_dance_synced_entries
+        );
         assert!(!app.key_override_dirty);
         assert!(app.pending_tap_hold_numeric_writes.is_empty());
         let requests = recorder.requests();
+        assert!(requests
+            .iter()
+            .any(|request| request[..8] == *b"\x0f\x00\x00\x04abc\x00"));
+        assert!(requests
+            .iter()
+            .any(|request| request[..6] == [0xFE, 0x0D, 0x06, 0, 4, 0]));
         assert!(requests
             .iter()
             .any(|request| request[..3] == [0xfe, 0x0d, 0x04]));
@@ -946,9 +1844,10 @@ mod tests {
 
     fn combo(keys: [u16; 4], output: u16) -> ComboEntry {
         ComboEntry {
-            keys,
+            keys: keys.map(crate::keyboard::KeyBinding::Vial),
             output: output.into(),
             layer: None,
+            ..Default::default()
         }
     }
 
@@ -1006,11 +1905,12 @@ mod tests {
 
     #[test]
     fn combo_task_defers_settings_changes_and_exit_writes_until_handle_returns() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.combo_entries = vec![combo([0x0004, 0x0005, 0, 0], 0x0006)];
         app.combo_synced_entries = vec![ComboEntry::default()];
         app.combo_dirty = true;
@@ -1030,6 +1930,7 @@ mod tests {
             encoders: vec![],
             layers: vec![],
             encoder_layers: vec![],
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: vec![],
             custom_keycodes: vec![],
             layout_options: vec![LayoutOption {
@@ -1045,7 +1946,7 @@ mod tests {
 
         app.apply_picker_results(&ctx);
         assert_eq!(app.keycode_picker.result, Some(0x0004.into()));
-        assert_eq!(app.key_override_entries[0].trigger, 0);
+        assert_eq!(app.key_override_entries[0].trigger, crate::keyboard::KeyBinding::Vial(0));
 
         app.app_settings.minimize_to_tray_on_close = false;
         app.app_settings.close_to_tray_behavior = CloseToTrayBehavior::Close;
@@ -1056,9 +1957,9 @@ mod tests {
             .expect("root viewport exists")
             .events
             .push(egui::ViewportEvent::Close);
-        let close_output = ctx.run_ui(close_input, |_ui| {
+        let close_output = crate::app::discard_texture_deltas(ctx.run_ui(close_input, |_ui| {
             app.handle_close_to_tray(&ctx);
-        });
+        }));
         assert!(close_output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -1103,15 +2004,16 @@ mod tests {
         assert!(app.hid_device.is_some());
 
         app.apply_picker_results(&ctx);
-        assert_eq!(app.key_override_entries[0].trigger, 0x0004);
+        assert_eq!(app.key_override_entries[0].trigger, crate::keyboard::KeyBinding::Vial(0x0004));
         assert!(app.keycode_picker.result.is_none());
         app.apply_picker_results(&ctx);
-        assert_eq!(app.key_override_entries[0].trigger, 0x0004);
+        assert_eq!(app.key_override_entries[0].trigger, crate::keyboard::KeyBinding::Vial(0x0004));
         app.flush_pending_key_override_writes();
 
-        let first_close_output = ctx.run_ui(egui::RawInput::default(), |_ui| {
-            app.finish_deferred_exit_after_hid_write(&ctx);
-        });
+        let first_close_output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                app.finish_deferred_exit_after_hid_write(&ctx);
+            }));
         assert!(app.exit_after_hid_write);
         assert!(app.pending_tap_hold_numeric_writes.is_empty());
         assert!(app.settings_write_task.is_some());
@@ -1125,9 +2027,10 @@ mod tests {
         let mut close_sent = false;
         for _ in 0..200 {
             app.poll_settings_write(&ctx);
-            let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
-                app.finish_deferred_exit_after_hid_write(&ctx);
-            });
+            let output =
+                crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                    app.finish_deferred_exit_after_hid_write(&ctx);
+                }));
             close_sent |= output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
@@ -1175,11 +2078,12 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn combo_completion_starts_settings_queued_behind_it() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let (hid_device, _recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.combo_entries = vec![combo([0x0004, 0x0005, 0, 0], 0x0006)];
         app.combo_synced_entries = vec![ComboEntry::default()];
         app.combo_dirty = true;
@@ -1202,11 +2106,12 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn layer_completion_starts_settings_queued_behind_it() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let (hid_device, _recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.layout = Some(KeyboardLayout {
             name: "Test".into(),
             rows: 1,
@@ -1227,6 +2132,7 @@ mod tests {
             encoders: vec![],
             layers: vec![vec![0x0004.into()]],
             encoder_layers: vec![vec![]],
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: vec![],
             custom_keycodes: vec![],
             layout_options: vec![],
@@ -1240,6 +2146,7 @@ mod tests {
             LayerSnapshot {
                 keycodes: vec![0x0005.into()],
                 encoder_keycodes: vec![],
+                native_encoder_bindings: Vec::new(),
             },
             "layer_actions.paste",
         );
@@ -1259,13 +2166,38 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn settings_worker_fault_allows_deferred_exit(fault: crate::hid::TestHidFault) {
+    #[test]
+    fn isolated_hid_fixture_routes_discovery_without_desktop_bootstrap() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let (mut app, scans) = EntropyApp::new_isolated_hid_for_test();
         let ctx = egui::Context::default();
-        let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&creation_context);
+        assert!(matches!(app.update_check, UpdateCheckState::Idle));
+        assert!(app.device_manager.devices().is_empty());
+        app.update_native_background(&ctx, 1.0, true, false);
+        let (usb_only, completion) = scans
+            .try_recv()
+            .expect("hidden discovery must be intercepted before the native backend");
+        assert!(!usb_only);
+        assert!(matches!(
+            app.device_scan_state,
+            DeviceScanState::Scanning { .. }
+        ));
+        completion.send(Ok(vec![])).unwrap();
+        app.update_native_background(&ctx, 1.1, true, false);
+        assert!(matches!(app.device_scan_state, DeviceScanState::Idle));
+        assert!(scans.try_recv().is_err(), "discovery remains rate limited");
+        assert!(app.device_manager.devices().is_empty());
+        assert!(matches!(app.update_check, UpdateCheckState::Idle));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settings_worker_fault_allows_deferred_exit(fault: crate::hid::TestHidFault) {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let ctx = egui::Context::default();
+        let (mut app, scans) = EntropyApp::new_isolated_hid_for_test();
         let (hid_device, recorder) =
             crate::hid::HidDevice::test_device_with_fault_after_requests(Some((2, fault)));
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.combo_entries = vec![combo([0x0004, 0x0005, 0, 0], 0x0006)];
         app.combo_synced_entries = vec![ComboEntry::default()];
         app.combo_dirty = true;
@@ -1277,9 +2209,10 @@ mod tests {
 
         let mut close_count = 0;
         for _ in 0..200 {
-            let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
-                app.update_native_background(&ctx, 0.0, true, false);
-            });
+            let output =
+                crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                    app.update_native_background(&ctx, 0.0, true, false);
+                }));
             close_count += output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
@@ -1293,6 +2226,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
 
+        let (usb_only, scan_completion) = scans
+            .try_recv()
+            .expect("hidden lifecycle discovery must reach the fixture, not native HID");
+        assert!(!usb_only, "the empty fixture starts with full discovery");
+        assert!(scans.try_recv().is_err(), "keep one discovery owner");
+        // Keep this scan pending: publishing an empty inventory is unrelated
+        // to the worker fault and could invalidate its connection generation.
+        let _scan_completion = scan_completion;
         assert_eq!(close_count, 1);
         assert!(!app.exit_after_hid_write);
         assert!(app.hid_device.is_none());
@@ -1318,8 +2259,19 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            requests.len(),
+            3,
+            "combo SET/GET completes before settings fails"
+        );
+        assert_eq!(&requests[0][..3], &[0xfe, 0x0d, 0x04]);
+        assert_eq!(&requests[1][..3], &[0xfe, 0x0d, 0x03]);
+        assert_eq!(&requests[2][..4], &[0xfe, 0x0b, 121, 0]);
 
-        let output = ctx.run_ui(egui::RawInput::default(), |_ui| {});
+        let output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                app.update_native_background(&ctx, 0.0, true, false);
+            }));
         assert!(!output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -1342,13 +2294,14 @@ mod tests {
 
     #[test]
     fn background_lifecycle_chains_combo_writes_before_deferred_exit() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let (hid_device, _recorder) = crate::hid::HidDevice::test_device();
         let first = combo([0x0004, 0x0005, 0, 0], 0x0006);
         let second = combo([0x0007, 0x0008, 0, 0], 0x0009);
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.combo_entries = vec![first.clone(), second];
         app.combo_synced_entries = vec![ComboEntry::default(), ComboEntry::default()];
         app.combo_dirty = true;
@@ -1369,21 +2322,13 @@ mod tests {
         assert!(app.exit_after_hid_write);
     }
 
-    #[test]
-    fn hidden_to_tray_skips_device_scan_polling() {
-        assert!(!should_poll_device_scan(true, false));
-        // Minimized and occluded windows are not tray-hidden, so App::logic
-        // keeps their background device polling alive while App::ui is skipped.
-        assert!(should_poll_device_scan(false, false));
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hidden_to_tray_keeps_explicit_rgb_sources_until_exit() {
         for music in [false, true] {
             let mut app = EntropyApp::new_inert_for_test();
             app.ak820_demo = true;
-            app.ak820_demo_profile = Some(crate::app::ak820_beta1_profiles::ProfileId::Main);
+            app.ak820_demo_profile = Some(crate::app::ak820_profile::ProfileId::Main);
             let scene = crate::ak820_rgb_compositor::Scene::default();
             if music {
                 app.ak820_rgb_music_start(scene, crate::ak820_rgb_audio::Options::default(), true);
@@ -1404,11 +2349,6 @@ mod tests {
             eframe::App::on_exit(&mut app, None);
             assert!(!app.ak820_rgb_scene_running());
         }
-    }
-
-    #[test]
-    fn pending_hid_work_does_not_block_device_scan_polling() {
-        assert!(should_poll_device_scan(false, true));
     }
 
     #[test]
@@ -1435,13 +2375,13 @@ mod tests {
             });
             app.apply_initial_ui_theme(&ctx);
             let mut checked = false;
-            let _ = ctx.run_ui(egui::RawInput::default(), |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+            let _ = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |root_ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     assert_eq!(ui.visuals().dark_mode, dark_mode);
                     assert_eq!(ui.visuals().panel_fill, app_panel_fill(dark_mode));
                     checked = true;
                 });
-            });
+            }));
             assert!(checked);
             assert!(app.last_applied_theme == Some((dark_mode, app.app_settings.accent_color)));
         }
@@ -1469,6 +2409,129 @@ mod tests {
             false,
             AppAccentColor::Blue
         ));
+    }
+
+    /// An app whose next macro edit waits behind a write still on the board.
+    #[cfg(target_os = "linux")]
+    fn app_with_a_macro_edit_queued() -> (
+        EntropyApp,
+        egui::Context,
+        crate::hid::TestHidRecorder,
+        TestScanReceiver,
+    ) {
+        let ctx = egui::Context::default();
+        let (mut app, recorder) = vial_macro_worker_fixture(32, 64, None);
+        let scans = intercept_macro_fixture_scans(&mut app);
+        app.keycode_picker.macro_texts = vec![Vec::new(); 32];
+        app.keycode_picker.mark_macros_dirty();
+        app.maybe_start_macro_write(&ctx);
+        assert!(
+            app.vial_hid_task_active(),
+            "the first write owns the transport"
+        );
+        app.keycode_picker.macro_texts[0] = b"newer".to_vec();
+        app.keycode_picker.mark_macros_dirty();
+        (app, ctx, recorder, scans)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn macro_write_starts(recorder: &crate::hid::TestHidRecorder) -> Vec<[u8; 32]> {
+        recorder
+            .requests()
+            .into_iter()
+            .filter(|request| request[..3] == [0x0F, 0, 0])
+            .collect()
+    }
+
+    /// Passes of the tick `logic` runs, as a root without a window gets them:
+    /// no `ui`. Returns the root's viewport commands.
+    #[cfg(target_os = "linux")]
+    fn tick(app: &mut EntropyApp, ctx: &egui::Context, now: f64) -> Vec<egui::ViewportCommand> {
+        let output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.update_native_background(ui.ctx(), now, false, false);
+            }));
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_hidden_to_the_tray_writes_the_queued_edit_and_then_quits() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let (mut app, ctx, recorder, scans) = app_with_a_macro_edit_queued();
+        app.linux_hidden_to_tray = true;
+        assert!(
+            app.defer_exit_until_hid_write_returns(&ctx),
+            "Quit waits for the edit"
+        );
+
+        let mut commands = Vec::new();
+        for pass in 0..2000 {
+            commands = tick(&mut app, &ctx, f64::from(pass) * 0.016);
+            if commands.contains(&egui::ViewportCommand::Close) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            commands.contains(&egui::ViewportCommand::Close),
+            "Quit ends once the edit is on the board: {}",
+            app.status_msg
+        );
+        let _scan_completion = scans.try_recv().expect("discovery was intercepted").1;
+        assert!(app.hid_device.is_some(), "Close must not rely on disconnect");
+        assert!(!app.keycode_picker.macros_dirty);
+        assert!(app.linux_hidden_to_tray, "the window stays hidden");
+        let writes = macro_write_starts(&recorder);
+        assert_eq!(writes.len(), 2, "both macro writes reached the board");
+        assert_eq!(&writes[0][4..10], &[0; 6]);
+        assert_eq!(&writes[1][4..10], b"newer\0");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_hidden_to_the_tray_comes_back_for_an_edit_only_it_can_finish() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let (mut app, ctx, _, _scans) = app_with_a_macro_edit_queued();
+        app.linux_hidden_to_tray = true;
+        // Hidden with the picker still open: the edit waits for it to close.
+        app.keycode_picker.open_full_key_picker(app.keycode_picker.selected_tab);
+        assert!(app.defer_exit_until_hid_write_returns(&ctx));
+
+        let mut commands = Vec::new();
+        for pass in 0..2000 {
+            commands.extend(tick(&mut app, &ctx, f64::from(pass) * 0.016));
+            if !app.linux_hidden_to_tray {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!app.linux_hidden_to_tray, "the window is back");
+        assert!(commands.contains(&egui::ViewportCommand::Visible(true)));
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        assert!(app.keycode_picker.macros_dirty, "the edit is kept");
+        assert!(app.exit_after_hid_write, "Quit still waits for it");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_visible_window_leaves_the_queued_edit_to_ui() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let (mut app, ctx, recorder, _scans) = app_with_a_macro_edit_queued();
+        for pass in 0..2000 {
+            tick(&mut app, &ctx, f64::from(pass) * 0.016);
+            if !app.vial_hid_task_active() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!app.vial_hid_task_active());
+        assert!(app.keycode_picker.macros_dirty, "ui admits it, in its pass");
+        assert_eq!(macro_write_starts(&recorder).len(), 1);
     }
 }
 
@@ -1513,7 +2576,10 @@ impl EntropyApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     ui.label(
-                        RichText::new("AK Configurator · based on")
+                        RichText::new(match self.app_settings.language {
+                            crate::i18n::Language::Russian => "На основе",
+                            crate::i18n::Language::English => "Based on",
+                        })
                             .size(12.0)
                             .color(app_muted_text(self.dark_mode)),
                     );
@@ -1525,19 +2591,25 @@ impl EntropyApp {
             });
         }
         let theme = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 220.0, rect.bottom() - 28.0),
-            egui::vec2(204.0, 20.0),
+            egui::pos2(rect.right() - 227.0, rect.bottom() - 28.0),
+            egui::vec2(217.0, 20.0),
         );
         crate::ui_style::allocate_ui_at_rect(ui, theme, |ui| {
             ui.set_opacity(opacity);
             if opacity <= 0.96 {
                 ui.disable();
             }
-            let previous = self.dark_mode;
-            draw_theme_selector_labels(ui, self.app_settings.language, &mut self.dark_mode, false);
-            if self.dark_mode != previous {
-                self.app_settings.dark_mode = self.dark_mode;
+            use egui::ThemePreference::{Dark, Light, System};
+            if let Some(preference) = draw_theme_selector_labels(
+                ui,
+                self.app_settings.language,
+                self.app_settings.theme_preference,
+                self.dark_mode,
+                &[System, Light, Dark],
+            ) {
+                self.app_settings.theme_preference = preference;
                 save_app_settings(&self.app_settings);
+                ctx.request_repaint();
             }
         });
     }
@@ -1551,190 +2623,6 @@ impl EntropyApp {
         if theme_application_required(self.last_applied_theme, self.dark_mode, accent_color) {
             ctx.set_visuals(app_visuals(self.dark_mode));
             self.last_applied_theme = Some((self.dark_mode, accent_color));
-        }
-    }
-}
-
-impl EntropyApp {
-    pub(super) fn draw_ak820_offline_modules_page(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        let open_id = egui::Id::new("ak820_offline_extensions_open");
-        let language = self.app_settings.language;
-        if crate::ui_style::action_button(
-            ui,
-            match language {
-                crate::i18n::Language::English => "Back",
-                crate::i18n::Language::Russian => "Назад",
-            },
-            true,
-        )
-        .clicked()
-        {
-            ctx.data_mut(|data| data.insert_temp(open_id, false));
-            return;
-        }
-        ui.heading(match language {
-            crate::i18n::Language::English => "Offline profile modules",
-            crate::i18n::Language::Russian => "Модули офлайн-профиля",
-        });
-        if !self.ak820_demo {
-            ctx.data_mut(|data| data.insert_temp(open_id, false));
-            return;
-        }
-        let (Some(profile), Some(extensions)) = (
-            self.ak820_demo_profile,
-            self.ak820_offline_extensions.as_mut(),
-        ) else {
-            ctx.data_mut(|data| data.insert_temp(open_id, false));
-            return;
-        };
-        if super::ak820_beta1_profiles::matrix_profile(profile)
-            .identity
-            .nvm_schema
-            != crate::ak820_typed_storage::SCHEMA
-        {
-            ctx.data_mut(|data| data.insert_temp(open_id, false));
-            return;
-        }
-        let mut changed = false;
-        let mut td_assignment = None;
-        let language = self.app_settings.language;
-        let layer_count = self.layer_count;
-        let key_coords = self
-            .layout
-            .as_ref()
-            .map(|layout| {
-                layout
-                    .keys
-                    .iter()
-                    .map(|key| (key.row, key.col))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if crate::ui_style::action_button(
-                ui,
-                if language == crate::i18n::Language::Russian {
-                    "Справка"
-                } else {
-                    "Help"
-                },
-                true,
-            )
-            .clicked()
-            {
-                super::ak820_help_ui::open_section(&ctx, "layers-modules");
-            }
-            if super::ak820_beta1_profiles::matrix_profile(profile)
-                .capabilities
-                .dynamic_entries
-                .tap_dance
-                > 0
-            {
-                let tap_count = super::ak820_beta1_profiles::matrix_profile(profile)
-                    .capabilities
-                    .dynamic_entries
-                    .tap_dance as usize;
-                ui.heading(match self.app_settings.language {
-                    crate::i18n::Language::English => "Offline Tap Dance assignments",
-                    crate::i18n::Language::Russian => "Назначения Tap Dance офлайн",
-                });
-                let target_id = egui::Id::new("ak820_offline_td_target");
-                let mut target = ctx
-                    .data(|data| data.get_temp::<(usize, usize)>(target_id))
-                    .unwrap_or((0, 0));
-                egui::ComboBox::from_id_salt("ak820_offline_td_layer")
-                    .selected_text(format!(
-                        "{} {}",
-                        if language == crate::i18n::Language::Russian {
-                            "Слой"
-                        } else {
-                            "Layer"
-                        },
-                        target.0 + 1
-                    ))
-                    .show_ui(ui, |ui| {
-                        for layer in 0..layer_count {
-                            ui.selectable_value(
-                                &mut target.0,
-                                layer,
-                                format!(
-                                    "{} {}",
-                                    if language == crate::i18n::Language::Russian {
-                                        "Слой"
-                                    } else {
-                                        "Layer"
-                                    },
-                                    layer + 1
-                                ),
-                            );
-                        }
-                    });
-                egui::ComboBox::from_id_salt("ak820_offline_td_key")
-                    .selected_text(format!(
-                        "{} {}",
-                        if language == crate::i18n::Language::Russian {
-                            "Клавиша"
-                        } else {
-                            "Key"
-                        },
-                        target.1 + 1
-                    ))
-                    .show_ui(ui, |ui| {
-                        for (index, (row, col)) in key_coords.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut target.1,
-                                index,
-                                format!(
-                                    "{} {} ({}, {})",
-                                    if language == crate::i18n::Language::Russian {
-                                        "Клавиша"
-                                    } else {
-                                        "Key"
-                                    },
-                                    index + 1,
-                                    row,
-                                    col
-                                ),
-                            );
-                        }
-                    });
-                ctx.data_mut(|data| data.insert_temp(target_id, target));
-                ui.horizontal_wrapped(|ui| {
-                    for slot in 0..tap_count {
-                        if crate::ui_style::action_button(
-                            ui,
-                            format!(
-                                "{} TD({slot})",
-                                if language == crate::i18n::Language::Russian {
-                                    "Назначить"
-                                } else {
-                                    "Assign"
-                                }
-                            ),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            td_assignment = Some((target.0, target.1, slot));
-                        }
-                    }
-                });
-                ui.separator();
-            }
-            changed |= super::ak820_offline_extensions::show(ui, language, profile, extensions);
-        });
-        if let Some((layer, key, slot)) = td_assignment {
-            changed |= self.assign_offline_tap_dance(layer, key, slot);
-        }
-        // Preserve edits from the Tap Dance controls above as well.
-        if changed {
-            self.status_msg = match self.app_settings.language {
-                crate::i18n::Language::English => {
-                    "Offline module candidate updated in memory".into()
-                }
-                crate::i18n::Language::Russian => "Офлайн-вариант модуля обновлён в памяти".into(),
-            };
         }
     }
 }
@@ -1761,8 +2649,33 @@ impl eframe::App for EntropyApp {
         self.flush_pending_tap_hold_numeric_writes();
         self.flush_pending_text_expander_settings();
         self.flush_typing_trainer_symbol_stats();
-        self.app_settings.dark_mode = self.dark_mode;
         save_app_settings(&self.app_settings);
+        #[cfg(target_os = "linux")]
+        crate::app_discovery::unload_kwin_foreground_script();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        #[cfg(target_os = "linux")]
+        if raw_input.system_theme.is_none() {
+            raw_input.system_theme = portal_theme::preference(ctx);
+        }
+        // Keep the window clock continuous with windowless tray startup first.
+        if let Some(time) = raw_input.time.as_mut() {
+            *time += self.native_time_offset;
+        }
+        // Logic-only egui passes retain old painted input time. Preserve the
+        // actual native ROOT timestamp in that same adjusted epoch instead.
+        if raw_input.viewport_id == egui::ViewportId::ROOT {
+            ctx.data_mut(|data| {
+                let id = egui::Id::new("entropy.native_background_time");
+                if let Some(time) = raw_input.time {
+                    data.insert_temp(id, time);
+                } else {
+                    data.remove::<f64>(id);
+                }
+            });
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
@@ -1784,6 +2697,8 @@ impl eframe::App for EntropyApp {
             self.handle_linux_start_minimized(ctx);
         }
         if self.ak820_demo {
+            #[cfg(all(not(target_arch = "wasm32"), not(target_os = "linux")))]
+            self.cache_parent_window_handles(frame);
             #[cfg(not(target_arch = "wasm32"))]
             self.tick_ak820_rgb_scene(ctx);
             return;
@@ -1791,7 +2706,7 @@ impl eframe::App for EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             #[cfg(target_os = "windows")]
-            self.cache_windows_hwnd(frame);
+            self.cache_windows_hwnd(frame, ctx);
             #[cfg(target_os = "windows")]
             self.handle_windows_start_hidden_to_tray(ctx);
             #[cfg(target_os = "macos")]
@@ -1799,66 +2714,7 @@ impl eframe::App for EntropyApp {
             // Cache the winit window/display handles so native file dialogs can be
             // parented to the main window instead of opening behind it.
             self.cache_parent_window_handles(frame);
-            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-            self.handle_tray_quit_request(ctx);
-            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-            self.handle_tray_restore_request(ctx);
-            self.handle_close_to_tray(ctx);
-            if self.rgb_exit_pending {
-                self.update_native_background(ctx, ctx.input(|i| i.time), false, false);
-                return;
-            }
-            #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-            self.poll_tray_events(ctx);
-            #[cfg(target_os = "macos")]
-            self.handle_macos_dock_reopen(ctx);
-
-            #[cfg(test)]
-            crate::app::poll_update_check(&mut self.update_check);
-            crate::app::poll_firmware_update_check(&mut self.firmware_update_check);
-            let main_window_hidden_to_tray = self.main_window_hidden_to_tray();
-            let selected_device_is_bluetooth = self
-                .selected_device
-                .and_then(|idx| self.device_manager.devices().get(idx))
-                .map(|device| device.is_bluetooth_transport())
-                .unwrap_or(false)
-                || self.bluetooth_reconnect_active();
-            let main_window_uses_wayland = matches!(
-                self.parent_display_handle,
-                Some(raw_window_handle::RawDisplayHandle::Wayland(_))
-            );
-            let bluetooth_visible_interval = bluetooth_visible_repaint_interval(
-                selected_device_is_bluetooth,
-                main_window_uses_wayland,
-            );
-            let connect_pending = matches!(self.connect_state, ConnectState::Loading { .. });
-            let update_check_pending = self.app_update_runtime.busy()
-                || crate::app::firmware_update_check_pending(&self.firmware_update_check);
-            #[cfg(test)]
-            let update_check_pending = update_check_pending
-                || matches!(self.update_check, UpdateCheckState::Checking { .. });
-            let layout_indicator_interval = self
-                .app_settings
-                .sticky_layout_window
-                .then(|| self.matrix_tester_poll_interval());
-            let os_indicator_interval = self.ak820_os_indicator_repaint_interval();
-            ctx.request_repaint_after(native_repaint_interval(
-                main_window_hidden_to_tray,
-                bluetooth_visible_interval,
-                connect_pending,
-                update_check_pending,
-                match (layout_indicator_interval, os_indicator_interval) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(interval), None) | (None, Some(interval)) => Some(interval),
-                    (None, None) => None,
-                },
-            ));
-            self.update_native_background(
-                ctx,
-                ctx.input(|i| i.time),
-                main_window_hidden_to_tray,
-                selected_device_is_bluetooth,
-            );
+            self.tick_background(ctx);
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -1866,18 +2722,18 @@ impl eframe::App for EntropyApp {
             #[cfg(test)]
             crate::app::poll_update_check(&mut self.update_check);
             crate::app::poll_firmware_update_check(&mut self.firmware_update_check);
-            let now = ctx.input(|i| i.time);
-            self.poll_text_expander_deferred_save(now);
-            self.auto_reload_text_expander_rules_file(now);
+            self.poll_text_expander_deferred_save();
+            self.auto_reload_text_expander_rules_file();
         }
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.sync_main_theme(root_ui);
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
         #[cfg(not(target_arch = "wasm32"))]
         if self.rgb_exit_pending {
-            egui::CentralPanel::default().show_inside(root_ui, |ui| {
+            egui::CentralPanel::default().show(root_ui, |ui| {
                 ui.label(
                     if self.app_settings.language == crate::i18n::Language::Russian {
                         "Завершение операции с клавиатурой и закрытие…"
@@ -1895,9 +2751,6 @@ impl eframe::App for EntropyApp {
         // Submit the independent layout-indicator viewport from `ui`; `logic`
         // remains model-only, while the native renderer owns viewport scheduling.
         self.draw_sticky_layout_window(ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.app_update_runtime
-            .draw(ctx, self.app_settings.language);
 
         self.tour_target_rects.clear();
 
@@ -1927,8 +2780,6 @@ impl eframe::App for EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.flush_pending_middle_click_assignments(ctx);
 
-        self.apply_initial_ui_theme(ctx);
-
         // Deliver results from any background file dialog (import/export pickers
         // run off the UI thread so the portal round-trip never freezes egui).
         #[cfg(not(target_arch = "wasm32"))]
@@ -1937,7 +2788,7 @@ impl eframe::App for EntropyApp {
         self.apply_picker_results(ctx);
 
         // Deselect key when picker is closed without choosing
-        if !self.keycode_picker.open
+        if !self.keycode_picker.is_open()
             && (self.selected_key.is_some() || self.selected_encoder.is_some())
             && self.keycode_picker.result.is_none()
         {
@@ -1993,13 +2844,6 @@ impl eframe::App for EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         super::ak820_backup_inspection::invalidate_closed(ctx, self.connection_generation);
 
-        // Persistent navigation stays available while service pages replace the editor canvas.
-        egui::Panel::top("ak820_service_navigation_panel").show_inside(root_ui, |ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(concat!("AK Configurator ", env!("CARGO_PKG_VERSION")));
-                self.draw_service_navigation(ui);
-            });
-        });
         #[cfg(not(target_arch = "wasm32"))]
         if self.rgb_exit_pending {
             ctx.request_repaint();
@@ -2007,60 +2851,25 @@ impl eframe::App for EntropyApp {
         }
 
         // Main canvas
-        egui::CentralPanel::default().show_inside(root_ui, |ui| {
+        egui::CentralPanel::default().show(root_ui, |ui| {
             #[cfg(not(target_arch = "wasm32"))]
             if self.pending_file_dialog.is_some() {
-                self.show_inline_file_dialog(ui);
-                return;
-            }
-            if super::ak820_offline_files::is_open(ctx) {
-                super::ak820_offline_files::show(self, ui);
-                return;
-            }
-            if ctx.data(|d| {
-                d.get_temp::<bool>(egui::Id::new(super::ak820_install_files::OPEN_ID))
-                    .unwrap_or(false)
-            }) {
-                if super::ak820_install_files::show(self, ui) {
-                    ctx.data_mut(|d| {
-                        d.insert_temp(egui::Id::new(super::ak820_install_files::OPEN_ID), false)
-                    });
-                }
-                return;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if ctx.data(|d| {
-                d.get_temp::<bool>(egui::Id::new(super::ak820_install::OPEN_ID))
-                    .unwrap_or(false)
-            }) {
-                super::ak820_install::show(self, ui);
-                return;
-            }
-            if ctx.data(|d| {
-                d.get_temp::<bool>(egui::Id::new(super::ak820_backup_inspection::OPEN_ID))
-                    .unwrap_or(false)
-            }) {
-                super::ak820_backup_inspection::show(self, ui);
-                return;
-            }
-            if ctx.data(|d| {
-                d.get_temp::<bool>(egui::Id::new("ak820_offline_extensions_open"))
-                    .unwrap_or(false)
-            }) {
-                self.draw_ak820_offline_modules_page(ui);
-                return;
-            }
-            self.draw_canvas_footer(ui, ctx);
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.ak820_install_runtime.owns_hid() {
                 ui.disable();
             }
+            self.draw_canvas_footer(ui, ctx);
             #[cfg(not(target_arch = "wasm32"))]
             let reconnecting_with_layout =
                 self.bluetooth_reconnect_active() && self.layout.is_some();
             #[cfg(target_arch = "wasm32")]
             let reconnecting_with_layout = false;
 
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.main_menu_tab == MainMenuTab::Settings && self.layout.is_none()
+                && matches!(self.settings_tab, SettingsTab::Backups | SettingsTab::AboutDevice)
+                && self.draw_disconnected_navigation(ui, ctx, ui.max_rect())
+            {
+                return;
+            }
             if self.selected_device.is_none() && !reconnecting_with_layout {
                 let rect = ui.max_rect();
                 #[cfg(not(target_arch = "wasm32"))]
@@ -2068,13 +2877,13 @@ impl eframe::App for EntropyApp {
                     return;
                 }
                 #[cfg(target_os = "linux")]
-                if !super::app_settings_ui::linux_vial_udev_rules_installed()
-                    && !self
-                        .device_manager
-                        .devices()
-                        .iter()
-                        .any(Device::uses_bluez_gatt_transport)
-                {
+                if {
+                    let access = super::app_settings_ui::linux_udev_access();
+                    #[cfg(test)]
+                    let access = self.test_device_scan_udev_access.unwrap_or(access);
+                    super::device_scan::udev_rule_missing(self.device_manager.devices(), access)
+                        || self.startup_target_needs_udev(access)
+                } {
                     let empty_rect = egui::Rect::from_center_size(
                         rect.center(),
                         egui::vec2(rect.width().min(520.0), 258.0),
@@ -2087,7 +2896,7 @@ impl eframe::App for EntropyApp {
                             ui.label(
                                 RichText::new(crate::i18n::tr_catalog(
                                     self.app_settings.language,
-                                    "connection.linux_vial_udev_required_title",
+                                    "connection.linux_device_udev_required_title",
                                 ))
                                 .size(20.0)
                                 .strong()
@@ -2103,7 +2912,7 @@ impl eframe::App for EntropyApp {
                                 egui::Label::new(
                                     RichText::new(crate::i18n::tr_catalog(
                                         self.app_settings.language,
-                                        "connection.linux_vial_udev_required_body",
+                                        "connection.linux_device_udev_required_body",
                                     ))
                                     .size(13.0)
                                     .color(app_muted_text(self.dark_mode)),
@@ -2116,32 +2925,19 @@ impl eframe::App for EntropyApp {
                                 ui,
                                 crate::i18n::tr_catalog(
                                     self.app_settings.language,
-                                    "ui.install_vial_udev_rules",
+                                    "ui.install_device_udev_rules",
                                 ),
                                 egui::vec2(168.0, 34.0),
                                 true,
                             )
                             .clicked()
                             {
-                                self.run_linux_vial_udev_rules_install();
+                                self.run_linux_device_udev_rules_install();
                                 self.start_device_scan();
                             }
                             ui.add_space(8.0);
-                            if ui
-                                .button(
-                                    if self.app_settings.language == crate::i18n::Language::Russian
-                                    {
-                                        "Открыть офлайн-демо AK820"
-                                    } else {
-                                        "Open AK820 offline demo"
-                                    },
-                                )
-                                .clicked()
-                            {
-                                self.configure_ak820_offline_profile(
-                                    super::ak820_beta1_profiles::ProfileId::Main,
-                                );
-                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            self.draw_demo_action(ui);
                         });
                     });
                     return;
@@ -2178,51 +2974,26 @@ impl eframe::App for EntropyApp {
                         ui.label(
                             RichText::new(crate::i18n::tr_catalog(
                                 self.app_settings.language,
-                                "connection.connect_vial_device",
+                                "connection.connect_device",
                             ))
                             .size(13.0)
                             .color(app_muted_text(self.dark_mode)),
                         );
-                        if self.offline_application_layouts_available() {
-                            ui.add_space(14.0);
-                            if crate::ui_style::modern_button(
-                                ui,
-                                super::application_layout_runtime::app_layout_text(
-                                    self.app_settings.language,
-                                    "Раскладки приложений",
-                                    "Application layouts",
-                                ),
-                                egui::vec2(190.0, 34.0),
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.open_application_layouts_page();
-                            }
-                        }
                         ui.add_space(8.0);
-                        if ui
-                            .button(
-                                if self.app_settings.language == crate::i18n::Language::Russian {
-                                    "Открыть офлайн-демо AK820"
-                                } else {
-                                    "Open AK820 offline demo"
-                                },
-                            )
-                            .clicked()
-                        {
-                            self.configure_ak820_offline_profile(
-                                super::ak820_beta1_profiles::ProfileId::Main,
-                            );
-                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.draw_demo_action(ui);
                     });
                 });
                 return;
             }
 
-            if is_loading {
+            let awaiting_layout = !is_loading && self.layout.is_none() && self.status_msg.is_empty();
+            if is_loading || awaiting_layout {
                 let rect = ui.max_rect();
-                let text = if self.status_msg.is_empty()
+                let text = if awaiting_layout {
+                    crate::i18n::tr_catalog(self.app_settings.language, "connection.reconnecting_keyboard")
+                        .to_owned()
+                } else if self.status_msg.is_empty()
                     || (self.bluetooth_reconnect_active() && self.layout.is_none())
                 {
                     crate::i18n::tr_catalog(
@@ -2276,7 +3047,9 @@ impl eframe::App for EntropyApp {
                 #[cfg(target_arch = "wasm32")]
                 let deferred_keyboard_blocked = false;
                 if disable_layout_background || deferred_keyboard_blocked {
-                    ui.scope(|ui| {
+                    // The footer is positioned first. A plain scope here would
+                    // inherit its cursor and squeeze the keyboard below it.
+                    crate::ui_style::allocate_ui_at_rect(ui, ui.max_rect(), |ui| {
                         ui.disable();
                         self.draw_layout(ui, &layout, ctx);
                     });
@@ -2302,8 +3075,6 @@ impl eframe::App for EntropyApp {
                     FontId::proportional(16.0),
                     Color32::GRAY,
                 );
-            } else {
-                self.draw_placeholder(ui);
             }
         });
 
@@ -2317,14 +3088,14 @@ impl eframe::App for EntropyApp {
 
         if self.import_report_open {
             let screen_rect = ctx.content_rect();
-            egui::Area::new("import_report_backdrop".into())
+            egui::Area::new(egui::Id::unique("import_report_backdrop"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(screen_rect.min)
                 .show(ctx, |ui| {
                     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
                     ui.interact(
                         rect,
-                        egui::Id::new("import_report_backdrop_blocker"),
+                        egui::Id::unique("import_report_backdrop_blocker"),
                         egui::Sense::click_and_drag(),
                     );
                     ui.painter().rect_filled(
@@ -2341,7 +3112,7 @@ impl eframe::App for EntropyApp {
             crate::ui_style::centered_modal_window(
                 ctx,
                 &self.import_report_title,
-                egui::Id::new("import_report_window"),
+                egui::Id::unique("import_report_window"),
                 &mut open,
                 Vec2::new(680.0, 620.0),
             )
@@ -2358,15 +3129,7 @@ impl eframe::App for EntropyApp {
                     button_size,
                 );
 
-                crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(content_rect.height())
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(content_rect.width() - 18.0);
-                            Self::draw_import_report_text(ui, &self.import_report_body);
-                        });
-                });
+                crate::ui_style::import_summary_content(ui, content_rect, &self.import_report_body);
 
                 crate::ui_style::allocate_ui_at_rect(ui, button_rect, |ui| {
                     if crate::ui_style::modern_button(ui, "OK", button_size, true).clicked() {
@@ -2376,6 +3139,11 @@ impl eframe::App for EntropyApp {
             });
             self.import_report_open = open && !close_clicked;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_entlayout_losses_prompt(ctx);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_cross_keyboard_import(ctx);
 
         self.draw_close_to_tray_prompt(ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -2389,13 +3157,16 @@ impl eframe::App for EntropyApp {
 
         if self.keycode_picker.has_open_modal() {
             let screen_rect = ctx.content_rect();
-            egui::Area::new("window_backdrop".into())
+            egui::Area::new(egui::Id::unique("window_backdrop"))
                 .order(egui::Order::Middle)
                 .fixed_pos(screen_rect.min)
                 .show(ctx, |ui| {
                     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
-                    let response =
-                        ui.interact(rect, ui.id().with("backdrop_click"), egui::Sense::click());
+                    let response = ui.interact(
+                        rect,
+                        ui.scope_id().with("backdrop_click"),
+                        egui::Sense::click(),
+                    );
                     ui.painter().rect_filled(
                         rect,
                         0.0,
@@ -2414,13 +3185,64 @@ impl eframe::App for EntropyApp {
 
         if !self.unlock_open && !self.vial_unlock_polling {
             self.keycode_picker.language = self.app_settings.language;
+            self.keycode_picker.rynk_board = self.rynk_board_connected();
             self.keycode_picker.key_legend_layout = self.app_settings.key_legend_layout;
             self.keycode_picker.show_shifted_number_symbols =
                 self.app_settings.show_shifted_number_symbols;
             let macro_data_state = self.picker_macro_data_state();
             let tap_dance_data_state = self.picker_tap_dance_data_state();
-            self.keycode_picker
-                .show(ctx, macro_data_state, tap_dance_data_state);
+            let show_current_keyboard = self.keycode_picker.is_open()
+                && self.main_menu_tab != MainMenuTab::Keyboard
+                && (self.combo_pick_target.is_some()
+                    || self.key_override_pick_target.is_some()
+                    || self.alt_repeat_pick_target.is_some()
+                    || self.keycode_picker.macro_step_destination().is_some()
+                    || self.keycode_picker.tap_dance_destination().is_some());
+            let keyboard_layout = self.layout.as_ref().filter(|_| show_current_keyboard);
+            let keyboard = if let Some(layout) = keyboard_layout {
+                use std::borrow::Cow;
+                let (layout, layer_names) = if self.application_layouts_supported() {
+                    (
+                        Cow::Owned(self.application_layout_rendered_copy(layout)),
+                        Cow::Owned(self.application_layout_editor_layer_names()),
+                    )
+                } else {
+                    (
+                        Cow::Borrowed(layout),
+                        Cow::Borrowed(self.layer_names.as_slice()),
+                    )
+                };
+                layout
+                    .layers
+                    .len()
+                    .checked_sub(1)
+                    .and_then(|last_layer| {
+                        let layer = self.selected_layer.min(last_layer);
+                        let visible = layout
+                            .keys
+                            .iter()
+                            .map(|key| self.exported_layout_key_visible(&layout, key))
+                            .collect::<Vec<_>>();
+                        visible
+                            .iter()
+                            .any(|&visible| visible)
+                            .then_some((layer, visible))
+                    })
+                    .map(|(layer, visible)| crate::keycode_picker::PickerKeyboard {
+                        layout,
+                        layer_names,
+                        layer,
+                        visible,
+                    })
+            } else {
+                None
+            };
+            self.keycode_picker.show_with_keyboard(
+                ctx,
+                macro_data_state,
+                tap_dance_data_state,
+                keyboard,
+            );
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(tab) = self.keycode_picker.deferred_retry_tab.take() {
                 self.retry_picker_deferred_data(tab);
@@ -2429,25 +3251,24 @@ impl eframe::App for EntropyApp {
         }
 
         if self.combo_pick_target.is_some()
-            && !self.keycode_picker.open
+            && !self.keycode_picker.is_open()
             && self.keycode_picker.result.is_none()
         {
             self.combo_pick_target = None;
         }
         if self.key_override_pick_target.is_some()
-            && !self.keycode_picker.open
+            && !self.keycode_picker.is_open()
             && self.keycode_picker.result.is_none()
         {
             self.key_override_pick_target = None;
         }
         if self.alt_repeat_pick_target.is_some()
-            && !self.keycode_picker.open
+            && !self.keycode_picker.is_open()
             && self.keycode_picker.result.is_none()
         {
             self.alt_repeat_pick_target = None;
         }
 
-        // Write macros to device if changed
         self.maybe_start_onboarding_tour(ctx);
         self.draw_onboarding_tour(ctx);
 
@@ -2468,7 +3289,7 @@ impl eframe::App for EntropyApp {
         let hid_write_task_active = false;
 
         if self.combo_term_dirty
-            && !self.keycode_picker.open
+            && !self.keycode_picker.is_open()
             && !active_hid_is_bluetooth
             && !hid_write_task_active
         {
@@ -2509,6 +3330,8 @@ impl eframe::App for EntropyApp {
             self.keycode_picker.macro_metadata_dirty = false;
         }
 
+        self.flush_tap_dance_metadata();
+
         if self.combo_colors_dirty {
             save_combo_colors(&self.combo_colors, &self.current_device_name);
             self.combo_colors_dirty = false;
@@ -2524,7 +3347,7 @@ impl eframe::App for EntropyApp {
             && !self.vial_unlock_polling
             && should_write_dynamic_entries(
                 self.keycode_picker.tap_dance_dirty,
-                self.keycode_picker.open,
+                self.keycode_picker.is_open(),
                 active_hid_is_bluetooth,
                 hid_write_task_active,
             )
@@ -2533,11 +3356,42 @@ impl eframe::App for EntropyApp {
                 &self.keycode_picker.tap_dance_entries,
                 &self.keycode_picker.tap_dance_synced_entries,
             );
+            let admission = self.check_tap_dance_action_assignments();
             let mut td_save_ok = true;
-            if entries_to_write.is_empty() {
+            if let Err(reason) = admission {
+                self.status_msg = reason;
+                td_save_ok = false;
+            } else if entries_to_write.is_empty() {
                 // Names are local metadata; no device round-trip is needed.
             } else if let Some(hid) = &self.hid_device {
+                // Validate this entire pending batch before any entry can be
+                // written or marked synced. Rynk keeps its own write policy.
+                let preflight = (|| -> anyhow::Result<()> {
+                    if let Some(vial) = hid.as_vial() {
+                        for &i in &entries_to_write {
+                            let td = &self.keycode_picker.tap_dance_entries[i];
+                            for binding in [td.on_tap, td.on_hold, td.on_double_tap, td.on_tap_hold]
+                            {
+                                if binding.is_vial_native() {
+                                    vial.preflight_vial_dynamic(binding, true)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = preflight {
+                    self.status_msg = crate::i18n::tr_catalog_format(
+                        self.app_settings.language,
+                        "status_messages.tap_dance_write_error",
+                        &[("error", &e.to_string())],
+                    );
+                    td_save_ok = false;
+                }
                 for i in entries_to_write {
+                    if !td_save_ok {
+                        break;
+                    }
                     let Some(td) = self.keycode_picker.tap_dance_entries.get(i).cloned() else {
                         continue;
                     };
@@ -2579,10 +3433,6 @@ impl eframe::App for EntropyApp {
                 );
                 td_save_ok = false;
             }
-            save_tap_dance_names(
-                &self.keycode_picker.tap_dance_names,
-                &self.current_device_name,
-            );
             // Consume this attempt. Failed device entries remain different from the
             // synced snapshot and retry after the next edit or picker close.
             self.keycode_picker.tap_dance_dirty = false;
@@ -2617,7 +3467,7 @@ impl eframe::App for EntropyApp {
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             let rclick = ctx.input(|i| i.pointer.secondary_clicked());
             if esc_pressed || rclick {
-                self.close_hover_top_dropdowns(ctx);
+                self.close_top_dropdowns(ctx);
                 egui::Popup::close_all(ctx);
                 self.main_menu_tab = MainMenuTab::Keyboard;
                 settings_page_navigation_handled = true;
@@ -2626,10 +3476,12 @@ impl eframe::App for EntropyApp {
 
         // Right-click anywhere = pop back one step (only if NOT hovering a layer key and not handled by key)
         if !settings_page_navigation_handled
+            && !modal_or_popup_open_at_frame_start
+            && !self.tour_state.active
             && !self.jump_back_stack.is_empty()
             && !modal_or_popup_open_at_frame_start
             && !self.modal_or_popup_open(ctx)
-            && !self.keycode_picker.open
+            && !self.keycode_picker.is_open()
             && !self.secondary_click_handled
         {
             let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -2667,7 +3519,7 @@ mod ak820_footer_window_tests {
         app.maybe_open_macro_unlock_preflight();
         assert!(!app.is_vial_locked());
         assert!(!app.unlock_open && !app.vial_unlock_polling);
-        app.keycode_picker.open = false;
+        app.keycode_picker.reset_picker_session();
         app.keycode_picker.macros_dirty = true;
         let status = app.status_msg.clone();
         app.maybe_start_macro_write(&cc.egui_ctx);
@@ -2688,7 +3540,7 @@ mod ak820_footer_window_tests {
         }
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
         let app = EntropyApp::new_ak820_demo(&cc);
-        let mut harness = Harness::builder()
+        let mut harness = Harness::builder().with_context_setup(crate::install_editor_fonts)
             .with_size(egui::vec2(800.0, 500.0))
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -2732,26 +3584,16 @@ mod ak820_navigation_tests {
     use egui_kittest::{kittest::Queryable, Harness};
 
     #[test]
-    fn backups_navigation_opens_main_page_and_close_returns_to_canvas() {
+    fn disconnected_layout_menu_does_not_offer_backups_in_both_languages() {
         let _config = ScopedTempConfig::new();
-        for (language, navigation, heading, close) in [
-            (
-                crate::i18n::Language::English,
-                "Backups and restore…",
-                "AK820 backups",
-                "Close",
-            ),
-            (
-                crate::i18n::Language::Russian,
-                "Резервные копии…",
-                "Резервные копии AK820",
-                "Закрыть",
-            ),
+        for (language, layout, backups) in [
+            (crate::i18n::Language::English, "Layout", "Backups"),
+            (crate::i18n::Language::Russian, "Раскладка", "Резервные копии"),
         ] {
             for width in [800.0, 1400.0] {
                 let mut app = EntropyApp::new_inert_for_test();
                 app.app_settings.language = language;
-                let mut harness = Harness::builder()
+                let mut harness = Harness::builder().with_context_setup(crate::install_editor_fonts)
                     .with_size(egui::vec2(width, 500.0))
                     .build_ui_state(
                         |ui, app: &mut EntropyApp| {
@@ -2760,30 +3602,44 @@ mod ak820_navigation_tests {
                         app,
                     );
                 harness.run();
-                harness.get_by_label(navigation).scroll_to_me();
+                harness.get_by_label(layout).hover();
                 harness.run();
-                harness.get_by_label(navigation).click();
-                harness.run();
-                assert!(
-                    harness.query_by_label(heading).is_some(),
-                    "{navigation}, width {width}"
+                assert!(harness.query_by_label(backups).is_none());
+                assert!(harness.state().hid_device.is_none());
+                assert!(harness.state().main_menu_tab == MainMenuTab::Keyboard);
+            }
+        }
+    }
+
+    #[test]
+    fn both_locales_can_reopen_app_settings_from_the_native_menu() {
+        let _config = ScopedTempConfig::new();
+        for (language, layout, config, settings, import) in [
+            (crate::i18n::Language::English, "Layout", "Config", "App Settings", "Import settings"),
+            (crate::i18n::Language::Russian, "Раскладка", "Настройки", "Настройки приложения", "Импорт настроек"),
+        ] {
+            let mut app = EntropyApp::new_ak820_demo_for_context(&egui::Context::default());
+            app.app_settings.language = language;
+            let mut harness = Harness::builder().with_context_setup(crate::install_editor_fonts)
+                .with_size(egui::vec2(1000.0, 600.0))
+                .build_ui_state(
+                    |ui, app: &mut EntropyApp| {
+                        eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+                    },
+                    app,
                 );
-                harness.event(egui::Event::PointerMoved(egui::pos2(width / 2.0, 300.0)));
-                harness.event(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -500.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: egui::Modifiers::NONE,
-                });
+            harness.run();
+            for _ in 0..2 {
+                harness.get_by_label(config).hover();
                 harness.run();
-                let close_rect = harness.get_by_label(close).rect();
-                assert!(
-                    close_rect.min.y >= 0.0 && close_rect.max.y <= 500.0,
-                    "{close_rect:?}"
-                );
-                harness.get_by_label(close).click();
+                harness.get_by_label(settings).click();
                 harness.run();
-                assert!(harness.query_by_label(heading).is_none());
+                harness.get_by_label(import);
+                assert!(harness.state().settings_tab == SettingsTab::AppSettings);
+                assert!(harness.output().viewport_output.keys().all(|id| *id == egui::ViewportId::ROOT));
+                harness.get_by_label(layout).click();
+                harness.run();
+                assert!(harness.query_by_label(import).is_none());
                 assert!(harness.state().hid_device.is_none());
             }
         }
@@ -2794,7 +3650,7 @@ mod ak820_navigation_tests {
         let _config = ScopedTempConfig::new();
         let mut app = EntropyApp::new_inert_for_test();
         app.app_settings.language = crate::i18n::Language::English;
-        let mut harness = Harness::builder()
+        let mut harness = Harness::builder().with_context_setup(crate::install_editor_fonts)
             .with_size(egui::vec2(800.0, 500.0))
             .build_ui_state(
                 |ui, app: &mut EntropyApp| {
@@ -2803,7 +3659,11 @@ mod ak820_navigation_tests {
                 app,
             );
         harness.run();
-        harness.get_by_label("EN").click();
+        harness.get_by_label("Config").hover();
+        harness.run();
+        harness.get_by_label("App Settings").click();
+        harness.run();
+        harness.get_by_label("English").click();
         harness.run();
         harness.get_by_label("Русский").click();
         harness.run();
@@ -2835,7 +3695,7 @@ mod ak820_navigation_tests {
         let mut app = EntropyApp::new_ak820_demo(&cc);
         app.app_settings.minimize_to_tray_on_close = true;
         app.app_settings.close_to_tray_behavior = CloseToTrayBehavior::Tray;
-        let mut harness = Harness::builder()
+        let mut harness = Harness::builder().with_context_setup(crate::install_editor_fonts)
             .with_size(egui::vec2(800.0, 500.0))
             .build_ui_state(
                 |ui, app: &mut EntropyApp| {
@@ -2865,7 +3725,7 @@ mod ak820_navigation_tests {
         app.settings_tab = SettingsTab::AppSettings;
         app.selected_layer = 1;
         app.jump_back_stack.push(0);
-        let mut harness = Harness::builder()
+        let mut harness = Harness::builder().with_context_setup(crate::install_editor_fonts)
             .with_size(egui::vec2(800.0, 500.0))
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -2895,3 +3755,6 @@ mod ak820_navigation_tests {
         assert!(harness.state().app.hid_device.is_none());
     }
 }
+
+#[cfg(all(test, any(target_os="linux",target_os="windows",target_os="macos")))]
+include!("native_background_clock_tests.inc");

@@ -29,6 +29,8 @@ PLATFORMS = {
     "macos-arm64": ("macho", 0x0100000C),
 }
 DOCUMENTS = {
+    "BUILD.en.md": "BUILD.md",
+    "BUILD.ru.md": "docs/ru/BUILD.md",
     "INSTALL.en.md": "docs/INSTALL.md",
     "INSTALL.ru.md": "docs/ru/INSTALL.md",
     "DESKTOP.en.md": "docs/DESKTOP.md",
@@ -179,17 +181,12 @@ def build_package(binary, platform, output, allow_dirty=False, runtime_check=Non
                 files["AK-Configurator.app/Contents/Resources/" + filename] = value
     if runtime_check is not None:
         check = json.loads(Path(runtime_check).read_text(encoding="utf-8"))
-        if not isinstance(check, dict) or check.get("format") != "ak-configurator-self-check-1" or check.get("platform") != platform or check.get("status") != "passed" or check.get("hardware_access") is not False or check.get("network_access") is not False:
-            raise ValueError("Runtime self-check does not prove a passing, offline, device-free execution for this target")
-        if (check.get("application_version") != version
-                or check.get("firmware_release") != firmware["release"]
-                or check.get("catalog_sha256") != digest(offline_files["offline/release-catalog.json"])):
-            raise ValueError("Runtime self-check belongs to a different application or firmware catalog")
-        profiles = check.get("profiles")
-        if (not isinstance(profiles, list)
-                or any(not isinstance(p, dict) or not isinstance(p.get("profile"), str) for p in profiles)
-                or sorted(profiles, key=lambda p: p["profile"]) != runtime_identity()["profiles"]):
-            raise ValueError("Runtime self-check profile identities differ")
+        if (not isinstance(check, dict) or check.get("format") != "ak-configurator-self-check-2"
+                or check.get("platform") != platform or check.get("status") != "passed"
+                or check.get("hardware_access") is not False or check.get("network_access") is not False
+                or check.get("application_version") != version
+                or any(check.get(k) != v for k, v in runtime_identity().items())):
+            raise ValueError("Runtime self-check identity or offline result differs from the candidate")
         files["runtime-self-check.json"] = (json.dumps(check, indent=2, sort_keys=True) + "\n").encode()
     if app_bundle:
         numeric_version = ".".join(version.split("-", 1)[0].split("+")[0].split(".")[:3])
@@ -214,8 +211,6 @@ def build_package(binary, platform, output, allow_dirty=False, runtime_check=Non
         "status": ("local-development signed desktop trial; public trust and hardware qualification remain separate"
                    if signing_thumbprint else "unsigned desktop trial; hardware and platform qualification remain separate"),
         "firmware_release": firmware["release"],
-        "firmware_commit": firmware["tag_commit"],
-        "firmware_tag_object": firmware["tag_object"],
         "firmware_provenance_sha256": digest(provenance_data),
         "binary_sha256": digest(data),
         "audio_helper": {**cava_identity, "path": cava_name, "sha256": digest(cava_data)},

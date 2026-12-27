@@ -9,7 +9,7 @@ use crate::ak820_image_pack::{
     SOURCE_REVISION,
 };
 use crate::ak820_settings_backup::{sha256, BackupResult};
-use crate::app::ak820_beta1_profiles::{matrix_profile, ProfileId};
+use crate::app::ak820_profile::{matrix_profile, ProfileId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MetadataFreshness {
@@ -996,7 +996,7 @@ mod tests {
             }
         )
         .is_err());
-        for row in crate::app::ak820_beta1_profiles::profiles() {
+        for row in crate::app::ak820_profile::profiles() {
             // Catalog flags and identities are metadata; none qualifies a packed image.
             assert!(validate_catalog_payload(&payload, row.profile).is_err());
         }

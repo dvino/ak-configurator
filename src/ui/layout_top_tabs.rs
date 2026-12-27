@@ -71,8 +71,6 @@ impl EntropyApp {
         let center_x = viewport.center().x;
         let tabs_y = top_base_y;
         let tab_height = 28.0;
-        #[cfg(not(target_arch = "wasm32"))]
-        self.draw_ak820_shell_tools(ui, viewport, tabs_y, suppress_tooltips);
         let tabs = [
             (
                 MainMenuTab::Keyboard,
@@ -103,11 +101,11 @@ impl EntropyApp {
             .x
         });
         let undo_rect = egui::Rect::from_min_size(
-            egui::pos2(viewport.left() + 102.0, tabs_y),
+            egui::pos2(viewport.left() + 24.0, tabs_y),
             Vec2::new(undo_text_w + 12.0, tab_height),
         );
         let zoom_width = 108.0;
-        let zoom_left_top = egui::pos2(viewport.right() - 122.0 - zoom_width, tabs_y);
+        let zoom_left_top = egui::pos2(viewport.right() - 18.0 - zoom_width, tabs_y);
         let side_gap = 12.0;
         let safe_left = undo_rect.right() + side_gap;
         let safe_right = zoom_left_top.x - side_gap;
@@ -132,6 +130,14 @@ impl EntropyApp {
         let mut settings_tab_rect = None;
         let mut settings_tab_hovered = false;
 
+        // Utility pages opened from Layout use the shared settings body,
+        // but the active menu item must still match their entry point.
+        let active_tab = match self.settings_tab {
+            #[cfg(not(target_arch = "wasm32"))]
+            SettingsTab::Backups | SettingsTab::OfflineProject | SettingsTab::AboutDevice
+                if self.main_menu_tab == MainMenuTab::Settings => MainMenuTab::Keyboard,
+            _ => self.main_menu_tab,
+        };
         let mut tab_x = start_x;
         for (idx, (tab, label, tooltip)) in tabs.iter().enumerate() {
             let slot_rect = egui::Rect::from_min_size(
@@ -140,7 +146,15 @@ impl EntropyApp {
             );
             tab_x += tab_widths[idx] + tab_gap;
             let resp = ui.allocate_rect(slot_rect, Sense::CLICK);
-            if !suppress_tooltips {
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    active_tab == *tab,
+                    *label,
+                )
+            });
+            if !suppress_tooltips && !self.top_dropdown_open(ctx) {
                 resp.clone()
                     .on_hover_text(crate::i18n::tr_catalog(lang, tooltip));
             }
@@ -173,7 +187,7 @@ impl EntropyApp {
                 }
             }
 
-            let is_active = self.main_menu_tab == *tab;
+            let is_active = active_tab == *tab;
             let text_color = if is_active {
                 ui.visuals().widgets.inactive.fg_stroke.color
             } else if resp.hovered() {
@@ -197,15 +211,8 @@ impl EntropyApp {
             );
         }
 
-        self.register_tour_target(
-            TourTarget::MainNavigation,
-            egui::Rect::from_min_size(egui::pos2(start_x, tabs_y), Vec2::new(total_w, tab_height)),
-        );
         if let Some(device_rect) = device_tab_rect {
             self.register_tour_target(TourTarget::DeviceSelector, device_rect);
-        }
-        if let Some(settings_rect) = settings_tab_rect {
-            self.register_tour_target(TourTarget::SettingsMenu, settings_rect);
         }
 
         self.draw_ui_scale_controls(ui, zoom_left_top);

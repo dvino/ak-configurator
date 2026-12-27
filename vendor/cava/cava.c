@@ -371,6 +371,12 @@ Keys:\n\
 #endif
         switch (c) {
         case 'p': // argument: config path
+#ifdef CAVA_RAW_ONLY
+            if (strlen(optarg) >= sizeof(configPath)) {
+                fprintf(stderr, PACKAGE ": configuration path is too long\n");
+                return EXIT_FAILURE;
+            }
+#endif
             snprintf(configPath, sizeof(configPath), "%s", optarg);
             break;
         case 'h': // argument: print usage

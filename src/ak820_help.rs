@@ -18,360 +18,218 @@ pub(crate) fn topics(language: Language) -> &'static [Topic] {
     }
 }
 
-fn build_topics(russian: bool) -> Vec<Topic> {
-    const IDS: [&str; 13] = [
-        "supported-firmware",
-        "read-write",
-        "layers-modules",
-        "macros-combo",
-        "lighting-palettes",
-        "offline-projects",
-        "firmware-files",
-        "backups-restore",
-        "firmware-install-recovery",
-        "os-layout-helper",
-        "application-settings-updates",
-        "connection-read-errors",
-        "troubleshooting-recovery",
-    ];
-    let mut result: Vec<Topic> = sections(if russian {
-        Language::Russian
-    } else {
-        Language::English
-    })
-    .iter()
-    .zip(IDS)
-    .map(|((title, body), id)| Topic {
-        id: id.into(),
-        title: (*title).into(),
-        body: (*body).into(),
-    })
-    .collect();
-    let catalog = crate::app::ak820_beta1_profiles::module_descriptions();
-    let profiles = crate::app::ak820_beta1_profiles::profiles();
-    for feature in &catalog.features {
-        let supported: Vec<&str> = profiles
-            .iter()
-            .filter(|profile| profile.features.iter().any(|id| id == &feature.id))
-            .map(|profile| profile.profile.as_str())
-            .collect();
-        let lang = |value: &'static crate::app::ak820_beta1_profiles::LocalizedText| {
-            value.for_language(russian)
-        };
-        let names = if supported.is_empty() {
-            if russian {
-                "ни в одном профиле".to_owned()
-            } else {
-                "none".to_owned()
-            }
-        } else {
-            supported.join(", ")
-        };
-        let body = if russian {
-            format!(
-                "{}\n\n{}\n\nДоступно в профилях: {}.",
-                lang(&feature.summary),
-                feature_steps(&feature.id, russian),
-                names
-            ) + &format!("\n\nОграничения: {}", lang(&feature.limits))
-        } else {
-            format!(
-                "{}\n\n{}\n\nAvailable in profiles: {}.\n\nLimits: {}",
-                lang(&feature.summary),
-                feature_steps(&feature.id, russian),
-                names,
-                lang(&feature.limits)
-            )
-        };
-        result.push(Topic {
-            id: format!("feature-{}", feature.id),
-            title: lang(&feature.title).to_owned(),
-            body,
-        });
-    }
-    result
+pub(crate) fn matching_topics(content: &[Topic], query: &str) -> Vec<usize> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    content
+        .iter()
+        .enumerate()
+        .filter_map(|(index, topic)| {
+            let text = format!("{}\n{}", topic.title, topic.body).to_lowercase();
+            words
+                .iter()
+                .all(|word| text.contains(word))
+                .then_some(index)
+        })
+        .collect()
 }
 
-fn feature_steps(id: &str, russian: bool) -> &'static str {
-    let (en, ru) = match id {
-        "six-layers" => (
-            "Choose a layer at the top of Layout, then click a key to change its action. In the key picker, assign a layer action to a key when you need to reach another layer from the keyboard. Layer 0 is the base; layers 1–5 contain additional mappings. A transparent key uses the action below it; an unassigned key sends nothing. Left/Right changes the viewed layer when no text field or dialog owns input.",
-            "Выберите слой над клавиатурой, затем нажмите на клавишу в редакторе. Чтобы переключаться между слоями с самой клавиатуры, назначьте подходящее действие слоя через выбор кода. Слой 0 — основной, слои 1–5 — дополнительные назначения. Прозрачная клавиша использует действие нижнего слоя; пустая ничего не отправляет. Стрелки влево/вправо меняют просматриваемый слой, когда фокус не находится в поле ввода или окне.",
-        ),
-        "sixteen-vial-macros" => (
-            "Open Advanced → Macros, choose a slot and edit its text or sequence of key actions. Assign that macro to a key in Layout. A macro can contain press, release, tap and delay actions; only actions accepted by the current profile are offered. The sixteen slots share one storage budget. A text macro uses ASCII, so it is not a universal Unicode text expander. In beta.3, select a physical key, then Special → Macro → Hold layer / tap macro, choose L0–L5 and M0–M15. This assigns LT(layer, MCn): tap runs the selected macro and hold activates the selected layer. Encoder, Combo and macro-body contexts cannot use it.",
-            "Откройте Дополнительно → Макросы, выберите запись и задайте текст или последовательность действий. Затем назначьте этот макрос клавише на вкладке Раскладка. Макрос может содержать нажатия, отпускания, одиночные нажатия и задержки; доступны только действия текущего профиля. Шестнадцать записей используют общий объём памяти. Текстовый макрос работает с ASCII и не заменяет ввод произвольного Unicode-текста. В beta.3 выберите физическую клавишу, затем Спец → Macro → Удержание слоя / макрос по нажатию, слой L0–L5 и макрос M0–M15. Это назначает LT(layer, MCn): нажатие запускает выбранный макрос, удержание включает слой. Это назначение недоступно для энкодера, Combo и команд внутри макроса.",
-        ),
-        "eight-two-key-combos" => (
-            "Open Advanced → Combo. Choose a slot, two source keys and one result. Pressing the pair within the configured interval triggers the result. Configure source actions actually assigned to physical keys, and use only actions offered by the filtered picker. Adjust the common Combo interval in the supported settings if accidental triggers or missed pairs occur. Beta.3 adds Caps Word as an explicit Combo result. Select Special → Caps Word in the result picker; this is not a normal character or a third trigger.",
-            "Откройте Дополнительно → Combo. Выберите запись, две исходные клавиши и результат. Нажатие пары в пределах настроенного интервала вызывает результат. Выбирайте исходные действия, назначенные физическим клавишам, и допустимые результаты из списка. При случайных срабатываниях или пропусках проверьте общий интервал Combo в доступных настройках. В beta.3 отдельным результатом Combo доступен Caps Word. Выберите Спец → Caps Word в списке результата; это не обычный символ и не третья исходная клавиша.",
-        ),
-        "compact-tap-hold" => (
-            "Select a key and choose a dual-role action: a tap sends a key, while holding it acts as a modifier or layer switch. For example, a letter can become Ctrl while held. The firmware resolves the action using its compact timing rules. Change supported timing options on the tap/hold settings page; unavailable QMK variants are intentionally excluded.",
-            "Выберите клавишу и назначьте двойное действие: короткое нажатие отправляет символ, удержание включает модификатор или слой. Например, буква при удержании может работать как Ctrl. Решение принимает прошивка по своим правилам и интервалу. Поддерживаемые параметры меняются на странице нажатия/удержания; отсутствующие варианты QMK не предлагаются.",
-        ),
-        "encoder-map" => (
-            "On the current layer, select a rotation direction on the encoder and choose an action. Repeat for the opposite direction. Configure the encoder press through its ordinary matrix key. Each layer has its own rotation mappings. The press has no RGB LED and is not a missing color control.",
-            "На нужном слое выберите направление вращения энкодера и назначьте действие. Повторите для противоположного направления. Нажатие энкодера настраивается как обычная клавиша матрицы. У каждого слоя свои назначения вращения. У нажатия энкодера нет светодиода RGB — отсутствие выбора цвета нормально.",
-        ),
-        "media-keys" => (
-            "Select a key or encoder direction and choose an available media action, such as volume or playback. The operating system handles the resulting consumer-control event. If it has no effect in a particular player, first check the OS/player handling; assigning the action does not configure a specific application.",
-            "Выберите клавишу или направление энкодера и назначьте доступное медиадействие, например громкость или воспроизведение. Полученное событие обрабатывает операционная система. Если конкретный плеер не реагирует, проверьте его настройки и обработку событий в ОС: назначение кода не настраивает отдельное приложение.",
-        ),
-        "nkro-reports" => (
-            "This capability describes the keyboard report format. It does not by itself add an NKRO toggle to the key picker. Only profiles that also include NKRO control expose mode-changing actions. Keep the default mode unless the host requires another report format.",
-            "Эта возможность описывает формат отчётов клавиатуры. Само её наличие не добавляет переключатель NKRO в список действий. Изменение режима доступно лишь в профилях с отдельным управлением NKRO. Оставьте основной режим, если системе не нужен другой формат отчётов.",
-        ),
-        "caps-word" => (
-            "Assign the available Caps Word action to a key. Use it to type an uppercase word without keeping Shift held. It is a temporary typing mode, separate from Caps Lock and from saved mappings. Its termination rules are those of this compact firmware implementation. Beta.3 can also toggle it with a two-key Combo using the Caps Word result. Beta.2 retains its original action contexts.",
-            "Назначьте клавише действие Caps Word. Оно позволяет набрать слово заглавными буквами без постоянного удержания Shift. Это временный режим ввода, отдельный от Caps Lock и сохранённых назначений. Условия завершения определяются компактной реализацией прошивки. В beta.3 его также можно переключать двухклавишным Combo с результатом Caps Word. В beta.2 действуют прежние ограничения источников действий.",
-        ),
-        "repeat" => (
-            "Assign Repeat to a key. It replays the last eligible keyboard action recorded by the firmware. It is useful for repeated letters or commands, but it is not an arbitrary macro recorder and does not repeat every service action.",
-            "Назначьте клавише Repeat. Она повторяет последнее подходящее клавиатурное действие, запомненное прошивкой. Это удобно для повторения букв или команд, но не заменяет запись макросов и не повторяет любые служебные действия.",
-        ),
-        "alternate-repeat" => (
-            "Assign Alternate Repeat when you need the opposite of a supported previous action. The opposite is selected by a fixed firmware mapping. There is no general editable dictionary in this profile; unsupported actions do not acquire an opposite automatically.",
-            "Назначьте Alternate Repeat для выполнения обратного действия к поддерживаемому предыдущему. Соответствие выбирается из фиксированных пар прошивки. Общего редактируемого словаря здесь нет; для неподдерживаемого действия обратное автоматически не создаётся.",
-        ),
-        "grave-escape" => (
-            "Assign Grave Escape to a physical key. It combines Escape with Grave according to held modifiers. Where QMK Settings advertises the related options, change those flags through settings. Check the current OS layout when the printed character differs from the key name.",
-            "Назначьте Grave Escape физической клавише. Она объединяет Escape и Grave в зависимости от удерживаемых модификаторов. Если профиль предоставляет соответствующие параметры QMK Settings, измените их в настройках. Если напечатанный символ отличается от имени клавиши, проверьте раскладку ОС.",
-        ),
-        "tri-layer" => (
-            "Assign access to layers 1 and 2 on convenient keys. Holding both activates layer 3 according to the fixed firmware arrangement. Edit layer 3 in the normal layer selector. This does not create additional layers or an arbitrary layer-combination rule.",
-            "Назначьте доступ к слоям 1 и 2 на удобные клавиши. Одновременное включение этих слоёв активирует слой 3 по фиксированному правилу прошивки. Слой 3 редактируется обычным переключателем слоёв. Дополнительные слои и произвольные правила сочетаний не создаются.",
-        ),
-        "rgb-effects" => (
-            "Open Config → RGB → Built-in. Choose an effect, then adjust the controls it supports. These effects run on the keyboard. Opening a lighting section does not start Direct playback. To return from a computer-generated effect, stop its source and select a built-in effect, or use the explicit Stop and restore effect action when available.",
-            "Откройте Настройки → RGB → Эффекты. Выберите эффект и измените доступные для него параметры. Эти эффекты выполняет сама клавиатура. Открытие раздела не запускает Direct. Чтобы вернуться от эффекта с компьютера, остановите источник и выберите встроенный эффект либо используйте доступное действие «Остановить и вернуть эффект».",
-        ),
-        "vialrgb-direct-ram" => (
-            "Open Config → RGB → Scenes to edit colors on the physical keyboard drawing. A click selects a key, Ctrl/Cmd adds or removes a key, and Shift selects a range. Use groups for common sets. Local editing and preview do not send colors; Apply or Start explicitly sends them. Music and OpenRGB are separate source tabs. Stop retains the last sent colors; Off sends black. Save a palette or scene to a local file if it should survive restarting the application.",
-            "Откройте Настройки → RGB → Сцены и настройте цвета на изображении клавиатуры. Щелчок выбирает клавишу, Ctrl/Cmd добавляет или убирает её, Shift выбирает диапазон. Для типовых наборов используйте группы. Редактирование и предпросмотр не отправляют цвета; это делают явные действия применения или запуска. Музыка и OpenRGB находятся в отдельных разделах. Остановка оставляет последние отправленные цвета; выключение отправляет чёрный. Для сохранения палитры или сцены после закрытия программы запишите её в локальный файл.",
-        ),
-        "nkro-control" => (
-            "Assign an offered NKRO-control action to a key and invoke it when a report-mode change is needed. Changing modes clears held-key and pending-action state. The change is temporary, so it is not a permanent profile change or a saved keyboard setting.",
-            "Назначьте клавише доступное действие управления NKRO и используйте его при необходимости сменить формат отчётов. Переключение сбрасывает удерживаемые клавиши и ожидающие действия. Изменение временное: это не смена профиля и не сохранённая настройка клавиатуры.",
-        ),
-        "one-shot" => (
-            "Assign an offered One Shot modifier to a physical key. Tap it, then press the key that should receive the modifier; this avoids holding both at once. This firmware provides modifier One Shot only. Do not expect One Shot layers, timeout locking or tap-toggle behavior from the full QMK implementation.",
-            "Назначьте физической клавише доступный одноразовый модификатор One Shot. Нажмите её, затем клавишу, к которой нужно применить модификатор: удерживать обе одновременно не требуется. Здесь реализованы только одноразовые модификаторы. Одноразовых слоёв, блокировки по тайм-ауту и tap-toggle из полного QMK нет.",
-        ),
-        "space-cadet" => (
-            "Choose an offered Space Cadet action in the key picker. A tap and a hold have different roles, sharing the compact tap-hold decision path. Place it on a physical key and avoid using it as a Combo input. Verify the symbol with the OS layout used for typing.",
-            "Выберите доступное действие Space Cadet в списке кодов. Короткое нажатие и удержание выполняют разные действия по общему компактному механизму tap-hold. Назначайте его физической клавише и не используйте входом Combo. Проверьте печатаемый символ в своей раскладке ОС.",
-        ),
-        "leader" => (
-            "First configure the persistent Vial macro you want. Assign Leader to a physical key, press it, then enter one of the documented selectors 1–0 or A–F within the 300 ms window. This selects one of sixteen macros. It is a fixed macro selector, so creating an arbitrary multi-key sequence dictionary is unavailable.",
-            "Сначала настройте нужный постоянный макрос Vial. Назначьте Leader физической клавише, нажмите её и в течение 300 мс введите один из селекторов 1–0 или A–F. Так выбирается один из шестнадцати макросов. Это фиксированный выбор макроса; создать произвольный словарь многоклавишных последовательностей нельзя.",
-        ),
-        "mouse-keys" => (
-            "Assign the available cursor, wheel or mouse-button actions through the key picker. Use a separate layer for navigation if helpful. Timing and movement behavior follow the compact firmware implementation; unsupported acceleration and tuning controls are not added by the companion.",
-            "Назначьте через список кодов доступные действия курсора, колеса или кнопок мыши. При необходимости разместите их на отдельном слое. Скорость и интервалы определяет компактная реализация прошивки; компаньон не добавляет отсутствующие режимы ускорения и настройки.",
-        ),
-        "auto-shift" => (
-            "On a supporting profile, open the Auto Shift page and adjust the advertised timeout or actions. A sufficiently long press of a supported basic key produces its shifted form. It applies to the documented physical keys, not to every macro, virtual event or special keycode. In beta.3, Main and Typing supply the active timeout setting; beta.2 retains its earlier settings.",
-            "В поддерживающем профиле откройте Auto Shift и настройте доступный интервал или действия. Достаточно долгое удержание подходящей базовой клавиши отправляет её вариант с Shift. Механизм работает с предусмотренными физическими клавишами, а не с любыми макросами, виртуальными событиями и специальными кодами. В beta.3 активная настройка интервала есть в Main и Typing; у beta.2 сохраняется прежний набор настроек.",
-        ),
-        "dynamic-macros" => (
-            "Assign the available recording, stopping and playback actions. Start recording into one of the two slots, type the sequence, stop and play the slot. These recordings are short-lived RAM data. For a sequence that must survive a restart, use the persistent Vial macro editor instead.",
-            "Назначьте доступные действия записи, остановки и воспроизведения. Начните запись в одну из двух ячеек, введите последовательность, остановите запись и запустите ячейку. Эти короткие записи находятся в ОЗУ. Если последовательность должна пережить перезапуск, используйте редактор постоянных макросов Vial.",
-        ),
-        "gui-lock" => (
-            "Assign the offered GUI-lock action. Use it when accidental operating-system shortcuts are disruptive, for example during a game. It temporarily filters GUI/Windows modifier behavior; it does not erase or rewrite the saved key mappings.",
-            "Назначьте доступное действие блокировки GUI. Используйте его, когда мешают случайные системные сочетания, например во время игры. Оно временно изменяет обработку модификатора GUI/Windows и не стирает сохранённые назначения.",
-        ),
-        "ctrl-gui-swap" => (
-            "Assign the offered Ctrl/GUI swap action and invoke it to change the current session mapping. Treat it as a temporary modifier mode. It does not grant persistent Magic options or change all keyboard layouts in the operating system.",
-            "Назначьте доступное действие обмена Ctrl/GUI и используйте его для смены поведения модификаторов в текущем сеансе. Это временный режим. Он не добавляет постоянные настройки Magic и не изменяет раскладки операционной системы.",
-        ),
-        "os-indicators" => (
-            "Open Menu → Application settings → OS layout indicator. Enable the helper and choose the indication for English and Russian layouts. The companion detects the supported host layout and periodically renews the firmware override. The firmware alone does not detect the OS; the helper is included in this application. Unknown layouts restore the normal indication.",
-            "Откройте Меню → Настройки приложения → Индикатор раскладки OS. Включите помощник и выберите индикацию английской и русской раскладки. Компаньон определяет поддерживаемую раскладку системы и периодически обновляет временную индикацию прошивки. Сама прошивка не определяет ОС; помощник входит в это приложение. Неизвестная раскладка возвращает обычную индикацию.",
-        ),
-        "mac-pc" => (
-            "Assign the offered Mac/PC mode action on a supporting profile. It changes the supported modifier behavior for the current session. Choose the mode yourself: it does not detect the connected host, rewrite the function row or reproduce the entire stock Mac layout.",
-            "В подходящем профиле назначьте доступное действие режима Mac/PC. Оно меняет поддерживаемое поведение модификаторов в текущем сеансе. Режим выбирается вручную: определения компьютера, переназначения ряда F-клавиш и полного повторения штатной Mac-раскладки нет.",
-        ),
-        "tap-dance" => (
-            "Open Advanced → Tap Dance on a supporting profile. Configure a slot with its tap, hold, double-tap and tap-then-hold actions and timing, then assign that slot to a key. Editing a slot alone does not assign a physical key. In offline examples, Menu → Offline module settings exposes the validated raw slot fields and explains fallback values.",
-            "В подходящем профиле откройте Дополнительно → Tap Dance. Настройте запись: одиночное нажатие, удержание, двойное нажатие, нажатие с удержанием и интервал. Затем назначьте эту запись клавише. Настройка записи сама по себе не назначает физическую клавишу. В офлайн-примерах пункт Меню → Модули офлайн-профиля предоставляет проверяемые поля записи и поясняет резервные значения.",
-        ),
-        "key-overrides" => (
-            "Open Advanced → Key Overrides. Configure a trigger key, required/forbidden modifiers, replacement action and applicable layers, then enable the row. A replacement acts only when the row conditions match. A zero row is empty. Only profile-supported rows and replacement keycodes are accepted; the firmware storage bounds are checked before a change.",
-            "Откройте Дополнительно → Замены клавиш. Укажите исходную клавишу, необходимые и запрещённые модификаторы, действие замены и нужные слои, затем включите запись. Замена действует лишь при выполнении условий. Полностью нулевая запись пуста. Принимаются только поддерживаемые записи и коды; границы хранения проверяются перед изменением.",
-        ),
-        "qmk-settings" => (
-            "Use the relevant settings pages for the options advertised by the installed profile. Changes apply through the normal checked settings flow. A value stored in a reserved area does not make an option available. Offline module settings show the active numeric IDs and ranges for an example project; those edits do not write a device.",
-            "Используйте страницы настроек для параметров, объявленных установленным профилем. Изменения проходят обычную проверяемую запись настроек. Наличие резервной области памяти не делает параметр доступным. Модули офлайн-профиля показывают активные числовые ID и диапазоны для примера; такие изменения не записываются на устройство.",
-        ),
-        "nkro" => (
-            "This capability describes the keyboard report format. It does not by itself add an NKRO toggle to the key picker. Only profiles that also include NKRO control expose mode-changing actions. Keep the default mode unless the host requires another report format.",
-            "Эта возможность описывает формат отчётов клавиатуры. Само её наличие не добавляет переключатель NKRO в список действий. Изменение режима доступно лишь в профилях с отдельным управлением NKRO. Оставьте основной режим, если системе не нужен другой формат отчётов.",
-        ),
-        "vialrgb-direct" => (
-            "Open Config → RGB → Scenes to edit colors on the physical keyboard drawing. A click selects a key, Ctrl/Cmd adds or removes a key, and Shift selects a range. Use groups for common sets. Local editing and preview do not send colors; Apply or Start explicitly sends them. Music and OpenRGB are separate source tabs. Stop retains the last sent colors; Off sends black. Save a palette or scene to a local file if it should survive restarting the application. For beta.3 Direct v1, stop playback and read the current palette; export or explicitly restore a separate direct-ram.json without writing EEPROM. Complete frames commit atomically with logical readback. Beta.2 remains legacy with no getter or atomic commit.",
-            "Откройте Настройки → RGB → Сцены и настройте цвета на изображении клавиатуры. Щелчок выбирает клавишу, Ctrl/Cmd добавляет или убирает её, Shift выбирает диапазон. Для типовых наборов используйте группы. Редактирование и предпросмотр не отправляют цвета; это делают явные действия применения или запуска. Музыка и OpenRGB находятся в отдельных разделах. Остановка оставляет последние отправленные цвета; выключение отправляет чёрный. Для сохранения палитры или сцены после закрытия программы запишите её в локальный файл. Для Direct v1 beta.3 остановите воспроизведение и прочитайте текущую палитру; сохраните или явно восстановите отдельный direct-ram.json без записи EEPROM. Целые кадры применяются атомарно с проверочным чтением логической палитры. У beta.2 остаётся прежний путь без getter и атомарного применения.",
-        ),
-        _ => (
-            "Select the supported action in the key picker. Availability follows the installed profile.",
-            "Выберите поддерживаемое действие в списке кодов. Доступность определяется установленным профилем.",
-        ),
-    };
-    if russian {
-        ru
-    } else {
-        en
-    }
+// Keep the IDs stable: contextual help links and saved window state use them.
+fn build_topics(ru: bool) -> Vec<Topic> {
+    CONTENT
+        .iter()
+        .map(|(id, en_title, ru_title, en, russian)| Topic {
+            id: (*id).into(),
+            title: if ru { *ru_title } else { *en_title }.into(),
+            body: if ru { *russian } else { *en }.into(),
+        })
+        .collect()
 }
 
-pub(crate) fn sections(language: Language) -> &'static [(&'static str, &'static str)] {
-    match language {
-        Language::English => EN,
-        Language::Russian => RU,
-    }
-}
-
-const EN: &[(&str, &str)] = &[
-    (
-        "Supported keyboard and firmware",
-        "AK Configurator 0.1.0-alpha.1 targets the wired AK820 and the ten exact v0.6.0-beta.3 profile images. Exact beta.2 images retain their own capabilities; the earlier full permanent alpha.3 image is a separate compatibility path. Connection verifies installed CODE, manifest, layout and required settings before editing.\n\nUnknown, custom, trial and mismatched images are rejected. A profile name never grants a feature from another release. Source and offline tests do not establish physical qualification.",
-    ),
-    (
-        "Read and write settings",
-        "Read the keyboard settings before editing. Available keys and module settings follow the verified profile. Each persistent edit checks its acknowledgement and readback; typed module edits also compare complete NVM.\n\nIf any operation fails, choose Read settings again before continuing. The application never retries a failed write automatically.",
-    ),
-    (
-        "Layers and modules",
-        "The editor supports 6 layers, 83 matrix keys and one encoder with clockwise, counter-clockwise and press mappings. Choose a layer, then select a key or encoder action; matrix, encoder, Combo and macro tap/down/up contexts have separate keycode restrictions. Optional catalog modules include NKRO report control, One Shot, Space Cadet, Leader, Dynamic Macros, Mouse Keys, Auto Shift, GUI lock, modifier swaps and OS indicators.\n\nTap Dance and Key Overrides each provide eight typed entries only in profiles with their matching schema. QMK Settings exposes active advertised IDs; In beta.3, Auto Shift and QSID 4 are active in Main and Typing; beta.2 Main retains its earlier settings. Availability follows the exact image, not a profile title or reserved storage.\n\nInactive saved module fields are preserved. Dynamic Macros are temporary runtime recordings, not device backups.",
-    ),
-    (
-        "Macros and Combo",
-        "There are 16 macros with a total capacity of 8192 bytes. Text is ASCII; Vial macro codes 1–7 are supported. To unlock macro editing, choose Unlock, then hold Esc and Left Ctrl for 3 seconds.\n\nBeta.3 also offers LT(layer, MCn): a short tap runs macro 0–15; holding activates layer 0–5. Select a physical key, then Special → Macro → Hold layer / tap macro → L0–L5 → M0–M15. It is unavailable for encoder directions, Combo results and commands inside a macro. Exact beta.2 images do not gain this capability.\n\nUp to eight two-key Combos are supported. The two triggers must be different ordinary keys. Beta.3 can use Caps Word as the result: select Special → Caps Word in the Combo result picker. Combo timing comes from its active setting; alpha.3 uses 40 ms. Unlock and writes start only after explicit actions.",
-    ),
-    (
-        "Lighting and local palettes",
-        "Open Config → RGB. Built-in effects run on the keyboard. Main, Game, Mmo and Creative support Direct on 82 LEDs; the encoder press has no LED. Brightness is limited to 160. Scenes support up to 16 layers, Solid/Gradient/Wave/Breathing/Rain, masks, opacity, axes, 250–60000 ms periods and 32 undo/redo states. Click selects a key; Ctrl/Cmd adds a key; Shift selects a range. Quiet hours apply a local-time brightness cap, including overnight intervals.\n\nBeta.3 Direct v1 reads a coherent HSV palette and applies complete frames atomically. Stop playback, then choose Read Direct palette. Reading preserves the selected mode, brightness enable state and EEPROM. Save direct-ram.json to keep the snapshot as a separate local file. Restore RAM from direct-ram.json validates it, uses a fresh device generation, commits once and reads the palette back. It does not select Direct, enable RGB or save EEPROM. Reading with RGB off returns stored colors.\n\nA successful commit confirms the logical RAM palette; physical LED publication may still be pending. Exact beta.2 Direct images use legacy packets with no palette getter or atomic commit. Do not infer beta.3 guarantees from their profile names.\n\nScenes, Music and OpenRGB share one device owner and latest pending frame, with a conservative 10 frames/s limit. Music reuses bundled CAVA for system audio or a no-capture test. Linux uses PulseAudio/PipeWire-Pulse; Windows uses WASAPI loopback; macOS requires 14.2+ and permission. Microphone fallback is disabled. OpenRGB receives local SDK 0/1 input at 127.0.0.1.\n\nStop retains current RAM colors. Off explicitly sends a black frame. Stop and restore effect returns the previous built-in mode, or the captured beta.3 Direct palette, only in the same intact session. Errors, disconnects, ownership changes and cancelled in-flight frames stop without retry or automatic restore.\n\nPlayback continues while minimized with the GUI process alive. Closing into the layout helper or quitting stops capture and playback; reopening does not restart it. RAM palettes, durable settings backups and local scenes are separate. No automatic playback or per-frame EEPROM save is provided. Screen and game integrations remain later work.",
-    ),
-    (
-        "Offline projects",
-        "Start with --demo-ak820 to edit independent examples for Main, Game, Mmo, Typing, Code, Pointer, Onehand, Creative, Shortcuts and Multios without discovering a device. Switching retains changes in memory. Save/Open project uses .ak820project.json version 2 with exact release, catalog and image identity.\n\nIt is an example project, not a device backup. Version 1 beta.1 projects require manual migration. RGB palette presets are separate files.\n\nOutside demo mode, catalog selection previews a profile and never changes installed firmware.",
-    ),
-    (
-        "Firmware files",
-        "Open Menu → Check firmware files, choose the target profile, and select three local files: prepared firmware of exactly 51,136 bytes, a complete current snapshot of 65,536 bytes, and your personal OEM recovery copy of 65,536 bytes. Choose Check files to verify that the firmware matches the profile and the snapshot is compatible with the recovery copy. Hashes and file details are available in the result.\n\nA successful check confirms the selected file contents only; it cannot confirm that the snapshot is current or came from the connected keyboard. Use Install firmware for a separate device-bound preview and explicit flash confirmation. Keep your OEM recovery copy private.",
-    ),
-    (
-        "Backups and restore preview",
-        "Open Menu → Backups and restore, choose a folder, then choose Read complete snapshot for a verified beta.2 or beta.3 keyboard with no pending edits. The application checks replies against saved settings. If a check fails or reading is cancelled, it stops without retry.\n\nThe complete snapshot stays in memory until you choose Save new backup; saving creates and rechecks a separate backup folder. Backup file operations support Linux, macOS and Windows with platform-specific filesystem guarantees. Restore starts from the immutable preview and requires a matching fresh complete capture, a verified safety backup and a fresh Esc + Left Ctrl three-second hold.\n\nEach whitelisted setter runs once and is checked; final full ROM and settings are verified. Errors stop without retry or automatic rollback. Read-only sessions refuse restore; stopped RGB is not resumed automatically.\n\nReset to release defaults uses the same protected restore process and keeps inactive or reserved data. Deleting an inspected backup requires a separate permanent-deletion confirmation. .entlayout is a partial editor snapshot, not a complete backup. .ak820project.json stores offline examples. RGB palettes and scenes are separate local files; volatile RGB colors are not included in the device backup.",
-    ),
-    (
-        "Install firmware and OEM recovery",
-        "Open Menu → Install firmware, explicitly select the installation device and a backup folder, and choose a bundled profile or exact supported prepared file. The bundled beta3 firmware requires prerelease opt-in. Check release status when online; cached metadata can miss a later withdrawal while offline.\n\nPreparation reads the current complete image. Preserving settings requires a verified capture and compatible transition; defaults require explicit selection. Review the hashes and settings effect, then choose Start flashing.\n\nProject images request a fresh Esc + Left Ctrl hold. A durable safety copy is saved before erase. The single attempt verifies the complete ROM; failure stops without retry or automatic recovery.\n\nSaved safety paths remain visible after failure. OEM rollback requires the original private first-capture snapshot, this application's local receipt, the same USB port and a nonempty device serial; unsupported ownership blocks rollback. Do not share OEM data.\n\nPhysical flash and recovery remain unqualified.\n\nA storage fault, readback mismatch or failed attempted settings capture stops preparation even if defaults were selected. Read and verify the device again before preparing another operation. A fresh OEM/install-only session uses an explicit defaults choice and the checked full-ROM path.",
-    ),
-    (
-        "OS layout helper",
-        "Open Menu → Application settings → OS layout indicator, enable the OS helper and map EN/RU to normal, off, on or slow breathing. Unknown layouts release the override; unsupported Wayland compositors cannot report a layout. These preferences stay on the computer.\n\nThe helper pauses while another operation owns the device and stops refreshing after an error. With close-to-tray enabled, supported window backends hide the window and keep the helper running; restore the window from the tray. On Linux Wayland the window stays open because tray hiding is not supported. Quit in the main menu or tray, Ctrl+Q (also Cmd+Q), requests full exit. --ak820-helper starts without a GUI; minimized autostart also uses the helper when enabled.\n\nThe temporary firmware indication expires within three seconds without refresh.",
-    ),
-    (
-        "Application settings and updates",
-        "Use the EN/RU selector in the top navigation to change the language immediately; the choice is remembered. F1 or ? opens this offline help, including before connection. Menu → Application settings controls the configurator on this computer, including language, appearance, scaling and update behavior. Helper preferences are on the same application settings page. They are separate from keyboard settings and are not included in keyboard backups. About AK Configurator → Application updates performs an explicit check.\n\nStable releases are the default; prereleases require opting in. A check or download does not install anything. The updater verifies the published six-target index, asset size and SHA256, then displays the downloaded file path and per-user installation guidance.\n\nIt never launches an installer or sends a keyboard command. SHA256 checks integrity against published metadata, not an independent publisher signature. Offline metadata may not include a later withdrawal.",
-    ),
-    (
-        "Connection and read errors",
-        "Select the wired AK820 explicitly when asked. The application permits one owner for device operations; close Vial or another configurator if it holds the HID connection, then retry using the connection control. A busy, ambiguous, unsupported or mismatched device is not edited.\n\nIf a read times out, disconnects or returns inconsistent data, the session stops and editing remains unavailable until a new read succeeds. Reconnect and inspect the device state before continuing. Errors do not trigger automatic retries.\n\nMissing optional QMK Settings support is a profile capability, not by itself a connection failure.",
-    ),
-    (
-        "Troubleshooting and recovery",
-        "If the keyboard disconnects during an operation, do not assume it succeeded: reconnect and read the state again. A failed setting write stops further changes; use Read settings again before continuing. If firmware installation fails, do not repeat the flash blindly, reset the keyboard or start an automatic rollback.\n\nKeep the displayed safety-copy paths and use the installer’s recovery checks; OEM rollback is available only when the original local ownership evidence is present. If the application will not connect, close other HID applications and retry explicitly. For local application update issues, use the shown downloaded package path and platform instructions.\n\nNever share OEM ROMs, recovery snapshots, backup folders or macros in public reports.",
-    ),
-];
-
-const RU: &[(&str, &str)] = &[
-    (
-        "Поддерживаемая клавиатура и прошивка",
-        "AK Configurator 0.1.0-alpha.1 рассчитан на проводную AK820 и десять точных образов профилей v0.6.0-beta.3. Для точных образов beta.2 сохранены их собственные возможности; полная постоянная alpha.3 остаётся отдельным путём совместимости. Перед редактированием проверяются установленный CODE, манифест, раскладка и обязательные настройки.\n\nНеизвестные, пользовательские, пробные и несовпадающие образы отклоняются. Имя профиля не добавляет функции другого выпуска. Исходники и офлайн-тесты не заменяют проверку на устройстве.",
-    ),
-    (
-        "Чтение и запись настроек",
-        "Перед редактированием прочитайте настройки клавиатуры. Доступные действия и настройки модулей определяются проверенным профилем. Сохраняемое изменение проверяет подтверждение и чтение результата; типизированные настройки дополнительно сравнивают всё NVM.\n\nПри ошибке выберите «Прочитать настройки снова». Автоматического повторения неудачной записи нет.",
-    ),
-    (
-        "Слои и модули",
-        "Редактор поддерживает 6 слоёв, 83 клавиши матрицы и один энкодер с действиями по часовой стрелке, против часовой стрелки и при нажатии. Выберите слой, затем клавишу или действие энкодера; для матрицы, энкодера, Combo и контекстов tap/down/up макросов действуют отдельные ограничения выбора кодов. Необязательные модули каталога: управление отчётами NKRO, One Shot, Space Cadet, Leader, Dynamic Macros, Mouse Keys, Auto Shift, блокировка GUI, замена модификаторов и индикаторы ОС.\n\nTap Dance и Key Overrides имеют по восемь типизированных записей только в профилях с соответствующей схемой. QMK Settings показывает активные объявленные ID; В beta.3 Auto Shift и QSID 4 доступны в Main и Typing; Main из beta.2 сохраняет прежний набор настроек. Доступность определяется точным образом, а не названием профиля или резервной областью.\n\nНеактивные сохранённые поля сохраняются. Dynamic Macros — временные записи сеанса, а не резервная копия устройства.",
-    ),
-    (
-        "Макросы и Combo",
-        "Доступно 16 макросов общим объёмом до 8192 байт. Текст — ASCII; поддерживаются коды макросов Vial 1–7. Для разблокировки редактирования выберите Unlock, затем удерживайте Esc и левый Ctrl 3 секунды.\n\nВ beta.3 доступно LT(layer, MCn): короткое нажатие запускает макрос 0–15, удержание включает слой 0–5. Выберите физическую клавишу, затем Спец → Macro → Удержание слоя / макрос по нажатию → L0–L5 → M0–M15. Оно недоступно для вращения энкодера, результата Combo и команд внутри макроса. У точных образов beta.2 эта возможность не появляется.\n\nПоддерживается до восьми двухклавишных Combo. Исходные клавиши должны быть разными обычными клавишами. В beta.3 результатом может быть Caps Word: выберите Спец → Caps Word в списке результатов Combo. Интервал задаётся активной настройкой; в alpha.3 он равен 40 мс. Разблокировка и запись начинаются только после явных действий.",
-    ),
-    (
-        "Подсветка и локальные палитры",
-        "Откройте Настройки → RGB. Встроенные эффекты выполняет клавиатура. Main, Game, Mmo и Creative поддерживают Direct для 82 светодиодов; у нажатия энкодера светодиода нет. Яркость ограничена 160. Сцены поддерживают до 16 слоёв, Solid/Gradient/Wave/Breathing/Rain, маски, непрозрачность, оси, периоды 250–60000 мс и 32 состояния отмены/повтора. Щелчок выбирает клавишу, Ctrl/Cmd добавляет её, Shift выбирает диапазон. Тихие часы ограничивают яркость по местному времени, в том числе через полночь.\n\nDirect v1 в beta.3 читает согласованную HSV-палитру и атомарно применяет целые кадры. Остановите воспроизведение и нажмите «Прочитать палитру Direct». Чтение не меняет выбранный режим, включение подсветки и EEPROM. «Сохранить direct-ram.json» записывает снимок в отдельный локальный файл. «Восстановить ОЗУ из direct-ram.json» проверяет файл, использует свежее поколение устройства, один раз применяет кадр и проверяет чтением. Эта операция не выбирает Direct, не включает RGB и не записывает EEPROM. При выключенном RGB читаются сохранённые в ОЗУ цвета.\n\nУспешный commit подтверждает логическую палитру ОЗУ; вывод на физические LED ещё может ожидаться. Точные образы beta.2 используют прежние пакеты без чтения палитры и атомарного применения. Название профиля не даёт им гарантий beta.3.\n\nСцены, Музыка и OpenRGB используют одного владельца устройства и очередь последнего кадра с консервативным пределом 10 кадров/с. Музыка использует готовый CAVA для системного звука или теста без захвата. Linux использует PulseAudio/PipeWire-Pulse, Windows — WASAPI loopback, macOS требует 14.2+ и разрешение. Переключения на микрофон нет. OpenRGB принимает локальный SDK 0/1 на 127.0.0.1.\n\nОстановка оставляет текущие цвета в ОЗУ. Выключение явно отправляет чёрный кадр. «Остановить и вернуть эффект» возвращает прежний встроенный режим или прочитанную палитру Direct beta.3 только в том же целостном сеансе. Ошибка, отключение, потеря владения и отменённый отправляемый кадр останавливают работу без повтора и автоматического восстановления.\n\nСворачивание не останавливает воспроизведение, пока работает GUI-процесс. Закрытие в помощник раскладки или выход прекращает захват и воспроизведение; повторное открытие их не запускает. Палитры ОЗУ, копии сохранённых настроек и локальные сцены — отдельные данные. Автозапуска и покадровой записи EEPROM нет. Интеграции с экраном и играми остаются следующим этапом.",
-    ),
-    (
-        "Офлайн-проекты",
-        "Режим --demo-ak820 открывает независимые примеры Main, Game, Mmo, Typing, Code, Pointer, Onehand, Creative, Shortcuts и Multios без поиска устройств. При переключении изменения остаются в памяти. Сохранение и открытие проекта используют .ak820project.json версии 2 с точной идентичностью релиза, каталога и образа.\n\nЭто проект примера, а не копия устройства. Для файлов beta.1 версии 1 нужна ручная миграция. Пресеты палитры RGB сохраняются отдельно.\n\nВне деморежима выбор в каталоге показывает возможности профиля и не меняет установленную прошивку.",
-    ),
-    (
-        "Файлы прошивки",
-        "Откройте «Файлы прошивки», выберите целевой профиль и укажите три локальных файла: подготовленную прошивку ровно 51 136 байт, текущий полный снимок 65 536 байт и личную OEM-копию восстановления 65 536 байт. Нажмите «Проверить файлы», чтобы проверить соответствие прошивки профилю и совместимость снимка с копией восстановления. В результате доступны хеши и сведения о файлах.\n\nУспешная проверка подтверждает только содержимое выбранных файлов: она не подтверждает, что снимок актуален или получен с подключённой клавиатуры. Для установки откройте «Установить прошивку»: это отдельный план с проверкой подключённого устройства и явным подтверждением. Не публикуйте личную OEM-копию восстановления.",
-    ),
-    (
-        "Резервные копии и предпросмотр восстановления",
-        "Откройте «Резервные копии», выберите папку, затем нажмите «Прочитать полный снимок» для проверенной клавиатуры beta.2 или beta.3 без ожидающих изменений. Приложение сверяет ответы с сохранёнными настройками. Если проверка не проходит или чтение отменено, оно останавливается без повтора.\n\nПолный снимок остаётся в памяти до нажатия «Сохранить новую копию»; сохранение создаёт отдельную папку и повторно проверяет копию. Файловые операции поддерживают Linux, macOS и Windows с гарантиями конкретной платформы. Восстановление запускается из неизменяемого предпросмотра и требует совпадающего свежего полного снимка, проверенной защитной копии и нового удержания Esc + левого Ctrl три секунды.\n\nКаждая разрешённая запись выполняется один раз и проверяется; затем проверяются полный ROM и настройки. При ошибке операция останавливается без повтора и автоматического отката. Сеанс только для чтения запрещает восстановление; остановленный RGB автоматически не возобновляется.\n\nСброс к настройкам выпуска проходит через тот же защищённый процесс и сохраняет неактивные и резервные данные. Удаление просмотренной копии требует отдельного подтверждения безвозвратного удаления. .entlayout — частичный снимок редактора, а не полная копия. .ak820project.json хранит офлайн-примеры. RGB-палитры и сцены — отдельные локальные файлы; временные RGB-цвета не входят в копию устройства.",
-    ),
-    (
-        "Установка прошивки и возврат OEM",
-        "Откройте «Установить прошивку», явно выберите устройство и папку защитных копий, затем встроенный профиль или точный поддерживаемый подготовленный файл. Для встроенной beta3 нужно разрешить предварительную версию. При наличии сети проверьте статус выпуска; без сети более поздний отзыв может быть неизвестен.\n\nПодготовка читает текущий полный образ. Сохранение настроек требует проверенного снимка и совместимого перехода; настройки по умолчанию выбираются явно. Проверьте суммы и влияние на настройки, затем нажмите «Начать прошивку».\n\nДля образов проекта потребуется новое удержание Esc + левого Ctrl. До стирания сохраняется проверенная защитная копия. Единственная попытка завершается проверкой полного ROM; при ошибке нет автоматического повтора или восстановления.\n\nПути сохранённых копий остаются видимыми и при ошибке. Откат OEM требует исходного закрытого снимка первого чтения, локальной записи этого приложения, того же USB-порта и непустого серийного номера; без доказанной принадлежности откат блокируется. Не публикуйте OEM-данные.\n\nФизическая установка и восстановление ещё не квалифицированы.\n\nОшибка хранилища, несовпадение проверочного чтения или неудачное начатое чтение настроек останавливает подготовку даже при выборе настроек по умолчанию. Перед новой подготовкой перечитайте и проверьте устройство. Новый OEM-сеанс использует явно выбранные настройки по умолчанию и проверенный полный ROM.",
-    ),
-    (
-        "Помощник раскладки OS",
-        "Откройте Меню → Настройки приложения, включите помощник OS и сопоставьте EN/RU обычную индикацию, выключение, включение или медленное дыхание. Неизвестная раскладка возвращает обычную индикацию; неподдерживаемый композитор Wayland не сообщает раскладку. Настройки хранятся на компьютере.\n\nПомощник уступает устройство другим операциям и прекращает обновление после ошибки. При включённом сворачивании в трей поддерживаемые оконные системы скрывают окно и сохраняют работу помощника; окно восстанавливается из трея. В Linux Wayland окно остаётся открытым: скрытие в трей пока не поддерживается. Выход из основного меню или трея, Ctrl+Q (также Cmd+Q) запрашивает полное завершение. --ak820-helper запускает помощник без GUI; свёрнутый автозапуск тоже использует включённый помощник.\n\nБез обновления временная индикация прошивки истекает за три секунды.",
-    ),
-    (
-        "Настройки приложения и обновления",
-        "Переключатель EN/RU в верхней навигации сразу меняет язык; выбор сохраняется. F1 или ? открывает эту офлайн-справку, в том числе без клавиатуры. Меню → Настройки приложения управляет конфигуратором на этом компьютере: язык, оформление, масштаб и обновления. Параметры помощника находятся на той же странице настроек приложения. Они не являются настройками клавиатуры и не входят в её резервные копии. Пункт «О программе → Обновления приложения» выполняет явную проверку.\n\nПо умолчанию предлагаются стабильные версии; предварительные версии требуют отдельного согласия. Проверка и загрузка ничего не устанавливают. Обновитель проверяет опубликованный индекс для шести платформ, размер и SHA256 файла, затем показывает путь и инструкции установки для пользователя.\n\nОн не запускает установщик и не отправляет команд клавиатуре. SHA256 сверяет целостность с опубликованными метаданными, но не является независимой подписью издателя. Офлайн-метаданные могут не учитывать более поздний отзыв.",
-    ),
-    (
-        "Подключение и ошибки чтения",
-        "При запросе явно выберите проводную AK820. Для операций приложение использует единственного владельца устройства; если HID занят Vial или другим конфигуратором, закройте его и повторите подключение кнопкой. Занятое, неоднозначное, неподдерживаемое устройство или образ не редактируются.\n\nПри тайм-ауте чтения, отключении или несогласованных данных сеанс прекращается, а редактирование остаётся недоступным до успешного нового чтения. Переподключитесь и заново проверьте состояние устройства. Ошибки не приводят к автоматическим повторам.\n\nОтсутствие необязательной поддержки QMK Settings — свойство профиля, а не само по себе ошибка соединения.",
-    ),
-    (
-        "Диагностика и восстановление",
-        "Если клавиатура отключилась во время операции, не считайте её успешной: подключитесь снова и перечитайте состояние. Ошибка записи настройки останавливает дальнейшие изменения; перед продолжением нажмите «Прочитать настройки снова». Если установка прошивки завершилась ошибкой, не запускайте прошивку повторно вслепую, не сбрасывайте клавиатуру и не начинайте автоматический откат.\n\nСохраните показанные пути защитных копий и используйте проверки восстановления установщика; откат OEM доступен только при наличии исходных локальных данных принадлежности. Если приложение не подключается, закройте другие HID-приложения и повторите подключение явно. При проблемах обновления используйте показанный путь загруженного пакета и инструкции платформы.\n\nНе публикуйте OEM ROM, снимки восстановления, резервные папки и макросы.",
-    ),
+// Each feature is described independently so that both the table of contents
+// and full-text search lead to the relevant instructions.
+const CONTENT: &[(&str, &str, &str, &str, &str)] = &[
+    ("supported-firmware", "Getting started", "С чего начать",
+     "For a first look, choose Open AK820 demo on the connection screen. A separate window opens with the standard layout. Click a key to change it or select layer 1 to see what Fn does. The demo never contacts a keyboard.\n\nFor the wired AK820, connect by USB. About the keyboard shows the detected version. This build recognizes only the matching beta.6 image. You can inspect its settings. Saving to the keyboard, backup, restore and firmware updates are unavailable for this build.",
+     "Нажмите «Открыть демо AK820» на экране подключения. В отдельном окне откроется стандартная раскладка. Щёлкните по клавише, чтобы изменить её действие. Перейдите на слой 1, чтобы увидеть назначения с Fn. Демо работает без доступа к клавиатуре.\n\nПодключите проводную AK820 по USB. В разделе «О клавиатуре» появится версия. Приложение распознаёт только соответствующую сборку beta.6. Её настройки можно посмотреть. Запись настроек в клавиатуру, резервное копирование, восстановление и обновление прошивки пока недоступны."),
+    ("read-write", "Reading and editing", "Чтение и редактирование",
+     "The layout on a connected keyboard is read-only. To try a change, open the demo and use Layout → Offline project. Save a local project before closing the demo.\n\nInput language settings and scene assignments belong to this computer. The OS indicator and temporary lighting use separate controls on a verified keyboard. They do not save a layout.",
+     "При подключении раскладка доступна для чтения. Чтобы попробовать изменения, откройте демо. Перед закрытием сохраните работу через «Раскладка → Офлайн-проект».\n\nПравила для языка ввода и подсветки программ хранятся на компьютере. На проверенной клавиатуре можно отдельно управлять индикатором OS и временной подсветкой. Эти действия не меняют сохранённую раскладку."),
+    ("layers-modules", "Keys, layers and encoder", "Клавиши, слои и энкодер",
+     "Select one of the six layers above the keyboard. Layer 0 is the base. In the standard layout Fn activates layer 1 while held. A transparent key uses the action from the next active layer below it. An empty key sends nothing. Layers 1 and 2 together activate layer 3.\n\nClick the knob to assign its press. Select either direction to change the turn action. Turning adjusts the volume by default. Hold Fn to rewind or fast-forward. The left and right arrow keys switch the displayed layer outside text fields and dialogs.",
+     "Выберите один из шести слоёв над клавиатурой. Слой 0 основной. В стандартной раскладке при удержании Fn включается слой 1. Прозрачная клавиша берёт действие с нижнего активного слоя, пустая ничего не отправляет. Слои 1 и 2 вместе включают слой 3.\n\nНажатие на ручку и повороты в обе стороны настраиваются отдельно. По умолчанию ручка меняет громкость, с Fn перематывает запись. Стрелками влево и вправо можно листать слои, когда курсор вне поля ввода и нет открытых диалогов."),
+    ("typing-actions", "Typing shortcuts", "Возможности набора",
+     "A tap/hold key sends its tap action on a quick press and a modifier or layer while held. Caps Word types a word in capitals: hold both Shift keys or quickly press left Shift twice. Repeat sends the last eligible key; Alternate Repeat sends its opposite for supported pairs.",
+     "Клавиша с двойным действием отправляет одно действие при коротком нажатии и включает модификатор или слой при удержании. Caps Word помогает набрать слово заглавными: удерживайте оба Shift или дважды быстро нажмите левый Shift. Repeat повторяет последнее подходящее нажатие, а Alternate Repeat отправляет обратное для известных пар."),
+    ("macros-combo", "Macros and Combo", "Макросы и комбо",
+     "Open Advanced → Macros. Choose a slot, add actions and assign the macro to a key. The 16 slots share 8192 bytes. Use ASCII for text. A physical key can run a macro on tap and activate a layer on hold.\n\nIn Advanced → Combo, choose two distinct basic keys and a result. There are eight slots. Results include media keys and Caps Word. Change the shared 40 ms interval in Key behavior.",
+     "В разделе «Дополнительно → Макросы» выберите ячейку, добавьте действия и назначьте макрос клавише. На 16 ячеек отведено 8192 байта. Для текста используйте ASCII. Одна клавиша может запускать макрос по нажатию и включать слой при удержании.\n\nВ разделе «Дополнительно → Комбо» выберите две разные обычные клавиши и результат. Доступно восемь комбо. Среди результатов есть мультимедийные клавиши и Caps Word. Общий интервал в 40 мс можно изменить в разделе «Поведение клавиш»."),
+    ("lighting-palettes", "Lighting and scenes", "Подсветка и сцены",
+     "Open Config → RGB. Built-in shows the keyboard effects. Try a reactive effect and click a key in the preview. In Scenes, pick a preset, select keys and click a color. Ctrl or Cmd adds or removes individual keys. Shift selects a range. The knob has no LED.\n\nLayers adds moving effects to a group of keys. Quiet hours limits brightness at night. Use Files to exchange scenes. The demo shows the result on screen. On a verified keyboard, Start plays your scene from the computer. Stop ends the stream. Stop and restore effect also returns to the previous built-in lighting when available.",
+     "Откройте «Настройки → RGB». На вкладке «Эффекты» выберите эффект с реакцией на нажатие и щёлкните по клавише на экране. На вкладке «Сцены» выберите заготовку, выделите клавиши и нажмите на цвет. Ctrl или Cmd меняет выделение одной клавиши, Shift выделяет диапазон. У ручки нет светодиода.\n\nВ «Слоях» можно добавить движение на части клавиатуры. «Ночной режим» ограничивает яркость по времени, «Файлы» позволяют обмениваться сценами. В демо виден результат на экране. С проверенной клавиатурой нажмите «Включить». Кнопка «Остановить» завершает передачу цветов. Чтобы сразу вернуть прежнюю подсветку, воспользуйтесь кнопкой «Остановить и вернуть эффект», когда она доступна."),
+    ("lighting-apps", "Lighting for apps and games", "Подсветка для программ и игр",
+     "In Config → RGB → Apps, choose a running application or enter its process name. Pick Game · WASD and click Assign. To use your own colors, choose From editor. Reassign the scene to update its saved copy after editing.\n\nUse In the app and Desktop to compare the two looks in the demo. On a verified keyboard, click Start and bring the game to the foreground. Switching away or closing it brings back the desktop scene. If the active app cannot be identified, the desktop scene stays on. Up to 16 apps can have assignments.",
+     "Откройте «Настройки → RGB → Программы». Выберите запущенную программу или введите имя процесса. Выберите «Игра · WASD» и нажмите «Назначить». Для своих цветов выберите «Из редактора». Если потом измените сцену в редакторе, заново сохраните её для программы.\n\nВ демо сравните варианты «В программе» и «Рабочий стол». На проверенной клавиатуре нажмите «Включить» и перейдите в игру. Если свернуть игру, закрыть её или перейти в другое окно, вернётся обычная сцена. Она же останется, если система не сообщит активное окно. Можно настроить до 16 программ."),
+    ("lighting-music", "Music and system audio", "Музыка и светомузыка",
+     "Open Config → RGB → Music. Choose a pattern and colors. Use the test signal to adjust the preview. For sharper beats, reduce smoothing. If the bars barely move, turn on auto gain or increase sensitivity.\n\nStart uses the computer’s audio output through CAVA on supported systems. Stop ends capture. Audio stays on the computer and is never recorded. The demo always uses a test signal.",
+     "Откройте «Настройки → RGB → Музыка». Выберите рисунок и цвета. Посмотрите результат на тестовом сигнале. Чтобы подсветка чётче реагировала на удары, уменьшите сглаживание. Если полосы почти не двигаются, включите автоусиление или увеличьте чувствительность.\n\nКнопка «Включить» подключает системный звук через CAVA на поддерживаемых системах. «Остановить» завершает захват. Звук остаётся на компьютере и не записывается. В демо всегда используется тестовый сигнал."),
+    ("lighting-openrgb", "Receive colors from OpenRGB clients", "Цвета из других программ через OpenRGB",
+     "In Config → RGB → OpenRGB, select the port and click Receive colors. In the OpenRGB SDK client on this computer, enter the address and port shown. One client at a time can set the whole keyboard or individual LEDs. Stop closes the connection and the port.\n\nIn the demo, choose Whole keyboard or Single key to try a color. The demo does not open a port.",
+     "Откройте «Настройки → RGB → OpenRGB», выберите порт и нажмите «Принимать цвета». Укажите показанные адрес и порт в программе с поддержкой OpenRGB SDK на этом компьютере. Одновременно подключается одна программа. Она может задать цвета всей клавиатуры или отдельных клавиш. Кнопка «Остановить» закрывает соединение и порт.\n\nВ демо можно выбрать «Вся клавиатура» или «Одна клавиша» и попробовать передачу цвета без открытия порта."),
+    ("offline-projects", "Local projects", "Локальные проекты",
+     "Open Layout → Offline project in the demo. Use Save to create a new .ak820project.json file. Choose a fresh name each time. Use Open to return to the saved layout. Undo is available after loading a project.\n\nA local project holds the keymap, encoder directions, macros, advanced actions and key behavior. The editor accepts only matching version 3 projects. Keep the file private if it contains personal macros. RGB scenes use separate files.",
+     "В демо откройте «Раскладка → Офлайн-проект». Нажмите «Сохранить» и укажите новое имя файла .ak820project.json. Чтобы вернуться к работе, нажмите «Открыть». Загрузку проекта можно отменить.\n\nПроект содержит раскладку, действия ручки, макросы, дополнительные действия и настройки поведения клавиш. Редактор открывает только подходящие проекты версии 3. Если в файле есть личные макросы, храните его в надёжном месте. Для сцен RGB используются отдельные файлы."),
+    ("firmware-files", "Firmware files", "Файлы прошивки",
+     "About the keyboard checks which firmware matches the device. Renaming a file or choosing a similar image cannot enable installation. The app does not offer a file picker for firmware.",
+     "Приложение проверяет, какое обновление подходит именно этой клавиатуре. Результат виден в разделе «О клавиатуре». Переименование файла не изменит результат проверки. Выбирать файл прошивки вручную не требуется."),
+    ("backups-restore", "Backup and restore", "Резервная копия и восстановление",
+     "Backup, restore and reset are unavailable for this build. A local project holds editable settings. An RGB scene stores lighting on this computer. Neither restores the entire keyboard.",
+     "Резервное копирование, восстановление и сброс для этой сборки недоступны. Локальный проект хранит редактируемые настройки, а сцена — подсветку. Восстановить из них всё содержимое клавиатуры нельзя."),
+    ("firmware-install-recovery", "Updating the keyboard", "Обновление клавиатуры",
+     "Open About the keyboard. When a matching update is available, click Update once. When prompted, hold Esc and left Ctrl together for three seconds. Keep the keyboard connected until verification finishes. An earlier unlock does not confirm the update.\n\nNo update is approved for the current build. If the button is absent, there is nothing to install.",
+     "Откройте «О клавиатуре». Когда появится подходящее обновление, нажмите «Обновить». Дождитесь подсказки и удерживайте Esc и левый Ctrl одновременно три секунды. Не отключайте клавиатуру до конца проверки. Предыдущая разблокировка для обновления не подходит.\n\nСейчас для этой сборки нет разрешённого обновления. Если кнопки нет, устанавливать ничего не нужно."),
+    ("os-layout-helper", "Input language indicator", "Индикатор языка ввода",
+     "Open Config → Input language. Switch between English and Russian and watch the first row. If it changes, enable the OS light. Try off for English and breathing for Russian. The app follows the system input language while running. The C and W lights work independently.\n\nIf the first row says Unavailable, check which language is active. The app needs a supported system source. Linux uses X11, KDE or GNOME with IBus. On Wayland a supported desktop service is required. Other languages leave the keyboard in control. Without updates, the keyboard resumes control within three seconds.",
+     "Откройте «Настройки → Язык ввода». Переключитесь между английским и русским и проверьте первую строку. Если язык меняется, включите индикатор OS. Например, для английского оставьте его погашенным, для русского выберите пульсацию. Помощник отслеживает язык, пока приложение работает. Индикаторы C и W работают независимо.\n\nЕсли в первой строке «Недоступен», проверьте текущий язык и сеанс системы. В Linux доступны X11, KDE и GNOME с IBus. Для Wayland нужна поддерживаемая служба рабочего стола. При выборе другого языка индикатором управляет клавиатура. Когда приложение перестаёт передавать язык, клавиатура снова управляет индикатором через три секунды."),
+    ("application-settings-updates", "Application settings", "Настройки приложения",
+     "Open Config → App settings to change the interface language, theme or scale. Config → Input language controls the OS light independently of the interface language. F1 opens this help. Use the search field to find a function in the current language.",
+     "Откройте «Настройки → Настройки приложения», чтобы выбрать язык интерфейса, тему и масштаб. В разделе «Настройки → Язык ввода» отдельно настраивается индикатор OS. Клавиша F1 открывает эту справку. Введите название функции в строке поиска."),
+    ("connection-read-errors", "Connection and read errors", "Подключение и ошибки чтения",
+     "Check the USB cable and select the keyboard again. If a read fails or times out, stop the operation and inspect the message. An unknown identity cannot be treated as a supported device.",
+     "Проверьте USB-кабель и снова выберите клавиатуру. При ошибке или тайм-ауте чтения остановите операцию и изучите сообщение. Неизвестное устройство нельзя считать поддерживаемым."),
+    ("troubleshooting-recovery", "Troubleshooting", "Решение проблем",
+     "If an operation reports a storage fault or mismatched readback, stop. Do not blindly retry, reset or restore. Offline results do not prove physical behavior.",
+     "При ошибке хранилища или несовпадении проверочного чтения остановитесь. Не повторяйте операцию, не сбрасывайте и не восстанавливайте устройство вслепую. Офлайн-проверки не подтверждают работу на устройстве."),
+    ("feature-nkro", "NKRO reports", "Отчёты NKRO",
+     "NKRO allows more simultaneous keys when the host supports it. Boot protocol uses 6KRO. See NKRO control for switching during a session.",
+     "NKRO позволяет передавать больше одновременных нажатий, если компьютер поддерживает этот режим. Boot-протокол использует 6KRO. Переключение описано в теме «Управление NKRO»."),
+    ("feature-grave-escape", "Grave Escape", "Grave Escape",
+     "Assign Grave Escape to a physical key. It sends Esc normally and Grave with Shift or GUI by default. To change the modifier rules, open Advanced → Key behavior → Esc and Caps Word. The input language determines the printed character.",
+     "Назначьте Grave Escape обычной клавише. По умолчанию она отправляет Esc, а с Shift или GUI — обратную кавычку. Правила для модификаторов меняются в разделе «Дополнительно → Поведение клавиш → Esc и Caps Word». Итоговый символ зависит от языка ввода."),
+    ("feature-vialrgb-direct", "Direct colors", "Цвета Direct",
+     "Direct carries a complete frame of 82 HSV colors in temporary memory. Brightness is capped at 160. Reading the palette leaves the current effect as it is. Save a palette to keep the colors on your computer. A palette captures one frame. A scene also includes the layers and animation.",
+     "В режиме Direct компьютер передаёт сразу 82 цвета HSV. Верхняя граница яркости — 160. Кадр хранится во временной памяти. При чтении палитры текущий эффект продолжает работать. Чтобы оставить цвета на компьютере, сохраните палитру. В ней будет один кадр. Сцена сохраняет также слои и анимацию."),
+    ("feature-tap-dance", "Tap Dance", "Tap Dance",
+     "In Advanced → Tap Dance, choose one of eight entries and assign supported actions for taps, holds or repeated taps. Assign that entry to a physical key. Changes can be explored in a local project.",
+     "В разделе «Дополнительно → Tap Dance» выберите одну из восьми записей и задайте доступные действия для нажатия, удержания и повторных нажатий. Назначьте запись физической клавише. Изменения можно изучать в локальном проекте."),
+    ("feature-key-overrides", "Key Overrides", "Переопределения клавиш",
+     "In Advanced → Key Overrides, choose one of eight rows, a trigger, modifiers, layers and a replacement. The replacement applies only when its conditions match. Available keys are limited; edit locally while device writes are unavailable.",
+     "В разделе «Дополнительно → Key Overrides» выберите одну из восьми строк, исходную клавишу, модификаторы, слои и замену. Замена действует только при совпадении условий. Набор клавиш ограничен; пока запись недоступна, редактируйте локально."),
+    ("feature-qmk-settings", "Key behavior and timing", "Поведение клавиш и интервалы",
+     "Open Advanced → Key behavior. The default intervals are 40 ms for Combo, 200 ms for tap or hold, 175 ms for Auto Shift and 300 ms for Leader. The Combo editor shares its interval with this page.\n\nUse Esc and Caps Word to choose English or Russian word rules. This does not switch the computer’s input language. Some Vial clients label this option Permissive Hold. Avoid saving or resetting it there.",
+     "Откройте «Дополнительно → Поведение клавиш». Стандартные интервалы для комбо — 40 мс, для нажатия и удержания — 200 мс, для Auto Shift — 175 мс, для Leader — 300 мс. Интервал комбо можно изменить и в самом редакторе комбо.\n\nВ разделе «Esc и Caps Word» выберите русские или английские правила для слов. Язык ввода на компьютере останется прежним. В некоторых версиях Vial эта настройка называется Permissive Hold. Не сохраняйте и не сбрасывайте её там."),
+    ("feature-mac-pc", "Mac/PC mode", "Режим Mac/PC",
+     "Assign the Mac/PC action to a key to swap left and right Alt/GUI mappings for the session. It does not detect the computer, change the function row or reproduce a complete Mac layout.",
+     "Назначьте клавише действие Mac/PC для обмена левых и правых Alt/GUI в текущем сеансе. Режим не определяет компьютер, не меняет ряд функциональных клавиш и не воспроизводит полную раскладку Mac."),
+    ("feature-os-indicators", "OS indicator", "Индикатор OS",
+     "Open Config → Input language and enable the indicator. Choose its behavior for English and Russian. The application supplies the language; the keyboard does not detect it. Without updates the temporary override expires after three seconds.",
+     "Откройте «Настройки → Язык ввода» и включите индикатор. Выберите его поведение для английского и русского языка. Язык сообщает приложение; клавиатура сама его не определяет. Без обновлений временное управление истекает через три секунды."),
+    ("feature-leader", "Leader", "Leader",
+     "Assign Leader to a physical key. Press it, then one basic selector within 300 ms by default to run a saved Vial macro. For example, Leader then 1 runs macro 0; 1–9 select macros 0–8, 0 selects 9, and A–F select 10–15. It uses one prefix and one selector; an encoder or virtual action cannot be the prefix.",
+     "Назначьте Leader физической клавише. Нажмите её, затем одну обычную клавишу выбора в течение 300 мс по умолчанию, чтобы запустить сохранённый макрос Vial. Например, Leader затем 1 запускает макрос 0; 1–9 выбирают макросы 0–8, 0 выбирает 9, A–F — 10–15. Используются один префикс и одна клавиша выбора; энкодер и виртуальное действие не могут быть префиксом."),
+    ("feature-nkro-control", "NKRO control", "Управление NKRO",
+     "Assign an NKRO control action to switch between NKRO and 6KRO. The change lasts for the session and clears held keys and pending actions when switching.",
+     "Назначьте действие управления NKRO для переключения между NKRO и 6KRO. Режим действует в текущем сеансе; переключение сбрасывает удерживаемые клавиши и ожидающие действия."),
+    ("feature-one-shot", "One Shot modifiers", "Одноразовые модификаторы One Shot",
+     "Assign a One Shot modifier, tap it, then press the key that needs the modifier. You need not hold both together. Only modifiers are supported: no One Shot layers, locking or tap-toggle. The default timeout is unlimited.",
+     "Назначьте одноразовый модификатор One Shot, нажмите его, затем нужную клавишу. Удерживать их вместе не требуется. Поддерживаются только модификаторы: одноразовых слоёв, блокировки и tap-toggle нет. По умолчанию время ожидания не ограничено."),
+    ("feature-space-cadet", "Space Cadet", "Space Cadet",
+     "Assign a Space Cadet action to a physical key. Tap sends a parenthesis or Enter; hold acts as Shift. These actions use tap/hold timing and cannot be Combo inputs.",
+     "Назначьте Space Cadet физической клавише. Короткое нажатие отправляет скобку или Enter, удержание работает как Shift. Действия используют интервал нажатия/удержания и не могут быть входами Combo."),
+    ("feature-mouse-keys", "Mouse Keys", "Управление мышью с клавиатуры",
+     "Assign mouse movement, wheel or button actions to keys. Hold a movement or button key to use it; release it to stop. Cursor and wheel timing is fixed in this implementation.",
+     "Назначьте клавишам движение указателя, прокрутку или кнопки мыши. Удерживайте клавишу движения или кнопки и отпустите её для остановки. Интервалы указателя и прокрутки фиксированы."),
+    ("feature-auto-shift", "Auto Shift", "Auto Shift",
+     "Auto Shift starts off. To try it in a local project, open Advanced → Key behavior → Auto Shift. Turn it on and select the groups of keys it should affect. Hold a supported key for 175 ms by default to send its shifted character.\n\nAS_ON, AS_OFF and AS_TOGG change Auto Shift for the current keyboard session.",
+     "По умолчанию Auto Shift выключен. В локальном проекте откройте «Дополнительно → Поведение клавиш → Auto Shift». Включите функцию и выберите группы клавиш. Удержание подходящей клавиши отправляет символ с Shift. Стандартный порог — 175 мс.\n\nДействия AS_ON, AS_OFF и AS_TOGG позволяют управлять Auto Shift до перезапуска клавиатуры."),
+    ("feature-gui-lock", "GUI lock", "Блокировка GUI",
+     "Assign GUI lock to a key and use it to suppress or restore GUI modifier output for the session. The W indicator pulses while locked unless a higher layer takes priority. It starts unlocked.",
+     "Назначьте клавише блокировку GUI и используйте её для отключения или возврата модификатора GUI на время сеанса. При блокировке индикатор W пульсирует, если его не перекрывает более высокий слой. Изначально блокировка выключена."),
+    ("feature-ctrl-gui-swap", "Ctrl/GUI swap", "Обмен Ctrl и GUI",
+     "Assign Ctrl/GUI swap to a key to exchange left and right Ctrl and GUI mappings for the session. It does not change the computer's layout or save a permanent Magic setting.",
+     "Назначьте клавише обмен Ctrl и GUI, чтобы поменять местами левые и правые Ctrl и GUI на время сеанса. Это не меняет раскладку компьютера и не сохраняет постоянную настройку Magic."),
+    ("feature-dynamic-macros", "Dynamic Macros", "Временные макросы",
+     "Assign the Dynamic Macro record, stop and play actions to keys. Use DM_REC1 or DM_REC2 to start, DM_RSTP to stop, and DM_PLY1 or DM_PLY2 to play. Starting a recording replaces that slot. Two RAM slots hold up to 16 completed taps each; restarting clears them. These are separate from the 16 saved Vial macros.",
+     "Назначьте клавишам запись, остановку и воспроизведение Dynamic Macro. DM_REC1 или DM_REC2 начинает запись, DM_RSTP останавливает её, DM_PLY1 или DM_PLY2 воспроизводит. Новая запись заменяет содержимое выбранной ячейки. Две записи в ОЗУ содержат до 16 завершённых нажатий каждая и очищаются при перезапуске. Они не связаны с 16 сохранёнными макросами Vial."),
 ];
 
 #[cfg(test)]
-mod topic_tests {
+mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
-    fn every_current_feature_has_bilingual_topic_and_real_profile_list() {
-        let en = topics(Language::English);
-        let ru = topics(Language::Russian);
-        assert_eq!(
-            en.len(),
-            13 + crate::app::ak820_beta1_profiles::module_descriptions()
-                .features
-                .len()
-        );
-        assert_eq!(ru.len(), en.len());
-        let en_ids: BTreeSet<_> = en.iter().map(|topic| topic.id.as_str()).collect();
-        let ru_ids: BTreeSet<_> = ru.iter().map(|topic| topic.id.as_str()).collect();
-        assert_eq!(en_ids.len(), en.len());
-        assert_eq!(en_ids, ru_ids);
-        for feature in &crate::app::ak820_beta1_profiles::module_descriptions().features {
-            let id = format!("feature-{}", feature.id);
-            let en_topic = en.iter().find(|topic| topic.id == id).unwrap();
-            let ru_topic = ru.iter().find(|topic| topic.id == id).unwrap();
-            assert!(en_topic.body.contains("Available in profiles:"));
-            assert!(en_topic.body.contains("Limits:"));
-            assert!(ru_topic.body.contains("Доступно в профилях:"));
-            assert!(ru_topic.body.contains("Ограничения:"));
-            assert_ne!(en_topic.body, ru_topic.body);
+    fn current_modules_have_bilingual_searchable_help() {
+        for language in Language::ALL {
+            let topics = topics(language);
+            for id in crate::ak820_current::MODULES {
+                let topic = topics
+                    .iter()
+                    .find(|topic| topic.id == format!("feature-{id}"))
+                    .unwrap();
+                assert!(!topic.title.is_empty() && topic.body.len() > 40, "{id}");
+            }
+            assert_eq!(
+                topics
+                    .iter()
+                    .filter(|topic| topic.id.starts_with("feature-"))
+                    .count(),
+                17
+            );
+            let all = topics
+                .iter()
+                .map(|t| format!("{} {}", t.title, t.body))
+                .collect::<String>()
+                .to_lowercase();
+            assert!(!all.contains("beta.3") && !all.contains("beta.5"));
+            assert!(!all.contains("profiles") && !all.contains("профил"));
+        }
+    }
+
+    #[test]
+    fn new_paths_and_sources_are_searchable_in_both_languages() {
+        for (en, ru, expected) in [
+            (
+                "Open AK820 demo",
+                "Открыть демо AK820",
+                "supported-firmware",
+            ),
+            ("Game WASD", "Игра WASD", "lighting-apps"),
+            ("system audio", "светомузыка", "lighting-music"),
+            ("OpenRGB port", "OpenRGB порт", "lighting-openrgb"),
+            (
+                "Auto Shift starts off",
+                "Auto Shift выключен",
+                "feature-auto-shift",
+            ),
+            (
+                "key behavior 40",
+                "Поведение клавиш 40",
+                "feature-qmk-settings",
+            ),
+            ("Update Ctrl", "Обновить Ctrl", "firmware-install-recovery"),
+        ] {
+            for (lang, words) in [(Language::English, en), (Language::Russian, ru)] {
+                let content = topics(lang);
+                assert!(
+                    matching_topics(content, words)
+                        .iter()
+                        .any(|&i| content[i].id == expected),
+                    "{expected} in {words}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn candidate_limits_are_visible() {
+        for language in Language::ALL {
+            let all = topics(language)
+                .iter()
+                .map(|t| t.body.as_str())
+                .collect::<String>();
+            for limit in ["8192", "175", "300", "82"] {
+                assert!(all.contains(limit));
+            }
+            assert!(all.contains("Permissive Hold"));
         }
     }
 }

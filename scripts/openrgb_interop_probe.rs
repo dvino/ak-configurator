@@ -1,6 +1,9 @@
 // Offline-only original-client probe. Build directly with rustc and the existing
-// serde/serde_json rlibs; see scripts/test_openrgb_interop.py. Never opens HID.
+// serde/serde_json/anyhow/tempfile rlibs; see scripts/test_openrgb_interop.py. Never opens HID.
 #![allow(dead_code)]
+#[path="../src/runtime_safety.rs"]
+mod runtime_safety;
+pub(crate) use runtime_safety::isolated as isolated_runtime;
 #[path = "../src/ak820_openrgb_bridge.rs"]
 mod ak820_openrgb_bridge;
 #[path = "../src/ak820_rgb.rs"]

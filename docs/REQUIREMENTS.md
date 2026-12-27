@@ -4,15 +4,15 @@
 
 **Status:** agreed requirements for future work
 
-**Version:** 0.9
+**Version** 1.0
 
-**Date:** 2026-11-01
+**Date** 2026-12-26
 
-This document sets requirements for AK Configurator, maintained in the separate `dvino/ak-configurator` repository. It reuses Entropy, whose pinned upstream source is [5b222b5d6349fb351f53b36c66169095b3039fc1](https://github.com/ergohaven/entropy/tree/5b222b5d6349fb351f53b36c66169095b3039fc1). AK820 firmware remains in `dvino/ak820`. It does not confirm that these features have been implemented or authorize operations on a physical keyboard. Current source files, built artifacts, and installed firmware are checked separately.
+This document sets requirements for AK Configurator, maintained in the separate `dvino/ak-configurator` repository. It reuses Entropy, whose pinned upstream source is [48c109128f7111664247f1164543fd379718fee3](https://github.com/ergohaven/entropy/tree/48c109128f7111664247f1164543fd379718fee3). AK820 firmware remains in `dvino/ak820`. It does not confirm that these features have been implemented or authorize operations on a physical keyboard. Current source files, built artifacts, and installed firmware are checked separately.
 
 The native desktop configurator is the first milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
 
-**Owner-authorized alpha exception, 2026-11-04:** For the public Windows preview `v0.1.0-alpha.1` only, the release-blocking acceptance criterion in AKW-001 is deferred. The preview must disclose that complete keyboard configuration is not available, non-Windows packages (if offered) are experimental and unqualified, and interactive ARM use and physical keyboard behavior have not been verified. AKW-001 remains unmet; this exception does not waive exact device/image identity, authorization, settings-write or restore restrictions, firmware-operation gates, or any other device-safety requirement. All other requirements remain in force.
+The active scope is one exact beta.6 candidate. Website, first OEM installation and recovery requirements describe separate work. The previous Windows preview remains historical. Current evidence belongs in [status](STATUS.md).
 
 ## 1. Goal and scope
 
@@ -24,15 +24,15 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **Acceptance:** flashing is available only for the listed model and a confirmed revision. An unknown device or protected area blocks the write and explains why.
 
-**AKW-003 · Web/Desktop.** The configurator must support exact AK820 profile image contracts and must not infer write or installation authority from catalog membership. Beta.5 is the default installer target only after its final release inputs are pinned and verified. Permitted beta.5 transitions are beta.4/4.1→beta.5 and beta.5→beta.5; beta.3→beta.5 and unknown sources are denied. Beta.4.1 and beta.3 remain explicit legacy targets. Flashing requires explicit prerelease opt-in and exact catalog/matrix/per-image IHX and packed-CODE bindings. Hardware validation remains false, while saved-settings writes and restore remain unavailable. Exact beta.5 QS record v3 and QSID 23 are read-only recognition requirements; catalog transitions never authorize settings restore. Profiles are selected as complete images; there is no all-module image, arbitrary module switching, or compilation on demand.
+**AKW-003 · Web/Desktop.** Support one exact wired AK820 beta.6 build, `main` with all 17 modules. There is no profile selector, compilation on demand or compatibility with earlier images, projects or backups. Catalog membership and a matching version string do not grant any device permissions.
 
-**Acceptance:** profile membership, limits and measured resources agree with the firmware matrix and module descriptions. Catalog availability, release approval, standalone-installer inclusion, settings support and companion installation support are shown separately. Legacy beta.2 standalone-installer coverage does not establish beta.3 admission, companion installation or physical qualification. A profile name or a successful offline test does not enable writes.
+**Acceptance** Check public defaults, limits and modules against the exact compiled source. Track identity, release status, runtime commands, saved writes, backup, restore, installation and physical tests separately. Unknown identity or a missing permission blocks the corresponding operation.
 
 **AKW-004 · Foundation.** Reuse Entropy as the foundation in the separate configurator repository. Develop and stabilize its native Rust application first. Begin browser/WebAssembly feasibility and implementation only after the desktop editor is reasonably working. Demonstrate browser feasibility before promising browser flashing. Keep any alternative as a separate future decision if Entropy cannot meet a required need; do not silently switch foundations.
 
 **Acceptance:** record the pinned upstream revision, local changes, license, feature coverage, and evidence for native and browser feasibility.
 
-**AKW-005 · Interface.** Keep the selected foundation's interface and prioritize feature completeness. Redesign the interface separately. All features and help are available in Russian and English.
+**AKW-005 · Interface.** Use Entropy menus, keyboard diagram, editors and visual style. Avoid duplicate controls, profile selection and manual installation planning. Put one **Update** action in device details when an approved update is available. All features and help are available in Russian and English.
 
 **Acceptance:** switching RU/EN changes all user-facing labels and help, and the selection is remembered. On first launch, the browser or operating-system language selects the language for its target.
 
@@ -58,9 +58,9 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **Acceptance:** after a disconnect, the interface does not show success or continue without a new check and confirmation.
 
-**AKW-015 · Image contract.** Join the beta.3 capability catalog, firmware matrix and RU/EN module descriptions by stable IDs and exact IHX identity. Preserve configuration, schema, enabled modules, table counts, active QMK Settings IDs, keycode source restrictions, settings identity and allowed transitions. Distinguish the linked CODE-window fingerprint from permanent packed CODE SHA256 over `[0x2800, 0xC700)`. Only a separately trusted exact packed identity can authorize settings matching; missing identity blocks mutation while leaving catalog preview available.
+**AKW-015 · Image contract.** Bind the beta.6 capabilities, matrix and bilingual help by stable IDs and exact IHX identity. Preserve the configuration, schema `0x082003`, settings record v3, modules, table counts, active settings IDs, action restrictions and explicit transition policy. Distinguish the linked fingerprint from SHA256 of packed CODE over `[0x2800, 0xC700)`. Matching settings requires an independently checked packed identity.
 
-**Acceptance:** fixtures reject mismatched catalogs, duplicate or unknown contract fields, missing/changed image identity, unsupported modules and invalid transitions. Runtime data is not inferred from a profile title. All ten profiles can be selected in the offline editor without selecting a device or changing its active image.
+**Acceptance** Reject mismatches, duplicate and unknown fields, missing identity, unsupported modules and invalid transitions. The offline example opens without a device and cannot change the active image.
 
 ## 3. Settings and help
 
@@ -80,27 +80,27 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **Acceptance:** after caching, the editor and help open offline. Availability of a new release offline is not promised.
 
-**AKW-024 · Profile editors.** Expose the common layer, matrix, encoder, macro, Combo and RGB controls and all actions supported by the selected exact image. Preserve source restrictions: physical matrix, encoder, Combo and macro tap/down/up are distinct contexts. Beta.3 Combo supports two distinct ordinary-key triggers and CapsWord as a result. The `LT(layer0..5, MC0..15)` selector appears in the Macro UI group but the action is valid only on the physical matrix, not inside a macro stream or on an encoder; beta.2 remains separate. Optional modules are controlled by the image contract, including NKRO control, One Shot, Space Cadet, Leader, Dynamic Macros, Mouse Keys, Auto Shift, GUI lock, modifier swaps and OS indicators. Tap Dance and Key Overrides each have eight typed entries only in their matching schema03 profiles. QMK Settings exposes active advertised IDs in each exact profile contract. For beta.3, AutoShift QSID 4 is active in Main and Typing; beta.2 Main remains unchanged. Reserved storage never enables a control.
+**AKW-024 · Editors.** Expose all supported actions for six layers, 83 positions, both knob directions, 16 macros, RGB, eight two-key combos, eight Tap Dance entries, eight Key Overrides and ten QMK settings. Distinguish the matrix, encoder, macro events, combo triggers and outputs, dances and overrides. Allow `LT(layer, MCn)` on physical keys only. Use two distinct ordinary combo triggers. Support permitted media and Caps Word outputs.
 
-**Acceptance:** match the exact firmware source and image contract selected by the catalog. Beta.2 compatibility remains a separate legacy path; beta.3 uses its own profile capabilities and explicit transitions. Validate ranges, reserved bytes, CRC, defaults and per-entry terms before writing. Typed setters verify ACK, getter and complete NVM readback including adjacent bytes. Unchanged effective defaults preserve blank storage. Temporary Dynamic Macros, session modes and VialRGB Direct colors are identified as volatile. Unsupported controls remain unavailable in both the editor and key picker.
+**Acceptance** Validate ranges, reserved bytes, CRC, defaults and per-entry terms before writing. Require acknowledgment, getter and full NVM readback including neighbors for persistent setters. Preserve blank storage for unchanged effective defaults. Mark session modes, Dynamic Macros and Direct colors as temporary. Reserved storage never enables a control.
 
-**AKW-025 · Desktop RGB.** The companion provides a physical keyboard lighting editor with individual-key and group selection, color/brightness controls and local presets. Add native effects, music visualization, useful host indicators, game events and optional OpenRGB SDK interoperability in the phases defined in [RGB-PLAN.md](RGB-PLAN.md). Prefer complete existing open-source components and compatible plugins over new audio analysis or general effects engines. Manage bundled components from the configurator so ordinary keyboard lighting does not require launching several applications. Use the existing VialRGB protocol and one HID owner; SDK networking does not replace image verification. Direct mode is available only on profiles that advertise it.
+**AKW-025 · Desktop RGB.** Provide a [lighting editor](RGB-PLAN.md) on the keyboard diagram, per-key and group painting, local scenes, built-in effects, quiet hours, foreground app rules with a gaming preset, music and optional local OpenRGB control. Reuse an existing audio analyzer. Start capture and listening only on request. The game workflow must work with a normal application and return to the desktop scene on focus loss or exit. No game-specific events are required for this workflow.
 
-**Acceptance:** validate all 82 LED mappings and exclude the unlit encoder press. Keep 83 key positions distinct from LED count. Bound HSV V to 160, reads to seven LEDs and write chunks to eight LEDs. Local presets, acknowledged RAM commit, readback, volatile `direct-ram.json` save/restore and persistent settings are separate states. Beta.3 provides a Direct getter and atomic full-frame RAM commit; neither implies NVM persistence or physical LED scan qualification. No per-frame NVM writes. Audio/screen capture is local and opt-in; actual game events require a supported event source. Unknown external input and a device error cannot bypass fail-stop or operation ownership.
+**Acceptance** Verify 82 LEDs, exclude the encoder press and bound HSV V to 160. Read up to seven and write up to eight LEDs per chunk under one HID owner. Check the volatile full-frame commit by readback. Never save a frame to NVM. Keep presets, RAM palettes and persistent settings distinct. Stop on invalid input or device failure.
 
 ## 4. Releases and image compatibility
 
-**AKW-030 · Web/Desktop.** Release, feature, help, and change description data come from published project materials. By default, the latest stable, non-revoked release is offered. Pre-releases appear behind a separate checkbox; if there is no stable release yet, installing a pre-release requires that checkbox to be enabled. Checking for an update does not start installation.
+**AKW-030 · Web/Desktop.** Use verified project metadata for the supported release, changes, help and features. Show the beta label. Checking for an update must never begin installation.
 
 **Acceptance:** user-visible changes and their effect on settings are shown separately before installation. Installation starts only after a user action.
 
-**AKW-031 · Web/Desktop.** Earlier non-revoked versions are available, with settings compatibility checked. A known revoked file is blocked even when selected manually. When online, the site reports if the installed version has been revoked. Offline, it uses the latest saved information, and a later revocation may be unknown.
+**AKW-031 · Web/Desktop.** Reject older, unknown and revoked versions. Remember the most recent known revocation state locally. A missing or stale observation cannot establish new permissions.
 
 **Acceptance:** a revoked file cannot be installed. Offline status is not presented as a current revocation check.
 
-**AKW-032 · Web/Desktop.** A custom build is accepted only in the project format. The format, model, addresses, checksums, and protected areas are checked. A damaged, incompatible, or unverifiable file is blocked without a way to bypass the block. A warning that the project has not checked a build does not replace these checks or make the build official.
+**AKW-032 · Web/Desktop.** Choose the single approved target internally. Do not accept custom images, paths or unchecked packages from the user or a client. Verify format, model, addresses, hashes and protected areas.
 
-**Acceptance:** the exact selected file is checked; information about its features and settings applies to that file. If settings are incompatible, the user is offered a backup and default values.
+**Acceptance** Reject changed bytes and missing compatibility before any destructive step.
 
 **AKW-033 · Web/Desktop.** All files needed for flashing are fully downloaded and checked before erase. No internet connection is needed to finish afterward. IHX, CODE, full ROM, and package hashes remain separate values; IHX is not presented as a ready ROM.
 
@@ -108,7 +108,7 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **AKW-034 · Catalog.** The editor, help, backup checks, compatibility checks, and release process use one catalog. It contains a registry of features and modules, plus a catalog of exact images with model, confirmed revision, settings schema, features, compatible transitions, release status, and file hashes. Stability, project verification, and revocation are separate properties.
 
-**Acceptance:** CI checks the catalog against release files. The latest version is selected with pre-releases taken into account, not only from the moving `releases/latest` link. A manifest asserts identity but does not replace checking the actual CODE.
+**Acceptance** Check the catalog against the actual release files and compiled policy. A moving tag or manifest cannot replace verification of the actual CODE.
 
 ## 5. Settings backups and OEM firmware
 
@@ -118,9 +118,9 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **AKW-041 · Web/Desktop.** A backup can be downloaded, imported from a local file, viewed, restored, or deleted. Before import, the changes are summarized and the current state is backed up. “Undo settings import” restores the previous configuration and checks the result. Automatic backups made before flashing, reset, or import are shown with their date and reason.
 
-**Acceptance:** backup creation failure is clearly shown as an error. Settings import and reset stop if a safety backup cannot be created or read. Only for a firmware update, the user may explicitly choose to continue with default settings after a warning if the full backup could not be read. Incompatible data is never silently deleted or truncated.
+**Acceptance** Stop on backup or read failure. Never discard or silently truncate incompatible data. Preserve private files from previous versions without accepting them.
 
-**AKW-042 · Web/Desktop.** Settings are backed up automatically before an update, then restored and checked afterward. The “Start with default settings” checkbox disables restoration but not backup creation. When returning from OEM firmware, the user is offered a compatible saved backup or default values.
+**AKW-042 · Web/Desktop.** An eligible update automatically backs up, transfers and verifies compatible settings. Refuse an unavailable transfer before erase. There is no manual plan or fallback to factory defaults on failure.
 
 **Acceptance:** a restoration failure is shown separately from the firmware result; the original backup remains available.
 
@@ -132,23 +132,23 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **Acceptance:** all required device-specific data and protected areas are checked before writing; an archived file does not replace these checks.
 
-**AKW-045 · Backup compatibility.** Port `ak820-settings-backup-1` for schema02 and `ak820-settings-backup-2` for schema03 from the firmware reference into shared Rust code; Python is not a runtime dependency. Preserve complete typed extension storage, including inactive values. Same-image restore requires exact reviewed identity. A different image requires an explicit source/target IHX pair in `settings_transitions` and all schema/module/value checks; a shared schema or profile name is insufficient.
+**AKW-045 · Backup compatibility.** Use the exact beta.6 `ak820-settings-backup-3` contract in Rust. Preserve all typed storage, including inactive values. Restore requires a complete match and separate permission. Earlier backup formats and cross-version migration are excluded.
 
-**Acceptance:** golden fixtures agree with the Python reference on bytes, defaults, errors and compatibility. Reject duplicate, unknown or missing fields; schema03-to-schema02 restore; nonempty inaccessible tables; and unsupported stored settings before the first write. Schema01/02-to-schema03 migration requires an explicit target and preserves supported settings, including Combos. A partial `.entlayout` snapshot does not satisfy complete backup or undo-import requirements.
+**Acceptance** Compare bytes, defaults and invalid cases with the reference. Reject duplicate, unknown or missing fields, inaccessible data and unsupported values before the first write. An offline project or a partial layout is insufficient for recovery.
 
 ## 6. Firmware installation and OEM rollback
 
 **AKW-050 · Web.** The complete first-version workflow runs on the website. A separate installer does not satisfy this requirement. Browser flashing is not considered ready unless a safe path through the factory bootloader has been confirmed.
 
-**AKW-051 · Web/Desktop.** Before writing, select an image and check the device, compatibility, revocation status, and files; prepare backups and the final image; show the operation contents and effect on settings. After files are downloaded and checked, warn the user to keep power stable and not disconnect the keyboard. Recheck the device and pause the helper before erase. After writing, reconnect, check installed contents, restore selected settings, and read them back.
+**AKW-051 · Web/Desktop.** Before requesting confirmation, verify the device, transition, revocation status and files, prepare the backup and final bytes, and show the effect on settings. Warn against disconnection. Pause competing work and check the same device again before handoff. After writing, reconnect and verify the image and transferred settings by readback.
 
 **Acceptance:** success is shown only after checking the image and selected settings. A bootloader checksum alone does not prove successful installation.
 
-**AKW-052 · Confirmation.** If the current image has a lock, a fresh physical hold of Esc and left Ctrl for three seconds confirms the specific operation. The site shows unlock progress; an earlier unlocked state does not count as confirmation. If the lock module is disabled or this is the first installation from OEM, a second explicit confirmation with the “Start flashing” button is required. Typed text, a separate Vial app, and a manual bootloader transition are not required. Settings restoration is part of the confirmed plan.
+**AKW-052 · Confirmation.** For the current target require a fresh three-second Esc and left Ctrl hold for the specific update. Show progress. A previous unlock, typed text, separate Vial session or manual loader transition cannot substitute for this hold. Apply the same rule to MCP.
 
 **Acceptance:** confirmation applies to the displayed image and action. Changing the image requires new confirmation.
 
-**AKW-053 · Web/Desktop.** The operation can be cancelled before erase. Cancellation is unavailable after erase starts. On timeout, disconnect, storage error, or readback mismatch, the operation stops: no blind restore, automatic retry, reset, or continuation. The web page warns against closing or reloading; the application blocks ordinary closing until the operation ends.
+**AKW-053 · Web/Desktop.** Allow cancellation until the loader handoff starts. Block ordinary closing during irreversible work. Stop on timeout, disconnect, storage error or readback mismatch without blind restore, automatic retry, reset or continuation. The web page warns against closing or reloading.
 
 **Acceptance:** each failure leaves the state clearly unknown or failed and never shows success. A new action is possible only after checking the state and obtaining any required confirmation.
 
@@ -158,9 +158,9 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 ## 7. Standalone application and system helper
 
-**AKW-060 · Desktop.** Release a native application for Windows and Linux x86_64 and arm64, and macOS arm64 and x86_64. Stabilize the native editor first, then begin the WebAssembly/browser stage; desktop release does not depend on website readiness. Use Entropy’s native application and shared Rust model. The application includes compatible firmware, all curated AK820 profiles, the compatibility catalog, and help. Configuration, installation of bundled or local firmware, backups, and rollback using a suitable dump work offline.
+**AKW-060 · Desktop.** Target native Windows, Linux and macOS on x86_64 and ARM64. Stabilize the Entropy editor and shared Rust model first. Browser readiness is independent. Include the current public metadata and help. Offline installation or recovery requires separate release and device eligibility.
 
-**Current milestone clarification, 2026-11-04:** The first local alpha milestone prepares Windows x86_64 and ARM64 packages/CI. Runtime checks cover x86_64; actual ARM64 execution remains unverified. This is a scoped delivery step, not acceptance of AKW-060. Linux x86_64/arm64 and macOS x86_64/arm64 remain required before the six-target application requirement is complete. Native macOS is excluded from the current milestone.
+Development trials may cover a subset of platforms. Record each tested OS, architecture, toolchain and environment. Emulated tests are separate from native acceptance.
 
 **Acceptance:** record minimum supported OS versions, Linux package/runtime dependencies and X11/Wayland limits before release. Build, USB connection, memory use, startup speed, and required features are confirmed separately for each OS/CPU pair; a build on one target does not confirm another. A CI runner label alone does not define OS compatibility.
 
@@ -180,13 +180,17 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **Acceptance:** while an operation is in progress, the helper does not compete for the device or send commands.
 
+**AKW-065 · Desktop MCP.** Expose all supported keyboard editing, lighting, language indicator, preference, help, maintenance and diagnostic workflows over local MCP. Apply the same identity, ownership, authorization, readback and physical confirmation checks as the desktop. Provide safe previews without a keyboard.
+
+**Acceptance** Read-only mode is the default. Device control and access to private bindings are separate opt-ins. Test stale sessions and edits, denial before any disallowed command, progress, cancellation and terminal errors with independent clients. No raw device or arbitrary file interface.
+
 ## 8. Privacy and diagnostics
 
 **AKW-070 · Web/Desktop.** There is no analytics, telemetry, hidden collection, or automatic error reporting. Settings, macros, and backups stay local by default; core features do not require an account or cloud service. Optional cloud features are off by default and enabled only by an explicit choice after explaining their purpose, recipient, and data. OEM ROM and recovery session data are never sent to the cloud.
 
 **Acceptance:** no data is sent unless a feature is enabled. Each connected provider is checked separately for its terms and data handling. Encryption and provider security are not promised before verification.
 
-**AKW-071 · Web/Desktop.** Without cloud features, network access is used for releases, the catalog, help, and application updates. An explicitly enabled OpenRGB SDK source may listen on loopback only; it accepts bounded lighting input through the existing verified device owner. The application contains no GitHub tokens. Downloads are checked; arbitrary HTML is not executed, and external links are not treated as firmware sources without project rules. A hash from the same source detects corruption but not compromise of that source.
+**AKW-071 · Web/Desktop.** External connections without cloud features are limited to release, catalog, help and application update services. The optional OpenRGB listener is loopback-only and requires an explicit start. MCP uses standard streams. No client-side secrets or silent uploads.
 
 **Acceptance:** incoming files and the absence of client-side secrets are checked; published firmware is tied to a verified catalog.
 
@@ -204,11 +208,11 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **Acceptance:** reports name skipped checks and physical behavior the tests did not confirm. No CI result is presented as a device test. Readback errors are reported as a mismatch between expected and actual values.
 
-**AKW-082 · Foundation check.** Confirm reuse of Entropy at pinned revision `5b222b5d6349fb351f53b36c66169095b3039fc1`. Test the AK820 editor and readback through a fake transport, and separately demonstrate a browser/Wasm build. Check WebHID, loader, and OEM paths separately; entering the loader, reset, erase, and writes on a physical device require separate authorization.
+**AKW-082 · Foundation check.** Confirm reuse of Entropy at pinned revision `48c109128f7111664247f1164543fd379718fee3`. Test the AK820 editor and readback through a fake transport, and separately demonstrate a browser/Wasm build. Check WebHID, loader, and OEM paths separately; entering the loader, reset, erase, and writes on a physical device require separate authorization.
 
 **Acceptance:** record the source revision, licenses, feature gaps, native and browser feasibility evidence, and untested conditions. A launching interface alone does not prove an operation works.
 
-**AKW-083 · Release.** Before a commit, obtain an independent review of code, documentation, and verification evidence. Close findings and recheck substantive fixes. The standalone firmware installer is a temporary path while the companion is being implemented; retire it after the companion can safely select, validate, install and verify all supported profiles. Companion builds target Windows and Linux x86_64 and arm64, and macOS arm64 and x86_64, with SHA256 files and RU/EN instructions. Instructions explain package selection and download, checksum verification, extraction and launch.
+**AKW-083 · Release.** Before a commit, obtain an independent review of code, documentation, and verification evidence. Close findings and recheck substantive fixes. The standalone firmware installer is a temporary path while the companion is being implemented; retire it after the companion can safely select, validate, install and verify the supported target. Companion builds target Windows and Linux x86_64 and arm64, and macOS arm64 and x86_64, with SHA256 files and RU/EN instructions. Instructions explain package selection and download, checksum verification, extraction and launch.
 
 **Acceptance:** instructions match the actual packages and commands. The site offers a button to reload an updated version. It does not reload the page during a write, firmware installation, or rollback.
 
@@ -216,8 +220,8 @@ The native desktop configurator is the first milestone. Browser requirements mar
 
 **Acceptance:** CI checks shared model, protocol, format, help, and exact firmware compatibility across both targets. A coordinated release uses common metadata and compatibility identifiers and tests both targets; hardware qualification remains separate. Native releases are not blocked by website readiness.
 
-**AKW-085 · Offline completion.** Complete every development and acceptance step that does not need a keyboard: ten-profile offline editors, typed codecs, backups/migration, release and revocation rules, packer parity, operation state machines, localized help, negative fixtures, and six-target builds/packages. Use fake transports and approved non-sensitive fixtures; unavailable OEM inputs must not be replaced with invented acceptance evidence.
+**AKW-085 · Offline completion.** Cover the one supported build, editors, codecs, backup validation, release and revocation policy, packer parity, operation state machines, localized help, negative fixtures and six-target packaging without requiring a physical keyboard. Use controlled transports and non-sensitive fixtures. Never substitute invented identity evidence for unavailable private inputs.
 
 **Acceptance:** the report maps every applicable requirement to code and tests with passed, failed, missing, skipped or hardware-gated status. Cover complete successful image verification through full settings loading, both encoder mappings, every capability/source context and failure at every mutation stage. Hardware-only gates name the exact remaining operation: identity/USB behavior, fresh unlock, flash/readback, physical input or persistence. Offline preparation is not blocked merely because hardware qualification remains open.
 
-Readiness for a specific release is determined by the requirements above and the work plan in [PLAN.md](PLAN.md). Acceptance covers successful scenarios and safe stops for a damaged file, wrong device, incompatible backup, revocation, timeout, and readback mismatch. Firmware update checks separately cover continuing with default settings after a full-backup read failure and explicit warning, installation without a factory backup with a warning, and blocking rollback with an unsuitable dump. The site and application show only capabilities confirmed for the exact model and image.
+Use [the plan](PLAN.md) and [status](STATUS.md) to track acceptance by platform. Exercise successful paths and safe stops for damaged files, incompatible data, wrong identity, revoked releases, timeouts and readback mismatches. Distinguish future browser and OEM recovery requirements from features enabled on beta.6.

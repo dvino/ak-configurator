@@ -15,8 +15,10 @@ DIST="$(cd "$DIST" 2>/dev/null && pwd)" || {
   echo "no such directory: ${1:-$ROOT/dist/linux}" >&2
   exit 1
 }
-VERSION="${VERSION:-$(awk -F '"' '/^version = / { print $2; exit }' "$ROOT/Cargo.toml")}"
-HOST_ARCH="$(uname -m)"
+VERSION="${VERSION:-$(sh "$ROOT/scripts/public_version.sh")}"
+# shellcheck disable=SC1091
+source "$ROOT/scripts/appimagetool_pin.sh"
+APPIMAGE_ARCH="$(appimagetool_arch)"
 
 if ! command -v bsdtar >/dev/null 2>&1; then
   echo "need bsdtar to read deb/rpm/pkg.tar.zst (libarchive-tools on Debian/Ubuntu, bsdtar on openSUSE/Fedora, libarchive on Arch)" >&2
@@ -24,22 +26,22 @@ if ! command -v bsdtar >/dev/null 2>&1; then
 fi
 
 # Пути внутри пакета: rpm печатает их с ведущим слэшем, deb и arch — с './'.
-EXECUTABLE=usr/bin/entropy
+EXECUTABLE=usr/bin/entropy-eh
 READABLE=(
-  usr/share/applications/entropy.desktop
+  usr/share/applications/entropy-eh.desktop
   usr/share/metainfo/com.ergohaven.entropy.metainfo.xml
   usr/lib/udev/rules.d/59-vial.rules
-  usr/share/icons/hicolor/16x16/apps/entropy.png
-  usr/share/icons/hicolor/32x32/apps/entropy.png
-  usr/share/icons/hicolor/48x48/apps/entropy.png
-  usr/share/icons/hicolor/64x64/apps/entropy.png
-  usr/share/icons/hicolor/128x128/apps/entropy.png
-  usr/share/icons/hicolor/256x256/apps/entropy.png
-  usr/share/doc/ergohaven-entropy/LICENSE
+  usr/share/icons/hicolor/16x16/apps/entropy-eh.png
+  usr/share/icons/hicolor/32x32/apps/entropy-eh.png
+  usr/share/icons/hicolor/48x48/apps/entropy-eh.png
+  usr/share/icons/hicolor/64x64/apps/entropy-eh.png
+  usr/share/icons/hicolor/128x128/apps/entropy-eh.png
+  usr/share/icons/hicolor/256x256/apps/entropy-eh.png
+  usr/share/doc/entropy-eh/LICENSE
 )
 # Маркер версии правила: без него приложение считает установленное правило
 # устаревшим и продолжает просить настроить доступ (src/ui/app_settings.rs).
-UDEV_MARKER='# Entropy Vial hidraw access v2'
+UDEV_MARKER='# Entropy keyboard access v3'
 
 failures=0
 fail() {
@@ -108,7 +110,7 @@ check_version() { # label package expected
   *.pkg.tar.zst) got="$(bsdtar -xOf "$pkg" .PKGINFO | awk '$1 == "pkgver" { sub(/-[0-9]+$/, "", $3); print $3 }')" ;;
   # У rpm заголовок libarchive не отдаёт; настоящая проверка — rpm -qp
   # в scripts/test_linux_install.sh, здесь достаточно имени файла.
-  *.rpm) got="$(basename "$pkg")"; got="${got#ergohaven-entropy-}"; got="${got%-1.*.rpm}" ;;
+  *.rpm) got="$(basename "$pkg")"; got="${got#entropy-eh-}"; got="${got%-1.*.rpm}" ;;
   esac
   [[ $got == "$want" ]] || fail "$label: version is '$got', want '$want'"
 }
@@ -131,6 +133,9 @@ check_appimage() { # appimage
   trap "rm -rf '$work'" RETURN
 
   [[ -x $image ]] || { fail "AppImage is not executable"; return; }
+  # Имя — обещание пользователю, какую машину образ запустит.
+  [[ $image == *-"$APPIMAGE_ARCH".AppImage ]] ||
+    fail "AppImage: $(basename "$image") is not named for this host ($APPIMAGE_ARCH)"
   if ! (cd "$work" && "$image" --appimage-extract >/dev/null 2>&1); then
     fail "AppImage: --appimage-extract failed"
     return
@@ -139,17 +144,17 @@ check_appimage() { # appimage
   local root="$work/squashfs-root" entry
   for entry in \
     AppRun \
-    usr/bin/entropy \
-    entropy.desktop \
-    entropy.png \
+    usr/bin/entropy-eh \
+    entropy-eh.desktop \
+    entropy-eh.png \
     .DirIcon \
-    usr/share/applications/entropy.desktop \
+    usr/share/applications/entropy-eh.desktop \
     usr/share/metainfo/com.ergohaven.entropy.metainfo.xml \
-    usr/share/icons/hicolor/16x16/apps/entropy.png \
-    usr/share/icons/hicolor/256x256/apps/entropy.png; do
+    usr/share/icons/hicolor/16x16/apps/entropy-eh.png \
+    usr/share/icons/hicolor/256x256/apps/entropy-eh.png; do
     [[ -e "$root/$entry" ]] || fail "AppImage: missing $entry"
   done
-  [[ -x "$root/usr/bin/entropy" ]] || fail "AppImage: usr/bin/entropy is not executable"
+  [[ -x "$root/usr/bin/entropy-eh" ]] || fail "AppImage: usr/bin/entropy-eh is not executable"
 
   # Настоящий запуск: без дисплея приложение обязано дойти до своего стартового
   # лога и упасть на дисплее, а не на ненайденной библиотеке.
@@ -164,10 +169,8 @@ check_appimage() { # appimage
 
 if appimage="$(find_one "$DIST/*.AppImage")"; then
   check_appimage "$appimage"
-elif [[ $HOST_ARCH == x86_64 ]]; then
-  fail "AppImage: expected exactly one image in $DIST"
 else
-  echo "skip: AppImage is x86_64-only, this host is $HOST_ARCH"
+  fail "AppImage: expected exactly one image in $DIST"
 fi
 
 ((failures == 0)) || {

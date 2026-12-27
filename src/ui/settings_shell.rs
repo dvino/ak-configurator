@@ -1,6 +1,22 @@
 use super::*;
 
 impl EntropyApp {
+    fn restored_modules_tab(&self, layout: &KeyboardLayout) -> SettingsTab {
+        if self.modules_page_retired_for_universal_symbols()
+            && self.live_features_available_for_selected_device()
+        {
+            return SettingsTab::LiveFeatures;
+        }
+        use crate::qube_profile::{restored_modules_page, RestoredPage};
+        match restored_modules_page(
+            self.show_separate_encoder_visibility_settings(layout),
+            !self.qube_display_fields().is_empty(),
+        ) {
+            RestoredPage::Encoders => SettingsTab::Encoders,
+            RestoredPage::Display => SettingsTab::Display,
+            RestoredPage::App => SettingsTab::AppSettings,
+        }
+    }
     pub(super) fn draw_settings_screen(
         &mut self,
         ui: &mut egui::Ui,
@@ -10,8 +26,10 @@ impl EntropyApp {
         viewport: egui::Rect,
     ) {
         // A deferred definition can finish loading while Modules is open.
-        if self.settings_tab == SettingsTab::Modules && self.encoder_only_module_settings(layout) {
-            self.settings_tab = SettingsTab::Encoders;
+        if self.settings_tab == SettingsTab::Modules
+            && !self.module_settings_route_available(layout)
+        {
+            self.settings_tab = self.restored_modules_tab(layout);
         }
         if self.settings_tab == SettingsTab::Encoders
             && !self.show_separate_encoder_visibility_settings(layout)
@@ -38,18 +56,44 @@ impl EntropyApp {
             egui::pos2(stable_rect.right() - 20.0, stable_hint_bottom - 76.0),
         );
 
+        self.observe_feature_editor(ctx);
+        self.retain_feature_tutorial_for_page();
         #[cfg(not(target_arch = "wasm32"))]
         if self.draw_deferred_settings_gate(ui, content_rect) {
             self.draw_settings_navigation_hint(ui, stable_hint_center_x, stable_hint_bottom, false);
             return;
         }
 
+        if self.draw_feature_tutorial(ui, content_rect) {
+            return;
+        }
+
         let combo_keycap_hovered = match self.settings_tab {
+            #[cfg(not(target_arch = "wasm32"))]
+            SettingsTab::KeyBehavior => {
+                super::ak820_offline_extensions::show_page(self, ui, content_rect);
+                false
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            SettingsTab::OfflineProject => {
+                if self.ak820_demo && super::ak820_offline_files::is_open(ctx) {
+                    super::ak820_offline_files::show_page(self, ui, content_rect);
+                }
+                if !super::ak820_offline_files::is_open(ctx) {
+                    self.main_menu_tab = MainMenuTab::Keyboard;
+                }
+                false
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            SettingsTab::Backups => {
+                super::ak820_backup_inspection::show_page(self, ui, content_rect);
+                false
+            }
             SettingsTab::AppSettings => {
                 self.draw_app_settings_page(ui, content_rect);
                 false
             }
-            #[cfg(test)]
+            #[cfg(not(target_arch = "wasm32"))]
             SettingsTab::OsIndicator => {
                 #[cfg(not(target_arch = "wasm32"))]
                 self.draw_ak820_os_indicator_page(ui, content_rect);
@@ -140,6 +184,16 @@ impl EntropyApp {
                 self.draw_live_features_settings_page(ui, content_rect);
                 false
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            SettingsTab::AboutDevice
+                if self.ak820_demo
+                    || self.keycode_picker.ak820_profile
+                    || self.ak820_install_runtime.owns_hid()
+                    || self.ak820_install_runtime.has_result() =>
+            {
+                super::ak820_install::show_page(self, ui, content_rect);
+                false
+            }
             SettingsTab::AboutDevice => {
                 self.draw_about_device_page(ui, content_rect);
                 false
@@ -191,6 +245,10 @@ impl EntropyApp {
         } else {
             Color32::from_gray(160)
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.service_navigation_busy(ui.ctx()) {
+            return;
+        }
         let hint_font = FontId::proportional(12.0);
         if combo_keycap_hovered {
             ui.painter().text(
@@ -242,6 +300,8 @@ impl EntropyApp {
     }
 
     pub(super) fn open_about_device_page(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ak820_install_runtime.show_overview();
         self.settings_tab = SettingsTab::AboutDevice;
         self.main_menu_tab = MainMenuTab::Settings;
     }
@@ -345,6 +405,10 @@ impl EntropyApp {
         modal_or_popup_open_at_frame_start: bool,
         keyboard_input_wanted_at_frame_start: bool,
     ) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.service_navigation_busy(ctx) {
+            return false;
+        }
         matches!(
             self.main_menu_tab,
             MainMenuTab::Settings | MainMenuTab::Advanced
@@ -378,9 +442,9 @@ mod tests {
         assert!(app.settings_tab == SettingsTab::TextExpanderSetup);
         assert!(app.main_menu_tab == MainMenuTab::Advanced);
         let title = crate::i18n::tr_catalog(app.app_settings.language, "text_expander.setup_title");
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
             app.draw_text_expander_setup_page(ui, ui.max_rect());
-        });
+        }));
         assert!(output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == title)
         }));
@@ -390,15 +454,15 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn historical_indicator_page_explains_relocated_preferences_without_starting_helper() {
+    fn input_language_page_shows_detections_and_mappings_without_starting_helper() {
         let ctx = egui::Context::default();
         let mut app = EntropyApp::new_inert_for_test();
         app.app_settings.language = crate::i18n::Language::English;
         app.app_settings.ak820_os_indicator.enabled = false;
         app.settings_tab = SettingsTab::OsIndicator;
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
             app.draw_ak820_os_indicator_page(ui, ui.max_rect());
-        });
+        }));
         let labels = output
             .shapes
             .iter()
@@ -407,10 +471,11 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert!(
-            labels.contains(&"Helper preferences are now part of general application settings.")
-        );
-        assert!(labels.contains(&"Open application settings"));
+        assert!(labels.contains(&"OS indicator on the keyboard"), "{labels:?}");
+        assert!(labels.contains(&"When English is detected"));
+        assert!(labels.contains(&"When Russian is detected"));
+        assert!(labels.contains(&"LED off"));
+        assert!(labels.contains(&"LED on"));
         assert!(!app.app_settings.ak820_os_indicator.enabled);
         assert!(app.hid_device.is_none());
     }
@@ -440,9 +505,9 @@ mod tests {
             assert!(app.settings_tab == SettingsTab::GraveEscape);
             assert!(app.main_menu_tab == MainMenuTab::Settings);
             let expected = crate::i18n::tr(app.app_settings.language, message_key);
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.draw_grave_escape_settings_page(ui, ui.max_rect());
-            });
+            }));
             assert!(output.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
             }), "missing offline guard: {expected}");
@@ -483,10 +548,11 @@ mod tests {
 
                 app.settings_tab = tab;
                 app.main_menu_tab = menu;
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
                     let ctx = ui.ctx().clone();
                     app.draw_layout(ui, &layout, &ctx);
-                });
+                })
+                .drop_without_applying_deltas();
                 assert!(!app.application_picker_open);
                 assert!(!app.application_categories_open);
                 assert!(app.application_picker_target_layout_id.is_none());
@@ -495,10 +561,11 @@ mod tests {
                 assert!(app.application_categories_name.is_empty());
 
                 app.open_application_layouts_page();
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ctx.run_ui(egui::RawInput::default(), |ui| {
                     let ctx = ui.ctx().clone();
                     app.draw_layout(ui, &layout, &ctx);
-                });
+                })
+                .drop_without_applying_deltas();
                 assert!(!app.application_picker_open);
                 assert!(!app.application_categories_open);
             }
@@ -527,6 +594,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = EntropyApp::new_inert_for_test();
         app.app_settings.language = crate::i18n::Language::English;
+        // The switch and Add layout coexist in the full editor, not on one guide step.
+        app.app_settings.guided_settings_enabled = false;
+        let labels = ["Autolayer", "Automatic switching", "Add layout"];
         let device_key = "offline-macropad-vertical-position-test".to_owned();
         app.app_settings.application_layouts.insert(
             device_key.clone(),
@@ -541,7 +611,7 @@ mod tests {
         }))
         .unwrap();
         let frame = |app: &mut EntropyApp| {
-            let output = ctx.run_ui(
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -553,13 +623,16 @@ mod tests {
                     let ctx = ui.ctx().clone();
                     app.draw_layout(ui, &layout, &ctx);
                 },
-            );
-            ["Autolayer", "Enable", "Add"].map(|label| {
+            ));
+            labels.map(|label| {
                 output
                     .shapes
                     .iter()
                     .find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => {
+                        egui::Shape::Text(text)
+                            if text.galley.text() == label
+                                && shape.clip_rect.intersects(text.visual_bounding_rect()) =>
+                        {
                             Some(text.visual_bounding_rect().center().y)
                         }
                         _ => None,
@@ -580,7 +653,7 @@ mod tests {
             .unwrap()
             .automatic_switching_enabled = true;
         let restored = frame(&mut app);
-        for (label, (on_y, off_y, restored_y)) in ["Autolayer", "Enable", "Add"].into_iter().zip(
+        for (label, (on_y, off_y, restored_y)) in labels.into_iter().zip(
             on.into_iter()
                 .zip(off)
                 .zip(restored)
@@ -642,10 +715,11 @@ mod tests {
             app.vial_unlocked = Some(false);
             let layout = app.layout.as_ref().unwrap().clone();
 
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 let ctx = ui.ctx().clone();
                 app.draw_layout(ui, &layout, &ctx);
-            });
+            })
+            .drop_without_applying_deltas();
 
             assert!(app.main_menu_tab == menu);
             assert!(app.settings_tab == tab);
@@ -658,7 +732,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = vial_app(true);
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.auto_shift_timeout = Some(175);
 
         app.open_auto_shift_settings_page();
@@ -667,13 +741,14 @@ mod tests {
         assert!(app.unlock_open);
         app.dismiss_vial_unlock_preflight();
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             app.draw_auto_shift_settings_page(
                 ui,
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0)),
                 true,
             );
-        });
+        })
+        .drop_without_applying_deltas();
         assert!(!app.unlock_open);
         assert!(recorder.requests().is_empty());
 
@@ -687,16 +762,17 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = vial_app(true);
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.settings_tab = SettingsTab::MatrixTester;
         app.main_menu_tab = MainMenuTab::Settings;
         app.reset_matrix_tester_state();
         let layout = app.layout.as_ref().unwrap().clone();
 
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx().clone();
             app.draw_layout(ui, &layout, &ctx);
-        });
+        })
+        .drop_without_applying_deltas();
 
         assert!(app.main_menu_tab == MainMenuTab::Settings);
         assert!(app.unlock_open);

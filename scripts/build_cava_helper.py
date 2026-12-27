@@ -192,7 +192,7 @@ def build(output, prefix=None):
     else:
         includes = shlex.split(subprocess.check_output(['pkg-config', '--cflags', 'fftw3', 'libiniparser'], text=True))
     sources = ['cava.c', 'cavacore.c', 'config.c', 'input/common.c', 'input/fifo.c', 'input/shmem.c', 'output/terminal_noncurses.c', 'output/raw.c', 'output/noritake.c']
-    flags = ['-I.', '-O2', '-std=gnu99', '-pthread', '-DHAVE_ALLOCA_H', '-DPACKAGE="cava"', '-DVERSION="1.0.0"'] + includes
+    flags = ['-I.', '-O2', '-std=gnu99', '-pthread', '-DHAVE_ALLOCA_H', '-DCAVA_RAW_ONLY', '-DPACKAGE="cava"', '-DVERSION="1.0.0"'] + includes
     libraries = [static_library('fftw3'), static_library('iniparser'), '-lm']
     if system == 'Linux':
         flags += ['-DPULSE']

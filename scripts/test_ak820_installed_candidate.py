@@ -13,6 +13,8 @@ import tarfile
 import zipfile
 import uuid
 
+from ak820_package_metadata import runtime_identity
+
 
 def run(command, *, env, input_text=None):
     result = subprocess.run(command, env=env, input=input_text, text=True, capture_output=True, timeout=180)
@@ -69,10 +71,12 @@ def extract(archive, destination):
                         target.chmod(mode)
 
 
-def verify_check(path, platform):
+def verify_check(path, platform, version):
     result = json.loads(path.read_text(encoding="utf-8"))
-    if result.get("format") != "ak-configurator-self-check-1" or result.get("platform") != platform or result.get("status") != "passed":
-        raise ValueError("Installed executable did not produce a passing self-check for this target")
+    expected = {"format": "ak-configurator-self-check-2", "platform": platform,
+                "application_version": version, "status": "passed", **runtime_identity()}
+    if not isinstance(result, dict) or any(result.get(key) != value for key, value in expected.items()):
+        raise ValueError("Installed executable self-check identity mismatch")
     if result.get("hardware_access") is not False or result.get("network_access") is not False:
         raise ValueError("Installed executable self-check reports prohibited device or network access")
     return result
@@ -134,7 +138,8 @@ def exercise(archive, platform, report_path):
             data = roaming / "ak-configurator/app_settings.json"
         if not installed.is_file() or not uninstall.is_file():
             raise ValueError("Installer did not place the executable and uninstaller at their documented paths")
-        expected_binary_hash = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))["binary_sha256"]
+        manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        expected_binary_hash = manifest["binary_sha256"]
         if hashlib.sha256(installed.read_bytes()).hexdigest() != expected_binary_hash:
             raise ValueError("Installed executable digest differs from the verified archive manifest")
         helper = installed.parent / "audio" / ("cava.exe" if platform.startswith("windows-") else "cava")
@@ -160,7 +165,7 @@ def exercise(archive, platform, report_path):
         if data.read_text(encoding="utf-8") != "preserve":
             raise ValueError("Update removed user data outside the application installation")
         run([str(installed), "--self-check", "--output", str(check_path)], env=env)
-        check = verify_check(check_path, platform)
+        check = verify_check(check_path, platform, manifest["application_version"])
         if platform.startswith("windows-"):
             guard_windows_smoke_paths(root, local, roaming)
             run(["powershell", "-NoProfile", "-File", str(uninstall)], env=env, input_text="y\n")

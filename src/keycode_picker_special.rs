@@ -51,6 +51,7 @@ impl KeycodePicker {
         let (top_size, bottom_size) = key_label_font_sizes(label);
         let top_size = top_size.map(|size| size * label_scale);
         let bottom_size = bottom_size * label_scale;
+        let text_width = (resp.rect.width() - 8.0 * label_scale).max(1.0);
         let top_color = if dark {
             Color32::from_rgb(130, 130, 145)
         } else {
@@ -68,18 +69,20 @@ impl KeycodePicker {
 
         if let Some(top_str) = top {
             let center = resp.rect.center();
-            painter.text(
-                egui::pos2(center.x, center.y - 7.0 * label_scale),
-                egui::Align2::CENTER_CENTER,
-                top_str,
-                egui::FontId::proportional(top_size.unwrap_or(9.0)),
+            let top_galley = picker_keycap_line_galley(
+                ui, top_str, top_size.unwrap_or(9.0), top_color, text_width,
+            );
+            let bottom_galley = picker_keycap_line_galley(
+                ui, bottom, bottom_size, main_color, text_width,
+            );
+            painter.galley(
+                egui::pos2(center.x, center.y - 7.0 * label_scale) - top_galley.size() * 0.5,
+                top_galley,
                 top_color,
             );
-            painter.text(
-                egui::pos2(center.x, center.y + 6.0 * label_scale),
-                egui::Align2::CENTER_CENTER,
-                bottom,
-                egui::FontId::proportional(bottom_size),
+            painter.galley(
+                egui::pos2(center.x, center.y + 6.0 * label_scale) - bottom_galley.size() * 0.5,
+                bottom_galley,
                 main_color,
             );
         } else {
@@ -88,11 +91,10 @@ impl KeycodePicker {
             } else {
                 bottom_size
             };
-            painter.text(
-                resp.rect.center(),
-                egui::Align2::CENTER_CENTER,
-                bottom,
-                egui::FontId::proportional(font_size),
+            let galley = picker_keycap_line_galley(ui, bottom, font_size, main_color, text_width);
+            painter.galley(
+                resp.rect.center() - galley.size() * 0.5,
+                galley,
                 main_color,
             );
         }
@@ -145,7 +147,9 @@ Debug"
                 "🔒
 Lock"
                     .into(),
-                0x7800,
+                crate::keycode::KEYCODES.iter()
+                    .find(|key| key.name == "QK_LOCK")
+                    .expect("QK_LOCK must be present in the shared catalog").value,
                 "QK_LOCK — hold to lock remaining keys until pressed again".into(),
             ),
             (
@@ -181,7 +185,24 @@ Repeat"
                 0x7C7A,
                 "Alt repeats the last pressed key".into(),
             ),
+            ("Clear\nEEPROM".into(), 0x7C03, "Reset saved key assignments and settings to factory defaults and restart the keyboard".into()),
         ];
+        if self.ak820_profile {
+            for action in crate::ak820_actions::CONTROLS {
+                let show = match action.code {
+                    0x5221 => self.layer_count > 1,
+                    0x7c13..=0x7c15 => self.supports_auto_shift,
+                    0x7c5d..=0x7c5f => self.ak820_key_overrides_supported,
+                    _ => self.ak820_compact_controls(),
+                };
+                if !show || self.ak820_control(action.code).is_none() {
+                    continue;
+                }
+                entries.retain(|(_, value, _)| *value != action.code);
+                let (label, tip) = action.words(self.language);
+                entries.push((label.into(), action.code, tip.into()));
+            }
+        }
         if self.supports_compact_leader {
             entries.push((
                 "Leader".into(),
@@ -257,7 +278,12 @@ Repeat"
                     continue;
                 }
             }
-            rows.push(self.vial_row(tab, special, value, label, crate::i18n::tr_text(lang, &tip)));
+            let row = self.vial_row(tab, special, value, label, crate::i18n::tr_text(lang, &tip));
+            rows.push(if value == 0x7C03 {
+                row.with_aliases("EE_CLR")
+            } else {
+                row
+            });
         }
 
         if self.supports_mouse_keys {
@@ -358,9 +384,10 @@ Repeat"
         }
 
         let international = crate::i18n::tr_catalog(lang, "key_picker_text.international");
-        if self.universal_russian_letters_available() {
-            rows.extend(universal_russian_letter_rows(lang, tab, international));
+        if self.context_universal_letters_available() {
+            rows.extend(universal_russian_letter_rows(lang, tab, international, self.supports_extended_russian_letters));
         }
+        rows.extend(self.device_keycode_rows(tab, international));
         for (top, bottom, value, tip) in INTERNATIONAL_KEYS {
             if !self.picker_value_supported(*value) {
                 continue;
@@ -371,6 +398,29 @@ Repeat"
                 *value,
                 format!("{top}\n{bottom}"),
                 crate::i18n::tr_text(lang, tip),
+            ));
+        }
+
+        let dynamic_macros = crate::i18n::tr_catalog(lang, "key_picker_text.dynamic_macros");
+        for (value, tooltip_key) in [
+            (0x7C53, "key_picker_text.dynamic_macro_record_1"),
+            (0x7C54, "key_picker_text.dynamic_macro_record_2"),
+            (0x7C55, "key_picker_text.dynamic_macro_stop"),
+            (0x7C56, "key_picker_text.dynamic_macro_play_1"),
+            (0x7C57, "key_picker_text.dynamic_macro_play_2"),
+        ] {
+            let Some(kc) = crate::keycode::find_keycode(value) else {
+                continue;
+            };
+            if !self.vial_keycode_supported(kc) {
+                continue;
+            }
+            rows.push(self.vial_row(
+                tab,
+                dynamic_macros,
+                value,
+                kc.label,
+                crate::i18n::tr_catalog(lang, tooltip_key),
             ));
         }
 
@@ -403,7 +453,7 @@ mod layout_tests {
     fn bluetooth_and_custom_keycaps_use_the_same_horizontal_insets() {
         let ctx = egui::Context::default();
         let mut widths = Vec::new();
-        let _ = ctx.run_ui(
+        ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -413,6 +463,7 @@ mod layout_tests {
             },
             |ui| {
                 let mut picker = KeycodePicker::default();
+                picker.open_full_key_picker(KeycodeTab::Basic);
                 for tab in [KeycodeTab::Custom, KeycodeTab::Bluetooth] {
                     picker.selected_tab = tab;
                     widths.push(picker.tab_content_width(ui));
@@ -423,7 +474,8 @@ mod layout_tests {
                     KeycodePicker::key_grid_width(ui, 13, ui.spacing().item_spacing.x)
                 );
             },
-        );
+        )
+        .drop_without_applying_deltas();
         assert_eq!(widths[0], widths[1]);
     }
 }
@@ -442,7 +494,9 @@ mod compact_beta_keycode_tests {
         dynamic_macros: bool,
     ) -> KeycodePicker {
         KeycodePicker {
+            session: Some(PickerSession::external(BindingTarget::Key, PickerGrammar::Full, false)),
             ak820_profile: true,
+            ak820_image: Some(crate::ak820::ImageContract::Beta6),
             supports_compact_leader: leader,
             supports_compact_dynamic_macros: dynamic_macros,
             language,

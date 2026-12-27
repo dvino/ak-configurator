@@ -1,5 +1,80 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum MouseKeysRow {
+    Group(&'static str),
+    Setting(u16, &'static str, &'static str, SettingsFieldUnit, u32),
+}
+
+// Limits match Vial GUI qmk_settings.json.
+const MOUSE_KEYS_ROWS: &[MouseKeysRow] = &[
+    MouseKeysRow::Group("device_sections.cursor_movement"),
+    MouseKeysRow::Setting(
+        9,
+        "mouse_keys_settings.delay_label",
+        "mouse_keys_settings.delay_tooltip",
+        SettingsFieldUnit::Milliseconds,
+        10000,
+    ),
+    MouseKeysRow::Setting(
+        10,
+        "mouse_keys_settings.interval_label",
+        "mouse_keys_settings.interval_tooltip",
+        SettingsFieldUnit::Milliseconds,
+        10000,
+    ),
+    MouseKeysRow::Setting(
+        11,
+        "mouse_keys_settings.move_delta_label",
+        "mouse_keys_settings.move_delta_tooltip",
+        SettingsFieldUnit::CursorSteps,
+        1000,
+    ),
+    MouseKeysRow::Setting(
+        12,
+        "mouse_keys_settings.max_speed_label",
+        "mouse_keys_settings.max_speed_tooltip",
+        SettingsFieldUnit::SpeedSteps,
+        1000,
+    ),
+    MouseKeysRow::Setting(
+        13,
+        "mouse_keys_settings.time_to_max_label",
+        "mouse_keys_settings.time_to_max_tooltip",
+        SettingsFieldUnit::Milliseconds,
+        1000,
+    ),
+    MouseKeysRow::Group("device_sections.scroll_wheel"),
+    MouseKeysRow::Setting(
+        14,
+        "mouse_keys_settings.wheel_delay_label",
+        "mouse_keys_settings.wheel_delay_tooltip",
+        SettingsFieldUnit::Milliseconds,
+        10000,
+    ),
+    MouseKeysRow::Setting(
+        15,
+        "mouse_keys_settings.wheel_interval_label",
+        "mouse_keys_settings.wheel_interval_tooltip",
+        SettingsFieldUnit::Milliseconds,
+        10000,
+    ),
+    MouseKeysRow::Setting(
+        16,
+        "mouse_keys_settings.wheel_max_speed_label",
+        "mouse_keys_settings.wheel_max_speed_tooltip",
+        SettingsFieldUnit::SpeedSteps,
+        1000,
+    ),
+    MouseKeysRow::Setting(
+        17,
+        "mouse_keys_settings.wheel_time_to_max_label",
+        "mouse_keys_settings.wheel_time_to_max_tooltip",
+        SettingsFieldUnit::Milliseconds,
+        1000,
+    ),
+];
+
 impl EntropyApp {
     pub(super) fn draw_mouse_keys_settings_page(
         &mut self,
@@ -7,28 +82,17 @@ impl EntropyApp {
         content_rect: egui::Rect,
     ) {
         let lang = self.app_settings.language;
-        let dark = ui.visuals().dark_mode;
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
 
-        crate::ui_style::allocate_ui_at_rect(ui, content_rect, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(18.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(lang, crate::i18n::Key::MouseKeysTitle))
-                        .size(18.0)
-                        .strong(),
-                );
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(crate::i18n::tr(
-                        lang,
-                        crate::i18n::Key::MouseKeysDescription,
-                    ))
-                    .size(13.0)
-                    .color(app_muted_text(dark)),
-                );
-                ui.add_space(24.0);
-
+        settings_page(
+            ui,
+            content_rect,
+            crate::i18n::tr(lang, crate::i18n::Key::MouseKeysTitle),
+            crate::i18n::tr(lang, crate::i18n::Key::MouseKeysDescription),
+            |ui| {
+                if self.ak820_persistent_edits_blocked() {
+                    ui.disable();
+                }
                 if !self.mouse_keys_settings.supported {
                     crate::ui_style::modal_empty_state(
                         ui,
@@ -38,12 +102,11 @@ impl EntropyApp {
                     return;
                 }
 
-                const TOTAL_MOUSE_KEY_ROWS: usize = 9;
                 let list = allocate_adaptive_settings_list_viewport(
                     ui,
                     "mouse_keys_settings",
                     metrics,
-                    TOTAL_MOUSE_KEY_ROWS,
+                    MOUSE_KEYS_ROWS.len(),
                     0.0,
                 );
                 crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
@@ -69,8 +132,8 @@ impl EntropyApp {
                         list.track_hovered,
                     );
                 }
-            });
-        });
+            },
+        );
     }
 
     fn write_mouse_keys_setting(&mut self, qsid: u16, value: u16) {
@@ -96,78 +159,23 @@ impl EntropyApp {
         field_width: f32,
         suppress_tooltips: bool,
     ) {
-        // Limits match Vial GUI qmk_settings.json.
         let lang = self.app_settings.language;
-        let rows: [(u16, &'static str, &'static str, SettingsFieldUnit, u32); 9] = [
-            (
-                9,
-                "mouse_keys_settings.delay_label",
-                "mouse_keys_settings.delay_tooltip",
-                SettingsFieldUnit::Milliseconds,
-                10000,
-            ),
-            (
-                10,
-                "mouse_keys_settings.interval_label",
-                "mouse_keys_settings.interval_tooltip",
-                SettingsFieldUnit::Milliseconds,
-                10000,
-            ),
-            (
-                11,
-                "mouse_keys_settings.move_delta_label",
-                "mouse_keys_settings.move_delta_tooltip",
-                SettingsFieldUnit::CursorSteps,
-                1000,
-            ),
-            (
-                12,
-                "mouse_keys_settings.max_speed_label",
-                "mouse_keys_settings.max_speed_tooltip",
-                SettingsFieldUnit::SpeedSteps,
-                1000,
-            ),
-            (
-                13,
-                "mouse_keys_settings.time_to_max_label",
-                "mouse_keys_settings.time_to_max_tooltip",
-                SettingsFieldUnit::Milliseconds,
-                1000,
-            ),
-            (
-                14,
-                "mouse_keys_settings.wheel_delay_label",
-                "mouse_keys_settings.wheel_delay_tooltip",
-                SettingsFieldUnit::Milliseconds,
-                10000,
-            ),
-            (
-                15,
-                "mouse_keys_settings.wheel_interval_label",
-                "mouse_keys_settings.wheel_interval_tooltip",
-                SettingsFieldUnit::Milliseconds,
-                10000,
-            ),
-            (
-                16,
-                "mouse_keys_settings.wheel_max_speed_label",
-                "mouse_keys_settings.wheel_max_speed_tooltip",
-                SettingsFieldUnit::SpeedSteps,
-                1000,
-            ),
-            (
-                17,
-                "mouse_keys_settings.wheel_time_to_max_label",
-                "mouse_keys_settings.wheel_time_to_max_tooltip",
-                SettingsFieldUnit::Milliseconds,
-                1000,
-            ),
-        ];
         let control_height = (row_height / 54.0).clamp(1.0, 1.12) * 32.0;
 
-        for row_idx in row_range {
-            let Some((qsid, label, tooltip, unit, max)) = rows.get(row_idx).copied() else {
-                continue;
+        for row in &MOUSE_KEYS_ROWS[row_range] {
+            let (qsid, label, tooltip, unit, max) = match *row {
+                MouseKeysRow::Group(key) => {
+                    crate::ui_style::settings_list_group_heading(
+                        ui,
+                        content_width,
+                        row_height,
+                        crate::i18n::tr_catalog(lang, key),
+                    );
+                    continue;
+                }
+                MouseKeysRow::Setting(qsid, label, tooltip, unit, max) => {
+                    (qsid, label, tooltip, unit, max)
+                }
             };
             let current = match qsid {
                 9 => self.mouse_keys_settings.delay,
@@ -184,7 +192,7 @@ impl EntropyApp {
 
             crate::ui_style::settings_list_row_with_tooltip(
                 ui,
-                egui::vec2(content_width, row_height),
+                content_width, row_height,
                 crate::i18n::tr_catalog(lang, label),
                 true,
                 if suppress_tooltips {
@@ -194,7 +202,7 @@ impl EntropyApp {
                 },
                 field_width,
                 |ui| {
-                    let edit_id = egui::Id::new(("mouse_keys_edit", qsid));
+                    let edit_id = egui::Id::unique(("mouse_keys_edit", qsid));
                     let mut text = ui.ctx().data_mut(|d| {
                         d.get_temp::<String>(edit_id)
                             .unwrap_or_else(|| current.to_string())
@@ -259,7 +267,7 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&cc);
         let (hid, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         (app, ctx, recorder)
     }
 
@@ -268,7 +276,7 @@ mod tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        ctx.run_ui(
+        crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -278,12 +286,12 @@ mod tests {
                 ..Default::default()
             },
             |root_ui| {
-                egui::CentralPanel::default().show_inside(root_ui, |ui| {
+                egui::CentralPanel::default().show(root_ui, |ui| {
                     let rect = ui.max_rect();
                     app.draw_mouse_keys_settings_page(ui, rect);
                 });
             },
-        )
+        ))
     }
 
     fn replace_mouse_delay_text(app: &mut EntropyApp, ctx: &egui::Context, text: &str) {
@@ -319,7 +327,7 @@ mod tests {
                 },
             ],
         );
-        let edit_id = egui::Id::new(("mouse_keys_edit", 9u16));
+        let edit_id = egui::Id::unique(("mouse_keys_edit", 9u16));
         ctx.memory_mut(|memory| memory.request_focus(edit_id));
         draw_page(
             app,

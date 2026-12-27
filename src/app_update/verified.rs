@@ -90,52 +90,65 @@ fn spawn<T: Send + 'static>(
     }
 }
 pub(crate) fn start_check(channel: Channel) -> Job<Offer> {
-    spawn(move |cancel| {
-        if crate::isolated_runtime() {
-            return Err("Network updates are disabled in isolated mode".into());
-        }
-        check(channel, &cancel)
-    })
+    spawn(move |cancel| check_sync(channel, &cancel))
 }
 pub(crate) fn start_download(offer: Offer) -> Job<VerifiedDownload> {
-    spawn(move |cancel| {
-        if crate::isolated_runtime() {
-            return Err("Network updates are disabled in isolated mode".into());
-        }
-        let root = crate::cache_dir()
-            .ok_or("No application cache directory")?
-            .join("ak-configurator")
-            .join("app-updates");
-        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        let current = check(
-            if canonical_version(&offer.tag).is_some_and(|v| !v.pre.is_empty()) {
-                Channel::IncludePrereleases
-            } else {
-                Channel::Stable
-            },
-            &cancel,
-        )?;
-        if current.tag != offer.tag
-            || current.name != offer.name
-            || current.size != offer.size
-            || current.sha256 != offer.sha256
-            || current.url != offer.url
-        {
-            return Err("Release changed or was withdrawn; check for updates again".into());
-        }
-        if canonical_version(&offer.tag)
-            .ok_or("Invalid offered version")?
-            .cmp_precedence(
-                &semver::Version::parse(env!("CARGO_PKG_VERSION"))
-                    .map_err(|_| "Invalid running version")?,
-            )
-            != std::cmp::Ordering::Greater
-        {
-            return Err("Application update must be newer than the running version".into());
-        }
-        let response = request(&offer.url, &cancel)?;
-        save_verified(response.into_reader(), &offer, &root, &cancel)
-    })
+    spawn(move |cancel| download_sync(offer, &cancel))
+}
+
+pub(crate) fn supported_platform() -> bool {
+    platform(std::env::consts::OS, std::env::consts::ARCH).is_some()
+}
+
+pub(crate) fn is_newer(offer: &Offer) -> bool {
+    canonical_version(&offer.tag)
+        .zip(semver::Version::parse(env!("CARGO_PKG_VERSION")).ok())
+        .is_some_and(|(offered, running)| {
+            offered.cmp_precedence(&running) == std::cmp::Ordering::Greater
+        })
+}
+
+pub(crate) fn check_sync(channel: Channel, cancel: &AtomicBool) -> Result<Offer, String> {
+    if crate::isolated_runtime() {
+        return Err("Network updates are disabled in isolated mode".into());
+    }
+    check(channel, cancel)
+}
+
+pub(crate) fn download_sync(offer: Offer, cancel: &AtomicBool) -> Result<VerifiedDownload, String> {
+    if crate::isolated_runtime() {
+        return Err("Network updates are disabled in isolated mode".into());
+    }
+    cancelled(cancel)?;
+    if !is_newer(&offer) {
+        return Err("Application update must be newer than the running version".into());
+    }
+    let current = check(
+        if canonical_version(&offer.tag).is_some_and(|v| !v.pre.is_empty()) {
+            Channel::IncludePrereleases
+        } else {
+            Channel::Stable
+        },
+        cancel,
+    )?;
+    if current.tag != offer.tag
+        || current.name != offer.name
+        || current.size != offer.size
+        || current.sha256 != offer.sha256
+        || current.url != offer.url
+        || current.version != offer.version
+        || current.release_url != offer.release_url
+    {
+        return Err("Release changed or was withdrawn; check for updates again".into());
+    }
+    cancelled(cancel)?;
+    let root = crate::cache_dir()
+        .ok_or("No application cache directory")?
+        .join("ak-configurator")
+        .join("app-updates");
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let response = request(&offer.url, cancel)?;
+    save_verified(response.into_reader(), &offer, &root, cancel)
 }
 #[derive(Deserialize)]
 struct Release {
@@ -565,6 +578,18 @@ mod tests {
             },
             bytes,
         )
+    }
+    #[test]
+    fn update_version_and_cancellation_policy() {
+        let (release, bytes) = fixture();
+        let mut offer = offer_from_index(&release, &bytes, "linux", "x86_64").unwrap();
+        assert!(is_newer(&offer));
+        offer.tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(!is_newer(&offer));
+        offer.tag = "invalid".into();
+        assert!(!is_newer(&offer));
+        let flag = AtomicBool::new(true);
+        assert!(cancelled(&flag).is_err());
     }
     #[test]
     fn verified_index_maps_all_six_and_rejects_corruption() {

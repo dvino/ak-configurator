@@ -1,6 +1,46 @@
 //! In-memory editors for schema03 examples. No device or transport access.
-use crate::ak820_typed_storage::{Extensions, KeyOverride, TapDance};
-use crate::app::ak820_beta1_profiles::ProfileId;
+use crate::ak820_qs_versioned_offline::SettingsRecord;
+use crate::ak820_typed_storage::{slot_offset, KeyOverride, NonQsExtensions, TapDance};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Extensions {
+    settings: SettingsRecord,
+    tap_dance: [TapDance; 8],
+    key_overrides: [KeyOverride; 8],
+}
+impl Extensions {
+    fn decode_nvm(nvm: &[u8]) -> Result<Self, String> {
+        if nvm.len() != 0x2800 || nvm[37..40] != [3, 0x20, 8] {
+            return Err("Invalid offline carrier".into());
+        }
+        let raw = &nvm[0x6a8..0x6c0];
+        let settings = crate::ak820_current::decode_settings(raw)?;
+        let slots = NonQsExtensions::decode_nvm(nvm)?;
+        Ok(Self {
+            settings,
+            tap_dance: slots.tap_dance,
+            key_overrides: slots.key_overrides,
+        })
+    }
+    fn apply_to_nvm(&self, before: &[u8], profile: ProfileId) -> Result<Vec<u8>, String> {
+        if profile != ProfileId::Main {
+            return Err("Only main is supported".into());
+        }
+        let old = Self::decode_nvm(before)?;
+        let mut after = before.to_vec();
+        if self.settings != old.settings {
+            after[0x6a8..0x6c0].copy_from_slice(&self.settings.encode());
+        }
+        for i in 0..8 {
+            let at = slot_offset(true, i)?;
+            after[at..at + 10].copy_from_slice(&self.tap_dance[i].encode()?);
+            let at = slot_offset(false, i)?;
+            after[at..at + 10].copy_from_slice(&self.key_overrides[i].encode()?);
+        }
+        Ok(after)
+    }
+}
+use crate::app::ak820_profile::ProfileId;
 use crate::i18n::Language;
 
 #[derive(Clone, Debug)]
@@ -16,6 +56,19 @@ impl OfflineExtensions {
             draft: Extensions::decode_nvm(nvm)?,
             invalid: false,
         })
+    }
+    pub(crate) fn combo_term(&self) -> u16 {
+        self.draft.settings.get(2).expect("QSID 2")
+    }
+    pub(crate) fn set_combo_term(&mut self, value: u16) -> Result<bool, String> {
+        let mut next = self.clone();
+        next.draft.settings.set(2, value)?;
+        let changed = next.apply(ProfileId::Main);
+        if next.invalid {
+            return Err("Invalid module draft".into());
+        }
+        *self = next;
+        Ok(changed)
     }
     pub(crate) fn has_invalid_draft(&self) -> bool {
         self.invalid
@@ -52,294 +105,232 @@ fn text<'a>(language: Language, en: &'a str, ru: &'a str) -> &'a str {
         en
     }
 }
-fn number(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut u16,
-    range: std::ops::RangeInclusive<u16>,
-    hex: bool,
-) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        let mut control = egui::DragValue::new(value).range(range).speed(1);
-        if hex {
-            control = control.hexadecimal(4, false, true);
-        }
-        ui.add(control).changed()
-    })
-    .inner
-}
-fn mask(ui: &mut egui::Ui, label: &str, value: &mut u8) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(
-            egui::DragValue::new(value)
-                .range(0..=255)
-                .hexadecimal(2, false, true),
-        )
-        .changed()
-    })
-    .inner
-}
-/// Returns true only when the validated in-memory NVM changed.
-pub(crate) fn show(
-    ui: &mut egui::Ui,
-    language: Language,
-    profile: ProfileId,
-    state: &mut OfflineExtensions,
-) -> bool {
-    let matrix = crate::app::ak820_beta1_profiles::matrix_profile(profile);
-    let has_td = matrix.capabilities.dynamic_entries.tap_dance > 0;
-    let has_ko = matrix.capabilities.dynamic_entries.key_overrides > 0;
-    let has_qs = !matrix.capabilities.runtime_qmk_settings_ids.is_empty();
-    if !has_td && !has_ko && !has_qs {
-        return false;
+#[path = "ak820_offline_extensions/settings.rs"]
+mod settings;
+
+impl super::EntropyApp {
+    /// Entropy's own editors own the visible slots. A project import replaces
+    /// both editor tables together and cannot leave a pending write behind.
+    pub(super) fn load_local_editors(&mut self) {
+        let Some(extensions) = &self.ak820_offline_extensions else {
+            return;
+        };
+        let model = &extensions.draft;
+        self.combo_term = Some(extensions.combo_term());
+        self.combo_term_dirty = false;
+        self.combo_dirty = false;
+        self.keycode_picker.supports_tap_dance = true;
+        self.keycode_picker.tap_dance_entries = model
+            .tap_dance
+            .iter()
+            .map(|row| crate::keycode_picker::TapDanceEntry {
+                on_tap: row.outputs[0].into(),
+                on_hold: row.outputs[1].into(),
+                on_double_tap: row.outputs[2].into(),
+                on_tap_hold: row.outputs[3].into(),
+                tapping_term: row.term,
+            })
+            .collect();
+        self.keycode_picker.tap_dance_dirty = false;
+        self.keycode_picker.ak820_key_overrides_supported = true;
+        self.key_override_entries = model
+            .key_overrides
+            .iter()
+            .map(|row| super::KeyOverrideEntry {
+                trigger: row.trigger.into(),
+                replacement: row.replacement.into(),
+                native: None,
+                layers: row.layers,
+                trigger_mods: row.mods,
+                negative_mod_mask: row.negative,
+                suppressed_mods: row.suppressed,
+                options: super::KeyOverrideOptionsState::from_bits(row.options),
+            })
+            .collect();
+        self.selected_key_override = 0;
+        self.key_override_pending_slots.clear();
+        self.key_override_dirty = false;
+        self.key_override_undo_stack.clear();
+        self.key_override_pick_target = None;
     }
-    ui.heading(text(
-        language,
-        "Offline module settings",
-        "Настройки модулей офлайн",
-    ));
-    ui.label(text(language,
-        "Changes affect this example project in memory. Live module reads, writes and physical behavior are not verified. Pending Tap Dance actions and the active override are volatile runtime state; they are not saved here.",
-        "Изменения действуют в памяти этого примера. Чтение и запись модулей на клавиатуре и физическое поведение не проверены. Ожидающие действия Tap Dance и активная замена — временное состояние прошивки, здесь оно не сохраняется."));
-    let mut edited = false;
-    if has_td {
-        ui.label(text(language,
-                "Assign TD(0)…TD(7) on a key separately. Outputs use hexadecimal keycodes: 0000 uses the firmware fallback; otherwise below 2000, low byte 04…A4 or E0…E7. Term: 0 uses 200 ms; 1…32767 ms is explicit. Zero hold falls back to tap; zero double tap repeats tap; zero tap-then-hold uses hold or tap. Invalid combinations keep the previous candidate.",
-                "Назначьте TD(0)…TD(7) на клавишу отдельно. Выходы — шестнадцатеричные коды: 0000 использует резервный выход прошивки; остальные ниже 2000 с младшим байтом 04…A4 или E0…E7. Интервал 0 означает 200 мс; явное значение — 1…32767 мс. Нулевое удержание использует одиночное нажатие; нулевое двойное — повтор одиночного; нулевое нажатие с удержанием — удержание или одиночное. При ошибке прежний вариант сохраняется."));
-        for (i, row) in state.draft.tap_dance.iter_mut().enumerate() {
-            egui::CollapsingHeader::new(format!("TD({i})"))
-                .id_salt(("offline-td", i))
-                .show(ui, |ui| {
-                    for (label, value) in [
-                        text(language, "Single tap", "Одиночное нажатие"),
-                        text(language, "Hold", "Удержание"),
-                        text(language, "Double tap", "Двойное нажатие"),
-                        text(language, "Tap then hold", "Нажатие и удержание"),
-                    ]
-                    .into_iter()
-                    .zip(row.outputs.iter_mut())
-                    {
-                        edited |= number(ui, label, value, 0..=u16::MAX, true);
-                    }
-                    edited |= number(
-                        ui,
-                        text(language, "Term (ms)", "Интервал (мс)"),
-                        &mut row.term,
-                        0..=32767,
-                        false,
-                    );
-                    if crate::ui_style::action_button(
-                        ui,
-                        text(language, "Clear row", "Очистить строку"),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        *row = TapDance::default();
-                        edited = true;
-                    }
-                });
-        }
-    }
-    if has_ko {
-        ui.label(text(language,
-                "All-zero rows are empty. Other rows require trigger 04…A4, replacement 0000 or below 2000 with low byte 04…A4, layers 01…3F. Modifier masks: 01 left Ctrl, 02 left Shift, 04 left Alt, 08 left GUI; 10/20/40/80 are their right counterparts. Layer bits 01/02/04/08/10/20 select layers 0…5. Options: 01 trigger-down, 02 required-mod-down, 04 negative-mod-up, 08 one required mod suffices, 10 no re-registration, 20 no unregister on another key, 80 enabled. At least one of 01/02/04 is required; 40 is forbidden. Hexadecimal fields are validated together.",
-                "Нулевая строка пуста. Иначе: исходная клавиша 04…A4, замена 0000 или ниже 2000 с младшим байтом 04…A4, слои 01…3F. Маски модификаторов: 01 левый Ctrl, 02 левый Shift, 04 левый Alt, 08 левый GUI; 10/20/40/80 — соответствующие правые. Биты слоёв 01/02/04/08/10/20 выбирают слои 0…5. Флаги: 01 нажатие клавиши, 02 нажатие нужного модификатора, 04 отпускание запрещённого модификатора, 08 достаточно одного нужного модификатора, 10 без повторной регистрации, 20 без отмены другой клавишей, 80 включено. Нужен хотя бы один из 01/02/04; 40 запрещён. Шестнадцатеричные поля проверяются вместе."));
-        for (i, row) in state.draft.key_overrides.iter_mut().enumerate() {
-            egui::CollapsingHeader::new(format!("{} {i}", text(language, "Override", "Замена")))
-                .id_salt(("offline-ko", i))
-                .show(ui, |ui| {
-                    edited |= number(
-                        ui,
-                        text(language, "Trigger", "Исходная клавиша"),
-                        &mut row.trigger,
-                        0..=u16::MAX,
-                        true,
-                    );
-                    edited |= number(
-                        ui,
-                        text(language, "Replacement", "Замена"),
-                        &mut row.replacement,
-                        0..=u16::MAX,
-                        true,
-                    );
-                    edited |= number(
-                        ui,
-                        text(language, "Layer mask", "Маска слоёв"),
-                        &mut row.layers,
-                        0..=63,
-                        true,
-                    );
-                    edited |= mask(
-                        ui,
-                        text(language, "Required modifiers", "Нужные модификаторы"),
-                        &mut row.mods,
-                    );
-                    edited |= mask(
-                        ui,
-                        text(language, "Negative modifiers", "Запрещённые модификаторы"),
-                        &mut row.negative,
-                    );
-                    edited |= mask(
-                        ui,
-                        text(language, "Suppressed modifiers", "Подавляемые модификаторы"),
-                        &mut row.suppressed,
-                    );
-                    edited |= mask(ui, text(language, "Options", "Флаги"), &mut row.options);
-                    if crate::ui_style::action_button(
-                        ui,
-                        text(language, "Clear row", "Очистить строку"),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        *row = KeyOverride::default();
-                        edited = true;
-                    }
-                });
-        }
-    }
-    if has_qs {
-        ui.label(text(language,
-                "Only advertised QSIDs are editable; inactive values are preserved. Auto Shift timeout (QSID 4) is editable only where advertised (Typing). Grave Escape mask: 01 Alt, 02 Ctrl, 04 GUI, 08 Shift.",
-                "Редактируются только объявленные QSID; неактивные значения сохраняются. Интервал Auto Shift (QSID 4) доступен только в профиле Typing. Маска Grave Escape: 01 Alt, 02 Ctrl, 04 GUI, 08 Shift."));
-        for (id, en, ru, low, high) in [
-            (1, "Grave Escape flags", "Флаги Grave Escape", 0, 15),
-            (2, "Combo term (ms)", "Интервал Combo (мс)", 1, 1000),
-            (
-                4,
-                "Auto Shift timeout (ms)",
-                "Интервал Auto Shift (мс)",
-                1,
-                1000,
-            ),
-            (7, "Tapping term (ms)", "Интервал нажатия (мс)", 1, 1000),
-            (18, "Tap delay (ms)", "Задержка нажатия (мс)", 0, 100),
-            (
-                19,
-                "Caps Lock delay (ms)",
-                "Задержка Caps Lock (мс)",
-                0,
-                100,
-            ),
-        ]
-        .into_iter()
-        .filter(|(id, _, _, _, _)| matrix.capabilities.runtime_qmk_settings_ids.contains(id))
+
+    /// Check the entire local snapshot before offering it to the file worker.
+    /// No device namespace or operation is consulted by this conversion.
+    pub(super) fn local_editor_snapshot(&self) -> Result<OfflineExtensions, String> {
+        let mut next = self
+            .ak820_offline_extensions
+            .clone()
+            .ok_or("Missing AK820 settings")?;
+        if next.invalid
+            || self.keycode_picker.tap_dance_entries.len() != 8
+            || self.key_override_entries.len() != 8
         {
-            let mut value = state.draft.settings.get(id).expect("known QSID");
-            if number(ui, text(language, en, ru), &mut value, low..=high, id == 1)
-                && state.draft.settings.set(id, value).is_ok()
-            {
-                edited = true;
+            return Err("Missing or invalid AK820 editor entries".into());
+        }
+        let code = |binding| match binding {
+            crate::keyboard::KeyBinding::Vial(code) => Ok(code),
+            _ => Err("Invalid AK820 binding"),
+        };
+        for (i, row) in self.keycode_picker.tap_dance_entries.iter().enumerate() {
+            next.draft.tap_dance[i] = TapDance {
+                outputs: [
+                    code(row.on_tap)?,
+                    code(row.on_hold)?,
+                    code(row.on_double_tap)?,
+                    code(row.on_tap_hold)?,
+                ],
+                term: row.tapping_term,
+            };
+        }
+        for (i, row) in self.key_override_entries.iter().enumerate() {
+            if row.native.is_some() {
+                return Err("Invalid AK820 replacement".into());
             }
+            next.draft.key_overrides[i] = KeyOverride {
+                trigger: code(row.trigger)?,
+                replacement: code(row.replacement)?,
+                layers: if row.layers == u16::MAX {
+                    0x3f
+                } else {
+                    row.layers
+                },
+                mods: row.trigger_mods,
+                negative: row.negative_mod_mask,
+                suppressed: row.suppressed_mods,
+                options: row.options.bits(),
+            };
         }
+        next.nvm = next.draft.apply_to_nvm(&next.nvm, ProfileId::Main)?;
+        Ok(next)
     }
-    let changed = edited && state.apply(profile);
-    if state.invalid {
-        ui.colored_label(egui::Color32::RED,text(language,"Invalid draft: check the ranges and masks above. The previous NVM candidate is unchanged.","Ошибка: проверьте диапазоны и маски выше. Прежний вариант NVM сохранён."));
-        if crate::ui_style::action_button(
+}
+
+/// Projects own an editable draft. A connected keyboard supplies a bound read-only snapshot.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: egui::Rect) {
+    let lang = app.app_settings.language;
+    let title = text(lang, "Key behavior", "Поведение клавиш");
+    if app.ak820_demo {
+        if let Some(state) = app.ak820_offline_extensions.as_mut() {
+            super::settings_page(
+                ui,
+                rect,
+                title,
+                text(
+                    lang,
+                    "Changes stay in this project",
+                    "Изменения действуют в этом проекте",
+                ),
+                |ui| {
+                    if settings::show(ui, lang, &mut state.draft.settings, true)
+                        && state.apply(ProfileId::Main)
+                    {
+                        app.combo_term = Some(state.combo_term());
+                    }
+                    if state.invalid {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            text(
+                                lang,
+                                "Check the selected values",
+                                "Проверьте выбранные значения",
+                            ),
+                        );
+                        if crate::ui_style::action_button(ui, text(lang, "Undo", "Отменить"), true)
+                            .clicked()
+                        {
+                            state.discard();
+                        }
+                    }
+                },
+            );
+            return;
+        }
+    } else if let Some(mut loaded) = app.ak820_key_behavior_snapshot().cloned() {
+        super::settings_page(
             ui,
+            rect,
+            title,
             text(
-                language,
-                "Discard invalid draft",
-                "Отменить ошибочные изменения",
+                lang,
+                "Keyboard settings · Read only",
+                "Настройки клавиатуры · Только чтение",
             ),
-            true,
-        )
-        .clicked()
-        {
-            state.discard();
-        }
+            |ui| {
+                settings::show(ui, lang, &mut loaded, false);
+            },
+        );
+        return;
     }
-    changed
+    app.main_menu_tab = super::MainMenuTab::Keyboard;
 }
 
 #[cfg(test)]
-mod tests {
+mod current_tests {
     use super::*;
-    fn fixture(blank: u8) -> OfflineExtensions {
-        let mut raw = vec![0; 0x2800];
-        raw[37..40].copy_from_slice(&[3, 0x20, 8]);
-        raw[0x6a8..0x6c0].fill(blank);
-        OfflineExtensions::from_nvm(&raw).unwrap()
+    #[test]
+    fn native_editors_and_files_share_every_key_behavior_value() {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = super::super::EntropyApp::new_ak820_demo(&cc);
+        let export = |app: &super::super::EntropyApp| {
+            crate::ak820_offline_project::export_project(
+                &app.snapshot_current_ak820_project().unwrap(),
+            )
+            .unwrap()
+        };
+        let before = export(&app);
+        let draft = app.ak820_offline_extensions.as_mut().unwrap();
+        let values = [
+            (1, 15),
+            (2, 93),
+            (3, 9),
+            (4, 230),
+            (6, 30000),
+            (7, 199),
+            (18, 30),
+            (19, 53),
+            (22, 0),
+            (23, 410),
+        ];
+        for (id, value) in values {
+            draft.draft.settings.set(id, value).unwrap();
+        }
+        assert!(draft.apply(ProfileId::Main));
+        app.combo_term = Some(draft.combo_term());
+        let after = export(&app);
+        assert_ne!(before, after);
+        app.import_ak820_project_bytes(&before).unwrap();
+        assert_eq!(app.combo_term, Some(40));
+        app.import_ak820_project_bytes(&after).unwrap();
+        assert_eq!(app.combo_term, Some(93));
+        let snapshot = app.local_editor_snapshot().unwrap();
+        for (id, value) in values {
+            assert_eq!(snapshot.draft.settings.get(id).unwrap(), value);
+        }
+        assert_eq!(after, export(&app));
+        assert!(app.undo_ak820_project_import());
+        assert_eq!(before, export(&app));
+        assert!(app.hid_device.is_none());
     }
     #[test]
-    fn invalid_edit_retains_candidate_and_can_be_corrected_or_discarded() {
-        let mut state = fixture(0);
-        let before = state.nvm().to_vec();
-        state.draft.tap_dance[0].outputs[0] = 1;
-        assert!(!state.apply(ProfileId::Mmo));
-        assert!(state.invalid);
-        assert_eq!(state.nvm(), before);
-        state.discard();
-        assert!(!state.invalid);
-        assert_eq!(state.draft.tap_dance[0], TapDance::default());
-        state.draft.tap_dance[0].outputs[0] = 4;
-        assert!(state.apply(ProfileId::Mmo));
+    fn defaults_timing_and_v3_boundaries() {
+        let mut nvm = vec![0; 0x2800];
+        nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
+        let mut state = OfflineExtensions::from_nvm(&nvm).unwrap();
+        assert_eq!(state.combo_term(), 40);
+        assert!(state.set_combo_term(1000).unwrap());
+        assert!(state.set_combo_term(0).is_err());
         assert_eq!(
-            Extensions::decode_nvm(state.nvm()).unwrap().tap_dance[0].outputs[0],
-            4
+            OfflineExtensions::from_nvm(state.nvm())
+                .unwrap()
+                .combo_term(),
+            1000
         );
-    }
-    #[test]
-    fn per_profile_gate_and_blank_noop() {
-        for blank in [0, 255] {
-            let mut state = fixture(blank);
-            let before = state.nvm().to_vec();
-            for profile in [ProfileId::Mmo, ProfileId::Shortcuts, ProfileId::Creative] {
-                assert!(!state.apply(profile));
-                assert!(!state.invalid);
-                assert_eq!(state.nvm(), before);
-            }
-            state.draft.settings.set(2, 41).unwrap();
-            assert!(state.apply(ProfileId::Mmo));
-            assert!(!state.apply(ProfileId::Creative));
-            assert_eq!(&state.nvm()[..0x6a8], &before[..0x6a8]);
-            assert_eq!(&state.nvm()[0x6c0..], &before[0x6c0..]);
-            state.draft.settings.set(4, 176).unwrap();
-            let current = state.nvm().to_vec();
-            assert!(!state.apply(ProfileId::Creative));
-            assert_eq!(state.nvm(), current);
-        }
-    }
-    #[test]
-    fn auto_shift_timeout_is_editable_in_beta3_main_and_typing() {
-        for profile in [ProfileId::Main, ProfileId::Typing] {
-            let mut active = fixture(0);
-            active.draft.settings.set(4, 176).unwrap();
-            assert!(active.apply(profile));
-            assert_eq!(
-                Extensions::decode_nvm(active.nvm())
-                    .unwrap()
-                    .settings
-                    .get(4)
-                    .unwrap(),
-                176
-            );
-        }
-
-        let mut other = fixture(0);
-        other.draft.settings.set(4, 176).unwrap();
-        let before = other.nvm().to_vec();
-        assert!(!other.apply(ProfileId::Creative));
-        assert!(other.invalid);
-        assert_eq!(other.nvm(), before);
-    }
-    #[test]
-    fn key_override_partial_draft_requires_complete_valid_row() {
-        let mut state = fixture(0);
-        let before = state.nvm().to_vec();
-        state.draft.key_overrides[7].trigger = 4;
-        assert!(!state.apply(ProfileId::Shortcuts));
-        assert_eq!(state.nvm(), before);
-        state.draft.key_overrides[7].layers = 1;
-        state.draft.key_overrides[7].options = 0x81;
-        assert!(!state.apply(ProfileId::Creative));
-        assert_eq!(state.nvm(), before);
-        assert!(state.apply(ProfileId::Shortcuts));
-        assert_eq!(&state.nvm()[..0x78a], &before[..0x78a]);
-        assert_eq!(&state.nvm()[0x794..], &before[0x794..]);
+        let mut bad = state.nvm().to_vec();
+        bad[0x6aa] = 2;
+        assert!(OfflineExtensions::from_nvm(&bad).is_err());
+        assert!(state.draft.settings.set(3, 2).is_err());
+        assert!(state.draft.settings.set(3, 0x1d).is_ok());
+        assert!(state.draft.settings.set(23, 1001).is_err());
     }
 }

@@ -1,5 +1,17 @@
 use super::*;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "universal_geometry_hid_diagnostic_tests.rs"]
+mod universal_geometry_hid_diagnostic_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(super) struct UniversalGeometryWrite {
+    device: crate::device::Device,
+    generation: u64,
+    packed: u32,
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(super) struct Ak820RgbWrite {
@@ -67,8 +79,130 @@ fn report_stale_restore(ctx: &egui::Context, generation: u64, operation: &VialHi
 }
 
 impl EntropyApp {
+    // Complete imports are transactional only on the host. Keep captured-target
+    // uncertainty across earlier successful writes if a later layer fails, and
+    // never treat a SET acknowledgement as proof of stored bytes.
     #[cfg(not(target_arch = "wasm32"))]
-    fn retire_unconfirmed_hid_loan(&mut self, hid: Option<&crate::hid::HidDevice>) {
+    pub(super) fn write_complete_import_layer_names(&mut self, names: &[String]) -> Vec<usize> {
+        if self.firmware != FirmwareProtocol::Vial {
+            return Vec::new();
+        }
+        let Some(device) = self
+            .selected_device
+            .and_then(|i| self.device_manager.devices().get(i))
+            .cloned()
+        else {
+            return vec![0];
+        };
+        let Some(device_key) = self.application_layout_device_key() else {
+            return vec![0];
+        };
+        let generation = self.connection_generation;
+        let mut confirmed = Vec::new();
+        for (layer, name) in names.iter().enumerate().take(self.layer_count) {
+            let qsid = 200 + layer as u16;
+            if !self.supported_qmk_settings.contains(&qsid) {
+                continue;
+            }
+            let Some(hid) = self.hid_device.as_ref() else {
+                return vec![layer];
+            };
+            let expected = crate::hid::HidDevice::normalized_qmk_setting_string(name.trim());
+            let Ok(current) = hid.get_qmk_setting_string(qsid) else {
+                return vec![layer];
+            };
+            if current != expected {
+                self.uncertain_layer_names.push(LayerNameWrite {
+                    device: device.clone(),
+                    device_key: device_key.clone(),
+                    layout_id: crate::application_layouts::DEFAULT_APPLICATION_LAYOUT_ID.into(),
+                    generation,
+                    layer,
+                    name: name.trim().into(),
+                });
+                if hid.set_qmk_setting_string(qsid, name.trim()).is_err()
+                    || !matches!(hid.get_qmk_setting_string(qsid), Ok(actual) if actual == expected)
+                {
+                    return vec![layer];
+                }
+            }
+            confirmed.push(layer);
+        }
+        self.uncertain_layer_names.retain(|r| {
+            !(r.device_key == device_key
+                && r.generation == generation
+                && r.device.path == device.path
+                && r.device.instance_token == device.instance_token
+                && confirmed.contains(&r.layer))
+        });
+        for layer in confirmed {
+            if layer < 16 {
+                self.confirmed_firmware_layer_names |= 1u16 << layer;
+            }
+            // Publish the same verified name to both existing caches. Default
+            // reconciliation reads layout.layer_names, not just self.layer_names;
+            // leaving it stale can restore an old label after a successful import.
+            let actual = crate::hid::HidDevice::normalized_qmk_setting_string(names[layer].trim());
+            if let Some(name) = self.layer_names.get_mut(layer) {
+                *name = actual.clone();
+            }
+            if let Some(name) = self.layout.as_mut().and_then(|l| l.layer_names.get_mut(layer)) {
+                *name = actual;
+            }
+        }
+        Vec::new()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn queue_universal_geometry_write(&mut self, packed: u32) {
+        let Some(device) = self
+            .selected_device
+            .and_then(|i| self.device_manager.devices().get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.pending_universal_geometry = Some(UniversalGeometryWrite {
+            device,
+            generation: self.connection_generation,
+            packed,
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn maybe_start_universal_geometry_write(&mut self, ctx: &egui::Context) {
+        let Some(mut request) = self.pending_universal_geometry.clone() else {
+            return;
+        };
+        if request.generation != self.connection_generation
+            || !self
+                .selected_device
+                .and_then(|i| self.device_manager.devices().get(i))
+                .is_some_and(|device| {
+                    device.path == request.device.path
+                        && device.instance_token == request.device.instance_token
+                        && device.permits_hid_target(&request.device)
+                })
+        {
+            self.pending_universal_geometry = None;
+            return;
+        }
+        // Layout options share one packed word. Preserve later edits to other
+        // fields while waiting for the owner; this is still the same session.
+        request.packed = self.layout_options_value.unwrap_or(request.packed);
+        match self.start_vial_hid_operation(ctx, VialHidOperation::UniversalGeometryWrite(request))
+        {
+            VialHidTaskStart::Started => self.pending_universal_geometry = None,
+            VialHidTaskStart::Busy => {}
+            VialHidTaskStart::NoDevice => {
+                self.pending_universal_geometry = None;
+                self.status_msg = "Universal Symbols: device is disconnected".into();
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn retire_unconfirmed_hid_loan(&mut self, hid: Option<&crate::device_session::DeviceSession>) {
         if let Some(retirement) = hid.and_then(|device| device.retirement_handle()) {
             retirement.retire();
         }
@@ -176,7 +310,7 @@ impl EntropyApp {
         {
             return;
         }
-        let admitted = self.hid_device.as_ref().is_some_and(|hid| {
+        let admitted = self.hid_device.as_ref().and_then(|session| session.as_vial()).is_some_and(|hid| {
             hid.is_bound_to(&request.device)
                 && hid.ak820_image() == Some(request.image)
                 && hid
@@ -245,36 +379,20 @@ impl EntropyApp {
             layer_name_write_error(self.app_settings.language, "device is busy")
         );
         for request in requests {
-            anyhow::ensure!(
-                self.selected_device
-                    .and_then(|i| self.device_manager.devices().get(i))
-                    .is_some_and(|d| d.path == request.device.path
-                        && d.instance_token == request.device.instance_token
-                        && d.permits_hid_target(&request.device)),
-                layer_name_write_error(self.app_settings.language, "device changed")
-            );
+            anyhow::ensure!(self.selected_device.and_then(|i| self.device_manager.devices().get(i))
+                .is_some_and(|d| d.path == request.device.path
+                    && d.instance_token == request.device.instance_token
+                    && d.permits_hid_target(&request.device)), layer_name_write_error(self.app_settings.language, "device changed"));
             let hid = self.hid_device.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(layer_name_write_error(
-                    self.app_settings.language,
-                    "device is disconnected"
-                ))
+                anyhow::anyhow!(layer_name_write_error(self.app_settings.language, "device is disconnected"))
             })?;
-            let actual = hid
-                .get_qmk_setting_string(200 + request.layer as u16)
+            let actual = hid.get_qmk_setting_string(200 + request.layer as u16)
                 .map_err(|error| {
-                    anyhow::anyhow!(layer_name_write_error(
-                        self.app_settings.language,
-                        &error.to_string()
-                    ))
+                    anyhow::anyhow!(layer_name_write_error(self.app_settings.language, &error.to_string()))
                 })?;
-            if let Some(name) = self.layer_names.get_mut(request.layer) {
-                *name = actual.clone();
-            }
-            if let Some(name) = self
-                .layout
-                .as_mut()
-                .and_then(|l| l.layer_names.get_mut(request.layer))
-            {
+            if request.layer < 16 { self.confirmed_firmware_layer_names |= 1u16 << request.layer; }
+            if let Some(name) = self.layer_names.get_mut(request.layer) { *name = actual.clone(); }
+            if let Some(name) = self.layout.as_mut().and_then(|l| l.layer_names.get_mut(request.layer)) {
                 *name = actual;
             }
             self.uncertain_layer_names.retain(|r| {
@@ -364,6 +482,10 @@ impl EntropyApp {
 #[cfg(not(target_arch = "wasm32"))]
 const BATTERY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 #[cfg(not(target_arch = "wasm32"))]
+const BATTERY_VIEW_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(not(target_arch = "wasm32"))]
+const BATTERY_VIEW_MIN_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(10);
+#[cfg(not(target_arch = "wasm32"))]
 const BATTERY_REFRESH_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(not(target_arch = "wasm32"))]
 const BATTERY_INCOMPLETE_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -390,6 +512,14 @@ pub(super) enum VialHidOperation {
         request_id: u64,
         request: std::sync::Arc<super::ak820_restore_request::PreparedRestore>,
     },
+    ResidentExportPreparation {
+        source: super::entlayout::ResidentPreparationSource,
+        deadline: std::time::Instant,
+        import_backup: bool,
+    },
+    UniversalGeometryWrite(UniversalGeometryWrite),
+    Sm62Fps { q: [u8;32], cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     LayerNameWrite(LayerNameWrite),
     UnlockSession(std::sync::Arc<std::sync::Mutex<Option<VialUnlockStatus>>>),
     #[cfg(test)]
@@ -403,6 +533,7 @@ pub(super) enum VialHidOperation {
         remember_ever_pressed: bool,
     },
     BatteryRefresh,
+    BatteryStatusRefresh,
     KeyWrite {
         layer: usize,
         key_index: usize,
@@ -424,6 +555,8 @@ pub(super) enum VialHidOperation {
     MacroWrite {
         macros: Vec<Vec<u8>>,
         revision: u64,
+        capabilities: crate::action_support::Capabilities,
+        macro_capabilities: crate::action_support::MacroCapabilities,
     },
     BackgroundUpload {
         path: std::path::PathBuf,
@@ -431,7 +564,6 @@ pub(super) enum VialHidOperation {
         scale: crate::app::StandbyBackgroundScale,
     },
     BackgroundClear,
-    #[cfg(test)]
     BackgroundSpeed {
         old_percent: u16,
         percent: u16,
@@ -454,6 +586,15 @@ pub(super) enum VialHidOperation {
         slot: usize,
     },
     Deferred(super::device_deferred_load::DeferredLoadRequest),
+    /// `--export-layout` from the console: the standalone export's read-only
+    /// pipeline, run over this connection while it is lent.
+    #[cfg(all(test, unix))]
+    ConsoleExport {
+        device: crate::device::Device,
+        deadline: std::time::Instant,
+        /// The console request it answers.
+        request: u64,
+    },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -506,6 +647,9 @@ type UnlockInitialStatus = (bool, bool, Vec<(u8, u8)>);
 
 #[cfg(not(target_arch = "wasm32"))]
 trait UnlockIo {
+    fn is_ak820(&self) -> bool {
+        false
+    }
     fn status(&mut self) -> anyhow::Result<UnlockInitialStatus>;
     fn start(&mut self) -> anyhow::Result<()>;
     fn poll(
@@ -516,6 +660,9 @@ trait UnlockIo {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UnlockIo for &crate::hid::HidDevice {
+    fn is_ak820(&self) -> bool {
+        self.ak820_image() == Some(crate::ak820::ImageContract::Beta6)
+    }
     fn status(&mut self) -> anyhow::Result<UnlockInitialStatus> {
         self.get_unlock_status_with_progress()
     }
@@ -575,7 +722,11 @@ fn run_unlock_session(
     }
     let deadline = clock.now() + std::time::Duration::from_secs(15);
     let mut latest = VialUnlockStatus {
-        counter: u8::try_from(keys.len()).unwrap_or(u8::MAX).max(1),
+        counter: if io.is_ak820() {
+            crate::ak820_update::HOLD_TICKS
+        } else {
+            u8::try_from(keys.len()).unwrap_or(u8::MAX).max(1)
+        },
         keys,
     };
     *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(latest.clone());
@@ -783,6 +934,9 @@ enum VialHidOutcome {
     Ak820RgbWritten,
     Ak820BackupCaptured(crate::ak820_backup_capture::CapturedBackup),
     Ak820Restored(super::ak820_restore_request::RestoreCompleted),
+    ResidentExportPrepared(String),
+    UniversalGeometryWritten,
+    Sm62Fps([u8;32]),
     LayerNameWritten(String),
     #[cfg(test)]
     UnlockStarted {
@@ -800,24 +954,32 @@ enum VialHidOutcome {
     Battery(Option<crate::hid::BatteryHalves>),
     KeyWritten,
     EncoderWritten,
-    MacrosWritten,
+    /// What of the macros the board does not run, by macro.
+    MacrosWritten(Vec<(usize, crate::rynk::macros::MacroLoss)>),
+    /// Nothing was written: the macros need more than the `capacity` the
+    /// keyboard reported to this write.
+    MacrosOverMemory {
+        capacity: u16,
+        error: String,
+    },
     BackgroundUploaded(crate::app::standby_background::BackgroundUploadResult),
     BackgroundCleared,
     BackgroundCancelled {
         cleared: bool,
     },
-    #[cfg(test)]
     BackgroundSpeedSet,
     StartupImageUploaded(crate::app::standby_background::StartupImageUploadResult),
     StartupImageCleared,
     PictogramsLoaded(crate::app::PictogramLibrary),
     PictogramsUploaded(crate::app::PictogramLibrary),
     Deferred(super::device_deferred_load::DeferredLoadPayload),
+    #[cfg(all(test, unix))]
+    ConsoleExported(super::headless_export::Reply),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 struct VialHidTaskResult {
-    hid_device: Option<crate::hid::HidDevice>,
+    hid_device: Option<crate::device_session::DeviceSession>,
     operation: VialHidOperation,
     outcome: Result<VialHidOutcome, String>,
     disconnected: bool,
@@ -830,6 +992,7 @@ struct VialHidTaskResult {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct VialHidTask {
     receiver: std::sync::mpsc::Receiver<VialHidTaskResult>,
+    target: Option<crate::device::Device>,
     operation: VialHidOperation,
     generation: u64,
     progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -886,20 +1049,21 @@ impl CaptureFailure {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_vial_hid_operation_with_progress(
-    hid: &crate::hid::HidDevice,
+    hid: &crate::device_session::DeviceSession,
     operation: VialHidOperation,
     progress: &std::sync::atomic::AtomicU32,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<VialHidOutcome> {
     match operation {
         VialHidOperation::UnlockSession(status) => run_unlock_session(
-            &mut &*hid,
+            &mut hid.require_vial()?,
             &mut RealUnlockClock(std::time::Instant::now()),
             cancel,
             &status,
         )
         .map(VialHidOutcome::UnlockSession),
         VialHidOperation::Ak820RgbWrite(request) => {
+            let hid = hid.require_vial()?;
             anyhow::ensure!(
                 hid.ak820_image() == Some(request.image),
                 "RGB image changed"
@@ -924,11 +1088,35 @@ fn run_vial_hid_operation_with_progress(
             Ok(VialHidOutcome::Ak820RgbWritten)
         }
         VialHidOperation::Ak820Restore { request, .. } => request
-            .run(hid, cancel, progress)
+            .run(hid.require_vial()?, cancel, progress)
             .map(VialHidOutcome::Ak820Restored),
-        VialHidOperation::Ak820BackupCapture { .. } => hid
+        VialHidOperation::Ak820BackupCapture { .. } => hid.require_vial()?
             .ak820_capture_backup(cancel, progress)
             .map(VialHidOutcome::Ak820BackupCaptured),
+        VialHidOperation::ResidentExportPreparation { source, deadline, import_backup } => {
+            let prepare = || super::entlayout::prepare_gui_resident_document(hid, source, deadline, cancel);
+            let output = if import_backup { hid.shared_output() } else { None };
+            match output {
+                Some(output) => output.with_host_output_paused(prepare),
+                None => prepare(),
+            }.map(VialHidOutcome::ResidentExportPrepared)
+        }
+        VialHidOperation::UniversalGeometryWrite(request) => {
+            let hid = hid.require_vial()?;
+            hid.set_layout_options(request.packed)?;
+            let actual = hid.get_layout_options()?;
+            anyhow::ensure!(
+                actual == request.packed,
+                "Universal Symbols readback mismatch: expected {}, got {}",
+                request.packed,
+                actual
+            );
+            Ok(VialHidOutcome::UniversalGeometryWritten)
+        }
+        VialHidOperation::Sm62Fps { q, cancel } => {
+            anyhow::ensure!(!cancel.load(std::sync::atomic::Ordering::Acquire), "FPS measurement cancelled");
+            hid.require_vial()?.usb_send(&q).map(VialHidOutcome::Sm62Fps)
+        }
         VialHidOperation::LayerNameWrite(request) => {
             let qsid = 200 + request.layer as u16;
             hid.set_qmk_setting_string(qsid, &request.name)?;
@@ -965,20 +1153,20 @@ fn run_vial_hid_operation_with_progress(
             .get_switch_matrix(rows, cols)
             .map(VialHidOutcome::Matrix),
         VialHidOperation::BatteryRefresh => hid.get_battery_halves().map(VialHidOutcome::Battery),
+        VialHidOperation::BatteryStatusRefresh => hid
+            .as_rynk()
+            .ok_or_else(|| anyhow::anyhow!("Rynk battery status requires a Rynk connection"))?
+            .cached_split_battery()
+            .map(|battery| VialHidOutcome::Battery(Some(battery))),
         VialHidOperation::KeyWrite {
             layer,
             row,
             col,
             binding,
             ..
-        } => match binding {
-            crate::keyboard::KeyBinding::Vial(keycode) => hid
-                .set_keycode(layer as u8, row, col, keycode)
-                .map(|()| VialHidOutcome::KeyWritten),
-            crate::keyboard::KeyBinding::Rmk(action) => hid
-                .set_rmk_key_action(layer as u8, row, col, action)
-                .map(|()| VialHidOutcome::KeyWritten),
-        },
+        } => hid
+            .set_key_binding(layer as u8, row, col, binding)
+            .map(|()| VialHidOutcome::KeyWritten),
         VialHidOperation::EncoderWrite {
             layer,
             encoder_index,
@@ -988,15 +1176,54 @@ fn run_vial_hid_operation_with_progress(
         } => hid
             .set_encoder(layer as u8, encoder_index, direction, keycode)
             .map(|()| VialHidOutcome::EncoderWritten),
-        VialHidOperation::MacroWrite { macros, .. } => {
-            hid.write_macros(&macros)?;
-            Ok(VialHidOutcome::MacrosWritten)
+        VialHidOperation::MacroWrite { macros,
+            capabilities,
+            macro_capabilities,
+            .. } => {
+            let image = if hid.is_ak820_session() {
+                anyhow::ensure!(hid.ak820_saved_writes_allowed(), "Saving AK820 macros is unavailable for this session");
+                Some(hid.ak820_image().ok_or_else(|| anyhow::anyhow!("AK820 identity is unavailable"))?)
+            } else {
+                None
+            };
+            let size = hid.get_macro_buffer_size()?;
+            // Compare with GET from this exact serialized owner, not the dirty
+            // editor. Approve the complete buffer before the first SET.
+            let count = hid.get_macro_count()?;
+            let previous = hid.get_macro_buffer(size, count)?;
+            let previous = crate::hid::HidDevice::parse_macros(&previous, count);
+            for (index, bytes) in macros.iter().enumerate() {
+                if index >= usize::from(count) && !bytes.is_empty() {
+                    anyhow::bail!("Macro slot exceeds the device's reported capacity");
+                }
+                super::action_admission::check_macro_assignments_with_policy(
+                    capabilities,
+                    macro_capabilities,
+                    image,
+                    bytes,
+                    previous.get(index).map(Vec::as_slice),
+                )
+                .map_err(anyhow::Error::msg)?;
+            }
+            // The size read here may be the first the editor learns: an
+            // overflow comes back with it instead of as a failed write.
+            let buffer = match hid.encode_macros(&macros, size) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    return Ok(VialHidOutcome::MacrosOverMemory {
+                        capacity: size,
+                        error: format!("{error:#}"),
+                    })
+                }
+            };
+            hid.set_macro_buffer(&buffer).map(VialHidOutcome::MacrosWritten)
         }
         VialHidOperation::BackgroundUpload {
             path,
             fallback,
             scale,
         } => hid
+            .require_vial()?
             .upload_standby_background(&path, fallback, scale, progress, cancel)
             .map(|result| match result {
                 Some(upload) => VialHidOutcome::BackgroundUploaded(upload),
@@ -1005,26 +1232,28 @@ fn run_vial_hid_operation_with_progress(
                 },
             }),
         VialHidOperation::BackgroundClear => {
-            hid.clear_standby_background()?;
+            hid.require_vial()?.clear_standby_background()?;
             Ok(VialHidOutcome::BackgroundCleared)
         }
-        #[cfg(test)]
-        VialHidOperation::BackgroundSpeed { percent, .. } => {
-            hid.set_standby_background_speed(percent)?;
+            VialHidOperation::BackgroundSpeed { percent, .. } => {
+            hid.require_vial()?.set_standby_background_speed(percent)?;
             Ok(VialHidOutcome::BackgroundSpeedSet)
         }
         VialHidOperation::StartupImageUpload { path, fallback } => hid
+            .require_vial()?
             .upload_startup_image(&path, fallback, progress)
             .map(VialHidOutcome::StartupImageUploaded),
         VialHidOperation::StartupImageClear => {
-            hid.clear_startup_image()?;
+            hid.require_vial()?.clear_startup_image()?;
             Ok(VialHidOutcome::StartupImageCleared)
         }
         VialHidOperation::PictogramLoad { .. } => hid
+            .require_vial()?
             .load_pictograms(progress)
             .map(VialHidOutcome::PictogramsLoaded),
         #[cfg(test)]
         VialHidOperation::PictogramUpload { library } => hid
+            .require_vial()?
             .upload_pictograms(library, progress)
             .map(VialHidOutcome::PictogramsUploaded),
         VialHidOperation::PictogramSlotUpload {
@@ -1032,18 +1261,26 @@ fn run_vial_hid_operation_with_progress(
             kind,
             slot,
         } => hid
+            .require_vial()?
             .upload_pictogram_slot(library, kind, slot, progress)
             .map(VialHidOutcome::PictogramsUploaded),
         VialHidOperation::Deferred(request) => {
-            super::device_deferred_load::run_deferred_load(hid, &request)
+            super::device_deferred_load::run_deferred_load(hid.require_vial()?, &request)
                 .map(VialHidOutcome::Deferred)
         }
+        #[cfg(all(test, unix))]
+        VialHidOperation::ConsoleExport {
+            device, deadline, ..
+        } => Ok(VialHidOutcome::ConsoleExported(
+            super::headless_export::export_lent_keyboard(hid.require_vial()?, device, deadline, cancel,
+            ),
+        )),
     }
 }
 
 #[cfg(test)]
 fn run_vial_hid_operation(
-    hid: &crate::hid::HidDevice,
+    hid: &crate::device_session::DeviceSession,
     operation: VialHidOperation,
 ) -> anyhow::Result<VialHidOutcome> {
     let progress = std::sync::atomic::AtomicU32::new(0);
@@ -1056,6 +1293,25 @@ fn run_vial_hid_operation(
 }
 
 impl EntropyApp {
+    // A handle borrowed by a same-session worker is still a connection, not
+    // a disconnect. Never lend that readiness to another selected instance.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn universal_geometry_connection_ready(&self) -> bool {
+        self.hid_device.is_some()
+            || self.vial_hid_task.as_ref().is_some_and(|task| {
+                task.generation == self.connection_generation
+                    && task.target.as_ref().is_some_and(|target| {
+                        self.selected_device
+                            .and_then(|i| self.device_manager.devices().get(i))
+                            .is_some_and(|device| {
+                                device.path == target.path
+                                    && device.instance_token == target.instance_token
+                                    && device.permits_hid_target(target)
+                            })
+                    })
+            })
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn schedule_initial_battery_refresh(&mut self) {
         self.next_battery_refresh_at = self
@@ -1074,7 +1330,14 @@ impl EntropyApp {
             .device_about_info
             .as_ref()
             .filter(|info| info.supports_battery_halves)
-            .map(|_| std::time::Instant::now() + battery_refresh_delay(battery));
+            .map(|info| {
+                let delay = if info.battery_refresh_mode.is_view_driven() {
+                    BATTERY_VIEW_REFRESH_INTERVAL
+                } else {
+                    battery_refresh_delay(battery)
+                };
+                std::time::Instant::now() + delay
+            });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1082,27 +1345,51 @@ impl EntropyApp {
         &mut self,
         ctx: &egui::Context,
         main_window_hidden_to_tray: bool,
+        battery_view_attended: bool,
     ) {
-        if main_window_hidden_to_tray
-            || self.bluetooth_reconnect_active()
-            || !self
-                .device_about_info
-                .as_ref()
-                .map(|info| info.supports_battery_halves)
-                .unwrap_or(false)
-        {
-            return;
-        }
-        let Some(next_refresh_at) = self.next_battery_refresh_at else {
+        let Some(info) = self.device_about_info.as_ref().filter(|info| info.supports_battery_halves)
+        else {
+            self.battery_view_visible = false;
             return;
         };
+        let mode = info.battery_refresh_mode;
+        let view_driven = mode.is_view_driven();
+        let reconnecting = self.bluetooth_reconnect_active();
+        let visible =
+            view_driven && !main_window_hidden_to_tray && !reconnecting && battery_view_attended;
+        let was_visible = std::mem::replace(&mut self.battery_view_visible, visible);
+        if main_window_hidden_to_tray || reconnecting || (view_driven && !visible) {
+            return;
+        }
         let now = std::time::Instant::now();
-        if now < next_refresh_at {
+        let Some(next_refresh_at) = self.next_battery_refresh_at else {
+            // A refresh in flight owns the next deadline.
+            return;
+        };
+        // On return, refresh promptly unless we just read (or tried to read)
+        // the battery. Brief tab/focus changes should not hammer the link.
+        let resume_window = BATTERY_VIEW_REFRESH_INTERVAL - BATTERY_VIEW_MIN_REFRESH_GAP;
+        let refresh_on_return = visible && !was_visible && next_refresh_at <= now + resume_window;
+        if now < next_refresh_at && !refresh_on_return {
             ctx.request_repaint_after(next_refresh_at.saturating_duration_since(now));
             return;
         }
+        if refresh_on_return {
+            self.next_battery_refresh_at = Some(now);
+        }
 
-        match self.start_vial_hid_operation(ctx, VialHidOperation::BatteryRefresh) {
+        if view_driven
+            && (self.hid_write_lifecycle_busy() || self.unlock_open || self.vial_unlock_polling)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
+        let operation = match mode {
+            BatteryRefreshMode::RynkCached => VialHidOperation::BatteryStatusRefresh,
+            BatteryRefreshMode::RynkMapped => VialHidOperation::BatteryRefresh,
+            BatteryRefreshMode::Legacy => VialHidOperation::BatteryRefresh,
+        };
+        match self.start_vial_hid_operation(ctx, operation) {
             VialHidTaskStart::Started => {
                 self.next_battery_refresh_at = None;
             }
@@ -1111,6 +1398,7 @@ impl EntropyApp {
             }
             VialHidTaskStart::NoDevice => {
                 self.next_battery_refresh_at = Some(now + BATTERY_REFRESH_RETRY_INTERVAL);
+                ctx.request_repaint_after(BATTERY_REFRESH_RETRY_INTERVAL);
             }
         }
     }
@@ -1139,6 +1427,18 @@ impl EntropyApp {
     pub(super) fn cancel_background_upload(&self) {
         if let Some(task) = &self.vial_hid_task {
             if matches!(task.operation, VialHidOperation::BackgroundUpload { .. }) {
+                task.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Stops a console export whose console has gone; the connection comes
+    /// back as soon as the export notices.
+    #[cfg(all(test, unix))]
+    pub(super) fn cancel_console_export(&self) {
+        if let Some(task) = &self.vial_hid_task {
+            if matches!(task.operation, VialHidOperation::ConsoleExport { .. }) {
                 task.cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -1203,7 +1503,7 @@ impl EntropyApp {
                 hid.ak820_editing_ready()
                     && hid
                         .ak820_image()
-                        .is_some_and(|image| image.profile().is_some())
+                        .is_some_and(|image| image.backup_authorized())
             })
     }
 
@@ -1336,17 +1636,32 @@ impl EntropyApp {
         ctx: &egui::Context,
         operation: VialHidOperation,
         run: impl FnOnce(
-                &crate::hid::HidDevice,
-                VialHidOperation,
-                &std::sync::atomic::AtomicU32,
-                &std::sync::atomic::AtomicBool,
-            ) -> anyhow::Result<VialHidOutcome>
-            + Send
-            + 'static,
+            &crate::device_session::DeviceSession,
+            VialHidOperation,
+            &std::sync::atomic::AtomicU32,
+            &std::sync::atomic::AtomicBool,
+        ) -> anyhow::Result<VialHidOutcome>
+        + Send
+        + 'static,
     ) -> VialHidTaskStart {
         if self.rgb_exit_pending {
             return VialHidTaskStart::Busy;
         }
+        // Capture strict recovery intent before moving the serialized owner to
+        // the worker. Compatibility fallbacks cannot confirm uncertain data.
+        let operation = match operation {
+            VialHidOperation::Deferred(request) if
+                request.layer().is_some_and(|layer| {
+                    self.deferred_device_load.import_layer_unconfirmed(layer)
+                })
+                || request.section().is_some_and(|section| {
+                    self.deferred_device_load.import_section_unconfirmed(section)
+                }) => {
+                VialHidOperation::Deferred(super::device_deferred_load::DeferredLoadRequest::Recovery(Box::new(request)),
+                )
+            }
+            operation => operation,
+        };
         if self.vial_hid_task.is_some() || self.another_hid_owner_or_write_is_pending() {
             return VialHidTaskStart::Busy;
         }
@@ -1388,6 +1703,16 @@ impl EntropyApp {
             return VialHidTaskStart::NoDevice;
         };
         let unlock_image = hid_device.ak820_image();
+        if matches!(operation, VialHidOperation::Lock) {
+            self.vial_unlocked = None;
+        }
+
+        #[cfg(test)]
+        if matches!(operation, VialHidOperation::UnlockStart | VialHidOperation::UnlockPoll)
+            && self.vial_unlock_event_pause.is_none()
+        {
+            self.vial_unlock_event_pause = hid_device.pause_application_event_polling();
+        }
 
         if matches!(operation, VialHidOperation::PictogramLoad { .. }) {
             self.display_settings.pictograms.loading = true;
@@ -1422,7 +1747,14 @@ impl EntropyApp {
                 "Display operation started: {label} generation={generation} target={target:?}"
             );
         }
+        #[cfg(test)]
+        let config_root = super::app_storage::test_config_root();
+        let event_pause = hid_device.pause_application_event_polling();
         std::thread::spawn(move || {
+            let _event_pause = event_pause;
+            // A console export runs a whole app here, which reads settings.
+            #[cfg(test)]
+            super::app_storage::adopt_test_config_root(config_root);
             let started = std::time::Instant::now();
             #[cfg(target_os = "macos")]
             let _hid_lock = hid_device.macos_hid_operation_lock();
@@ -1433,11 +1765,14 @@ impl EntropyApp {
                 &worker_progress,
                 &worker_cancel,
             );
-            let disconnected = outcome
-                .as_ref()
-                .err()
-                .map(crate::hid::is_disconnect_error)
-                .unwrap_or(false);
+            let disconnected = match &outcome {
+                Err(error) => crate::hid::is_disconnect_error(error),
+                // A lent export answers its console whatever became of the
+                // connection; whether the connection survived it is told here.
+                #[cfg(all(test, unix))]
+                Ok(VialHidOutcome::ConsoleExported(_)) => !hid_device.is_transport_available(),
+                Ok(_) => false,
+            };
             let unlock_failure = outcome.as_ref().err().and_then(|error| {
                 error
                     .downcast_ref::<UnlockFailureKind>()
@@ -1470,11 +1805,12 @@ impl EntropyApp {
                     ),
                 }
             }
-            if matches!(operation, VialHidOperation::UnlockSession(_))
+            if (matches!(operation, VialHidOperation::Lock) && outcome.is_err())
+                || (matches!(operation, VialHidOperation::UnlockSession(_))
                 && !matches!(
                     &outcome,
                     Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed))
-                )
+                ))
             {
                 if let Some(retirement) = hid_device.retirement_handle() {
                     retirement.retire();
@@ -1495,6 +1831,10 @@ impl EntropyApp {
             repaint_ctx.request_repaint();
         });
         self.vial_hid_task = Some(VialHidTask {
+            target: self
+                .selected_device
+                .and_then(|i| self.device_manager.devices().get(i))
+                .cloned(),
             receiver,
             operation: task_operation,
             generation,
@@ -1570,12 +1910,12 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn maybe_start_macro_write(&mut self, ctx: &egui::Context) {
-        // Offline edits are persisted only through the local project file.
-        if self.ak820_demo {
+        // Offline edits stay local and read-only sessions cannot save drafts.
+        if self.ak820_demo || self.ak820_persistent_edits_blocked() {
             return;
         }
         if !self.keycode_picker.macros_dirty
-            || self.keycode_picker.open
+            || self.keycode_picker.is_open()
             || self.hid_write_task_active()
             || self.keycode_picker.macro_attempted_revision
                 == Some(self.keycode_picker.macro_edit_revision)
@@ -1592,9 +1932,28 @@ impl EntropyApp {
         }
 
         let revision = self.keycode_picker.macro_edit_revision;
+        if let Some((used, capacity)) = self
+            .macro_memory_use()
+            .filter(|(used, capacity)| used > capacity)
+        {
+            // The firmware cannot hold these macros; keep the edit dirty so
+            // shortening them retries, and do not spend a round trip on it.
+            self.keycode_picker.macro_attempted_revision = Some(revision);
+            self.status_msg = crate::i18n::tr_catalog_format(
+                self.app_settings.language,
+                "status_messages.macro_memory_full",
+                &[
+                    ("used", &used.to_string()),
+                    ("capacity", &capacity.to_string()),
+                ],
+            );
+            return;
+        }
         let operation = VialHidOperation::MacroWrite {
             macros: self.keycode_picker.macro_texts.clone(),
             revision,
+            capabilities: self.keycode_picker.action_capabilities(),
+            macro_capabilities: self.keycode_picker.macro_capabilities(),
         };
         match self.start_vial_hid_operation(ctx, operation) {
             VialHidTaskStart::Started => {
@@ -1616,6 +1975,15 @@ impl EntropyApp {
                     "status_messages.macro_write_error",
                     &[("error", "device handle is not available")],
                 );
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn cancel_gui_resident_worker(&self) {
+        if let Some(task) = &self.vial_hid_task {
+            if matches!(task.operation, VialHidOperation::ResidentExportPreparation { .. }) {
+                task.cancel.store(true, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -1644,12 +2012,14 @@ impl EntropyApp {
         {
             self.rgb_draft = None;
         }
+        self.maybe_start_gui_entlayout_preparation(ctx);
         self.poll_vial_hid_task_with_settings_save(ctx, save_app_settings);
         if self.vial_hid_task.is_none() {
             self.start_rgb_draft(ctx);
         }
         if !self.rgb_exit_pending {
             self.maybe_start_layer_name_write(ctx);
+            self.maybe_start_universal_geometry_write(ctx);
         }
     }
 
@@ -1677,6 +2047,9 @@ impl EntropyApp {
                 }
                 if task.generation == self.connection_generation {
                     self.hid_device = None;
+                    if matches!(task.operation, VialHidOperation::Lock) {
+                        self.retire_unconfirmed_hid_loan(None);
+                    }
                     if matches!(task.operation, VialHidOperation::UnlockSession(_)) {
                         self.vial_unlocked = None;
                         self.stop_vial_unlock_with_status(
@@ -1710,7 +2083,7 @@ impl EntropyApp {
                     }
                     self.finish_vial_hid_error(
                         task.operation,
-                        "Vial HID worker stopped".to_owned(),
+                        "Keyboard HID worker stopped".to_owned(),
                         true,
                     );
                 }
@@ -1721,8 +2094,35 @@ impl EntropyApp {
             }
         };
 
+        // Never return a borrowed handle (or its completion) to a different
+        // selected physical instance, even if selection changed before the
+        // connection generation was advanced.
+        let target_matches = self
+            .vial_hid_task
+            .as_ref()
+            .and_then(|task| task.target.as_ref())
+            .is_none_or(|target| {
+                self.selected_device
+                    .and_then(|i| self.device_manager.devices().get(i))
+                    .is_some_and(|device| {
+                        device.path == target.path
+                            && device.instance_token == target.instance_token
+                            && device.permits_hid_target(target)
+                    })
+            });
         self.vial_hid_task = None;
-        if result.generation != self.connection_generation {
+        if result.generation != self.connection_generation || !target_matches {
+            if matches!(result.operation, VialHidOperation::Lock) {
+                if let Some(retirement) = result.hid_device.as_ref().and_then(|hid| hid.retirement_handle()) {
+                    retirement.retire();
+                }
+                if result.generation == self.connection_generation {
+                    self.retire_unconfirmed_hid_loan(result.hid_device.as_ref());
+                }
+            }
+            if matches!(result.operation, VialHidOperation::ResidentExportPreparation { .. }) {
+                self.fail_gui_entlayout_preparation("Keyboard owner changed".into());
+            }
             if matches!(result.operation, VialHidOperation::Ak820RgbWrite(_)) {
                 self.rgb_draft = None;
             }
@@ -1856,6 +2256,14 @@ impl EntropyApp {
             self.stop_vial_unlock_with_status(message);
             return;
         }
+        if matches!(result.operation, VialHidOperation::Lock) && result.outcome.is_err() {
+            self.retire_unconfirmed_hid_loan(result.hid_device.as_ref());
+            drop(result.hid_device);
+            if let Err(error) = result.outcome {
+                self.finish_vial_hid_error(result.operation, error, result.disconnected);
+            }
+            return;
+        }
         self.hid_device = result.hid_device;
         match result.outcome {
             Ok(VialHidOutcome::UnlockSession(_)) => self.finish_vial_unlock_poll(true, false, 0),
@@ -1897,6 +2305,15 @@ impl EntropyApp {
                     );
                 }
             }
+            Ok(VialHidOutcome::ResidentExportPrepared(json)) => {
+                self.finish_gui_entlayout_preparation(json)
+            }
+            // The UI already shows the latest choice. An older completion must
+            // never replace a newer pending edit.
+            Ok(VialHidOutcome::UniversalGeometryWritten) => {}
+            Ok(VialHidOutcome::Sm62Fps(reply)) => {
+                if let VialHidOperation::Sm62Fps { q, .. } = result.operation { self.finish_sm62_fps(q,Ok(reply)); }
+            }
             Ok(VialHidOutcome::LayerNameWritten(actual)) => {
                 if let VialHidOperation::LayerNameWrite(request) = result.operation {
                     if !self
@@ -1910,6 +2327,7 @@ impl EntropyApp {
                     {
                         return;
                     }
+                    if request.layer < 16 { self.confirmed_firmware_layer_names |= 1u16 << request.layer; }
                     // Completion belongs to the captured Default, never the
                     // profile selected while HID was borrowed by this worker.
                     if let Some(name) = self.layer_names.get_mut(request.layer) {
@@ -2014,18 +2432,48 @@ impl EntropyApp {
                     );
                 }
             }
-            Ok(VialHidOutcome::MacrosWritten) => {
+            Ok(VialHidOutcome::MacrosWritten(losses)) => {
                 let VialHidOperation::MacroWrite { revision, .. } = &result.operation else {
                     unreachable!("macro outcome must come from a macro write operation");
                 };
                 if self.keycode_picker.macro_edit_revision == *revision {
                     self.keycode_picker.mark_macros_clean();
                 }
-                self.status_msg = crate::i18n::tr_catalog(
+                let language = self.app_settings.language;
+                self.status_msg =
+                    crate::i18n::tr_catalog(language, "status_messages.macros_saved").into();
+                if !losses.is_empty() {
+                    // As an import would: the editor still shows what the
+                    // board left out, so say it where it is seen.
+                    let message =
+                        crate::rynk::entlayout::describe_macro_write_losses(language, &losses);
+                    log::warn!("{message}");
+                    self.import_report_title = crate::i18n::tr_catalog(
+                        language,
+                        "status_messages.macros_saved_with_losses_title",
+                    )
+                    .into();
+                    self.import_report_body = message;
+                    self.import_report_open = true;
+                }
+            }
+            Ok(VialHidOutcome::MacrosOverMemory { capacity, error }) => {
+                let VialHidOperation::MacroWrite { revision, .. } = &result.operation else {
+                    unreachable!("macro outcome must come from a macro write operation");
+                };
+                // With the memory known, the edit reads as over it: it stays
+                // to be shortened and no longer counts as a pending write.
+                if let Some(info) = self.device_about_info.as_mut() {
+                    info.macro_memory_bytes = Some(capacity);
+                }
+                self.keycode_picker.macros_dirty = true;
+                self.keycode_picker.macro_attempted_revision =
+                    (self.keycode_picker.macro_edit_revision == *revision).then_some(*revision);
+                self.status_msg = crate::i18n::tr_catalog_format(
                     self.app_settings.language,
-                    "status_messages.macros_saved",
-                )
-                .into();
+                    "status_messages.macro_write_error",
+                    &[("error", &error)],
+                );
             }
             Ok(VialHidOutcome::BackgroundUploaded(upload)) => {
                 self.app_settings.standby_background_source_path = Some(upload.source_path.clone());
@@ -2034,10 +2482,7 @@ impl EntropyApp {
                 self.display_settings.clock_background_frames = upload.frame_count;
                 self.display_settings.clock_background_bytes = upload.total_size;
                 self.display_settings.clock_background_file_name = Some(upload.file_name);
-                self.display_settings.clock_background_preview_rgba = upload.preview_rgba;
-                self.display_settings.clock_background_preview_frames_rgba =
-                    upload.preview_frames_rgba;
-                self.display_settings.clock_background_preview_delays_ms = upload.preview_delays_ms;
+                self.display_settings.clock_background_preview = Some(upload.preview);
                 self.display_settings.clock_background_preview_revision = self
                     .display_settings
                     .clock_background_preview_revision
@@ -2063,13 +2508,7 @@ impl EntropyApp {
                 self.display_settings.clock_background_frames = 0;
                 self.display_settings.clock_background_bytes = 0;
                 self.display_settings.clock_background_file_name = None;
-                self.display_settings.clock_background_preview_rgba.clear();
-                self.display_settings
-                    .clock_background_preview_frames_rgba
-                    .clear();
-                self.display_settings
-                    .clock_background_preview_delays_ms
-                    .clear();
+                self.display_settings.clock_background_preview = None;
                 self.display_settings.clock_background_preview_revision = self
                     .display_settings
                     .clock_background_preview_revision
@@ -2084,8 +2523,7 @@ impl EntropyApp {
                 )
                 .into();
             }
-            #[cfg(test)]
-            Ok(VialHidOutcome::BackgroundSpeedSet) => {
+                    Ok(VialHidOutcome::BackgroundSpeedSet) => {
                 let VialHidOperation::BackgroundSpeed { percent, .. } = result.operation else {
                     unreachable!("background speed outcome must come from a speed operation");
                 };
@@ -2171,6 +2609,21 @@ impl EntropyApp {
                     self.deferred_device_load.mark_background_layer_finished();
                 }
                 self.finish_deferred_device_load(payload);
+            }
+            #[cfg(all(test, unix))]
+            Ok(VialHidOutcome::ConsoleExported(reply)) => {
+                if let VialHidOperation::ConsoleExport { request, .. } = result.operation {
+                    self.finish_console_export(request, reply);
+                }
+                if result.disconnected {
+                    // The export lost the connection it borrowed: recover it
+                    // as after any operation's disconnect.
+                    self.finish_vial_hid_error(
+                        result.operation,
+                        "HID device disconnected during a console export".to_owned(),
+                        true,
+                    );
+                }
             }
             Err(error) => {
                 if let VialHidOperation::Ak820BackupCapture { request_id } = &result.operation {
@@ -2379,6 +2832,10 @@ impl EntropyApp {
             self.status_msg = text.into();
             return;
         }
+        if matches!(&operation, VialHidOperation::ResidentExportPreparation { .. }) {
+            self.fail_gui_entlayout_preparation(error.clone());
+        }
+        if let VialHidOperation::Sm62Fps { q, .. } = &operation { self.finish_sm62_fps(*q,Err(error.clone())); }
         match &operation {
             VialHidOperation::PictogramLoad { .. } => {
                 self.display_settings.pictograms.loading = false;
@@ -2409,6 +2866,15 @@ impl EntropyApp {
                 pictograms.preserve_editor_on_load = true;
                 pictograms.library = PictogramLibrary::default();
                 pictograms.upload_due = None;
+            }
+            #[cfg(all(test, unix))]
+            VialHidOperation::ConsoleExport { request, .. } => {
+                self.finish_console_export(
+                    *request,
+                    super::headless_export::Reply::Failed {
+                        message: format!("The export stopped: {error}"),
+                    },
+                );
             }
             _ => {}
         }
@@ -2471,6 +2937,13 @@ impl EntropyApp {
         }
 
         match operation {
+            VialHidOperation::UniversalGeometryWrite(_) => {
+                self.status_msg = format!("Universal Symbols: {error}");
+            }
+            VialHidOperation::ResidentExportPreparation { .. } => {
+                self.fail_gui_entlayout_preparation(error)
+            }
+            VialHidOperation::Sm62Fps { .. } => {} // Session already recorded its terminal error above.
             VialHidOperation::Ak820BackupCapture { .. } | VialHidOperation::Ak820Restore { .. } => {
                 unreachable!("backup operation handled above")
             }
@@ -2498,8 +2971,13 @@ impl EntropyApp {
                 );
             }
             VialHidOperation::Matrix { .. } => self.fail_matrix_tester_poll(error),
-            VialHidOperation::BatteryRefresh => {
+            VialHidOperation::BatteryRefresh | VialHidOperation::BatteryStatusRefresh => {
                 log::warn!("Battery refresh failed: {error}");
+                if matches!(operation, VialHidOperation::BatteryStatusRefresh) {
+                    if let Some(battery) = self.device_about_info.as_mut().and_then(|info| info.battery_halves.as_mut()) {
+                        battery.usb_powered = [None; 2];
+                    }
+                }
                 self.next_battery_refresh_at =
                     Some(std::time::Instant::now() + BATTERY_REFRESH_RETRY_INTERVAL);
             }
@@ -2516,8 +2994,7 @@ impl EntropyApp {
                     &[("error", &error)],
                 );
             }
-            #[cfg(test)]
-            VialHidOperation::BackgroundSpeed { old_percent, .. } => {
+                    VialHidOperation::BackgroundSpeed { old_percent, .. } => {
                 self.display_settings.clock_background_speed_percent = old_percent;
                 self.status_msg = crate::i18n::tr_catalog_format(
                     self.app_settings.language,
@@ -2567,6 +3044,9 @@ impl EntropyApp {
                 }
                 self.fail_deferred_device_load(&request, error);
             }
+            // Answered before the disconnect handling.
+            #[cfg(all(test, unix))]
+            VialHidOperation::ConsoleExport { .. } => {}
         }
     }
 
@@ -2592,7 +3072,7 @@ mod repeat_lifecycle_tests {
     fn rgb_selected_device_must_match_bound_handle_before_worker() {
         let (mut app, ctx, _) = app();
         let (hid, recorder) = crate::hid::HidDevice::test_beta2_ak820_device(
-            crate::app::ak820_beta1_profiles::ProfileId::Main,
+            crate::app::ak820_profile::ProfileId::Main,
             true,
         );
         let image = hid.ak820_image().unwrap();
@@ -2602,7 +3082,7 @@ mod repeat_lifecycle_tests {
         recorder.bind_device(old);
         app.device_manager.replace_devices(vec![selected.clone()]);
         app.selected_device = Some(0);
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         let request = Ak820RgbWrite {
             request_id: 1,
             generation: app.connection_generation,
@@ -2624,12 +3104,9 @@ mod repeat_lifecycle_tests {
     #[test]
     fn rgb_delayed_worker_coalesces_and_quit_discards_draft() {
         let (mut app, ctx, _) = app();
-        let (hid, recorder) = crate::hid::HidDevice::test_beta2_ak820_device(
-            crate::app::ak820_beta1_profiles::ProfileId::Main,
-            true,
-        );
+        let (hid, recorder) = crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
         let image = hid.ak820_image().unwrap();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
         recorder.bind_device(device.clone());
         app.device_manager.replace_devices(vec![device.clone()]);
@@ -2654,7 +3131,7 @@ mod repeat_lifecycle_tests {
             image,
             old: app.rgb_settings.clone(),
             value: app.rgb_settings.clone(),
-            save: true,
+            save: false,
         };
         let (release, gate) = std::sync::mpsc::channel();
         assert_eq!(
@@ -2702,11 +3179,11 @@ mod repeat_lifecycle_tests {
                 events,
                 ..Default::default()
             };
-            let rendered = ctx.run_ui(input, |ui| {
+            let rendered = crate::app::discard_texture_deltas(ctx.run_ui(input, |ui| {
                 eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
-            });
+            }));
             assert!(!rendered.shapes.is_empty());
-            let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
                 app.update_native_background_for_platform(
                     &ctx,
                     started.elapsed().as_secs_f64(),
@@ -2714,7 +3191,7 @@ mod repeat_lifecycle_tests {
                     false,
                     "windows",
                 );
-            });
+            }));
             emitted_close |= output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .contains(&egui::ViewportCommand::Close);
@@ -2744,9 +3221,9 @@ mod repeat_lifecycle_tests {
                 ],
                 ..Default::default()
             };
-            let rendered = ctx.run_ui(input, |ui| {
+            let rendered = crate::app::discard_texture_deltas(ctx.run_ui(input, |ui| {
                 eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest());
-            });
+            }));
             assert!(!rendered.shapes.is_empty());
         }
         assert_eq!(app.auto_shift_timeout, Some(200));
@@ -2763,11 +3240,11 @@ mod repeat_lifecycle_tests {
     fn rgb_stale_completion_does_not_restore_handle_or_value() {
         let (mut app, ctx, _) = app();
         let (hid, recorder) = crate::hid::HidDevice::test_beta2_ak820_device(
-            crate::app::ak820_beta1_profiles::ProfileId::Main,
+            crate::app::ak820_profile::ProfileId::Main,
             true,
         );
         let image = hid.ak820_image().unwrap();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
         recorder.bind_device(device.clone());
         app.device_manager.replace_devices(vec![device.clone()]);
@@ -2829,11 +3306,11 @@ mod repeat_lifecycle_tests {
         for change in ["image", "path", "instance"] {
             let (mut app, ctx, _) = app();
             let (hid, recorder) = crate::hid::HidDevice::test_beta2_ak820_device(
-                crate::app::ak820_beta1_profiles::ProfileId::Main,
+                crate::app::ak820_profile::ProfileId::Main,
                 true,
             );
             let actual = hid.ak820_image().unwrap();
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
             recorder.bind_device(device.clone());
             app.device_manager.replace_devices(vec![device.clone()]);
@@ -2877,7 +3354,7 @@ mod repeat_lifecycle_tests {
                 let mut result = task.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
                 if let VialHidOperation::Ak820RgbWrite(request) = &mut result.operation {
                     request.image = crate::ak820::ImageContract::Beta3(
-                        crate::app::ak820_beta1_profiles::ProfileId::Main,
+                        crate::app::ak820_profile::ProfileId::Main,
                     );
                 }
                 let (sender, receiver) = std::sync::mpsc::channel();
@@ -2898,11 +3375,11 @@ mod repeat_lifecycle_tests {
             let (mut app, ctx, _) = app();
             app.app_settings.language = crate::i18n::Language::English;
             let (hid, recorder) = crate::hid::HidDevice::test_beta2_ak820_device(
-                crate::app::ak820_beta1_profiles::ProfileId::Main,
+                crate::app::ak820_profile::ProfileId::Main,
                 true,
             );
             let image = hid.ak820_image().unwrap();
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
             recorder.bind_device(device.clone());
             app.device_manager.replace_devices(vec![device.clone()]);
@@ -2958,7 +3435,7 @@ mod repeat_lifecycle_tests {
                 .unwrap()
                 .events
                 .push(egui::ViewportEvent::Close);
-            let _ = ctx.run_ui(input, |_ui| app.handle_close_to_tray(&ctx));
+            let _ = crate::app::discard_texture_deltas(ctx.run_ui(input, |_ui| app.handle_close_to_tray(&ctx)));
             if choice == "ask_cancel" {
                 assert!(app.close_to_tray_prompt_open);
                 let prompt_input = || egui::RawInput {
@@ -2968,8 +3445,8 @@ mod repeat_lifecycle_tests {
                     )),
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(prompt_input(), |_ui| app.draw_close_to_tray_prompt(&ctx));
-                let output = ctx.run_ui(prompt_input(), |_ui| app.draw_close_to_tray_prompt(&ctx));
+                let _ = crate::app::discard_texture_deltas(ctx.run_ui(prompt_input(), |_ui| app.draw_close_to_tray_prompt(&ctx)));
+                let output = crate::app::discard_texture_deltas(ctx.run_ui(prompt_input(), |_ui| app.draw_close_to_tray_prompt(&ctx)));
                 let pos = text_position(&output, "Cancel");
                 for pressed in [true, false] {
                     let input = egui::RawInput {
@@ -2988,7 +3465,7 @@ mod repeat_lifecycle_tests {
                         ],
                         ..Default::default()
                     };
-                    let _ = ctx.run_ui(input, |_ui| app.draw_close_to_tray_prompt(&ctx));
+                    let _ = crate::app::discard_texture_deltas(ctx.run_ui(input, |_ui| app.draw_close_to_tray_prompt(&ctx)));
                 }
                 assert!(!app.close_to_tray_prompt_open);
             }
@@ -2997,9 +3474,9 @@ mod repeat_lifecycle_tests {
             release.send(()).unwrap();
             poll(&mut app, &ctx, &mut 0);
             if choice == "close" {
-                let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+                let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
                     app.finish_deferred_exit_after_hid_write(&ctx)
-                });
+                }));
                 assert!(output.viewport_output[&egui::ViewportId::ROOT]
                     .commands
                     .contains(&egui::ViewportCommand::Close));
@@ -3021,7 +3498,7 @@ mod repeat_lifecycle_tests {
             .unwrap()
             .events
             .push(egui::ViewportEvent::Close);
-        let output = ctx.run_ui(input, |_ui| app.handle_close_to_tray(ctx));
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(input, |_ui| app.handle_close_to_tray(ctx)));
         assert!(!output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&egui::ViewportCommand::CancelClose));
@@ -3037,7 +3514,7 @@ mod repeat_lifecycle_tests {
         assert!(app.device_manager.devices().is_empty());
         assert!(matches!(app.update_check, UpdateCheckState::Idle));
         let (hid, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.app_settings.language = crate::i18n::Language::Russian;
         app.display_settings.supported = true;
         app.display_settings.clock_settings_supported = true;
@@ -3062,7 +3539,7 @@ mod repeat_lifecycle_tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> egui::FullOutput {
-        ctx.run_ui(
+        crate::app::discard_texture_deltas(ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -3072,7 +3549,7 @@ mod repeat_lifecycle_tests {
                 ..Default::default()
             },
             |ui| app.draw_display_settings_page(ui, ui.max_rect()),
-        )
+        ))
     }
 
     fn text_position(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
@@ -3195,14 +3672,15 @@ mod repeat_lifecycle_tests {
         assert!(!app.display_settings.pictograms.loaded);
         assert_eq!(app.display_settings.pictograms.source_levels, draft);
         assert_eq!(app.display_settings.pictograms.editor_name, "Unsaved draft");
-        assert!(app
-            .display_settings
-            .pictograms
-            .load_failure
-            .as_ref()
-            .unwrap()
-            .1
-            .contains("status 4"));
+        assert!(
+            app.display_settings
+                .pictograms
+                .load_failure
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("status 4")
+        );
         // Merely navigating away and back is not a recovery attempt.
         tab(&mut app, &ctx, "Экран ожидания");
         tab(&mut app, &ctx, "Пиктограммы");
@@ -3294,6 +3772,7 @@ mod repeat_lifecycle_tests {
                     else {
                         panic!("wrong operation")
                     };
+                    let hid = hid.require_vial().unwrap();
                     hid.upload_standby_background_with_cache(
                         &path,
                         fallback,
@@ -3410,6 +3889,59 @@ mod repeat_lifecycle_tests {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn vial_macro_worker_fixture(
+    count: u8,
+    size: u16,
+    fault: Option<(usize, crate::hid::TestHidFault)>,
+) -> (EntropyApp, crate::hid::TestHidRecorder) {
+    let mut app = EntropyApp::new_inert_for_test();
+    let (hid, recorder) = crate::hid::HidDevice::test_device_with_fault_after_requests(fault);
+    recorder.respond_by(move |request| {
+        let mut reply = [0; 32];
+        match request[0] {
+            0x0C => reply[..2].copy_from_slice(&[0x0C, count]),
+            0x0D => {
+                reply[0] = 0x0D;
+                reply[1..3].copy_from_slice(&size.to_be_bytes());
+            }
+            // This fixture starts with an empty firmware macro pool.
+            0x0E => reply[..4].copy_from_slice(&request[..4]),
+            _ => return None,
+        }
+        Some(Ok(reply))
+    });
+    app.hid_device = Some(hid.into());
+    app.keycode_picker.macro_count = usize::from(count);
+    app.keycode_picker.supports_macro = count > 0;
+    (app, recorder)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn poll_until_vial_hid_idle(app: &mut EntropyApp, ctx: &egui::Context) {
+    // This is a deadlock guard, not a keyboard latency requirement. Wait for
+    // the real worker result and pass it unchanged through the completion owner.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while let Some(task) = app.vial_hid_task.as_mut() {
+        match task
+            .receiver
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        {
+            Ok(result) => {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                sender.send(result).unwrap();
+                task.receiver = receiver;
+            }
+            // Let the production owner apply its channel-failure path too.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("Keyboard HID worker did not complete before the deadlock guard");
+            }
+        }
+        app.poll_vial_hid_task(ctx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3461,7 +3993,7 @@ mod tests {
                 app.device_manager.replace_devices(vec![selected]);
                 app.selected_device = Some(0);
             }
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             assert_eq!(
                 app.start_vial_unlock(&ctx),
                 VialHidTaskStart::NoDevice,
@@ -3495,6 +4027,7 @@ mod tests {
             encoders: vec![],
             layers: vec![vec![keycode.into()]],
             encoder_layers: vec![vec![]],
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: vec!["Layer 0".into()],
             custom_keycodes: vec![],
             layout_options: vec![],
@@ -3527,23 +4060,231 @@ mod tests {
             rgb_supported: false,
             lighting_mode: None,
             supports_rmk_native_key_actions: false,
+            supports_universal_numero: false,
             supports_universal_symbols: false,
             supports_universal_russian_letters: false,
+            supports_extended_russian_letters: false,
             supports_rmk_native_combo_output: false,
             supports_rmk_native_tap_dance_actions: false,
             supports_rmk_combo_layers: false,
         })
     }
 
-    fn poll_until_vial_hid_idle(app: &mut EntropyApp, ctx: &egui::Context) {
-        for _ in 0..100 {
-            app.poll_vial_hid_task(ctx);
-            if !app.vial_hid_task_active() {
-                return;
+    #[test]
+    fn unlock_session_suppresses_event_polls_for_its_owner_until_complete() {
+        let ctx=egui::Context::default();
+        let mut app=EntropyApp::new_inert_for_test();
+        let (hid,recorder)=crate::hid::HidDevice::test_device();
+        let shared=hid.shared_output().unwrap().for_host_bridge_with_sm62(
+            crate::qmk_hid_host::HostDataMode::default(),false,true,
+        );
+        let (other,_)=crate::hid::HidDevice::test_device();
+        let other_output=other.shared_output().unwrap().for_host_bridge_with_sm62(
+            crate::qmk_hid_host::HostDataMode::default(),false,true,
+        );
+        // Wire boundary: while a physical unlock is pending, real QMK VIA
+        // echoes/gates E6 instead of returning its expected 5A event header.
+        let state=std::sync::Arc::new(std::sync::Mutex::new((false,false,0u8)));
+        let firmware=state.clone();
+        bind_unlock_fixture(&mut app, &recorder);
+        recorder.respond_by(move |r| {
+            let mut s=firmware.lock().unwrap();let mut out=[0u8;32];
+            match r[..2] {
+                [0xfe,5]=>{out.fill(255);out[..4].copy_from_slice(&[s.0 as u8,s.1 as u8,0,0]);}
+                [0xfe,6]=>{s.1=true;}
+                [0xfe,7]=>{s.2+=1;if s.2==3{s.0=true;s.1=false;}out[..3].copy_from_slice(&[s.0 as u8,s.1 as u8,3-s.2]);}
+                [0xe6,8]=>{
+                    if s.1{return Some(Err("HID timeout: firmware gates E6 during unlock".into()));}
+                    out[..3].copy_from_slice(&[0xe6,8,0x5a]);
+                }
+                _=>return None,
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            Some(Ok(out))
+        });
+        app.hid_device=Some(hid.into());app.firmware=FirmwareProtocol::Vial;
+        app.layout=Some(single_key_layout(4));app.unlock_open=true;
+        assert_eq!(app.start_vial_unlock(&ctx),VialHidTaskStart::Started);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !state.lock().unwrap().1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
         }
-        panic!("Vial HID task did not finish");
+        app.observe_vial_unlock();
+        for _ in 0..3 {
+            let event=shared.poll_application_layout_event(&[0xe6,8,0xa5,0,0]);
+            assert!(matches!(event,Ok(None)),"background event poll escaped between unlock workers: {event:?}");
+            assert!(!shared.write_application_layout_event_state(&[0xe8,8,0,0,0,0,0,0,0]).unwrap());
+            assert!(other_output.poll_application_layout_event(&[0xe6,8,0xa5,0,0]).unwrap().is_some(),"must not pause an unrelated keyboard");
+        }
+        poll_until_vial_hid_idle(&mut app,&ctx);
+        assert_eq!(app.vial_unlocked,Some(true));assert!(!app.unlock_open);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(1);
+        loop {
+            if shared.poll_application_layout_event(&[0xe6,8,0xa5,0,0]).unwrap().is_some(){break;}
+            assert!(std::time::Instant::now()<deadline,"event polling did not resume after completion");
+            std::thread::yield_now();
+        }
+        assert_eq!(recorder.requests().iter().filter(|r|r[0]==0xe6).count(),1);
+        assert_eq!(recorder.requests().iter().filter(|r|r[..2]==[0xfe,6]).count(),1);
+    }
+
+    #[test]
+    fn unlock_session_pause_releases_on_failed_start_and_disconnect() {
+        for fail_start in [false,true] {
+            let ctx=egui::Context::default();let mut app=EntropyApp::new_inert_for_test();
+            let (hid,recorder)=crate::hid::HidDevice::test_device();
+            let shared=hid.shared_output().unwrap().for_host_bridge_with_sm62(crate::qmk_hid_host::HostDataMode::default(),false,true,
+            );
+            bind_unlock_fixture(&mut app, &recorder);
+            recorder.respond_by(move |r| {
+                if r[..2]==[0xfe,5] {let mut a=[255;32];a[..4].copy_from_slice(&[0,0,0,0]);return Some(Ok(a));}
+                if r[..2]==[0xfe,6]&&fail_start{return Some(Err("HID device disconnected".into()));}
+                None
+            });
+            app.hid_device=Some(hid.into());app.firmware=FirmwareProtocol::Vial;
+            app.layout=Some(single_key_layout(4));app.unlock_open=true;
+            assert_eq!(app.start_vial_unlock(&ctx),VialHidTaskStart::Started);
+            if !fail_start {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while !recorder.requests().iter().any(|r| r[..2] == [0xfe,6]) {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                assert!(shared.poll_application_layout_event(&[0xe6,8,0xa5,0,0]).unwrap().is_none());
+                app.clear_connected_keyboard_state("test disconnect");
+            }
+            poll_until_vial_hid_idle(&mut app,&ctx);
+            assert!(app.vial_unlock_event_pause.is_none());
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(1);
+            while shared.poll_application_layout_event(&[0xe6,8,0xa5,0,0]).unwrap().is_none() {
+                assert!(std::time::Instant::now()<deadline);std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn protocol_neutral_operations_send_the_same_vial_requests() {
+        use rmk_types::action::{Action, KeyAction};
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        // Fixture begins after connection discovery: retain operation-only golden traffic.
+        *hid.native_capabilities.lock().unwrap() = Some(crate::rmk_native::RmkNativeCapabilities {
+            version: 1,
+            key_actions: true,
+            ..Default::default()
+        });
+        let hid = crate::device_session::DeviceSession::from(hid);
+        crate::golden_frames::fake_rmk_keyboard_with_macro_count(&recorder, 2);
+        let key_write = |binding| VialHidOperation::KeyWrite {
+            layer: 1,
+            key_index: 0,
+            row: 2,
+            col: 3,
+            old_binding: KeyBinding::Vial(0),
+            binding,
+            is_undo: false,
+        };
+        let operations = [
+            VialHidOperation::LayerNameWrite(LayerNameWrite {
+                device: crate::device::test_usb_device("3-3", 5, 0x0071),
+                device_key: String::new(),
+                layout_id: String::new(),
+                generation: 0,
+                layer: 1,
+                name: "Nav".into(),
+            }),
+            VialHidOperation::UnlockStart,
+            VialHidOperation::UnlockPoll,
+            VialHidOperation::Lock,
+            VialHidOperation::Matrix {
+                rows: 2,
+                cols: 3,
+                remember_ever_pressed: false,
+            },
+            VialHidOperation::BatteryRefresh,
+            key_write(KeyBinding::Vial(0x04)),
+            key_write(KeyBinding::Rmk(KeyAction::Single(Action::User(0x90)))),
+            VialHidOperation::EncoderWrite {
+                layer: 0,
+                encoder_visual_index: 1,
+                encoder_index: 0,
+                direction: 1,
+                old_keycode: 0,
+                keycode: 0x80,
+                is_undo: false,
+            },
+            VialHidOperation::MacroWrite {
+                macros: vec![b"ab".to_vec(), Vec::new()],
+                revision: 1,
+                capabilities: crate::action_support::Capabilities {
+                    firmware: crate::action_support::FirmwareFamily::Rmk,
+                    macro_count: 2,
+                    macros: true,
+                    ..Default::default()
+                },
+                macro_capabilities: Default::default(),
+            },
+        ];
+        for operation in operations {
+            run_vial_hid_operation(&hid, operation).unwrap();
+        }
+        crate::golden_frames::assert_vial_frames("hid_operations", &recorder.requests());
+    }
+
+    #[test]
+    fn a_macro_write_with_losses_opens_the_report_as_an_import_would() {
+        use crate::rynk::macros::MacroLoss;
+        let language = crate::i18n::Language::English;
+        let rynk = vec![(0, MacroLoss::Byte(0xD0)), (0, MacroLoss::Byte(0x96))];
+        for losses in [rynk, Vec::new()] {
+            let mut app = EntropyApp::new_inert_for_test();
+            app.app_settings.language = language;
+            let ctx = egui::Context::default();
+            let operation = VialHidOperation::MacroWrite {
+                macros: vec!["a\u{416}".as_bytes().to_vec()],
+                revision: 0,
+                capabilities: Default::default(),
+                macro_capabilities: Default::default(),
+            };
+            let (sender, receiver) = std::sync::mpsc::channel();
+            app.vial_hid_task = Some(VialHidTask {
+                target: None,
+                receiver,
+                operation: operation.clone(),
+                generation: app.connection_generation,
+                progress: Default::default(),
+                cancel: Default::default(),
+            });
+            sender
+                .send(VialHidTaskResult {
+                    hid_device: None,
+                    operation,
+                    outcome: Ok(VialHidOutcome::MacrosWritten(losses.clone())),
+                    unlock_target: None, unlock_image: None, unlock_failure: None,
+                    disconnected: false,
+                    generation: app.connection_generation,
+                })
+                .unwrap();
+
+            app.poll_vial_hid_task_with_settings_save(&ctx, |_| panic!("no settings write"));
+
+            assert_eq!(
+                app.status_msg,
+                crate::i18n::tr_catalog(language, "status_messages.macros_saved")
+            );
+            if losses.is_empty() {
+                assert!(!app.import_report_open, "a Vial board stores the bytes");
+                continue;
+            }
+            assert!(app.import_report_open);
+            assert_eq!(
+                app.import_report_title,
+                crate::i18n::tr_catalog(language, "status_messages.macros_saved_with_losses_title")
+            );
+            assert_eq!(
+                app.import_report_body,
+                crate::rynk::entlayout::describe_macro_write_losses(language, &losses)
+            );
+        }
     }
 
     #[test]
@@ -3554,7 +4295,7 @@ mod tests {
             let ctx = egui::Context::default();
             let (hid, recorder) = crate::hid::HidDevice::test_device();
             bind_unlock_fixture(&mut app, &recorder);
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             let (release, gate) = std::sync::mpsc::channel();
             let status = std::sync::Arc::new(std::sync::Mutex::new(None));
             assert_eq!(
@@ -3605,7 +4346,7 @@ mod tests {
         let mut status_response = [0xff; 32];
         status_response[..2].copy_from_slice(&[1, 0]);
         recorder.respond_with([status_response]);
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.unlock_open = true;
         let status = std::sync::Arc::new(std::sync::Mutex::new(None));
         assert_eq!(
@@ -3617,7 +4358,7 @@ mod tests {
                         unreachable!()
                     };
                     run_unlock_session(
-                        &mut &*hid,
+                        &mut hid.require_vial()?,
                         &mut Clock(std::time::Duration::ZERO),
                         cancel,
                         &status,
@@ -3683,7 +4424,7 @@ mod tests {
                 responses.extend([pending, regressed, confirm, success]);
             }
             recorder.respond_with(responses);
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             app.unlock_open = true;
             let status = std::sync::Arc::new(std::sync::Mutex::new(None));
             assert_eq!(
@@ -3694,7 +4435,7 @@ mod tests {
                         let VialHidOperation::UnlockSession(status) = operation else {
                             unreachable!()
                         };
-                        run_unlock_session(&mut &*hid, &mut Clock(Duration::ZERO), cancel, &status)
+                        run_unlock_session(&mut hid.require_vial()?, &mut Clock(Duration::ZERO), cancel, &status)
                             .map(VialHidOutcome::UnlockSession)
                     }
                 ),
@@ -3781,7 +4522,7 @@ mod tests {
                 }
                 Some(Ok(response))
             });
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             let status = Arc::new(std::sync::Mutex::new(None));
             let worker_status = status.clone();
             assert_eq!(
@@ -3792,7 +4533,7 @@ mod tests {
                         let VialHidOperation::UnlockSession(status) = operation else {
                             unreachable!()
                         };
-                        run_unlock_session(&mut &*hid, &mut Clock(time), cancel, &status)
+                        run_unlock_session(&mut hid.require_vial()?, &mut Clock(time), cancel, &status)
                             .map(VialHidOutcome::UnlockSession)
                     }
                 ),
@@ -3825,7 +4566,7 @@ mod tests {
             app.selected_device = Some(0);
             let (hid, recorder) = crate::hid::HidDevice::test_device();
             recorder.bind_device(device.clone());
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             let status = std::sync::Arc::new(std::sync::Mutex::new(None));
             assert_eq!(
                 app.start_vial_hid_operation_with_runner(
@@ -3839,7 +4580,7 @@ mod tests {
             let mut result = task.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
             if change == "image" {
                 result.unlock_image = Some(crate::ak820::ImageContract::Beta2(
-                    crate::app::ak820_beta1_profiles::ProfileId::Main,
+                    crate::app::ak820_profile::ProfileId::Main,
                 ));
             }
             let (sender, receiver) = std::sync::mpsc::channel();
@@ -3925,7 +4666,7 @@ mod tests {
                 }
                 Some(Ok(response))
             });
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             app.unlock_open = true;
             let status = Arc::new(std::sync::Mutex::new(None));
             assert_eq!(
@@ -3936,7 +4677,7 @@ mod tests {
                         let VialHidOperation::UnlockSession(status) = operation else {
                             unreachable!()
                         };
-                        run_unlock_session(&mut &*hid, &mut Clock(time), cancel, &status)
+                        run_unlock_session(&mut hid.require_vial()?, &mut Clock(time), cancel, &status)
                             .map(VialHidOutcome::UnlockSession)
                     }
                 ),
@@ -3977,6 +4718,7 @@ mod tests {
         // starts on an unlocked board, but gates normal commands while pending.
         for unlocked in [0, 1] {
             let (hid, recorder) = crate::hid::HidDevice::test_device();
+            let hid = crate::device_session::DeviceSession::from(hid);
             let mut status = [0xFF; 32];
             status[..4].copy_from_slice(&[unlocked, 1, 0, 0]);
             recorder.respond_with([status]);
@@ -4035,6 +4777,7 @@ mod tests {
     #[test]
     fn unlock_start_uses_status_then_start_commands() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
 
         let outcome = run_vial_hid_operation(&hid, VialHidOperation::UnlockStart).unwrap();
 
@@ -4053,6 +4796,7 @@ mod tests {
     #[test]
     fn matrix_poll_uses_via_switch_matrix_command() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
 
         let outcome = run_vial_hid_operation(
             &hid,
@@ -4078,7 +4822,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut app = EntropyApp::new_inert_for_test();
             let (hid, recorder) = crate::hid::HidDevice::test_device();
-            app.hid_device = Some(hid);
+            app.hid_device = Some(hid.into());
             app.firmware = FirmwareProtocol::Vial;
             app.layout = Some(single_key_layout(0x0004));
             app.vial_unlocked = Some(true);
@@ -4093,6 +4837,63 @@ mod tests {
             assert!(app.settings_tab == tab);
             assert_eq!(&recorder.requests()[0][..2], &[0xFE, 0x08]);
         }
+    }
+
+    #[test]
+    fn failed_lock_retires_owner_and_keeps_state_unknown() {
+        for fault in ["HID timeout", "HID device disconnected"] {
+            let ctx = egui::Context::default();
+            let mut app = EntropyApp::new_inert_for_test();
+            let (hid, recorder) = crate::hid::HidDevice::test_beta2_ak820_device(
+                crate::app::ak820_profile::ProfileId::Main, true,
+            );
+            let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
+            recorder.bind_device(device.clone());
+            app.device_manager.replace_devices(vec![device]);
+            app.selected_device = Some(0);
+            recorder.respond_by(move |request| {
+                (request[..2] == [0xfe, 0x08]).then(|| Err(fault.into()))
+            });
+            app.hid_device = Some(hid.into());
+            app.firmware = FirmwareProtocol::Vial;
+            app.layout = Some(single_key_layout(4));
+            app.vial_unlocked = Some(true);
+            assert_eq!(app.start_vial_lock(&ctx), VialHidTaskStart::Started);
+            assert_eq!(app.vial_unlocked, None);
+            poll_until_vial_hid_idle(&mut app, &ctx);
+            assert_eq!(app.vial_unlocked, None);
+            assert!(app.hid_device.is_none());
+            assert_eq!(recorder.requests().iter().filter(|r| r[..2] == [0xfe, 0x08]).count(), 1);
+            assert_eq!(app.start_vial_lock(&ctx), VialHidTaskStart::NoDevice);
+        }
+    }
+
+    #[test]
+    fn stale_lock_result_does_not_restore_owner_or_lock_state() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        let (hid, recorder) = crate::hid::HidDevice::test_beta2_ak820_device(
+            crate::app::ak820_profile::ProfileId::Main, true,
+        );
+        let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
+        recorder.bind_device(device.clone());
+        app.device_manager.replace_devices(vec![device.clone()]);
+        app.selected_device = Some(0);
+        app.hid_device = Some(hid.into());
+        app.vial_unlocked = Some(true);
+        assert_eq!(app.start_vial_lock(&ctx), VialHidTaskStart::Started);
+        let task = app.vial_hid_task.as_mut().unwrap();
+        let result = task.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        assert!(sender.send(result).is_ok());
+        task.receiver = receiver;
+        let mut replacement = device;
+        replacement.instance_token.push_str("-changed");
+        app.device_manager.replace_devices(vec![replacement]);
+        poll_until_vial_hid_idle(&mut app, &ctx);
+        assert_eq!(app.vial_unlocked, None);
+        assert!(app.hid_device.is_none());
+        assert_eq!(recorder.requests().iter().filter(|r| r[..2] == [0xfe, 0x08]).count(), 1);
     }
 
     #[test]
@@ -4113,6 +4914,7 @@ mod tests {
     #[test]
     fn unlock_poll_and_lock_use_vial_commands() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
 
         let _ = run_vial_hid_operation(&hid, VialHidOperation::UnlockPoll).unwrap();
         let _ = run_vial_hid_operation(&hid, VialHidOperation::Lock).unwrap();
@@ -4152,7 +4954,7 @@ mod tests {
         recorder.respond_with([stale_poll]);
 
         let error = hid.unlock_poll().unwrap_err();
-        assert!(format!("{error:#}").contains("failed to read Vial unlock status"));
+        assert!(format!("{error:#}").contains("failed to read keyboard unlock status"));
 
         let requests = recorder.requests();
         assert_eq!(requests.len(), 2);
@@ -4174,6 +4976,7 @@ mod tests {
     #[test]
     fn still_pending_unlock_remains_pending_after_confirmation() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
         let mut poll = [0u8; 32];
         poll[..3].copy_from_slice(&[1, 1, 0]);
         let mut status = [0xFFu8; 32];
@@ -4214,15 +5017,18 @@ mod tests {
     #[test]
     fn battery_refresh_uses_the_existing_vial_transport() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
 
         let outcome = run_vial_hid_operation(&hid, VialHidOperation::BatteryRefresh).unwrap();
 
         assert!(matches!(outcome, VialHidOutcome::Battery(_)));
         let requests = recorder.requests();
         assert_eq!(requests.len(), 5);
-        assert!(requests
-            .iter()
-            .all(|request| request[..3] == [0x08, 0xE8, 0x01]));
+        assert!(
+            requests
+                .iter()
+                .all(|request| &request[..3] == [0x08, 0xE8, 0x01])
+        );
     }
 
     #[test]
@@ -4231,6 +5037,7 @@ mod tests {
             battery_refresh_delay(Some(crate::hid::BatteryHalves {
                 left: Some(80),
                 right: Some(75),
+                ..Default::default()
             })),
             BATTERY_REFRESH_INTERVAL
         );
@@ -4238,6 +5045,7 @@ mod tests {
             battery_refresh_delay(Some(crate::hid::BatteryHalves {
                 left: Some(80),
                 right: None,
+                ..Default::default()
             })),
             BATTERY_INCOMPLETE_REFRESH_INTERVAL
         );
@@ -4250,6 +5058,7 @@ mod tests {
     #[test]
     fn key_and_encoder_writes_use_the_serialized_vial_transport() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
 
         let key_outcome = run_vial_hid_operation(
             &hid,
@@ -4289,12 +5098,9 @@ mod tests {
     #[test]
     fn macro_write_uses_the_serialized_background_transport() {
         let ctx = egui::Context::default();
-        let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&creation_context);
-        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let (mut app, recorder) = vial_macro_worker_fixture(32, 64, None);
         let mut macros = vec![Vec::new(); 32];
         macros[0] = vec![b'x'; 30];
-        app.hid_device = Some(hid);
         app.keycode_picker.macro_texts = macros;
         app.keycode_picker.mark_macros_dirty();
 
@@ -4307,25 +5113,24 @@ mod tests {
         poll_until_vial_hid_idle(&mut app, &ctx);
 
         assert!(app.hid_device.is_some());
-        assert!(!app.keycode_picker.macros_dirty);
+        assert!(!app.keycode_picker.macros_dirty, "{}", app.status_msg);
         let requests = recorder.requests();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 7);
         assert_eq!(requests[0][0], 0x0D);
-        assert_eq!(&requests[1][..4], &[0x0F, 0, 0, 28]);
-        assert_eq!(&requests[2][..4], &[0x0F, 0, 28, 28]);
-        assert_eq!(&requests[3][..4], &[0x0F, 0, 56, 6]);
+        assert_eq!(requests[1][0], 0x0C);
+        assert_eq!(&requests[2][..4], &[0x0E, 0, 0, 28]);
+        assert_eq!(&requests[3][..4], &[0x0E, 0, 28, 28]);
+        assert_eq!(&requests[4][..4], &[0x0F, 0, 0, 28]);
+        assert_eq!(&requests[5][..4], &[0x0F, 0, 28, 28]);
+        assert_eq!(&requests[6][..4], &[0x0F, 0, 56, 6]);
     }
 
     #[test]
     fn failed_background_macro_write_waits_for_a_new_edit_before_retrying() {
         let ctx = egui::Context::default();
-        let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&creation_context);
-        let (hid, recorder) = crate::hid::HidDevice::test_device_with_fault_after_requests(Some((
-            1,
-            crate::hid::TestHidFault::Timeout,
-        )));
-        app.hid_device = Some(hid);
+        // Fail the first SET, after size, count and the two prior-buffer GETs.
+        let (mut app, recorder) =
+            vial_macro_worker_fixture(32, 64, Some((4, crate::hid::TestHidFault::Timeout)));
         app.keycode_picker.macro_texts = vec![Vec::new(); 32];
         app.keycode_picker.mark_macros_dirty();
         let failed_revision = app.keycode_picker.macro_edit_revision;
@@ -4338,19 +5143,49 @@ mod tests {
             app.keycode_picker.macro_attempted_revision,
             Some(failed_revision)
         );
-        let request_count = recorder.requests().len();
+        let requests = recorder.requests();
+        assert_eq!(requests.len(), 5);
+        assert_eq!(&requests[4][..4], &[0x0F, 0, 0, 28]);
         app.maybe_start_macro_write(&ctx);
         assert!(!app.vial_hid_task_active());
-        assert_eq!(recorder.requests().len(), request_count);
+        assert_eq!(recorder.requests(), requests);
+    }
+
+    #[test]
+    fn disconnect_during_prior_macro_read_revokes_write_permission() {
+        let ctx = egui::Context::default();
+        let (mut app, recorder) =
+            vial_macro_worker_fixture(2, 64, Some((2, crate::hid::TestHidFault::Disconnect)));
+        app.layout = Some(single_key_layout(0x0004));
+        app.vial_unlocked = Some(true);
+        app.keycode_picker.macro_texts = vec![b"ab".to_vec(), Vec::new()];
+        app.keycode_picker.mark_macros_dirty();
+        let generation = app.connection_generation;
+
+        app.maybe_start_macro_write(&ctx);
+        assert!(app.vial_hid_task_active());
+        poll_until_vial_hid_idle(&mut app, &ctx);
+
+        assert_eq!(app.connection_generation, generation.wrapping_add(1));
+        assert!(app.hid_device.is_none());
+        assert!(app.layout.is_none());
+        assert!(!app.keycode_picker.supports_macro);
+        assert_eq!(app.keycode_picker.macro_count, 0);
+        assert!(app.status_msg.contains("HID device disconnected"));
+        assert_eq!(
+            recorder
+                .requests()
+                .iter()
+                .map(|request| request[0])
+                .collect::<Vec<_>>(),
+            [0x0D, 0x0C, 0x0E]
+        );
     }
 
     #[test]
     fn a_new_macro_edit_after_failure_can_start_another_write() {
         let ctx = egui::Context::default();
-        let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&creation_context);
-        let (hid, _) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        let (mut app, _) = vial_macro_worker_fixture(32, 64, None);
         app.keycode_picker.macro_texts = vec![Vec::new(); 32];
         app.keycode_picker.mark_macros_dirty();
         let failed_revision = app.keycode_picker.macro_edit_revision;
@@ -4369,12 +5204,99 @@ mod tests {
     }
 
     #[test]
+    fn macro_memory_use_counts_the_vial_buffer_only_when_the_board_reports_its_size() {
+        let mut app = EntropyApp::new_inert_for_test();
+        app.keycode_picker.macro_texts = vec![b"abc".to_vec(), Vec::new()];
+        assert_eq!(app.macro_memory_use(), None);
+
+        app.device_about_info = Some(DeviceAboutInfo::default());
+        assert_eq!(app.macro_memory_use(), None);
+
+        app.device_about_info.as_mut().unwrap().macro_memory_bytes = Some(2048);
+        assert_eq!(app.macro_memory_use(), Some((5, 2048)));
+    }
+
+    #[test]
+    fn macro_memory_use_counts_a_rynk_board_pool_in_ops() {
+        let mut app = EntropyApp::new_inert_for_test();
+        let mut layout = crate::keyboard::KeyboardLayout::from_vial_json(&serde_json::json!({
+            "matrix": {"rows": 1, "cols": 1},
+            "layouts": {"keymap": [["0,0"]]}
+        }))
+        .unwrap();
+        layout.firmware = FirmwareProtocol::Rynk;
+        app.layout = Some(layout);
+        app.keycode_picker.macro_count = 2;
+        app.keycode_picker.macro_texts = vec![b"ab".to_vec(), Vec::new()];
+        app.device_about_info = Some(DeviceAboutInfo {
+            macro_memory_bytes: Some(4096),
+            ..Default::default()
+        });
+
+        // Two characters of two bytes and the slot's length byte, then one
+        // byte for the empty slot; Vial's buffer would count 4.
+        assert_eq!(app.macro_memory_use(), Some((6, 4096)));
+    }
+
+    #[test]
+    fn macro_write_over_the_keyboard_memory_is_not_started_and_stays_dirty() {
+        let ctx = egui::Context::default();
+        let (mut app, recorder) = vial_macro_worker_fixture(2, 16, None);
+        app.device_about_info = Some(DeviceAboutInfo {
+            macro_memory_bytes: Some(16),
+            ..Default::default()
+        });
+        app.keycode_picker.macro_texts = vec![vec![b'x'; 15], Vec::new()];
+        app.keycode_picker.mark_macros_dirty();
+        let revision = app.keycode_picker.macro_edit_revision;
+
+        app.maybe_start_macro_write(&ctx);
+
+        assert!(!app.vial_hid_task_active());
+        assert!(app.hid_device.is_some());
+        assert!(recorder.requests().is_empty());
+        assert!(app.keycode_picker.macros_dirty);
+        assert_eq!(app.keycode_picker.macro_attempted_revision, Some(revision));
+        assert_eq!(
+            app.status_msg,
+            crate::i18n::tr_catalog_format(
+                app.app_settings.language,
+                "status_messages.macro_memory_full",
+                &[("used", "17"), ("capacity", "16")],
+            )
+        );
+
+        app.keycode_picker.macro_texts[0].pop();
+        app.keycode_picker.mark_macros_dirty();
+        assert_eq!(app.macro_memory_use(), Some((16, 16)));
+        app.maybe_start_macro_write(&ctx);
+        assert!(app.vial_hid_task_active());
+        poll_until_vial_hid_idle(&mut app, &ctx);
+        assert!(!app.keycode_picker.macros_dirty);
+    }
+
+    #[test]
+    fn macro_write_is_not_blocked_when_the_board_did_not_report_its_memory() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = vial_macro_worker_fixture(2, 64, None);
+        app.device_about_info = Some(DeviceAboutInfo::default());
+        app.keycode_picker.macro_texts = vec![vec![b'x'; 15], Vec::new()];
+        app.keycode_picker.mark_macros_dirty();
+
+        app.maybe_start_macro_write(&ctx);
+
+        assert!(app.vial_hid_task_active());
+        poll_until_vial_hid_idle(&mut app, &ctx);
+        assert!(!app.keycode_picker.macros_dirty);
+    }
+
+    #[test]
     fn assigning_a_key_updates_ui_before_the_hid_round_trip_finishes() {
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let (hid, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.layout = Some(single_key_layout(0x0004));
 
         assert!(app.assign_keycode(&ctx, 0, 0, 0));
@@ -4414,7 +5336,7 @@ mod tests {
             key_idx: 0,
             old_binding: 0.into(),
         });
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
 
         assert_eq!(
             app.start_vial_hid_operation(
@@ -4474,7 +5396,7 @@ mod tests {
         layout.encoder_layers.push(Vec::new());
         app.layout = Some(layout);
         app.deferred_device_load = DeferredDeviceLoadState::staged((*context).clone());
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
 
         assert_eq!(
             app.start_vial_hid_operation(
@@ -4497,6 +5419,7 @@ mod tests {
             LayerSnapshot {
                 keycodes: vec![0.into()],
                 encoder_keycodes: Vec::new(),
+                native_encoder_bindings: Vec::new(),
             },
             "layer_actions.fill_none",
         );
@@ -4536,6 +5459,77 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_auto_shift_remains_visible_and_writable_during_a_background_read() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        app.hid_device = Some(hid.into());
+        app.firmware = FirmwareProtocol::Vial;
+        app.layout = Some(single_key_layout(0x0004));
+        app.auto_shift_options = AutoShiftOptionsState::from_bits(0);
+        app.auto_shift_timeout = Some(175);
+        app.supported_qmk_settings = vec![3, 4];
+        app.open_auto_shift_settings_page();
+        assert!(app.unlock_open);
+        app.finish_vial_unlock_poll(true, false, 0);
+        assert!(!app.unlock_open);
+
+        let context = background_layer_context();
+        assert_eq!(
+            app.start_vial_hid_operation(
+                &ctx,
+                VialHidOperation::Deferred(
+                    super::device_deferred_load::DeferredLoadRequest::BackgroundLayerStep {
+                        layer: 1,
+                        step: BackgroundLayerStep::Keymap { local_offset: 0 },
+                        context,
+                    },
+                ),
+            ),
+            VialHidTaskStart::Started
+        );
+        assert!(app.hid_device.is_none());
+        let frame = crate::app::discard_texture_deltas(ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 1000.0),
+                )),
+                ..Default::default()
+            },
+            |ui| app.draw_auto_shift_settings_page(ui, ui.max_rect(), false),
+        ));
+        let label = crate::i18n::tr_catalog(app.app_settings.language, "common.timeout");
+        assert!(frame.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == label
+        )));
+        assert!(app.settings_write_queue.is_empty());
+
+        app.queue_auto_shift_setting_write("Enable", 3, 0, 1);
+        app.queue_auto_shift_setting_write("Timeout", 4, 175, 220);
+        assert!(!app.auto_shift_options.enabled);
+        assert_eq!(app.auto_shift_timeout, Some(175));
+        assert_eq!(app.pending_settings_write_value(3), Some(1));
+        assert_eq!(app.pending_settings_write_value(4), Some(220));
+
+        poll_until_vial_hid_idle(&mut app, &ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while app.qmk_settings_write_busy() {
+            app.poll_settings_write(&ctx);
+            assert!(std::time::Instant::now() < deadline, "Auto Shift writes stalled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.auto_shift_options.enabled);
+        assert_eq!(app.auto_shift_timeout, Some(220));
+        let requests = recorder.requests();
+        assert_eq!(requests.first().map(|request| request[0]), Some(0x12));
+        let writes: Vec<_> = requests.iter().filter(|r| r[..2] == [0xFE, 0x0B]).collect();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0][2..5], [3, 0, 1]);
+        assert_eq!(writes[1][2..6], [4, 0, 220, 0]);
+    }
+
+    #[test]
     fn config_writes_wait_for_background_layer_and_keep_transport_available() {
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -4546,6 +5540,8 @@ mod tests {
         app.module_settings.set_value(134, 0);
         app.layer_led_settings = LayerLedSettingsState {
             brightness: Some(LayerLedNumericSetting {
+                min: 0,
+                loaded: true,
                 qsid: 316,
                 width: 2,
                 value: 32,
@@ -4555,7 +5551,7 @@ mod tests {
             supported: true,
             ..LayerLedSettingsState::default()
         };
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
 
         assert_eq!(
             app.start_vial_hid_operation(
@@ -4638,12 +5634,42 @@ mod tests {
     }
 
     #[test]
-    fn failed_background_key_write_rolls_back_the_optimistic_value() {
+    fn completion_wait_preserves_worker_channel_failure_handling() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
         let ctx = egui::Context::default();
-        let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = EntropyApp::new(&creation_context);
-        let (hid, _recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid);
+        let (mut app, _scans) = EntropyApp::new_isolated_hid_for_test();
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        app.hid_device = Some(hid.into());
+        app.layout = Some(single_key_layout(0x0005));
+        assert_eq!(
+            app.start_vial_hid_operation_with_runner(
+                &ctx,
+                VialHidOperation::Lock,
+                |_, _, _, _| panic!("injected HID worker failure"),
+            ),
+            VialHidTaskStart::Started
+        );
+
+        poll_until_vial_hid_idle(&mut app, &ctx);
+
+        assert!(!app.vial_hid_task_active());
+        assert!(app.hid_device.is_none());
+        assert!(
+            app.layout.is_none(),
+            "the real owner applies disconnect cleanup"
+        );
+        assert!(app.undo_stack.is_empty());
+        assert_eq!(app.status_msg, "Keyboard HID worker stopped");
+        assert!(recorder.requests().is_empty());
+    }
+
+    #[test]
+    fn failed_background_key_write_rolls_back_the_optimistic_value() {
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let ctx = egui::Context::default();
+        let (mut app, _scans) = EntropyApp::new_isolated_hid_for_test();
+        let (hid, recorder) = crate::hid::HidDevice::test_device();
+        app.hid_device = Some(hid.into());
         app.layout = Some(single_key_layout(0x0004));
 
         assert!(app.assign_keycode(&ctx, 0, 0, 0x0005));
@@ -4655,6 +5681,16 @@ mod tests {
         assert!(app.undo_stack.is_empty());
         assert!(app.status_msg.starts_with("Write error:"));
         assert!(app.hid_device.is_some());
+        let requests = recorder.requests();
+        assert_eq!(
+            requests.len(),
+            5,
+            "one SET and all four mismatching readbacks"
+        );
+        assert_eq!(&requests[0][..6], &[0x05, 0, 0, 0, 0, 5]);
+        for request in &requests[1..] {
+            assert_eq!(&request[..4], &[0x04, 0, 0, 0]);
+        }
     }
 }
 
@@ -4665,11 +5701,10 @@ mod ak820_backup_task_tests {
 
     fn ready_app() -> EntropyApp {
         let mut app = EntropyApp::new_inert_for_test();
-        let (hid, _) = crate::hid::HidDevice::test_beta2_ak820_device(
-            crate::app::ak820_beta1_profiles::ProfileId::Main,
-            true,
+        let (hid, _) = crate::hid::HidDevice::test_loaded_ak820_image(
+            crate::ak820::ImageContract::Beta6,
         );
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
         app.connect_state = ConnectState::Idle;
         app
     }
@@ -4677,7 +5712,7 @@ mod ak820_backup_task_tests {
     #[test]
     fn backup_capture_admission_blocks_queued_edits_demo_and_failed_session() {
         let mut app = ready_app();
-        assert!(app.can_capture_ak820_backup());
+        assert!(!app.can_capture_ak820_backup());
         app.combo_dirty = true;
         assert!(!app.can_capture_ak820_backup());
         app.combo_dirty = false;

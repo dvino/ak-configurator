@@ -1,86 +1,77 @@
-Русский перевод: [Диагностика через MCP](ru/MCP.md).
+[Русский](ru/MCP.md)
 
-# MCP diagnostic preview
+# AK Configurator over MCP
 
-This is the first, **partial P0 implementation** of [the integration plan](MCP_IMPLEMENTATION_PLAN.md). Current beta.5-aware execution and acceptance gates are in [the MCP completion plan](MCP-COMPLETION-PLAN.md). It is read-only and requires the `mcp` build feature. Desktop candidate CI includes that feature; a plain Cargo build omits it. It is not a completed P0 acceptance or an alpha release qualification. The application version remains `0.1.0-alpha.1`. See [REVIEW.md](REVIEW.md) for the source and platforms actually checked.
+The desktop executable can run a local MCP server. A single process holds the working project, lighting draft and device session. There is no MCP network listener. Use a separate process for each client.
 
-## Build and connect
+## Connect
 
-The Windows GUI installer places the MCP-enabled application at
-`%LOCALAPPDATA%\Programs\AK Configurator\ak-configurator.exe`. Use its resolved
-absolute path in the MCP client. The source-build recipe below is an alternative.
+1. Use the absolute path to the executable from the [desktop archive](INSTALL.md) or [build with MCP](../BUILD.md). Keep the audio helper beside it in `audio`.
+2. Set the client arguments to `["--mcp-stdio"]`. This starts in read-only mode. Discovery of tools and resources opens no keyboard. In-memory edits and previews are available immediately.
+3. To change desktop preferences or control a device, explicitly launch with `["--mcp-stdio", "--mcp-access=control"]`. Use **Quit** in the desktop app before writing preferences or taking ownership of the same keyboard. Closing the window can leave the indicator helper running. Reopen it by launching the app again. Access cannot be elevated in a running process.
 
-Build from this source with the pinned lockfile:
+Give control only to a trusted client. Control can change the OS light and keyboard lighting, request a physical unlock or start local audio capture and an OpenRGB listener. **Control does not authorize persistent writes, backup, restore or an update for this beta.6 candidate.** The server applies the [desktop rules](DESKTOP.md). No caller can supply a raw packet, binary, address, path, unlock override or alternate target. Control also allows changes to sign-in settings and local logging, and explicit application update requests to GitHub.
 
-```sh
-cargo build --locked --release --features mcp
-```
+`--mcp-expose-bindings` is a separate, optional flag in either mode. A client with this flag can request personal key assignments and macro contents. Only add it for a private session. Local project data supplied by the client, desktop preferences and saved application rules can also contain private information.
 
-Configure a local MCP client to launch `target/release/ak-configurator` on Linux or `target/release/ak-configurator.exe` on Windows with these arguments:
+## Try it without USB
+
+Call `ak820_project` three times with these arguments in order. The first call creates the standard beta.6 project. The next one reads 16 positions. The last one sets the Combo interval to 42 ms.
 
 ```json
-["--mcp-stdio", "--mcp-access=read-only"]
+{"action":"new","revision":0}
+{"action":"read","section":"positions","offset":0,"limit":16}
+{"action":"set_qsid","revision":1,"qsid":2,"value":42}
 ```
 
-Use an absolute executable path. The process speaks MCP over inherited stdin/stdout using the official `rmcp = 3.8.0` SDK. It starts without a GUI or display and exposes no MCP network listener. Handshake and discovery of tools/resources do not enumerate USB or open a keyboard. The executable still links its existing GUI dependencies. Desktop candidate CI builds production MCP into the packaged executable. A build without the `mcp` feature rejects MCP startup; `mcp-mock` is reserved for separate tests.
+Read `data.revision` after each change. An out-of-date revision fails without replacing the draft. `status` returns the current revision. `undo` reverts the last project change. Export before closing the process to retain the project.
 
-Close the GUI connection or background helper before asking MCP to open the same keyboard. The existing cooperative device lease is retained; MCP does not force another owner out. A busy or inaccessible device produces an error. Other programs may not honor this application's lease.
+| Local tool | Use |
+| --- | --- |
+| `ak820_help` | Set `language` to `en` or `ru`. The optional `query` matches all words. |
+| `ak820_keycodes` | Search by QMK name, hex, number or English/Russian words. Use `target` for keys, knob, macro events, Combo, Tap Dance or Key Overrides. Up to 48 results per page. |
+| `ak820_project` | Edit layers, keys, encoder, macros, RGB, combos, key behavior, Tap Dance and overrides. Read 1–16 records at a time. `positions` lists all 83 positions with factory legends, current bindings, coordinates and LED indices. The encoder press has no LED. |
+| `ak820_lighting` | Edit a scene or palette, set effects, colors, brightness, quiet hours and app rules, undo or redo, import, export and render previews. |
+| `ak820_preferences` | `read` returns desktop options and the revision. `input_language` samples the supported OS language and mode. `set` needs control and the revision. It can change language, theme, scale, close behavior and indicator choices. Set `theme` to `system`, `light` or `dark`. |
+| `ak820_startup` | Read startup preferences, choose or clear a preferred keyboard and change launch at sign-in. |
+| `ak820_application` | Read the running version, check the app release channel and download a verified desktop package. |
 
-## Available tools
+For a large project use `export` with byte `offset` and `length` of up to 16384. Decode `data` as base64 and continue to `total`. Upload with `import_start`, consecutive `import_chunk` calls with byte offsets and base64 data, then `import_finish`. Use the same revision throughout the upload. The project limit is 2 MiB. Only a matching version 3 project is accepted. An oversized record can be read via chunked export.
 
-| Tool | Current actions | Device effect |
-| --- | --- | --- |
-| `ak820_devices` | List candidates; `refresh` requests a fresh enumeration | USB enumeration only; a candidate is not a recognized image |
-| `ak820_session` | `open` with `load: "diagnostics"`, cached `status`, `close` | Explicit exclusive owner and diagnostic bootstrap; no settings load |
-| `ak820_read` | `identity`, `capabilities`, `storage`, `connection` | Identity/capabilities are cached; storage/connection issue typed FD01 reads |
-| `ak820_tests` | `list`, `run` with `protocol.smoke`; mock also has `protocol.errors` | Bounded diagnostic read or synthetic error checks; no setters |
-| `ak820_trace` | `start`, `status`, `stop`, metadata mode only | Records exchange metadata through the existing read-only transport |
-| `ak820_operation` | `status`, `cancel` | Inspect an open/backup operation or cancel while it is cancellable; backup publication cannot be cancelled once started |
-| `ak820_backup` | Create a verified backup and retain it in the private artifact store | Read-only device capture; returns metadata and artifact ID, not raw settings |
-| `ak820_prepare` | Create the fixed offline install preview from an existing backup | Offline; reads local release/backup data and stores a bounded plan artifact; `settings_writes_authorized` is false; settings-restore plans are not supported |
+For lighting, start with `read`. Call `bind_app` with the current `revision`, `executable: "example.exe"` and `preset: "game"`. Try `preview_app` with the new revision, `elapsed_ms: 730`, `local_minute: 765` and the same executable. Omit the executable to preview the desktop. `load_desktop` replaces the draft with saved data. `save_desktop` needs control, the draft revision and the current `preferences_revision`. See [lighting](RGB-PLAN.md) for all five modes and the limits on local services.
 
-Inputs have closed schemas. There is no arbitrary HID command, address, shell, path, unlock, settings setter, reset, loader or flash tool. The read-only HID policy is irreversible for the process. Neither successful replies nor a `protocol.smoke` pass establish physical switch, encoder, LED or retention behavior.
+## Desktop controls
 
-## Diagnostic sequence
+Read `ak820_preferences` before `set`. Include the current `revision` and only the fields to change. For example, `{"action":"set","revision":"…","theme":"system","accent":"teal"}` uses the system theme and a teal accent. Other accents are `rose`, `violet`, `blue`, `amber` and `copper`. For bilingual legends use `"key_legend_layout":{"layout":"ru","order":"english_first"}`. Alternatives are `ru-engineering`, `ru-typewriter` and `secondary_first`. English-only `en` uses `english_first`. The schema also lists switches for shifted number symbols, hover previews, middle click, the footer and guides. `diagnostics_enabled` changes local desktop logging on the next launch. Logs stay on the computer.
 
-1. Call `ak820_devices` with `{"refresh":true}` and select a returned opaque `device_id`. Never construct one from a USB path.
-2. Call `ak820_session` with `{"action":"open","device_id":"RETURNED_ID","load":"diagnostics"}`. An `accepted` result returns `data.operation_id`; it does not mean recognition succeeded.
-3. Poll `ak820_operation` with `{"action":"status","operation_id":"RETURNED_OPERATION"}`. On completion, inspect `data.state` and the nested `data.result` envelope. Obtain `device_session_id` and `session_generation` from the successful nested result. A failed storage check can retain a stopped session for cached inspection and explicit close.
-4. Read fixed sections or run `protocol.smoke` with that session ID. The smoke suite currently reads diagnostic status and explicitly marks physical checks `SKIP`.
-5. To capture a verified backup before closing the session, call `ak820_backup` with `{"device_session_id":"RETURNED_SESSION","expected_generation":RETURNED_GENERATION}`. Poll its `operation_id` with `ak820_operation` until terminal. A successful result contains `artifact_id`, payload and native-manifest SHA256 values, payload length, QS version, completeness and durability status. `directory_flush_unsupported` reports the Windows store limit. The private store retains the artifact; the response contains no payload bytes or arbitrary path. Cancellation is available before publication starts; publication is non-cancellable and is not rolled back.
-6. Close the session explicitly. Session and operation IDs are local to the process; do not treat them as filesystem paths.
+`ak820_startup` uses the same revision. `read` returns the saved options. `set_device` requires the `device_id` of a unique candidate from `ak820_devices`. `clear_device` returns to manual selection when multiple boards are present. `set_launch` requires both `launch_at_startup` and `launch_minimized`. It changes the current user's sign-in registration for the desktop app. These operations never open a keyboard.
 
-For a real keyboard, bootstrap reads the manifest and complete packed CODE through bounded FD00 requests and matches the exact compiled image contract. Only recognized beta.3 and beta.5 images reach FD01 and subsequent ordinary protocol/UID getters. FD01 is checked before those getters and after them. Dirty/batch/unlock activity, faults, malformed replies, timeout or disconnect stop the session without speculative follow-up or automatic retry. Diagnostics never mark settings ready. The normal GUI verification path now also identifies CODE before its ordinary getters.
+`ak820_application` with `action: "about"` reads local version information. In control mode, `check` queries GitHub. Set `include_prereleases: true` to include previews. If `update_available` is true, call `download` with the returned `offer_id`. Poll `ak820_operation` for both jobs. The app checks the release again and saves the file under `ak-configurator/app-updates` in the application cache. SHA256 is checked against the release metadata. This does not establish publisher identity. Installation is manual. This tool cannot update a keyboard.
 
-There is one owner, one device operation at a time and a bounded worker queue. Full CODE recognition has a 120-second boundary deadline and cancellation checks between packets; an individual transport exchange retains its existing timeout. Operation state exposes coarse stages, not byte-level progress. Standard MCP request cancellation detaches that response; it does **not** cancel unrelated worker work. Use `ak820_operation.cancel` to request cancellation of an asynchronous open or backup before publication starts; backup publication cannot be cancelled. EOF requests worker cancellation and waits for the worker/helper to finish. Ownership is not released merely because a client stopped waiting.
+## Work with a keyboard
 
-## Reports and traces
+| Tool | Actions |
+| --- | --- |
+| `ak820_devices` | Set `refresh` to `true` to enumerate USB candidates. A match here does not identify a build. |
+| `ak820_session` | `open` takes a returned `device_id` and `load` set to `diagnostics` or `full`. Keep the final `device_session_id` and `session_generation`. Use the ID for `status` and `close`. |
+| `ak820_operation` | For an accepted operation, call `status` with `data.operation_id` until the state is terminal. Check the nested `result`. Use `cancel` only while cancellable. |
+| `ak820_read` | Supply the session ID and `section`. Read identity, capabilities, storage or connection. A full session adds settings, RGB, layout, macros, combos, Tap Dance and overrides. |
+| `ak820_keyboard` | In a full session read the lock state or Direct palette. Control adds lock, physical unlock, indicator, layout tracking, typed edits, frames, palettes, playback, lights off and effect restoration. |
+| `ak820_update` | `check` reports availability. `start` requires control and a permitted exact transition. The service chooses the target. |
+| `ak820_backup` | `check`, `list` and `create` use the private backup store. No raw backup content crosses MCP. |
+| `ak820_restore` | `check` or `start` by `backup_id`. Restore requires control and the same exact approved build. |
+| `ak820_tests` | `list` or `run` with `suite_id: "protocol.smoke"`. The mock also provides `protocol.errors`. |
+| `ak820_trace` | `start` in `metadata` mode, `status` and `stop`. At most 60 seconds and 8 MiB. No payloads. Pages hold up to 128 records. |
 
-Tool results use `ak820-mcp-result-1` in `structuredContent` with the SDK's text fallback. They carry backend/evidence labels, image/session identity when available, verification limits and structured errors. An accepted operation must be followed to its terminal result. Tool failures set `isError`; physical behavior is always marked unvalidated.
+A full read checks the image and storage. Private sections return counts or lengths by default. To read values, start with `--mcp-expose-bindings` and add `include_values: true` to the individual `ak820_read` call. For `layout` select one `layer` from 0 to 5. For `macros` select one `slot` from 0 to 15 and follow the action offset, up to 64 actions per page. For `combos`, `tap_dance` and `key_overrides` omit the selectors.
 
-Resources include `ak820://server`, the compiled public catalog at `ak820://catalog/<hash>`, empty registered inputs at `ak820://inputs`, and recent smoke reports at `ak820://report/<id>`. Up to 32 smoke reports are retained in memory. The error suite returns its checks directly. Nothing in this preview writes a report to an arbitrary user path; a client can save returned JSON itself.
+Send both session fields to `ak820_keyboard` and the three maintenance tools. For example, a `command` of `{"action":"unlock_status"}` reads the lock. `play` takes a lighting revision, a `source` with `kind` set to `scene`, `applications`, `spectrum_test`, `system_audio` or `open_rgb`, and a `duration_ms` of 100–3600000. Set `follow_layout` to `true` for the configured OS indicator during playback. The separate `follow_layout` action runs it alone. Stopping can leave a frame visible. Use `restore_effect` for an explicit verified return.
 
-A trace requires an open session and `mode: "metadata"`. Limits are at most 8 MiB and 60 seconds. Start returns an opaque trace ID and a page resource such as `ak820://trace/<id>/page/0`. Pages contain at most 128 records: command family, byte counts, elapsed time and transport result. No request/response payload, memory address, USB path or serial is exported. Traces are not replayable. Only the latest trace is kept, in process memory; a new trace replaces a stopped/expired capture. Closing the process discards reports and traces. Bootstrap itself is not captured because tracing starts after session open.
+An authorized update requires a fresh hold of Esc and left Ctrl for three seconds on the same keyboard. Follow the operation prompt. During physical confirmation, `progress.hold.remaining_ms` reports the keyboard’s remaining time in 100 ms steps. It is `null` before the first sample. The separate `unlock` command returns `progress.remaining_ms` while the keys are held. Releasing either key early restarts the countdown. A previous unlock does not count. Once the loader handoff starts, cancellation is unavailable. On a timeout, device change, storage fault or bad readback, stop and inspect the error. Never automatically retry, reset or restore.
 
-## Offline development and native GUI checks
+## Client reference
 
-```sh
-cargo test --locked --features mcp-mock --bin ak-configurator -- --test-threads=1
-cargo build --locked --features mcp-mock
-python3 scripts/test_mcp_stdio.py --binary target/debug/ak-configurator
-dbus-run-session -- xvfb-run -a env AK820_RUNTIME_SMOKE_TRAY_FIXTURE=1 \
-  python3 scripts/test_ak820_runtime_smoke.py \
-  --binary target/debug/ak-configurator --report target/runtime-smoke-linux.json
-```
-
-On Windows use `python` and the `.exe` path. On Windows and macOS run the runtime script directly without `dbus-run-session` or `xvfb-run`. `mcp-mock` is development-only and must stay out of shipped packages. Its strict FD01 scripts exercise parser/error handling and are labeled `host_model`; they do not simulate a successful complete packed CODE bootstrap. C04 adds the eighth tool, `ak820_prepare`. The current full native Windows mock-feature suite passed 2,015 tests with 18 ignored; three relevant ignored C04 fixtures passed separately, and the remaining ignored cases are unqualified. Focused `mcp_prepare`, strict Clippy/format, mock/production builds, combined STDIO and SDK/Inspector checks passed. Reviewer `c04_final_review` verified the 103-file inventory and source/patch/report/binary hashes, closed four documentation findings and accepted the limited offline Windows C04 scope. The inventory is sparse; this acceptance does not establish source-to-binary linkage, three-platform/GUI/device qualification. See [C04 evidence](session-evidence/C04.md). The transport guard rejects malformed, oversized and duplicate-key JSON lines before RMCP parsing; complete in-limit frames accepted by the guard are forwarded byte-for-byte. Its inclusive line limit is 65,536 bytes, not a peak-memory guarantee. See [C04 input guard evidence](session-evidence/C04-INPUT-GUARD.md). This is a local protocol client, not third-party certification.
-
-For the separate development-only official SDK and pinned Inspector check, prepare the npm cache and run `npm ci --offline --ignore-scripts --prefix scripts/mcp-interop`, then `node scripts/mcp-interop/check.mjs --binary "$CARGO_TARGET_DIR/debug/ak-configurator"` against an `mcp-mock` build. The check uses only the synthetic fixture and records the negotiated protocol; it does not qualify an exact firmware image or physical device. The package lock records the client dependencies; they are not application dependencies. See the C00 handoff for actual results and pending checks.
-
-`--runtime-smoke` launches the actual native application renderer with an offline model and fresh temporary preferences. It checks window launch, RGB/application-settings navigation and continuing frames. The report also records process-to-window, splash, editor initialization and first-editor-frame timings; the harness and release gate reject missing or incorrectly ordered startup evidence. These are frame-submission timings, not an OS display-fence measurement. All three OS families create the production tray, hide/restore the native window and verify native visibility/rendering. On Linux the isolated fixture acts as a synthetic StatusNotifier host, checks the exported icon/menu, invokes production D-Bus activation and then disappears to check automatic window recovery. It does not render a desktop panel. A real Linux desktop needs a compatible StatusNotifier host; absent/lost hosts keep or restore the visible window. It does not exercise a physical tray mouse click, live OS helper scheduling, HID latency, or the firmware. Linux Xvfb is X11 evidence, not Wayland qualification. `--demo-ak820` uses the same isolation policy. Both modes reject mixed startup modes and block production hardware, autostart, capture, updates and native integration entry points. This is application-level isolation, not an OS sandbox or a claim that every inherited/ignored test is safe on a personal account.
-
-CI runs GUI smoke on all six Linux/Windows/macOS candidates and binds its report to the packaged executable SHA256. The release verifier requires those reports. Configuring this gate does not mean the new Windows/macOS executables have already run; check the actual reports in [REVIEW.md](REVIEW.md).
-
-## Work still open
-
-Broader live ownership/helper cancellation and failure qualification, report/trace coverage, native GUI/device execution, and physical latency/LED checks remain open. The combined Windows STDIO mock/production check passed for C03; it does not qualify GUI or device behavior. Settings loading/editing, reversible functional suites, OS indicator control/observation and protected updates remain later plan work. C03 adds verified backup capture with metadata and a private artifact ID; its production-feature build and combined production STDIO passed, with its limited offline scope independently accepted; device behavior and source-to-binary linkage remain unqualified. The artifact store reports `DirectoryFlushUnsupported` on Windows. The MCP process does not control an already-running GUI. UI lifecycle checks use the separate native smoke runner. The current preview is useful for developing agent diagnostics and repeatable host failures, while keeping these remaining acceptance items visible.
+- Use `tools/list` for the exact closed schemas. `ak820://server` describes access and privacy. `ak820://catalog` lists the single build, settings, ranges, modes and permissions. `ak820://inputs` is empty. Reports use `ak820://report/{id}` and trace pages use `ak820://trace/{id}/page/{n}`, starting at zero.
+- Use newline-delimited UTF-8 JSON. Keep each request below 65536 bytes. Duplicate arguments in a request with an unambiguous ID yield an invalid request error. Oversized, unparseable or incomplete input can be discarded. Bound client wait times.
+- Inspect `status`, `error.code`, `data` and `verification` in the structured result. A stale session needs a new explicit open. An image policy refusal cannot be cleared by switching access mode.
+- Production uses `rmcp 3.8.0` over standard input and output. A separate `mcp-mock` build accepts `--mcp-backend=mock` for isolated tests. Simulated results make no device claims. See [status](STATUS.md) for client and platform coverage.

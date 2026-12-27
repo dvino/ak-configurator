@@ -100,7 +100,7 @@ fn reference_layout_wrappers_stop_on_first_block_error_at_valid_bounds() {
                 hid.get_layout_json_with_size(size)
             }
             .unwrap_err();
-            assert_eq!(error.to_string(), "failed to read Vial definition block 0");
+            assert_eq!(error.to_string(), "failed to read keyboard definition block 0");
             assert!(format!("{error:#}").contains("scripted definition block fault"));
             let mut expected = Vec::new();
             if read_size {

@@ -1,6 +1,6 @@
 //! Immutable complete capture bytes. Construction never grants restore permission.
 use crate::ak820_settings_backup::{canonical, BackupResult, ImageIdentity};
-use crate::app::ak820_beta1_profiles::ProfileId;
+use crate::app::ak820_profile::ProfileId;
 use std::collections::BTreeMap;
 
 /// Byte stability only: success does not establish firmware trust or ownership.

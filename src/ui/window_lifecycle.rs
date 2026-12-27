@@ -51,6 +51,16 @@ fn linux_can_hide_window(display: Option<raw_window_handle::RawDisplayHandle>) -
     )
 }
 
+/// Closing asks whether to keep running when something needs Entropy in the
+/// background, or when a tray icon can bring the window back. Only Linux tells
+/// about the tray: elsewhere only Text Expander does, as before.
+fn close_to_tray_prompt_needed(text_expander_enabled: bool, tray_shows_icon: bool) -> bool {
+    text_expander_enabled || tray_shows_icon
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_BACKGROUND_INPUT_GRACE_SECS: f64 = 1.0;
+
 impl EntropyApp {
     #[cfg(target_os = "linux")]
     pub(crate) fn with_start_minimized_on_linux(mut self) -> Self {
@@ -87,9 +97,75 @@ impl EntropyApp {
         self
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_start_in_background(mut self) -> Self {
+        self.linux_start_hidden_to_tray_pending = true;
+        self
+    }
+
+    /// `--minimized` starts in the tray, or minimized without a panel to show
+    /// the icon. On the first pass eframe has painted nothing yet, so a window
+    /// that goes to the tray never shows.
+    #[cfg(target_os = "linux")]
+    pub(super) fn handle_linux_start_hidden_to_tray(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.linux_start_hidden_to_tray_pending) {
+            self.hide_window_to_linux_tray(ctx);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hide_window_to_linux_tray(&mut self, ctx: &egui::Context) {
+        self.minimize_window_to_tray(ctx);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn sync_linux_tray(&mut self, ctx: &egui::Context) {
+        if self.linux_window_hidden_to_tray && !linux_tray_available() {
+            self.restore_from_tray(ctx);
+        }
+    }
+
+    // Wayland compositors do not tell clients that a window is minimized, so
+    // eframe keeps running the whole UI at the visible cadence. Minimizing
+    // moves keyboard focus away; getting it back, or direct input after a
+    // grace period on compositors that ignore minimize, means the window is
+    // in front of the user again.
+    #[cfg(target_os = "linux")]
+    pub(super) fn track_linux_background_window(&mut self, ctx: &egui::Context) {
+        let Some(since) = self.linux_background_since else {
+            return;
+        };
+        let (focused, user_input, now) = ctx.input(|i| {
+            let user_input = i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::PointerMoved(_)
+                        | egui::Event::MouseWheel { .. }
+                )
+            });
+            (i.focused, user_input, i.time)
+        });
+        if !focused {
+            self.linux_background_focus_left = true;
+        }
+        if (focused && self.linux_background_focus_left)
+            || (user_input && now - since >= LINUX_BACKGROUND_INPUT_GRACE_SECS)
+        {
+            self.linux_background_since = None;
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn deferred_exit_has_pending_hid_writes(&self) -> bool {
-        self.keycode_picker.macros_dirty
+        // Macros over the keyboard's memory stay dirty but will not be
+        // written until edited, so they must not hold the window open.
+        (self.keycode_picker.macros_dirty
+            && !self
+                .macro_memory_use()
+                .is_some_and(|(used, capacity)| used > capacity))
             || self.combo_dirty
             || self.combo_term_dirty
             || self.keycode_picker.tap_dance_dirty
@@ -100,6 +176,7 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn defer_exit_until_hid_write_returns(&mut self, ctx: &egui::Context) -> bool {
+        self.commit_pending_application_layout_edits();
         if self.rgb_exit_pending && self.rgb_exit_ready {
             return false;
         }
@@ -107,9 +184,9 @@ impl EntropyApp {
             self.exit_after_hid_write = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
-                "Закройте или отмените план установки после безопасного завершения операции.".into()
+                "Дождитесь завершения обновления или отмените его.".into()
             } else {
-                "Close or retire the installation plan after the operation safely finishes.".into()
+                "Wait for the update to finish or cancel it.".into()
             };
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
             return true;
@@ -171,6 +248,12 @@ impl EntropyApp {
         self.fallback_entropy_display_presets_before_exit();
 
         if self.deferred_exit_has_pending_hid_writes() {
+            // Nothing writes it while the window is hidden: the edit waits for
+            // the window (an open picker, an unlock), so bring it back.
+            #[cfg(target_os = "linux")]
+            if self.linux_hidden_to_tray {
+                self.restore_from_tray(ctx);
+            }
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
@@ -221,7 +304,7 @@ impl EntropyApp {
             return;
         }
         self.last_single_instance_signal = signal;
-        self.status_msg = "Entropy refreshed from a repeated launch".into();
+        self.status_msg = "AK Configurator reopened".into();
         self.restore_from_tray(ctx);
         if self.hid_device.is_none() && !matches!(self.connect_state, ConnectState::Loading { .. })
         {
@@ -236,11 +319,14 @@ impl EntropyApp {
             self.linux_window_hidden_to_tray = false;
         }
         #[cfg(target_os = "windows")]
-        if let Some(hwnd) = self.windows_hwnd {
+        {
             self.windows_window_hidden_to_tray = false;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = self.windows_hwnd {
             unsafe {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
                 };
                 let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
                 ShowWindow(hwnd, SW_SHOW);
@@ -255,13 +341,18 @@ impl EntropyApp {
             self.macos_hidden_to_menu_bar_at = None;
             self.macos_app_was_hidden = false;
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_background_since = None;
+            self.linux_hidden_to_tray = false;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) fn cache_windows_hwnd(&mut self, frame: &eframe::Frame) {
+    pub(super) fn cache_windows_hwnd(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         if self.windows_hwnd.is_some() {
             return;
@@ -269,6 +360,9 @@ impl EntropyApp {
         if let Ok(handle) = frame.window_handle() {
             if let RawWindowHandle::Win32(win32) = handle.as_raw() {
                 self.windows_hwnd = Some(win32.hwnd.get());
+                if self.tray_icon.is_some() {
+                    self.ensure_tray_icon(ctx);
+                }
             }
         }
     }
@@ -331,7 +425,14 @@ impl EntropyApp {
     }
 
     fn close_to_tray_prompt_needed(&self) -> bool {
-        self.app_settings.text_expander_enabled
+        #[cfg(target_os = "linux")]
+        let tray_shows_icon = self
+            .linux_tray
+            .as_ref()
+            .map_or_else(crate::linux_tray::host_running, |tray| tray.online());
+        #[cfg(not(target_os = "linux"))]
+        let tray_shows_icon = false;
+        close_to_tray_prompt_needed(self.app_settings.text_expander_enabled, tray_shows_icon)
     }
 
     pub(super) fn handle_close_to_tray(&mut self, ctx: &egui::Context) {
@@ -442,7 +543,7 @@ impl EntropyApp {
             }
             if let Some(hwnd) = self.windows_hwnd {
                 unsafe {
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
                     ShowWindow(hwnd as windows_sys::Win32::Foundation::HWND, SW_HIDE);
                 }
                 // eframe reveals its native window after the first rendered frame.
@@ -468,6 +569,9 @@ impl EntropyApp {
             if linux_tray_available() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.linux_window_hidden_to_tray = true;
+                self.linux_hidden_to_tray = true;
+                self.linux_background_since = Some(ctx.input(|i| i.time));
+                self.linux_background_focus_left = false;
                 self.status_msg = background_status.into();
             } else {
                 self.restore_from_tray(ctx);
@@ -501,6 +605,10 @@ impl EntropyApp {
             {
                 self.tray_icon = None;
             }
+            #[cfg(target_os = "linux")]
+            {
+                self.linux_tray = None;
+            }
         }
         save_app_settings(&self.app_settings);
     }
@@ -512,14 +620,14 @@ impl EntropyApp {
 
         let dark = ctx.global_style().visuals.dark_mode;
         let screen_rect = ctx.content_rect();
-        egui::Area::new("close_to_tray_prompt_backdrop".into())
+        egui::Area::new(egui::Id::unique("close_to_tray_prompt_backdrop"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen_rect.min)
             .show(ctx, |ui| {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
                 ui.interact(
                     rect,
-                    egui::Id::new("close_to_tray_prompt_blocker"),
+                    egui::Id::unique("close_to_tray_prompt_blocker"),
                     egui::Sense::click_and_drag(),
                 );
                 ui.painter().rect_filled(
@@ -534,12 +642,15 @@ impl EntropyApp {
         let (title, body, remember, close_label, tray_label, cancel_label) =
             linux_close_to_tray_prompt_copy(
                 lang,
-                crate::smart_input::text_expander_runs_outside_entropy_process(),
+                text_expander_through_ibus(
+                    self.app_settings.text_expander_enabled,
+                    self.ibus_registration.get(),
+                ),
             );
         #[cfg(target_os = "macos")]
         let (title, body, remember, close_label, tray_label, cancel_label) = match lang {
             crate::i18n::Language::Russian => (
-                "Закрыть Entropy?",
+                "Закрыть AK Configurator?",
                 "Text Expander и фоновые функции остановятся, если закрыть приложение",
                 "Запомнить выбор",
                 "Закрыть",
@@ -547,8 +658,8 @@ impl EntropyApp {
                 "Отмена",
             ),
             crate::i18n::Language::English => (
-                "Close Entropy?",
-                "Text Expander and background features will stop if Entropy is closed",
+                "Close AK Configurator?",
+                "Closing the app will stop Text Expander and other background tasks",
                 "Remember my choice",
                 "Close",
                 "Keep in menu bar",
@@ -558,7 +669,7 @@ impl EntropyApp {
         #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
         let (title, body, remember, close_label, tray_label, cancel_label) = match lang {
             crate::i18n::Language::Russian => (
-                "Закрыть Entropy?",
+                "Закрыть AK Configurator?",
                 "Text Expander и фоновые функции остановятся, если закрыть приложение",
                 "Запомнить выбор",
                 "Закрыть",
@@ -566,8 +677,8 @@ impl EntropyApp {
                 "Отмена",
             ),
             crate::i18n::Language::English => (
-                "Close Entropy?",
-                "Text Expander and background features will stop if Entropy is closed",
+                "Close AK Configurator?",
+                "Closing the app will stop Text Expander and other background tasks",
                 "Remember my choice",
                 "Close",
                 "Minimize to tray",
@@ -580,19 +691,18 @@ impl EntropyApp {
         let mut cancel = false;
 
         let panel_size = Vec2::new(460.0, 176.0);
+        let frame = crate::ui_style::modal_window_frame(ctx.global_style().as_ref(), dark);
         egui::Window::new("")
-            .id(egui::Id::new("close_to_tray_prompt_window"))
+            .id(egui::Id::unique("close_to_tray_prompt_window"))
             .title_bar(false)
             .resizable(false)
             .collapsible(false)
             .movable(false)
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(panel_size)
-            .frame(crate::ui_style::modal_window_frame(
-                ctx.global_style().as_ref(),
-                dark,
-            ))
+            // The panel is the content; egui sizes a window with its frame.
+            .fixed_size(panel_size + frame.total_margin().sum())
+            .frame(frame)
             .show(ctx, |ui| {
                 ui.set_min_size(panel_size);
                 let rect = egui::Rect::from_min_size(ui.min_rect().min, panel_size);
@@ -604,7 +714,7 @@ impl EntropyApp {
                 );
                 let close_resp = ui.interact(
                     close_rect,
-                    egui::Id::new("close_to_tray_prompt_x"),
+                    egui::Id::unique("close_to_tray_prompt_x"),
                     egui::Sense::click(),
                 );
                 if close_resp.hovered() {
@@ -665,7 +775,7 @@ impl EntropyApp {
                 );
                 let remember_resp = ui.interact(
                     remember_rect,
-                    egui::Id::new("close_to_tray_prompt_remember"),
+                    egui::Id::unique("close_to_tray_prompt_remember"),
                     egui::Sense::click(),
                 );
                 if remember_resp.hovered() {
@@ -759,19 +869,19 @@ impl EntropyApp {
         }
     }
 
-    // Unit tests must never modify the host startup registration. Fail closed
-    // rather than reporting a successful system operation that was not performed.
+    pub(super) fn set_launch_at_startup(&mut self, enabled: bool, launch_minimized: bool) -> bool {
+        Self::update_launch_registration(enabled, launch_minimized)
+    }
+
+    // Only the installed desktop can be registered. Tests, the isolated
+    // example and smoke runs never touch the user's login configuration.
     #[cfg(test)]
-    pub(super) fn set_launch_at_startup(
-        &mut self,
-        _enabled: bool,
-        _launch_minimized: bool,
-    ) -> bool {
+    pub(super) fn update_launch_registration(_enabled: bool, _launch_minimized: bool) -> bool {
         false
     }
 
     #[cfg(not(test))]
-    pub(super) fn set_launch_at_startup(&mut self, enabled: bool, launch_minimized: bool) -> bool {
+    pub(super) fn update_launch_registration(enabled: bool, launch_minimized: bool) -> bool {
         if crate::isolated_runtime() {
             return false;
         }
@@ -795,7 +905,7 @@ impl EntropyApp {
                         &exe_arg,
                         "/f",
                     ])
-                    .status()
+                    .output()
             } else {
                 std::process::Command::new("reg")
                     .args([
@@ -805,9 +915,9 @@ impl EntropyApp {
                         AUTOSTART_WINDOWS_VALUE,
                         "/f",
                     ])
-                    .status()
+                    .output()
             };
-            status.map(|status| status.success()).unwrap_or(false)
+            status.map(|output| output.status.success()).unwrap_or(false)
         }
         #[cfg(target_os = "linux")]
         {
@@ -839,14 +949,17 @@ impl EntropyApp {
                 return false;
             }
 
+            let Some(exe) = exe.to_str().filter(|path| !path.chars().any(char::is_control)) else {
+                return false;
+            };
             let exec = with_launch_minimized_arg(
-                desktop_exec_arg(&exe.to_string_lossy()),
+                desktop_exec_arg(exe),
                 launch_minimized,
             );
             let desktop_entry = format!(
                 "[Desktop Entry]\nType=Application\nName=AK Configurator\nComment=AK820 keyboard configuration\nExec={exec}\nTerminal=false\nStartupNotify=false\nX-GNOME-Autostart-enabled=true\n"
             );
-            if let Err(e) = std::fs::write(&desktop_path, desktop_entry) {
+            if let Err(e) = write_login_entry(&desktop_path, &desktop_entry) {
                 log::warn!("failed to write autostart entry: {e}");
                 return false;
             }
@@ -882,7 +995,7 @@ impl EntropyApp {
             }
 
             let plist = macos_launch_agent_plist(&program_arguments);
-            if let Err(e) = std::fs::write(&plist_path, plist) {
+            if let Err(e) = write_login_entry(&plist_path, &plist) {
                 log::warn!("failed to write macOS launch agent: {e}");
                 return false;
             }
@@ -1172,7 +1285,7 @@ impl EntropyApp {
 fn request_windows_window_close_from_tray(hwnd: isize) {
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, WM_CLOSE,
+            PostMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE,
         };
 
         let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
@@ -1246,6 +1359,17 @@ fn macos_app_is_hidden() -> bool {
         let hidden: objc::runtime::BOOL = msg_send![app, isHidden];
         hidden == objc::runtime::YES
     }
+}
+
+#[cfg(all(not(test), any(target_os = "linux", target_os = "macos")))]
+fn write_login_entry(path: &std::path::Path, value: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("Missing parent"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(value.as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1339,10 +1463,24 @@ fn plist_xml_escape(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Whether Text Expander keeps running once Entropy closes; `None` with it
+/// off. On Linux it lives only in the Entropy IBus engine, so what counts is
+/// that IBus has the engine to load, not whether this process was started
+/// with IBus input-module variables.
 #[cfg(target_os = "linux")]
+fn text_expander_through_ibus(
+    enabled: bool,
+    registration: crate::linux_setup::IbusRegistration,
+) -> Option<bool> {
+    enabled.then_some(registration.user || registration.system)
+}
+
+#[cfg(target_os = "linux")]
+/// `input_method_backend` is `None` with Text Expander off: the prompt then
+/// only comes up because the tray can bring the window back.
 fn linux_close_to_tray_prompt_copy(
     lang: crate::i18n::Language,
-    input_method_backend: bool,
+    input_method_backend: Option<bool>,
 ) -> (
     &'static str,
     &'static str,
@@ -1352,33 +1490,49 @@ fn linux_close_to_tray_prompt_copy(
     &'static str,
 ) {
     match (lang, input_method_backend) {
-        (crate::i18n::Language::Russian, true) => (
-            "Закрыть Entropy?",
-            "Text Expander продолжит работать через IBus после закрытия Entropy",
+        (crate::i18n::Language::Russian, Some(true)) => (
+            "Закрыть AK Configurator?",
+            "Text Expander продолжит работать через IBus после закрытия приложения",
             "Запомнить выбор",
             "Закрыть",
             "В фон",
             "Отмена",
         ),
-        (crate::i18n::Language::English, true) => (
-            "Close Entropy?",
-            "Text Expander keeps running through IBus after Entropy closes",
+        (crate::i18n::Language::English, Some(true)) => (
+            "Close AK Configurator?",
+            "Text Expander keeps running through IBus after the app closes",
             "Remember my choice",
             "Close",
             "Keep running",
             "Cancel",
         ),
-        (crate::i18n::Language::Russian, false) => (
-            "Закрыть Entropy?",
-            "Text Expander работает через IBus; фоновое окно Entropy его не заменяет",
+        (crate::i18n::Language::Russian, Some(false)) => (
+            "Закрыть AK Configurator?",
+            "Для Text Expander нужна служба IBus. Окно приложения можно закрыть.",
             "Запомнить выбор",
             "Закрыть",
             "В фон",
             "Отмена",
         ),
-        (crate::i18n::Language::English, false) => (
-            "Close Entropy?",
-            "Text Expander uses IBus; keeping the Entropy window open does not replace it",
+        (crate::i18n::Language::English, Some(false)) => (
+            "Close AK Configurator?",
+            "Text Expander needs IBus. You can close the app window.",
+            "Remember my choice",
+            "Close",
+            "Keep running",
+            "Cancel",
+        ),
+        (crate::i18n::Language::Russian, None) => (
+            "Закрыть AK Configurator?",
+            "При выходе фоновые задачи остановятся",
+            "Запомнить выбор",
+            "Закрыть",
+            "В фон",
+            "Отмена",
+        ),
+        (crate::i18n::Language::English, None) => (
+            "Close AK Configurator?",
+            "Quitting the app stops background tasks",
             "Remember my choice",
             "Close",
             "Keep running",
@@ -1442,16 +1596,16 @@ mod tests {
             .unwrap()
             .events
             .push(egui::ViewportEvent::Close);
-        let output = ctx.run_ui(input, |_ui| app.handle_close_to_tray(&ctx));
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(input, |_ui| app.handle_close_to_tray(&ctx)));
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(commands.contains(&egui::ViewportCommand::CancelClose));
         assert!(!commands.contains(&egui::ViewportCommand::Visible(false)));
         assert!(!commands.contains(&egui::ViewportCommand::Minimized(true)));
         assert!(!app.linux_window_hidden_to_tray);
         assert!(app.status_msg.contains("unavailable"));
-        let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
             app.minimize_window_to_tray(&ctx)
-        });
+        }));
         assert!(!output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&egui::ViewportCommand::Minimized(true)));
@@ -1473,18 +1627,18 @@ mod tests {
             let mut app = EntropyApp::new_inert_for_test().with_start_minimized_on_linux();
             app.parent_display_handle = handle;
             let ctx = egui::Context::default();
-            let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
                 app.handle_linux_start_minimized(&ctx)
-            });
+            }));
             assert_eq!(
                 output.viewport_output[&egui::ViewportId::ROOT]
                     .commands
                     .contains(&egui::ViewportCommand::Minimized(true)),
                 expected
             );
-            let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
                 app.handle_linux_start_minimized(&ctx)
-            });
+            }));
             assert!(!output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .contains(&egui::ViewportCommand::Minimized(true)));
@@ -1497,6 +1651,212 @@ mod tests {
         assert!(should_keep_vial_unlock_visible(false, true));
         assert!(should_keep_vial_unlock_visible(true, true));
         assert!(!should_keep_vial_unlock_visible(false, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn background_frame(
+        app: &mut EntropyApp,
+        ctx: &egui::Context,
+        time: f64,
+        focused: bool,
+        events: Vec<egui::Event>,
+    ) {
+        crate::app::discard_texture_deltas(ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                focused,
+                events,
+                ..Default::default()
+            },
+            |ui| app.track_linux_background_window(ui.ctx()),
+        ))
+        .drop_without_applying_deltas();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_background_ends_when_the_minimized_window_regains_focus() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.linux_background_since = Some(1.0);
+        assert!(app.linux_background_since.is_some());
+
+        // Focus leaves only after the compositor has minimized the window.
+        background_frame(&mut app, &ctx, 1.1, true, Vec::new());
+        assert!(app.linux_background_since.is_some());
+        background_frame(&mut app, &ctx, 2.0, false, Vec::new());
+        assert!(app.linux_background_since.is_some());
+
+        background_frame(&mut app, &ctx, 30.0, true, Vec::new());
+        assert!(app.linux_background_since.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_background_ends_on_input_when_minimize_is_ignored() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.linux_background_since = Some(1.0);
+        let pointer = || vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))];
+
+        // The click that minimized the window must not restore it.
+        background_frame(&mut app, &ctx, 1.2, true, pointer());
+        assert!(app.linux_background_since.is_some());
+
+        background_frame(&mut app, &ctx, 2.5, true, pointer());
+        assert!(app.linux_background_since.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_minimized_launch_stays_in_background_until_restored() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.linux_background_since = Some(0.0);
+        background_frame(&mut app, &ctx, 0.0, false, Vec::new());
+        background_frame(&mut app, &ctx, 60.0, false, Vec::new());
+        assert!(app.linux_background_since.is_some());
+
+        crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.restore_from_tray(ui.ctx())
+        }))
+        .drop_without_applying_deltas();
+        assert!(app.linux_background_since.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn root_commands(output: &egui::FullOutput) -> Vec<egui::ViewportCommand> {
+        // egui sends the theme itself on the first pass of a context.
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|viewport| {
+                viewport
+                    .commands
+                    .iter()
+                    .filter(|command| !matches!(command, egui::ViewportCommand::SetTheme(_)))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_window_with_unknown_backend_stays_accessible() {
+        // An unknown backend must leave the window within reach.
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        let output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.minimize_window_to_tray(ui.ctx())
+            }));
+        assert!(root_commands(&output).is_empty());
+        assert!(!app.linux_hidden_to_tray);
+        assert!(app.linux_tray.is_none());
+        assert!(app.linux_background_since.is_none());
+        assert!(app.status_msg.contains("unavailable"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_minimized_launch_decides_on_the_first_pass() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test().with_start_in_background();
+        let mut frame = || {
+            root_commands(&crate::app::discard_texture_deltas(
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.handle_linux_start_hidden_to_tray(ui.ctx())
+                }),
+            ))
+        };
+        // An unknown backend stays accessible, and startup is handled once.
+        assert!(frame().is_empty());
+        assert!(frame().is_empty());
+        assert!(!app.linux_start_hidden_to_tray_pending);
+        assert!(!app.linux_hidden_to_tray);
+        assert!(app.linux_background_since.is_none());
+    }
+
+    #[test]
+    fn close_asks_to_keep_running_where_the_tray_brings_the_window_back() {
+        assert!(close_to_tray_prompt_needed(true, false));
+        assert!(close_to_tray_prompt_needed(false, true));
+        assert!(close_to_tray_prompt_needed(true, true));
+        // Nothing runs in the background, and no icon to come back from.
+        assert!(!close_to_tray_prompt_needed(false, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_request() -> egui::RawInput {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .expect("root viewport exists")
+            .events
+            .push(egui::ViewportEvent::Close);
+        input
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_close_without_a_tray_asks_only_for_text_expander() {
+        // Tests never see a panel, as a session without a tray.
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.minimize_to_tray_on_close = false;
+        app.app_settings.close_to_tray_behavior = CloseToTrayBehavior::Ask;
+
+        let output = crate::app::discard_texture_deltas(
+            ctx.run_ui(close_request(), |ui| app.handle_close_to_tray(ui.ctx())),
+        );
+        assert!(!root_commands(&output).contains(&egui::ViewportCommand::CancelClose));
+        assert!(!app.close_to_tray_prompt_open);
+
+        app.app_settings.text_expander_enabled = true;
+        let output = crate::app::discard_texture_deltas(
+            ctx.run_ui(close_request(), |ui| app.handle_close_to_tray(ui.ctx())),
+        );
+        assert!(root_commands(&output).contains(&egui::ViewportCommand::CancelClose));
+        assert!(app.close_to_tray_prompt_open);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_close_prompt_for_the_tray_alone_leaves_text_expander_out() {
+        use crate::i18n::Language;
+
+        for lang in [Language::English, Language::Russian] {
+            let (_, tray_alone, ..) = linux_close_to_tray_prompt_copy(lang, None);
+            let (_, text_expander, ..) = linux_close_to_tray_prompt_copy(lang, Some(true));
+            assert!(!tray_alone.contains("Text Expander"));
+            assert!(text_expander.contains("Text Expander"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_close_prompt_keeps_text_expander_running_wherever_the_engine_is_registered() {
+        use crate::linux_setup::IbusRegistration;
+
+        let registered = |user, system| IbusRegistration { user, system };
+        assert_eq!(
+            text_expander_through_ibus(false, registered(true, true)),
+            None
+        );
+        assert_eq!(
+            text_expander_through_ibus(true, registered(false, false)),
+            Some(false)
+        );
+        assert_eq!(
+            text_expander_through_ibus(true, registered(true, false)),
+            Some(true)
+        );
+        assert_eq!(
+            text_expander_through_ibus(true, registered(false, true)),
+            Some(true)
+        );
     }
 
     #[test]
@@ -1548,7 +1908,7 @@ mod tests {
             .unwrap()
             .events
             .push(egui::ViewportEvent::Close);
-        let output = ctx.run_ui(input, |_ui| app.handle_close_to_tray(&ctx));
+        let output = crate::app::discard_texture_deltas(ctx.run_ui(input, |_ui| app.handle_close_to_tray(&ctx)));
         assert!(output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .contains(&egui::ViewportCommand::CancelClose));
@@ -1586,28 +1946,32 @@ mod tests {
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new(&creation_context);
         let (hid_device, recorder) = crate::hid::HidDevice::test_device();
-        app.hid_device = Some(hid_device);
+        app.hid_device = Some(hid_device.into());
         app.exit_after_hid_write = true;
         app.touchpad_settings.scroll_sens = 12;
         app.debounce_touchpad_setting_write(&ctx, "Scroll sensitivity".to_owned(), 122, 8, 12);
 
-        let first_output = ctx.run_ui(egui::RawInput::default(), |_ui| {
-            app.finish_deferred_exit_after_hid_write(&ctx);
-        });
+        let first_output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                app.finish_deferred_exit_after_hid_write(&ctx);
+            }));
         assert!(app.settings_write_task.is_some());
-        assert!(!first_output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .into_iter()
-            .flat_map(|viewport| &viewport.commands)
-            .any(|command| *command == egui::ViewportCommand::Close));
+        assert!(
+            !first_output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .into_iter()
+                .flat_map(|viewport| &viewport.commands)
+                .any(|command| *command == egui::ViewportCommand::Close)
+        );
 
         let mut close_sent = false;
         for _ in 0..200 {
             app.poll_settings_write(&ctx);
-            let output = ctx.run_ui(egui::RawInput::default(), |_ui| {
-                app.finish_deferred_exit_after_hid_write(&ctx);
-            });
+            let output =
+                crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                    app.finish_deferred_exit_after_hid_write(&ctx);
+                }));
             close_sent |= output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
@@ -1628,6 +1992,89 @@ mod tests {
                 .count()
                 >= 2
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_exit_does_not_wait_for_macros_over_the_keyboard_memory() {
+        let ctx = egui::Context::default();
+        let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new(&creation_context);
+        let (hid_device, recorder) = crate::hid::HidDevice::test_device();
+        app.hid_device = Some(hid_device.into());
+        app.device_about_info = Some(DeviceAboutInfo {
+            macro_memory_bytes: Some(16),
+            ..Default::default()
+        });
+        app.keycode_picker.macro_texts = vec![vec![b'x'; 16]];
+        app.keycode_picker.mark_macros_dirty();
+        app.maybe_start_macro_write(&ctx);
+        app.exit_after_hid_write = true;
+
+        let output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                app.finish_deferred_exit_after_hid_write(&ctx);
+            }));
+
+        assert!(
+            output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close))
+        );
+        assert!(!app.exit_after_hid_write);
+        assert!(app.keycode_picker.macros_dirty);
+        assert!(
+            recorder
+                .requests()
+                .iter()
+                .all(|request| request[0] != 0x0D && request[0] != 0x0F)
+        );
+    }
+
+    /// The connect could not read the memory size, so the write goes ahead
+    /// and learns it: 8 bytes, one short of the macro and its terminator.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn deferred_exit_does_not_wait_for_macros_their_write_found_over_memory() {
+        use super::super::vial_hid_task::{poll_until_vial_hid_idle, vial_macro_worker_fixture};
+
+        let ctx = egui::Context::default();
+        let (mut app, recorder) = vial_macro_worker_fixture(1, 8, None);
+        app.device_about_info = Some(DeviceAboutInfo::default());
+        app.keycode_picker.macro_texts = vec![vec![b'x'; 8]];
+        app.keycode_picker.mark_macros_dirty();
+        assert_eq!(app.macro_memory_use(), None);
+        app.maybe_start_macro_write(&ctx);
+        assert!(
+            app.vial_hid_task_active(),
+            "an unknown size admits the write"
+        );
+        poll_until_vial_hid_idle(&mut app, &ctx);
+        assert!(
+            !app.vial_hid_task_active(),
+            "the macro write did not finish"
+        );
+        assert!(app.hid_device.is_some(), "close must not rely on a disconnect");
+        app.exit_after_hid_write = true;
+
+        let output =
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_ui| {
+                app.finish_deferred_exit_after_hid_write(&ctx);
+            }));
+
+        assert!(output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|viewport| viewport.commands.contains(&egui::ViewportCommand::Close)));
+        assert!(!app.exit_after_hid_write);
+        assert!(app.keycode_picker.macros_dirty, "the edit is kept");
+        assert_eq!(app.macro_memory_use(), Some((9, 8)));
+        let requests = recorder.requests();
+        assert_eq!(requests.len(), 3, "preflight reads only; no SET");
+        assert_eq!(requests[0][0], 0x0D);
+        assert_eq!(requests[1][0], 0x0C);
+        assert_eq!(&requests[2][..4], &[0x0E, 0, 0, 8]);
     }
 }
 

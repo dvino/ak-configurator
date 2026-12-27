@@ -4,8 +4,8 @@ use super::*;
 
 fn about_entropy_label(lang: crate::i18n::Language) -> &'static str {
     match lang {
-        crate::i18n::Language::Russian => "Об AK Configurator",
-        crate::i18n::Language::English => "About AK Configurator",
+        crate::i18n::Language::Russian => "О приложении",
+        crate::i18n::Language::English => "About the app",
     }
 }
 
@@ -72,7 +72,8 @@ impl EntropyApp {
                 .is_some_and(crate::device::Device::supports_dedicated_display_settings);
             #[cfg(target_arch = "wasm32")]
             let known_display_device = false;
-            let show_display_item = display_menu_available(known_display_device);
+            let show_display_item = display_menu_available(known_display_device)
+                || !self.qube_display_fields().is_empty();
             let layer_leds_available_for_menu = self.layer_led_settings.supported;
             let show_encoders_item =
                 layout.is_some_and(|l| self.show_separate_encoder_visibility_settings(l));
@@ -102,20 +103,21 @@ impl EntropyApp {
             let deferred_rgb = false;
             let show_rgb_item = rgb_available_for_menu || deferred_rgb;
             let show_modules_item = (self.module_settings.supported || deferred_modules)
-                && layout.is_some_and(|l| !self.encoder_only_module_settings(l));
+                && layout.is_some_and(|layout| self.module_settings_route_available(layout));
             let show_touchpad_item = self.touchpad_settings.supported || deferred_touchpad;
             let show_bluetooth_item = self.bluetooth_settings.supported || deferred_bluetooth;
             let show_layer_leds_item = layer_leds_available_for_menu || deferred_layer_leds;
             let show_live_features_item = self.live_features_available_for_selected_device();
             let show_magic_item =
                 self.magic_settings.supported || self.supported_qmk_settings.contains(&21);
-            let show_tap_hold_item = self.tap_hold_settings.supported
+            let show_tap_hold_item = !self.keycode_picker.ak820_profile
+                && (self.tap_hold_settings.supported
                 || self.one_shot_settings.supported
                 || [5u16, 6, 7, 18, 19, 20, 22, 23, 24, 25, 26, 27]
                     .iter()
-                    .any(|qsid| self.supported_qmk_settings.contains(qsid));
+                    .any(|qsid| self.supported_qmk_settings.contains(qsid)));
             let show_update_indicator = crate::app::update_available(&self.update_check);
-            let show_matrix_item = layout.is_some() && self.firmware == FirmwareProtocol::Vial;
+            let show_matrix_item = layout.is_some() && self.has_keyboard_lock();
             let is_unlocked = self.vial_unlocked == Some(true);
             #[cfg(not(target_arch = "wasm32"))]
             let vial_hid_idle = vial_lock_control_idle(
@@ -126,7 +128,7 @@ impl EntropyApp {
             #[cfg(target_arch = "wasm32")]
             let vial_hid_idle = true;
             let lock_menu_state = vial_lock_menu_state(
-                self.firmware == FirmwareProtocol::Vial && !self.ak820_demo,
+                self.has_keyboard_lock(),
                 self.layout.is_some(),
                 self.vial_unlock_polling,
                 self.unlock_open,
@@ -134,8 +136,8 @@ impl EntropyApp {
             );
             let show_lock_item = lock_menu_state.visible;
             let default_lock_label = crate::i18n::tr_catalog(lang, "ui.unlock_keyboard_action");
-            let settings_item_count = 1
-                + cfg!(target_arch = "wasm32") as usize
+            let app_rows = 3 + usize::from(cfg!(not(target_arch = "wasm32")));
+            let settings_item_count = app_rows
                 + show_matrix_item as usize
                 + show_rgb_item as usize
                 + show_display_item as usize
@@ -163,14 +165,16 @@ impl EntropyApp {
                     + show_live_features_item as usize,
                 show_tap_hold_item as usize + show_magic_item as usize,
                 show_matrix_item as usize + show_lock_item as usize,
-                1 + cfg!(target_arch = "wasm32") as usize,
+                app_rows,
             ]);
             let divider_count = dividers.iter().filter(|shown| **shown).count();
             let dropdown_height = top_dropdown_height(settings_item_count, divider_count);
             let mut settings_menu_labels = Vec::new();
-            if cfg!(target_arch = "wasm32") {
-                settings_menu_labels.push(crate::i18n::tr(lang, TrKey::AppSettingsTitle));
-            }
+            let help_label = crate::i18n::tr_catalog(lang, "ak820_ui.help");
+            settings_menu_labels.push(crate::i18n::tr(lang, TrKey::AppSettingsTitle));
+            let language_label = crate::i18n::tr_catalog(lang, "app_sections.input_language");
+            settings_menu_labels.push(language_label);
+            settings_menu_labels.push(help_label);
             if show_matrix_item {
                 settings_menu_labels.push(crate::i18n::tr(lang, TrKey::MatrixTesterTitle));
             }
@@ -261,7 +265,7 @@ impl EntropyApp {
                     settings_clicked,
                 ) = show_top_dropdown(
                     ui.ctx(),
-                    egui::Id::new("settings_dropdown_area"),
+                    egui::Id::unique("settings_dropdown_area"),
                     dropdown_rect.min,
                     |ui| {
                         ui.set_min_width(item_width);
@@ -423,20 +427,46 @@ impl EntropyApp {
                         if dividers[3] {
                             top_dropdown_divider(ui, item_width);
                         }
-                        let app_resp = cfg!(target_arch = "wasm32").then(|| {
-                            top_dropdown_icon_item(
-                                ui,
-                                item_width,
-                                TopMenuIcon::AppSettings,
-                                crate::i18n::tr(lang, TrKey::AppSettingsTitle),
-                                true,
-                                self.main_menu_tab == MainMenuTab::Settings
-                                    && self.settings_tab == SettingsTab::AppSettings,
-                            )
-                        });
-                        if app_resp.as_ref().is_some_and(|response| response.clicked()) {
+                        let app_resp = top_dropdown_icon_item(
+                            ui,
+                            item_width,
+                            TopMenuIcon::AppSettings,
+                            crate::i18n::tr(lang, TrKey::AppSettingsTitle),
+                            true,
+                            self.main_menu_tab == MainMenuTab::Settings
+                                && self.settings_tab == SettingsTab::AppSettings,
+                        );
+                        if app_resp.clicked() {
                             self.close_top_dropdowns(ui.ctx());
                             self.open_app_settings_page();
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let (language_hovered, language_clicked) = {
+                            let resp = top_dropdown_icon_item_with_indicator(
+                                ui, item_width, TopMenuIcon::KeyLegendOrder, language_label, true,
+                                self.main_menu_tab == MainMenuTab::Settings && self.settings_tab == SettingsTab::OsIndicator,
+                                self.indicator_needs_attention(),
+                            );
+                            if resp.clicked() {
+                                self.close_top_dropdowns(ui.ctx());
+                                self.settings_tab = SettingsTab::OsIndicator;
+                                self.main_menu_tab = MainMenuTab::Settings;
+                            }
+                            (resp.hovered(), resp.clicked())
+                        };
+                        #[cfg(target_arch = "wasm32")]
+                        let (language_hovered, language_clicked) = (false, false);
+                        let help_resp = top_dropdown_icon_item(
+                            ui,
+                            item_width,
+                            TopMenuIcon::Help,
+                            help_label,
+                            true,
+                            false,
+                        );
+                        if help_resp.clicked() {
+                            self.close_hover_top_dropdowns(ui.ctx());
+                            super::ak820_help_ui::open(ui.ctx());
                         }
                         let about_entropy_resp = top_dropdown_icon_item_with_indicator(
                             ui,
@@ -559,7 +589,7 @@ impl EntropyApp {
                             self.open_about_entropy_page();
                         }
                         (
-                            app_resp.as_ref().is_some_and(|response| response.hovered()),
+                            app_resp.hovered() || language_hovered || help_resp.hovered(),
                             matrix_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
                             rgb_resp
                                 .as_ref()
@@ -592,7 +622,9 @@ impl EntropyApp {
                             tap_hold_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
                             lock_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
                             about_entropy_resp.hovered(),
-                            app_resp.as_ref().is_some_and(|response| response.clicked())
+                            app_resp.clicked()
+                                || language_clicked
+                                || help_resp.clicked()
                                 || matrix_resp.as_ref().map(|r| r.clicked()).unwrap_or(false)
                                 || rgb_resp
                                     .as_ref()

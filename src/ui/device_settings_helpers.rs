@@ -23,7 +23,9 @@ fn qmk_bridge_matches_device(
     bridge: &crate::qmk_hid_host::QmkHidHostBridge,
     current: &Device,
 ) -> bool {
-    bridge.device().path == current.path && bridge.device().permits_hid_target(current)
+    !current.is_ak820()
+        && bridge.device().path == current.path
+        && bridge.device().permits_hid_target(current)
 }
 
 impl EntropyApp {
@@ -58,6 +60,14 @@ impl EntropyApp {
             .collect()
     }
 
+    pub(super) fn is_universal_geometry_layout_option(option: &LayoutOption) -> bool {
+        option
+            .label
+            .trim()
+            .eq_ignore_ascii_case("Universal Symbols geometry")
+            && option.choices == ["ANSI", "ISO"]
+    }
+
     pub(super) fn user_layout_option_indices(&self, layout: &KeyboardLayout) -> Vec<usize> {
         let firmware_managed = self.firmware_managed_layout_option_indices();
         layout
@@ -65,8 +75,10 @@ impl EntropyApp {
             .iter()
             .enumerate()
             .filter_map(|(idx, option)| {
-                (!Self::is_encoder_layout_option(option) && !firmware_managed.contains(&idx))
-                    .then_some(idx)
+                (!Self::is_encoder_layout_option(option)
+                    && !Self::is_universal_geometry_layout_option(option)
+                    && !firmware_managed.contains(&idx))
+                .then_some(idx)
             })
             .collect()
     }
@@ -475,7 +487,7 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn device_uses_automatic_display_host_data(device: &crate::device::Device) -> bool {
+    pub(crate) fn device_uses_automatic_display_host_data(device: &crate::device::Device) -> bool {
         if device.firmware != FirmwareProtocol::Vial {
             return false;
         }
@@ -499,6 +511,7 @@ impl EntropyApp {
         let Some(title) = tab.get("name").and_then(serde_json::Value::as_str) else {
             return false;
         };
+        let title = title.trim();
         let words = Self::settings_title_words(title);
         let identifies_touchpad = words
             .iter()
@@ -507,7 +520,9 @@ impl EntropyApp {
             .iter()
             .any(|word| matches!(word.as_str(), "left" | "right"));
 
-        identifies_touchpad && !identifies_side
+        // Full dynamic groups own their fields, including gestures and timeout
+        // settings absent from the legacy fixed editor. Never load both states.
+        identifies_touchpad && !identifies_side && !Self::is_module_settings_title(title)
     }
 
     pub(super) fn touchpad_setting_field(
@@ -550,7 +565,7 @@ impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read_behavior_settings(
         supported_qmk_settings: &[u16],
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
     ) -> BehaviorSettingsState {
         let has_qmk_setting = |qsid: u16| supported_qmk_settings.contains(&qsid);
 
@@ -786,7 +801,7 @@ impl EntropyApp {
     pub(super) fn read_touchpad_settings(
         json: &serde_json::Value,
         supported_qmk_settings: &[u16],
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
     ) -> TouchpadSettingsState {
         let mut settings = TouchpadSettingsState::default();
         if !Self::layout_json_has_touchpad_settings(json)
@@ -873,7 +888,7 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn read_bluetooth_select_setting(
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
         field: &serde_json::Value,
         qsid: u16,
         label: &str,
@@ -883,18 +898,22 @@ impl EntropyApp {
             return None;
         }
         let width = Self::layer_led_field_width(field);
-        let value = if width > 1 {
+        let result = if width > 1 {
             dev_conn.get_qmk_setting_u16(qsid)
         } else {
             dev_conn.get_qmk_setting_u8(qsid).map(|value| value as u16)
-        }
-        .unwrap_or_else(|e| {
-            log::warn!("get_qmk_setting({label} qsid {qsid}): {e}");
-            0
-        })
-        .min(variants.len().saturating_sub(1) as u16);
+        };
+        let loaded = result.is_ok();
+        let value = result
+            .unwrap_or_else(|e| {
+                log::warn!("get_qmk_setting({label} qsid {qsid}): {e}");
+                0
+            })
+            .min(variants.len().saturating_sub(1) as u16);
 
         Some(BluetoothSelectSetting {
+            loaded,
+            portable: Self::layer_led_palette_field_is_portable(field),
             qsid,
             width,
             value,
@@ -904,7 +923,7 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn read_bluetooth_boolean_setting(
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
         field: &serde_json::Value,
         qsid: u16,
         label: &str,
@@ -923,7 +942,7 @@ impl EntropyApp {
     pub(super) fn read_bluetooth_settings(
         json: &serde_json::Value,
         supported_qmk_settings: &[u16],
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
     ) -> BluetoothSettingsState {
         let has_qmk_setting = |qsid: u16| supported_qmk_settings.contains(&qsid);
         let mut charge_indicator = None;
@@ -1134,31 +1153,51 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn read_layer_led_numeric_setting(
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
         qsid: u16,
         width: u8,
         max: u16,
         variants: Vec<String>,
         label: &str,
     ) -> LayerLedNumericSetting {
-        let value = if width > 1 {
+        let result = if width > 1 {
             dev_conn.get_qmk_setting_u16(qsid)
         } else {
             dev_conn.get_qmk_setting_u8(qsid).map(|value| value as u16)
-        }
-        .unwrap_or_else(|e| {
-            log::warn!("get_qmk_setting({label} qsid {qsid}): {e}");
-            0
-        })
-        .min(max);
+        };
+        let loaded = result.is_ok();
+        let value = result
+            .unwrap_or_else(|e| {
+                log::warn!("get_qmk_setting({label} qsid {qsid}): {e}");
+                0
+            })
+            .min(max);
 
         LayerLedNumericSetting {
+            min: 0,
+            loaded,
             qsid,
             width,
             value,
             max,
             variants,
         }
+    }
+
+    fn layer_led_palette_field_is_portable(field: &serde_json::Value) -> bool {
+        field.get("type").and_then(|v| v.as_str()) == Some("select")
+            && field.get("width").is_none_or(|v| v.as_u64() == Some(1))
+            && field.get("bit").is_none()
+            && field.get("min").is_none_or(|v| v.as_u64() == Some(0))
+            && field.get("max").is_none_or(|v| v.as_u64() == Some(24))
+            && field
+                .get("variants")
+                .and_then(|v| v.as_array())
+                .is_some_and(|v| {
+                    v.iter()
+                        .map(|v| v.as_str())
+                        .eq(LAYER_LED_PALETTE.iter().copied().map(Some))
+                })
     }
 
     pub(super) fn layer_led_settings_supported(
@@ -1208,14 +1247,17 @@ impl EntropyApp {
         json: &serde_json::Value,
         supported_qmk_settings: &[u16],
         layer_count: usize,
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
     ) -> LayerLedSettingsState {
         let has_qmk_setting = |qsid: u16| supported_qmk_settings.contains(&qsid);
         let mut brightness = None;
         let mut timeout = None;
         let mut timeout_unit = LayerLedTimeoutUnit::Minutes;
         let mut bt_profiles = Vec::<(usize, u16)>::new();
+        let mut bt_contracts = Vec::new();
         let mut layers = Vec::<(usize, u16)>::new();
+        let mut layer_contracts = Vec::new();
+        let mut other_led_qsids = Vec::new();
 
         if let Some(tabs) = json.get("settings").and_then(|value| value.as_array()) {
             for field in tabs
@@ -1232,7 +1274,7 @@ impl EntropyApp {
                 let Some(qsid) = field
                     .get("qsid")
                     .and_then(|value| value.as_u64())
-                    .map(|value| value as u16)
+                    .and_then(|value| u16::try_from(value).ok())
                 else {
                     continue;
                 };
@@ -1248,6 +1290,7 @@ impl EntropyApp {
                 let max = Self::layer_led_field_max(field, width);
 
                 if lower_title.contains("led brightness") {
+                    other_led_qsids.push(qsid);
                     brightness = Some(Self::read_layer_led_numeric_setting(
                         dev_conn,
                         qsid,
@@ -1256,7 +1299,13 @@ impl EntropyApp {
                         Vec::new(),
                         "layer_led brightness",
                     ));
+                    brightness.as_mut().unwrap().min = field
+                        .get("min")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(0);
                 } else if lower_title.contains("led timeout") {
+                    other_led_qsids.push(qsid);
                     let lower_unit = field
                         .get("unit")
                         .or_else(|| field.get("units"))
@@ -1281,17 +1330,29 @@ impl EntropyApp {
                         Self::layer_led_field_variants(field),
                         "layer_led timeout",
                     ));
+                    timeout.as_mut().unwrap().min = field
+                        .get("min")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(0);
                 } else if lower_title.contains("bt profile") && lower_title.contains("color") {
+                    other_led_qsids.push(qsid);
                     if let Some(profile) =
                         Self::parse_trailing_setting_index(&lower_title, "bt profile", "color")
                     {
                         bt_profiles.push((profile, qsid));
+                        let valid = Self::layer_led_palette_field_is_portable(field);
+                        bt_contracts.push((profile, qsid, valid));
                     }
                 } else if lower_title.contains("layer") && lower_title.contains("color") {
                     if let Some(layer) =
                         Self::parse_trailing_setting_index(&lower_title, "layer", "color")
                     {
                         layers.push((layer, qsid));
+                        // Do not normalize malformed widths or palette entries into
+                        // a contract that would allow writes to unrelated firmware.
+                        let valid = Self::layer_led_palette_field_is_portable(field);
+                        layer_contracts.push((layer, qsid, valid));
                     }
                 }
             }
@@ -1312,28 +1373,49 @@ impl EntropyApp {
         let bt_profile_colors = bt_profiles
             .into_iter()
             .filter(|(profile, _)| *profile <= 4)
-            .map(|(_, qsid)| {
-                let value = dev_conn.get_qmk_setting_u8(qsid).unwrap_or_else(|e| {
+            .map(|(profile, qsid)| {
+                let result = dev_conn.get_qmk_setting_u8(qsid);
+                let loaded = result.is_ok();
+                let value = result.unwrap_or_else(|e| {
                     log::warn!("get_qmk_setting_u8(layer_led bt profile qsid {qsid}): {e}");
                     0
                 });
-                LayerLedColorSetting::new(qsid, value)
+                let mut setting = LayerLedColorSetting::new(qsid, value);
+                if bt_contracts.iter().filter(|(_, id, _)| *id == qsid).count() == 1
+                    && bt_contracts.contains(&(profile, qsid, true))
+                    && !layers.iter().any(|(_, id)| *id == qsid)
+                    && brightness.as_ref().is_none_or(|s| s.qsid != qsid)
+                    && timeout.as_ref().is_none_or(|s| s.qsid != qsid)
+                {
+                    setting.portable_profile = Some(profile);
+                }
+                setting.loaded = loaded;
+                setting
             })
             .collect::<Vec<_>>();
 
         let layer_colors = Self::layer_led_color_qsid_groups(layers, layer_count)
             .into_iter()
-            .filter_map(|(_, qsids)| {
+            .filter_map(|(layer, qsids)| {
                 let (&qsid, linked_qsids) = qsids.split_first()?;
-                let value = dev_conn.get_qmk_setting_u8(qsid).unwrap_or_else(|e| {
+                let result = dev_conn.get_qmk_setting_u8(qsid);
+                let loaded = result.is_ok();
+                let value = result.unwrap_or_else(|e| {
                     log::warn!("get_qmk_setting_u8(layer_led layer qsid {qsid}): {e}");
                     0
                 });
-                Some(LayerLedColorSetting::with_linked_qsids(
-                    qsid,
-                    linked_qsids.to_vec(),
-                    value,
-                ))
+                let mut setting =
+                    LayerLedColorSetting::with_linked_qsids(qsid, linked_qsids.to_vec(), value);
+                if !qsids.iter().any(|id| other_led_qsids.contains(id))
+                    && layer_contracts
+                        .iter()
+                        .filter(|(_, id, _)| qsids.contains(id))
+                        .all(|(identity, _, valid)| *identity == layer && *valid)
+                {
+                    setting.portable_layer = Some(layer);
+                }
+                setting.loaded = loaded;
+                Some(setting)
             })
             .collect::<Vec<_>>();
 
@@ -1355,7 +1437,7 @@ impl EntropyApp {
     fn read_legacy_layer_led_settings(
         supported_qmk_settings: &[u16],
         layer_count: usize,
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
     ) -> LayerLedSettingsState {
         let has_qmk_setting = |qsid: u16| supported_qmk_settings.contains(&qsid);
         let mut leds = LayerLedSettingsState::default();
@@ -1372,12 +1454,15 @@ impl EntropyApp {
             if !has_qmk_setting(qsid) {
                 break;
             }
-            let value = dev_conn.get_qmk_setting_u8(qsid).unwrap_or_else(|e| {
+            let result = dev_conn.get_qmk_setting_u8(qsid);
+            let loaded = result.is_ok();
+            let value = result.unwrap_or_else(|e| {
                 log::warn!("get_qmk_setting_u8(layer_led qsid {qsid}): {e}");
                 0
             });
-            leds.layer_colors
-                .push(LayerLedColorSetting::new(qsid, value));
+            let mut setting = LayerLedColorSetting::new(qsid, value);
+            setting.loaded = loaded;
+            leds.layer_colors.push(setting);
         }
         leds.supported = !leds.layer_colors.is_empty();
         if leds.supported {
@@ -1513,6 +1598,17 @@ impl EntropyApp {
     }
 
     fn is_module_settings_title(title: &str) -> bool {
+        if title.eq_ignore_ascii_case("Qube display")
+            || super::display_settings_ui::phenom_display_tab_side(title).is_some()
+            || title.eq_ignore_ascii_case("Encoders")
+            || title.eq_ignore_ascii_case("Touchpad settings")
+            || title.eq_ignore_ascii_case("Trackpad settings")
+            // Advertised Universal settings use their own QSIDs, never the
+            // packed module/layout-options word. Reuse typed GET/SET UI.
+            || title.eq_ignore_ascii_case("Universal Symbols")
+        {
+            return true;
+        }
         let words = Self::settings_title_words(title);
         let identifies_side = words
             .iter()
@@ -1609,6 +1705,11 @@ impl EntropyApp {
                 .filter_map(|raw_field| {
                     let field =
                         Self::parse_module_setting_field(raw_field, supported_qmk_settings)?;
+                    if field.title.eq_ignore_ascii_case("Touchpad power saving")
+                        && crate::device::Device::k04_series_definition_product(json).is_none()
+                    {
+                        return None;
+                    }
                     let metadata_kind = Self::module_settings_metadata_kind(raw_field);
                     let title_kind = Self::module_settings_kind_from_words(
                         &Self::settings_title_words(&field.title),
@@ -1704,7 +1805,7 @@ impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn read_initial_module_values(
         settings: &mut ModuleSettingsState,
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
     ) {
         let selectors = settings
             .groups
@@ -1744,7 +1845,7 @@ impl EntropyApp {
     pub(super) fn read_module_settings(
         json: &serde_json::Value,
         supported_qmk_settings: &[u16],
-        dev_conn: &crate::hid::HidDevice,
+        dev_conn: &impl crate::device_session::QmkSettingsSource,
     ) -> ModuleSettingsState {
         let mut settings = Self::module_settings_from_definition(json, supported_qmk_settings);
         if !settings.supported {
@@ -1770,7 +1871,7 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn qmk_hid_host_metadata_mode(layout: &KeyboardLayout) -> crate::qmk_hid_host::HostDataMode {
+    pub(crate) fn qmk_hid_host_metadata_mode(layout: &KeyboardLayout) -> crate::qmk_hid_host::HostDataMode {
         crate::qmk_hid_host::HostDataMode {
             time: layout.live_features.time,
             volume: layout.live_features.volume,
@@ -1812,7 +1913,7 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn qmk_hid_host_mode_for(
+    pub(crate) fn qmk_hid_host_mode_for(
         layout: &KeyboardLayout,
         packed: Option<u32>,
     ) -> crate::qmk_hid_host::HostDataMode {
@@ -1888,6 +1989,8 @@ impl EntropyApp {
         self.save_display_preset_restore(original_packed);
         self.layout_options_value = Some(packed);
         self.qmk_hid_hosts.clear();
+        self.rynk_hosts.clear();
+        self.rynk_host_opens.clear();
         if let Some(hid) = &self.hid_device {
             if let Err(e) = hid.set_layout_options(packed) {
                 log::warn!("fallback display preset before exit failed: {e}");
@@ -1898,10 +2001,137 @@ impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_qmk_hid_host_bridges(&mut self) {
         self.sync_qmk_hid_host_bridges_with(&mut crate::qmk_hid_host::QmkHidHostBridge::start);
+        self.sync_rynk_host_bridges();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_rynk_host_bridges(&mut self) {
+        self.sync_rynk_host_bridges_with(
+            &mut crate::qmk_hid_host::RynkHostBridge::start,
+            &mut crate::qmk_hid_host::rynk_bridge::open_link,
+            std::time::Instant::now(),
+        );
+    }
+
+    /// One host bridge per connected Rynk board, sharing the editor's link
+    /// when selected. A background open discovers its own raw mode.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_rynk_host_bridges_with(
+        &mut self,
+        start: &mut dyn FnMut(
+            std::sync::Arc<crate::rynk::link::RynkLink>,
+            crate::qmk_hid_host::HostDataMode,
+            bool,
+        ) -> crate::qmk_hid_host::RynkHostBridge,
+        open: &mut dyn FnMut(
+            crate::rynk::link::PhysicalId,
+        ) -> crate::qmk_hid_host::rynk_bridge::LinkOpening,
+        now: std::time::Instant,
+    ) {
+        use rmk_types_rynk::protocol::rynk::ergohaven::caps;
+        // A write takes the session for a while; the selected board's bridge
+        // keeps its link meanwhile.
+        let session_link = self
+            .hid_device
+            .as_ref()
+            .and_then(crate::device_session::DeviceSession::as_rynk)
+            .map(|session| session.link().clone());
+        let selected_layout = self
+            .layout
+            .as_ref()
+            .filter(|layout| layout.firmware == FirmwareProtocol::Rynk);
+        let selected_path = self
+            .selected_device
+            .and_then(|idx| self.device_manager.devices().get(idx))
+            .map(|device| device.path.as_str());
+        let connecting_path = match &self.connect_state {
+            ConnectState::Loading { device, .. } => Some(device.path.as_str()),
+            _ => None,
+        };
+        // Opens of boards that are gone are dropped: a board that comes back
+        // is tried at once.
+        let mut opens = std::mem::take(&mut self.rynk_host_opens);
+        let mut opening = std::collections::HashMap::new();
+        let mut desired = std::collections::HashMap::new();
+        for device in self.device_manager.devices() {
+            if device.firmware != FirmwareProtocol::Rynk {
+                continue;
+            }
+            let running = self
+                .rynk_hosts
+                .get(&device.path)
+                .filter(|bridge| bridge.is_running());
+            let selected_mode = selected_layout
+                .filter(|_| selected_path == Some(device.path.as_str()))
+                .map(|layout| Self::qmk_hid_host_mode_for(layout, self.layout_options_value));
+            let selected_link = session_link
+                .clone()
+                .filter(|link| link.id().0 == device.path)
+                .or_else(|| running.map(|bridge| bridge.link().clone()));
+            let (link, available) = match (selected_mode, selected_link) {
+                (Some(mode), Some(link)) => (link, mode),
+                _ => match running {
+                    Some(bridge) => (bridge.link().clone(), bridge.mode()),
+                    None => {
+                        if self.headless || connecting_path == Some(device.path.as_str()) {
+                            continue;
+                        }
+                        let mut board_open = opens
+                            .remove(&device.path)
+                            .unwrap_or_else(|| crate::qmk_hid_host::RynkHostOpen::new(now));
+                        let Some((link, mode)) = board_open.poll(now) else {
+                            board_open.start_if_due(now, || {
+                                open(crate::rynk::link::PhysicalId(device.path.clone()))
+                            });
+                            opening.insert(device.path.clone(), board_open);
+                            continue;
+                        };
+                        if link.id().0 != device.path {
+                            continue;
+                        }
+                        if mode.is_empty() && link.board().info.caps & caps::APPLICATION_LAYOUTS == 0 {
+                            board_open.defer_idle(now);
+                            opening.insert(device.path.clone(), board_open);
+                            continue;
+                        }
+                        (link, mode)
+                    }
+                },
+            };
+            if !available.is_empty() || link.board().info.caps & caps::APPLICATION_LAYOUTS != 0 {
+                desired.insert(device.path.clone(), (link, available));
+            }
+        }
+        self.rynk_host_opens = opening;
+
+        self.rynk_hosts.retain(|path, bridge| {
+            let successor = desired
+                .get(path)
+                .filter(|(link, _)| std::sync::Arc::ptr_eq(link, bridge.link()));
+            let keep =
+                bridge.is_running() && successor.is_some_and(|(_, mode)| *mode == bridge.mode());
+            if !keep && successor.is_some_and(|(_, mode)| mode.media) {
+                // The successor sends the media; clearing it first would flash.
+                bridge.suppress_shutdown();
+            }
+            keep
+        });
+        let layout_sync = self.app_settings.layout_sync_enabled;
+        for (path, (link, mode)) in desired {
+            self.rynk_hosts
+                .entry(path)
+                .or_insert_with(|| start(link, mode, layout_sync))
+                .set_layout_sync(layout_sync);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn sync_qmk_hid_host_bridges_with(&mut self, start: &mut QmkBridgeFactory<'_>) {
+        use crate::qmk_hid_host::HostProtocol;
+
+        if self.headless {
+            return;
+        }
         // A queued click can already change selected_device while the previous
         // cancelled connector still owns its endpoint. Reserve the actual
         // connector, not the next UI selection, until that handoff begins.
@@ -1924,7 +2154,13 @@ impl EntropyApp {
         >::new();
 
         for device in self.device_manager.devices() {
-            if device.firmware != FirmwareProtocol::Vial {
+            // AK820 has one verified HID owner. Its OS indicator uses FD02
+            // on that session. Never start the generic Vial clock/layout
+            // worker for selected or background AK820 candidates.
+            if device.is_ak820() || device.firmware != FirmwareProtocol::Vial {
+                continue;
+            }
+            if self.retiring_connects.iter().any(|retiring| device.may_share_physical_device(&retiring.device)) {
                 continue;
             }
 
@@ -1940,6 +2176,9 @@ impl EntropyApp {
             // The connector owns a selected endpoint until it publishes its
             // shared output. A background opener must not race that acquisition.
             if selected && (self.shared_hid_output.is_none() || self.layout.is_none()) {
+                continue;
+            }
+            if !selected && desired.values().any(|(owner, ..)| device.may_share_physical_device(owner)) {
                 continue;
             }
             let mut mode = self
@@ -1959,20 +2198,24 @@ impl EntropyApp {
                 mode.volume = true;
                 mode.media = true;
             }
-            if !self.app_settings.layout_sync_enabled {
+            if selected && !self.app_settings.layout_sync_enabled {
                 mode.layout = false;
             }
 
-            if !mode.is_empty() {
+            let selected_profiles = self.device_about_info.as_ref().is_some_and(|info| {
+                info.supports_application_layouts && info.path == device.path
+                    && info.vendor_id == device.vendor_id && info.product_id == device.product_id
+            });
+            if !selected || !mode.is_empty() || selected_profiles {
                 let shared_output = selected.then(|| self.shared_hid_output.clone()).flatten();
                 let protocol = if selected {
-                    crate::qmk_hid_host::HostProtocol::Selected(
+                    HostProtocol::Selected(
                         self.layout
                             .as_ref()
                             .is_some_and(|layout| layout.live_features.extended_host_protocol),
                     )
                 } else {
-                    crate::qmk_hid_host::HostProtocol::Discover
+                    HostProtocol::Background
                 };
                 desired.insert(
                     device.path.clone(),
@@ -2006,7 +2249,13 @@ impl EntropyApp {
             let keep = same_mode
                 && bridge.matches_shared_output(shared_output.as_ref())
                 && *protocol == bridge.protocol();
-            if !keep && same_mode {
+            // A successor on the same shared owner is started below. Its first
+            // write clears whatever modes it drops (HostOutputLease::write), so
+            // this bridge must not shut the display down before that successor
+            // has even claimed the owner.
+            let same_owner =
+                shared_output.is_some() && bridge.matches_shared_output(shared_output.as_ref());
+            if !keep && (same_mode || same_owner) {
                 // Transfer the same service, not a request to clear its display.
                 bridge.suppress_shutdown();
             }
@@ -2023,14 +2272,19 @@ impl EntropyApp {
                 })
             });
             let binding = profile_bindings.get(&path).cloned();
+            let selected_geometry = self.device_about_info.as_ref()
+                .filter(|info| info.path == device.path && info.vendor_id == device.vendor_id && info.product_id == device.product_id)
+                .and_then(|info| info.application_layout_geometry);
             let bridge = self
                 .qmk_hid_hosts
                 .entry(path)
                 .or_insert_with(|| start(device, mode, shared_output, protocol));
+            bridge.set_background_layout_sync(self.app_settings.layout_sync_enabled);
             if let Some(key) = binding {
                 bridge.bind_application_layout_device(key);
             }
             if let Some(supported) = selected_support {
+                bridge.set_selected_application_layout_geometry(selected_geometry);
                 bridge.set_selected_application_layout_support(supported);
             }
         }
@@ -2054,16 +2308,27 @@ impl EntropyApp {
         if !bridge.uses_shared_output() || !qmk_bridge_matches_device(bridge, previous) {
             return false;
         }
-        let Some(hid) = self.hid_device.take() else {
+        let Some(session) = self.hid_device.take() else {
             return false;
         };
-        match bridge.adopt_selected_hid(hid) {
+        let hid = match session.into_vial() {
+            Ok(hid) => hid,
+            Err(session) => {
+                self.hid_device = Some(*session);
+                return false;
+            }
+        };
+        let layout_supported = self.layout.as_ref().is_some_and(|layout| {
+            Self::qmk_hid_host_mode_for(layout, self.layout_options_value).layout
+        });
+        bridge.set_background_layout_sync(self.app_settings.layout_sync_enabled);
+        match bridge.adopt_selected_hid(hid, layout_supported) {
             Ok(()) => {
                 self.shared_hid_output = None;
                 true
             }
             Err(hid) => {
-                self.hid_device = Some(hid);
+                self.hid_device = Some(hid.into());
                 false
             }
         }
@@ -2080,6 +2345,7 @@ impl EntropyApp {
     fn clear_qmk_hid_host_bridges_for_reconnect_with(&mut self, start: &mut QmkBridgeFactory<'_>) {
         let devices = self.device_manager.devices();
         let selected = self.selected_device.and_then(|index| devices.get(index));
+        let layout_sync = self.app_settings.layout_sync_enabled;
         self.qmk_hid_hosts.retain(|path, bridge| {
             let Some(device) = devices
                 .iter()
@@ -2104,8 +2370,9 @@ impl EntropyApp {
                     device.clone(),
                     mode,
                     None,
-                    crate::qmk_hid_host::HostProtocol::Discover,
+                    crate::qmk_hid_host::HostProtocol::Background,
                 );
+                bridge.set_background_layout_sync(layout_sync);
                 if let Some(key) = binding {
                     bridge.bind_application_layout_device(key);
                 }
@@ -2796,6 +3063,7 @@ mod tests {
                 .collect(),
             layers: Vec::new(),
             encoder_layers: Vec::new(),
+            native_encoder_layers: Vec::new(), native_matrix_layers: Vec::new(),
             layer_names: Vec::new(),
             custom_keycodes: Vec::new(),
             layout_options: Vec::new(),
@@ -3103,7 +3371,7 @@ mod tests {
         app.layout = Some(layout);
         app.app_settings.layout_sync_enabled = true;
         app.shared_hid_output = hid.shared_output();
-        app.hid_device = Some(hid);
+        app.hid_device = Some(hid.into());
 
         app.sync_qmk_hid_host_bridges();
 
@@ -3114,6 +3382,20 @@ mod tests {
             crate::qmk_hid_host::HostProtocol::Selected(true)
         );
         app.qmk_hid_hosts.clear();
+    }
+
+    #[test]
+    fn phenom_universal_qsid_geometry_preserves_module_layout_bits() {
+        let definition: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/phenom-universal-symbols-test1.json")).unwrap();
+        let state = EntropyApp::module_settings_from_definition(&definition, &[100, 101, 102, 103]);
+        let group = state.groups.iter().find(|g| g.title == "Universal Symbols").unwrap();
+        assert_eq!(group.fields.len(), 4);
+        let geometry = group.fields.iter().find(|f| f.qsid == 103).unwrap();
+        assert_eq!(geometry.width, 1);
+        assert_eq!(geometry.variants.len(), 2);
+        assert!(group.fields.iter().all(|f| f.layout_option.is_none()));
+        let old = EntropyApp::module_settings_from_definition(&definition, &[100, 101, 102]);
+        assert!(!old.fields.iter().any(|f| f.qsid == 103));
     }
 
     #[test]
@@ -3306,5 +3588,258 @@ mod tests {
             EntropyApp::module_setting_widths(&[narrow, wide, other]),
             std::collections::BTreeMap::from([(134, 2), (135, 1)])
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rynk_board_keeps_its_bridge_as_a_vial_one_does() {
+        use crate::qmk_hid_host::rynk_bridge::testing::{
+            await_updates, board, link, Desktop, ALL_HOST_DATA,
+        };
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let path = "rynk-sync-qube";
+        let desktop = Desktop::new();
+        desktop.show(Some(1), None);
+        let (fake, received) = board(ALL_HOST_DATA);
+        let link = link(path, &fake);
+        let mut start = |link, mode, enabled| desktop.bridge_with_layout_sync(link, mode, enabled);
+        let mut open = |_| -> crate::qmk_hid_host::rynk_bridge::LinkOpening {
+            panic!("a board with a running bridge is not opened again")
+        };
+        let now = std::time::Instant::now();
+
+        let mut app = test_app();
+        let (device, layout) = rynk_test_board(path);
+        app.device_manager.replace_devices(vec![device]);
+        app.selected_device = Some(0);
+        app.layout = Some(layout);
+        app.hid_device = Some(crate::rynk::session::RynkSession::new(link.clone()).into());
+
+        // The selected board's connect is done: its bridge sends at once.
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        let bridge = &app.rynk_hosts[path];
+        assert!(std::sync::Arc::ptr_eq(bridge.link(), &link));
+        let mode = bridge.mode();
+        assert!(mode.time && mode.layout && !mode.media);
+        assert_eq!(await_updates(&received, 2).len(), 2);
+
+        // A write takes the session: the bridge stays on its link.
+        let session = app.hid_device.take();
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert!(std::sync::Arc::ptr_eq(app.rynk_hosts[path].link(), &link));
+        app.hid_device = session;
+
+        // Another board is selected: this one keeps its bridge and mode.
+        app.hid_device = None;
+        app.layout = None;
+        app.selected_device = None;
+        drop(link);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert_eq!(app.rynk_hosts[path].mode(), mode);
+
+        // The board is gone: so is its bridge.
+        app.device_manager.replace_devices(vec![]);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert!(app.rynk_hosts.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rynk_test_board(path: &str) -> (Device, KeyboardLayout) {
+        let device = Device {
+            path: path.to_owned(),
+            firmware: FirmwareProtocol::Rynk,
+            ..crate::device::test_usb_device("3-4", 9, 0x00A4)
+        };
+        let json = serde_json::json!({
+            "matrix": {"rows": 1, "cols": 1},
+            "layouts": {"keymap": [["0,0"]]}
+        });
+        let mut layout = KeyboardLayout::from_vial_json(&json).unwrap();
+        layout.firmware = FirmwareProtocol::Rynk;
+        layout.live_features.time = true;
+        layout.live_features.layout = true;
+        (device, layout)
+    }
+
+    /// Opens that all end as `opened`, counted in `count`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rynk_opens(
+        opened: Result<std::sync::Arc<crate::rynk::link::RynkLink>, std::io::ErrorKind>,
+        count: &std::cell::Cell<usize>,
+    ) -> impl FnMut(crate::rynk::link::PhysicalId) -> crate::qmk_hid_host::rynk_bridge::LinkOpening + '_
+    {
+        move |_| {
+            count.set(count.get() + 1);
+            let (sender, opening) = std::sync::mpsc::channel();
+            let result = opened
+                .clone()
+                .map(|link| (link, crate::qmk_hid_host::HostDataMode { time: true, layout: true, ..Default::default() }))
+                .map_err(|kind| std::io::Error::from(kind).into());
+            sender.send(result).unwrap();
+            opening
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rynk_board_gets_host_data_without_ever_being_selected() {
+        use crate::qmk_hid_host::rynk_bridge::testing::{
+            await_updates, board, link, Desktop, ALL_HOST_DATA,
+        };
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let path = "rynk-restart-qube";
+        let desktop = Desktop::new();
+        desktop.show(Some(1), None);
+        let (fake, received) = board(ALL_HOST_DATA);
+        let link = link(path, &fake);
+        let mut start = |link, mode, enabled| desktop.bridge_with_layout_sync(link, mode, enabled);
+        let opens = std::cell::Cell::new(0);
+        let mut open = rynk_opens(Ok(link.clone()), &opens);
+        let now = std::time::Instant::now();
+        let (device, _) = rynk_test_board(path);
+        let mut app = EntropyApp::new_inert_for_test();
+        app.device_manager.replace_devices(vec![device]);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert_eq!(opens.get(), 1, "the board's link opens in the background");
+        assert!(app.rynk_hosts.is_empty());
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        let bridge = &app.rynk_hosts[path];
+        assert!(std::sync::Arc::ptr_eq(bridge.link(), &link));
+        assert!(bridge.mode().layout);
+        assert_eq!(await_updates(&received, 2).len(), 2);
+
+        app.app_settings.layout_sync_enabled = false;
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        desktop.show(Some(0), None);
+        app.app_settings.layout_sync_enabled = true;
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert_eq!(await_updates(&received, 3).len(), 3);
+
+        // Selecting it again keeps the bridge it already has.
+        app.selected_device = Some(0);
+        app.layout = Some(rynk_test_board(path).1);
+        app.hid_device = Some(crate::rynk::session::RynkSession::new(link.clone()).into());
+        let running = app.rynk_hosts[path].link().clone();
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        let kept = app.rynk_hosts[path].link();
+        assert!(std::sync::Arc::ptr_eq(kept, &running));
+        assert_eq!(opens.get(), 1);
+
+        // A board that wants no host data any more has no host bridge.
+        app.layout.as_mut().unwrap().live_features = Default::default();
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert!(app.rynk_hosts.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rynk_board_is_opened_when_it_comes_back_and_not_while_it_is_gone() {
+        use crate::qmk_hid_host::rynk_bridge::testing::{board, link, Desktop, ALL_HOST_DATA};
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let path = "rynk-replug-qube";
+        let desktop = Desktop::new();
+        let (fake, _) = board(ALL_HOST_DATA);
+        let link = link(path, &fake);
+        let mut start = |link, mode, enabled| desktop.bridge_with_layout_sync(link, mode, enabled);
+        let opens = std::cell::Cell::new(0);
+        let mut open = rynk_opens(Ok(link.clone()), &opens);
+        let mut now = std::time::Instant::now();
+        let (device, _) = rynk_test_board(path);
+        let mut app = test_app();
+
+        // Not plugged in: nothing is opened, however long Entropy waits.
+        for _ in 0..5 {
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+            now += std::time::Duration::from_secs(120);
+        }
+        assert_eq!(opens.get(), 0);
+
+        app.device_manager.replace_devices(vec![device.clone()]);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert_eq!(opens.get(), 1);
+        assert!(app.rynk_hosts.contains_key(path));
+
+        // Unplugged: the bridge goes, and nothing is opened meanwhile.
+        app.device_manager.replace_devices(vec![]);
+        for _ in 0..5 {
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+            now += std::time::Duration::from_secs(120);
+        }
+        assert!(app.rynk_hosts.is_empty());
+        assert!(app.rynk_host_opens.is_empty());
+        assert_eq!(opens.get(), 1);
+
+        // Plugged in again: opened at once.
+        app.device_manager.replace_devices(vec![device]);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert_eq!(opens.get(), 2);
+        assert!(app.rynk_hosts.contains_key(path));
+
+        // A headless export never opens background boards.
+        app.rynk_hosts.clear();
+        app.headless = true;
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert_eq!(opens.get(), 2);
+        assert!(app.rynk_host_opens.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_rynk_board_that_does_not_open_is_retried_with_a_bounded_backoff() {
+        use crate::qmk_hid_host::rynk_bridge::testing::Desktop;
+        let _storage = crate::app::app_storage::ScopedTempConfig::new();
+        let path = "rynk-busy-qube";
+        let desktop = Desktop::new();
+        let mut start = |link, mode, enabled| desktop.bridge_with_layout_sync(link, mode, enabled);
+        let (device, _) = rynk_test_board(path);
+        let mut app = test_app();
+        app.device_manager.replace_devices(vec![device.clone()]);
+        let second = std::time::Duration::from_secs(1);
+        let start_at = std::time::Instant::now();
+
+        // Another program holds the board: the waits double up to a minute.
+        let opens = std::cell::Cell::new(0);
+        let mut open = rynk_opens(Err(std::io::ErrorKind::ResourceBusy), &opens);
+        let mut now = start_at;
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        for (tries, wait) in [2, 4, 8, 16, 32, 60, 60].into_iter().enumerate() {
+            // The failed open is seen.
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now + (wait - 1) * second);
+            assert_eq!(opens.get(), tries + 1, "no retry before {wait} s");
+            now += wait * second;
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+            assert_eq!(opens.get(), tries + 2, "a retry after {wait} s");
+        }
+        assert!(app.rynk_hosts.is_empty());
+
+        // Replugged: the board is tried at once, its failures forgotten.
+        app.device_manager.replace_devices(vec![]);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        app.device_manager.replace_devices(vec![device]);
+        let before = opens.get();
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        assert_eq!(opens.get(), before + 1);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now + 2 * second);
+        assert_eq!(opens.get(), before + 2, "the first wait again");
+
+        // A Bluetooth board that is away is looked for every few seconds,
+        // without the waits growing.
+        let away = std::cell::Cell::new(0);
+        let mut open = rynk_opens(Err(std::io::ErrorKind::NotConnected), &away);
+        app.rynk_host_opens.clear();
+        let mut now = start_at;
+        app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+        for tries in 1..=4 {
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now + 4 * second);
+            assert_eq!(away.get(), tries);
+            now += 5 * second;
+            app.sync_rynk_host_bridges_with(&mut start, &mut open, now);
+            assert_eq!(away.get(), tries + 1);
+        }
     }
 }

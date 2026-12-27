@@ -9,35 +9,6 @@ pub enum BasicPickerLayout {
     Norman,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PickerViewMode {
-    Layout,
-    #[default]
-    List,
-}
-
-impl PickerViewMode {
-    pub(super) const ALL: [PickerViewMode; 2] = [PickerViewMode::List, PickerViewMode::Layout];
-
-    pub(super) fn from_index(index: usize) -> Self {
-        Self::ALL.get(index).copied().unwrap_or(Self::List)
-    }
-
-    pub(super) fn index(self) -> usize {
-        match self {
-            PickerViewMode::List => 0,
-            PickerViewMode::Layout => 1,
-        }
-    }
-
-    pub(super) fn i18n_key(self) -> &'static str {
-        match self {
-            PickerViewMode::Layout => "key_picker.view_layout",
-            PickerViewMode::List => "key_picker.view_list",
-        }
-    }
-}
-
 impl BasicPickerLayout {
     pub(super) const ALL: [BasicPickerLayout; 5] = [
         BasicPickerLayout::Qwerty,
@@ -192,6 +163,7 @@ impl BasicPickerLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeycodeTab {
+    CurrentKeyboard,
     Basic,
     Symbols,
     UniversalSymbols,
@@ -210,7 +182,8 @@ impl KeycodeTab {
     /// Every tab, including the ones the Vial picker reaches only through
     /// redirects or editors (Layers, Media, Macro, Tap Dance).
     #[cfg(test)]
-    pub const ALL: [KeycodeTab; 12] = [
+    pub const ALL: [KeycodeTab; 13] = [
+        KeycodeTab::CurrentKeyboard,
         KeycodeTab::Basic,
         KeycodeTab::Symbols,
         KeycodeTab::UniversalSymbols,
@@ -238,6 +211,7 @@ impl KeycodeTab {
 
     pub(super) fn i18n_key(self) -> &'static str {
         match self {
+            KeycodeTab::CurrentKeyboard => "key_picker.view_layout",
             KeycodeTab::Basic => "key_picker.tab_basic",
             KeycodeTab::Symbols => "key_picker.tab_symbols",
             KeycodeTab::UniversalSymbols => "key_picker.tab_universal_symbols",
@@ -382,10 +356,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn picker_view_mode_defaults_to_list_and_can_switch_to_layout() {
-        assert_eq!(PickerViewMode::default(), PickerViewMode::List);
-        assert_eq!(PickerViewMode::from_index(1), PickerViewMode::Layout);
-        assert_eq!(PickerViewMode::Layout.index(), 1);
-    }
 }

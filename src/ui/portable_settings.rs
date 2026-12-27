@@ -1,8 +1,14 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+#[path = "portable_settings/display_contract.rs"]
+mod display_contract;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use display_contract::macropad_clock_color_accent_qsid;
+#[path = "portable_settings/led_contract.rs"]
+mod led_contract;
 #[path = "portable_settings/module_contract.rs"]
 mod module_contract;
-use module_contract::{module_setting_import_value, module_setting_valid, EntModuleField};
+use module_contract::{module_setting_import_value, module_setting_migration_value, module_setting_valid, EntModuleField};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +37,21 @@ pub(super) struct EntPortableSetting {
     pub(super) variants: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) module: Option<Vec<EntModuleField>>,
+}
+
+impl EntPortableSetting {
+    pub(super) fn is_macropad_display_setting(&self) -> bool {
+        self.id.starts_with("macropad_display_")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn import_section(&self) -> DeferredLoadSection {
+        if self.is_layer_led_color() || self.is_indication_setting() { DeferredLoadSection::LayerLeds }
+        else if self.module.is_some() { DeferredLoadSection::Modules }
+        else if matches!(self.qsid, 120..=124 | 142 | 143) { DeferredLoadSection::Touchpad }
+        else { DeferredLoadSection::BehaviorSettings }
+    }
+
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,11 +128,31 @@ pub(super) fn ent_portable_setting_spec(qsid: u16) -> Option<EntPortableSettingS
     })
 }
 
-pub(super) fn ent_portable_setting_is_known(qsid: u16) -> bool {
-    ent_portable_setting_spec(qsid).is_some() || matches!(qsid, 120 | 143)
+pub(super) fn ent_portable_setting_is_known(setting: &EntPortableSetting) -> bool {
+    ent_portable_setting_spec(setting.qsid).is_some()
+        || matches!(setting.qsid, 120 | 143)
+        || setting.is_layer_led_color()
+        || setting.is_indication_setting()
+        || setting.is_macropad_display_setting()
 }
 
 pub(super) fn ent_portable_setting_is_valid(setting: &EntPortableSetting) -> bool {
+    if setting.is_macropad_display_setting() {
+        return display_contract::macropad_display_setting_valid(setting);
+    }
+    if setting.is_indication_setting() {
+        return led_contract::indication_setting_valid(setting);
+    }
+    if setting.is_layer_led_color() {
+        return setting.module.is_none()
+            && setting.width == EntPortableSettingWidth::U8
+            && usize::from(setting.value) < LAYER_LED_PALETTE.len()
+            && setting
+                .variants
+                .iter()
+                .map(String::as_str)
+                .eq(LAYER_LED_PALETTE);
+    }
     if setting.module.is_some() {
         return module_setting_valid(setting);
     }
@@ -144,13 +185,19 @@ pub(super) fn ent_portable_setting_import_value(
     source: &EntPortableSetting,
     target: &EntPortableSetting,
 ) -> u16 {
-    module_setting_import_value(source, target)
+    led_contract::timeout_migration_value(source, target)
+        .unwrap_or_else(|| module_setting_import_value(source, target))
 }
 
 pub(super) fn ent_portable_setting_contracts_match(
     source: &EntPortableSetting,
     target: &EntPortableSetting,
 ) -> bool {
+    if led_contract::timeout_migration_value(source, target).is_some()
+        || module_setting_migration_value(source, target).is_some()
+    {
+        return true;
+    }
     source.id == target.id
         && source.qsid == target.qsid
         && source.width == target.width
@@ -162,10 +209,17 @@ pub(super) fn ent_portable_setting_contracts_match(
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_entlayout_portable_setting(
-    hid: &crate::hid::HidDevice,
+    hid: &crate::device_session::DeviceSession,
     setting: &EntPortableSetting,
 ) -> anyhow::Result<()> {
-    let policy = settings_write_queue::qmk_setting_write_policy(setting.qsid);
+    let policy = if setting.is_macropad_display_setting()
+        || ((setting.is_layer_led_color() || setting.is_indication_setting())
+            && !hid.is_bluetooth_transport())
+    {
+        settings_write_queue::QmkSettingWritePolicy::VerifiedReadback
+    } else {
+        settings_write_queue::qmk_setting_write_policy(setting.qsid)
+    };
     let (result, _) = settings_write_queue::write_qmk_setting_value(
         hid,
         setting.qsid,
@@ -246,7 +300,52 @@ impl EntropyApp {
                 .any(|field| field.qsid == setting.qsid)
         });
         settings.extend(modules);
+        settings.extend(self.entlayout_layer_colors_snapshot(&settings, false));
+        settings.extend(self.entlayout_indication_settings_snapshot(&settings, false));
+        let display = self.entlayout_macropad_display_snapshot();
+        settings.retain(|setting| !display.iter().any(|entry| entry.qsid == setting.qsid));
+        settings.extend(display);
         settings.sort_by_key(|setting| setting.qsid);
+        settings
+    }
+
+    pub(in crate::app) fn entlayout_layer_colors_snapshot(
+        &self,
+        existing: &[EntPortableSetting],
+        include_unloaded: bool,
+    ) -> Vec<EntPortableSetting> {
+        let mut settings = Vec::new();
+        if self.layer_led_settings.supported {
+            for color in &self.layer_led_settings.layer_colors {
+                let Some(layer) = color.portable_layer else {
+                    continue;
+                };
+                if (!include_unloaded && !color.loaded) || layer >= self.layer_count {
+                    continue;
+                }
+                for qsid in color.all_qsids() {
+                    if !self.supported_qmk_settings.contains(&qsid)
+                        || existing
+                            .iter()
+                            .chain(settings.iter())
+                            .any(|setting| setting.qsid == qsid)
+                    {
+                        continue;
+                    }
+                    let setting = EntPortableSetting {
+                        id: format!("layer_led_color:{layer}"),
+                        qsid,
+                        width: EntPortableSettingWidth::U8,
+                        value: u16::from(color.value),
+                        variants: LAYER_LED_PALETTE.iter().map(|s| (*s).to_owned()).collect(),
+                        module: None,
+                    };
+                    if ent_portable_setting_is_valid(&setting) {
+                        settings.push(setting);
+                    }
+                }
+            }
+        }
         settings
     }
 
@@ -336,6 +435,14 @@ impl EntropyApp {
 
     pub(super) fn apply_entlayout_portable_setting_local(&mut self, setting: &EntPortableSetting) {
         let value = setting.value;
+        if setting.is_macropad_display_setting() {
+            self.display_settings.reconcile_display_readback(setting.qsid, value);
+            return;
+        }
+        if setting.is_layer_led_color() || setting.is_indication_setting() {
+            self.reconcile_indication_setting(setting.qsid, value);
+            return;
+        }
         if setting.module.is_some() {
             self.module_settings.values.insert(setting.qsid, value);
             self.sync_firmware_managed_layout_options();
@@ -444,6 +551,7 @@ mod tests {
     #[test]
     fn standard_setting_write_uses_one_set_without_readback() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
 
         write_entlayout_portable_setting(&hid, &setting(7, EntPortableSettingWidth::U16, 200))
             .unwrap();
@@ -456,6 +564,7 @@ mod tests {
     #[test]
     fn touchpad_setting_write_uses_delayed_verified_readback() {
         let (hid, recorder) = crate::hid::HidDevice::test_device();
+        let hid = crate::device_session::DeviceSession::from(hid);
 
         write_entlayout_portable_setting(&hid, &setting(121, EntPortableSettingWidth::U8, 42))
             .unwrap();

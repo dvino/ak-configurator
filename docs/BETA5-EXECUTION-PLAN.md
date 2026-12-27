@@ -1,3 +1,5 @@
+> Historical record. For beta.6 see the [plan](PLAN.md), [status](STATUS.md) and [MCP](MCP.md).
+
 # AK Configurator: beta.5 execution plan
 
 Current state (2026-11-04): B01 stage 0 and the limited offline scopes through B11 have been accepted as recorded in [SESSION-EXECUTION-PLAN.md](SESSION-EXECUTION-PLAN.md). B12 integration and delivery remain in progress; the alpha is not accepted. The implementation stages below record the earlier execution plan and are not current assignments.

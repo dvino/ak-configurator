@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Installation IO remains in the existing helper and its cooperative lease.
 use super::*;
-use crate::ak820_install_executor::{
-    self as engine, InstallRequest, InstallationResult, PreparedInstallation,
-};
+use crate::ak820_install_executor::{self as engine, InstallationResult, PreparedInstallation};
 #[cfg(not(test))]
 use crate::ak820_loader as loader;
 use crate::ak820_loader::Command;
@@ -11,124 +9,18 @@ use crate::ak820_settings_backup::BackupResult;
 use std::sync::atomic::AtomicU32;
 
 impl HidDevice {
-    /// Read-only discovery; no HID handle or report is opened here. The caller
-    /// explicitly selects one endpoint before opening an installation owner.
-    pub(crate) fn ak820_install_candidates() -> Result<Vec<crate::device::Device>> {
-        if crate::isolated_runtime() {
-            return Ok(Vec::new());
-        }
-        ensure!(
-            !std::env::args().any(|a| a == "--demo-ak820"),
-            "Physical installation is disabled in demo mode"
-        );
-        #[cfg(test)]
-        {
-            Ok(Vec::new())
-        }
-        #[cfg(not(test))]
-        {
-            let api = hidapi::HidApi::new()?;
-            let mut out = Vec::new();
-            for info in api.device_list() {
-                if info.vendor_id() == 0x320f
-                    && info.product_id() == 0x505b
-                    && matches!(info.bus_type(), hidapi::BusType::Usb)
-                    && ((info.usage_page() == 0xff1c && info.usage() == 0x92)
-                        || (info.usage_page() == 0xff60 && info.usage() == 0x61))
-                {
-                    usb_port(info.path())?;
-                    out.push(super::super::device_from_info(info));
-                }
-            }
-            ensure!(
-                out.len() <= 1,
-                "Multiple AK820 applications; select a single keyboard before installation"
-            );
-            Ok(out)
-        }
-    }
-    pub(crate) fn open_for_install(device: &crate::device::Device) -> Result<Self> {
-        ensure!(
-            !crate::isolated_runtime(),
-            "Installation is disabled in isolated application modes"
-        );
-        ensure!(
-            !std::env::args().any(|a| a == "--demo-ak820"),
-            "Physical installation is disabled in demo mode"
-        );
-        ensure!(
-            super::super::read_only_hid_session().is_none(),
-            "Installation owner is forbidden in read-only mode"
-        );
-        #[cfg(test)]
-        {
-            let _ = device;
-            bail!("Physical installation is disabled in test builds");
-        }
-        #[cfg(not(test))]
-        {
-            ensure!(device.is_ak820(), "Unsupported installation device");
-            Ok(Self {
-                backend: super::super::HidBackend::Proxy(std::sync::Arc::new(
-                    super::super::HidProxy::open_install(device)?,
-                )),
-                unlock_confirmation_pending: AtomicBool::new(false),
-                read_only: None,
-                ak820: Some(Default::default()),
-            })
-        }
-    }
-    pub(crate) fn ak820_prepare_install(
-        &self,
-        request: InstallRequest,
-        admission: Option<&crate::ak820_release::ReleaseAdmission>,
-        cancel: &AtomicBool,
-    ) -> Result<PreparedInstallation> {
-        ensure!(
-            self.read_only.is_none() && !std::env::args().any(|a| a == "--demo-ak820"),
-            "Installation is unavailable in read-only or demo mode"
-        );
-        self.ak820_install_session_ready()?;
-        capture_check_cancel(cancel)?;
-        let mut io = ParentTransport(self, cancel, false);
-        let source = engine::InstallTransport::read_rom(&mut io).map_err(anyhow::Error::msg)?;
-        capture_check_cancel(cancel)?;
-        let binding = self
-            .install_io(&WireCommand::Binding)
-            .map_err(anyhow::Error::msg)?;
-        let owner_binding = if binding == [0; 32] {
-            None
-        } else {
-            Some(crate::ak820_settings_backup::sha256(&binding))
-        };
-        PreparedInstallation::prepare(request, source, admission, owner_binding)
-            .map_err(anyhow::Error::msg)
-    }
-    fn ak820_install_session_ready(&self) -> Result<()> {
-        let state = self
-            .ak820
-            .as_ref()
-            .context("Not an AK820 session")?
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ensure!(
-            state.failure.is_none(),
-            "Read and verify the device again after a failed operation before preparing installation"
-        );
-        Ok(())
-    }
     pub(crate) fn ak820_execute_install(
         &self,
         plan: &PreparedInstallation,
-        admission: Option<&crate::ak820_release::ReleaseAdmission>,
-        confirmed_pin: &str,
+        admission: &crate::ak820_release::ReleaseAdmission,
         cancel: &AtomicBool,
         progress: &AtomicU32,
+        hold: &crate::ak820_update::HoldProgress,
         save_safety: impl FnOnce(&[u8]) -> BackupResult<()>,
     ) -> Result<InstallationResult> {
         ensure!(
-            self.read_only.is_none() && !std::env::args().any(|a| a == "--demo-ak820"),
-            "Installation is unavailable in read-only or demo mode"
+            self.read_only.is_none() && !crate::isolated_runtime(),
+            "Updates require the active keyboard in control mode"
         );
         let mut state = self
             .ak820
@@ -137,19 +29,27 @@ impl HidDevice {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ensure!(
-            state.failure.is_none(),
-            "Installation is blocked after a failed operation; read and verify the device again"
+            state.loaded && state.failure.is_none(),
+            "Read and verify the keyboard before updating"
         );
-        // Keep the settings owner locked for the complete transaction; helper
-        // requests are serialized and its lease survives USB mode changes.
+        let source = state.image.context("No verified keyboard")?;
+        plan.validate(source, admission)
+            .map_err(anyhow::Error::msg)?;
+        capture_check_cancel(cancel)?;
+        // Retire this exact owner for every terminal outcome. Only the helper
+        // holding the existing lease may enter the loader.
         state.loaded = false;
-        state.failure =
-            Some("Installation owns the device; reconnect and verify after it ends".into());
+        state.failure = Some("Reconnect and verify the keyboard after the update".into());
         Ok(engine::execute(
-            &mut ParentTransport(self, cancel, false),
+            &mut ParentTransport {
+                hid: self,
+                cancel,
+                erased: false,
+                hold,
+            },
             plan,
+            source,
             admission,
-            confirmed_pin,
             cancel,
             progress,
             save_safety,
@@ -171,51 +71,21 @@ impl HidDevice {
     }
 }
 
-#[cfg(test)]
-mod install_session_tests {
-    use super::*;
-
-    #[test]
-    fn failed_capture_owner_cannot_prepare_even_with_defaults_or_rollback() {
-        let (hid, log) = HidDevice::test_ak820_device(true);
-        hid.ak820.as_ref().unwrap().lock().unwrap().failure = Some("storage fault".into());
-        let error = hid
-            .ak820_prepare_install(
-                InstallRequest::BundledFirmware {
-                    profile: crate::app::ak820_beta1_profiles::ProfileId::Main,
-                    image: crate::ak820::ImageContract::Beta3(
-                        crate::app::ak820_beta1_profiles::ProfileId::Main,
-                    ),
-                    recovery: None,
-                    settings: engine::InstallSettingsChoice::Defaults,
-                },
-                None,
-                &AtomicBool::new(false),
-            )
-            .err()
-            .expect("fault must stop before any installation transport");
-        assert!(error.to_string().contains("failed operation"));
-        assert!(log.requests().is_empty());
-        assert!(hid.ak820_install_session_ready().is_err());
-    }
-
-    #[test]
-    fn fresh_install_owner_does_not_require_loaded_project_settings() {
-        let (hid, log) = HidDevice::test_ak820_device(false);
-        assert!(hid.ak820_install_session_ready().is_ok());
-        assert!(log.requests().is_empty());
-    }
+struct ParentTransport<'a> {
+    hid: &'a HidDevice,
+    cancel: &'a AtomicBool,
+    erased: bool,
+    hold: &'a crate::ak820_update::HoldProgress,
 }
-struct ParentTransport<'a>(&'a HidDevice, &'a AtomicBool, bool);
 impl engine::InstallTransport for ParentTransport<'_> {
     fn read_rom(&mut self) -> BackupResult<Vec<u8>> {
         let mut out = Vec::with_capacity(65536);
         while out.len() < 65536 {
-            if !self.2 && self.1.load(Ordering::Acquire) {
+            if !self.erased && self.cancel.load(Ordering::Acquire) {
                 return Err("Installation cancelled before erase".into());
             }
             let count = (65536 - out.len()).min(24);
-            let reply = self.0.install_io(&WireCommand::Read {
+            let reply = self.hid.install_io(&WireCommand::Read {
                 address: out.len() as u16,
                 count: count as u8,
             })?;
@@ -224,15 +94,16 @@ impl engine::InstallTransport for ParentTransport<'_> {
         Ok(out)
     }
     fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<()> {
-        self.0.install_io(&WireCommand::Lock)?;
-        self.0.install_io(&WireCommand::StartHold)?;
+        self.hid.install_io(&WireCommand::Lock)?;
+        self.hid.install_io(&WireCommand::StartHold)?;
         let start = std::time::Instant::now();
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err("Installation cancelled during confirmation".into());
             }
-            let status = self.0.install_io(&WireCommand::PollHold)?;
-            if status[0] == 1 && status[1] == 0 && status[2] == 0 {
+            let status = self.hid.install_io(&WireCommand::PollHold)?;
+            self.hold.record(&status)?;
+            if status[0] == 1 {
                 return Ok(());
             }
             if start.elapsed() > std::time::Duration::from_secs(60) {
@@ -242,13 +113,13 @@ impl engine::InstallTransport for ParentTransport<'_> {
         }
     }
     fn transition(&mut self) -> BackupResult<()> {
-        self.0.install_io(&WireCommand::Transition).map(|_| ())
+        self.hid.install_io(&WireCommand::Transition).map(|_| ())
     }
     fn loader_command(&mut self, command: Command, checksum: u32) -> BackupResult<()> {
         if command == Command::Erase {
-            self.2 = true;
+            self.erased = true;
         }
-        self.0
+        self.hid
             .install_io(&WireCommand::Loader {
                 command: command as u8,
                 checksum,
@@ -256,20 +127,19 @@ impl engine::InstallTransport for ParentTransport<'_> {
             .map(|_| ())
     }
     fn loader_block(&mut self, report: &[u8; 65]) -> BackupResult<()> {
-        self.0
+        self.hid
             .install_io(&WireCommand::Block {
                 bytes: report[1..].to_vec(),
             })
             .map(|_| ())
     }
     fn reconnect(&mut self) -> BackupResult<()> {
-        self.0.install_io(&WireCommand::Reconnect).map(|_| ())
+        self.hid.install_io(&WireCommand::Reconnect).map(|_| ())
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) enum WireCommand {
-    Binding,
     Read { address: u16, count: u8 },
     Lock,
     StartHold,
@@ -279,6 +149,50 @@ pub(crate) enum WireCommand {
     Block { bytes: Vec<u8> },
     Reconnect,
 }
+/// Scope a successful hold to one attempt on the current handle. The
+/// keyboard checks the physical combination and measures the hold itself.
+#[derive(Debug, PartialEq, Eq)]
+enum Hold {
+    New,
+    Locked,
+    Waiting,
+    Confirmed,
+}
+impl Hold {
+    fn require(&self, op: u8) -> Result<()> {
+        ensure!(
+            matches!(
+                (self, op),
+                (Self::New, 8) | (Self::Locked, 6) | (Self::Waiting, 7)
+            ),
+            "Out-of-order physical confirmation"
+        );
+        Ok(())
+    }
+    fn advance(&mut self, op: u8, unlocked: bool) {
+        *self = match op {
+            8 => Self::Locked,
+            6 => Self::Waiting,
+            7 if unlocked => Self::Confirmed,
+            _ => Self::Waiting,
+        };
+    }
+}
+#[cfg(test)]
+#[test]
+fn no_reused_unlock_or_skipped_lock() {
+    let mut hold = Hold::New;
+    assert!(hold.require(6).is_err());
+    assert!(hold.require(7).is_err());
+    for (op, ready) in [(8, false), (6, false), (7, false), (7, true)] {
+        hold.require(op).unwrap();
+        hold.advance(op, ready);
+        assert_eq!(hold == Hold::Confirmed, ready);
+    }
+    for op in [8, 6, 7] {
+        assert!(hold.require(op).is_err());
+    }
+}
 /// Helper-only state. An error ends the helper; no failed command is replayed.
 #[cfg(not(test))]
 pub(crate) struct InstallUsb {
@@ -286,7 +200,7 @@ pub(crate) struct InstallUsb {
     binding: [u8; 32],
     application: Option<hidapi::HidDevice>,
     loader: Option<hidapi::HidDevice>,
-    native: bool,
+    hold: Hold,
     phase: u8,
     blocks: usize,
 }
@@ -298,6 +212,8 @@ impl InstallUsb {
             "Installation is disabled in isolated application modes"
         );
         ensure!(device.is_ak820(), "Not an AK820 USB device");
+        crate::ak820_release::ReleaseAdmission::update(ImageContract::Beta6)
+            .map_err(anyhow::Error::msg)?;
         let api = hidapi::HidApi::new()?;
         let mut matches = api
             .device_list()
@@ -308,9 +224,8 @@ impl InstallUsb {
             matches!(info.bus_type(), hidapi::BusType::Usb),
             "Installation requires USB"
         );
-        let native = info.usage_page() == 0xff1c && info.usage() == 0x92;
         ensure!(
-            native || (info.usage_page() == 0xff60 && info.usage() == 0x61),
+            info.usage_page() == 0xff60 && info.usage() == 0x61,
             "Unsupported application endpoint"
         );
         let port = usb_port(info.path())?;
@@ -335,7 +250,7 @@ impl InstallUsb {
             port,
             application: Some(info.open_device(&api)?),
             loader: None,
-            native,
+            hold: Hold::New,
             phase: 0,
             blocks: 0,
         })
@@ -355,13 +270,12 @@ impl InstallUsb {
         );
         Ok(reply)
     }
-    fn find(&self, loader: bool) -> Result<(hidapi::HidDevice, bool)> {
+    fn find(&self, loader: bool) -> Result<hidapi::HidDevice> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         loop {
             let api = hidapi::HidApi::new()?;
             let mut found = None;
             for info in api.device_list() {
-                let native = info.usage_page() == 0xff1c && info.usage() == 0x92;
                 let eligible = if loader {
                     info.vendor_id() == 0x0c45
                         && info.product_id() == 0x7687
@@ -371,7 +285,7 @@ impl InstallUsb {
                 } else {
                     info.vendor_id() == 0x320f
                         && info.product_id() == 0x505b
-                        && (native || (info.usage_page() == 0xff60 && info.usage() == 0x61))
+                        && (info.usage_page() == 0xff60 && info.usage() == 0x61)
                 };
                 if eligible {
                     ensure!(
@@ -398,7 +312,7 @@ impl InstallUsb {
                         );
                     }
                     ensure!(found.is_none(), "Ambiguous installation endpoint");
-                    found = Some((info.open_device(&api)?, native));
+                    found = Some(info.open_device(&api)?);
                 }
             }
             if let Some(found) = found {
@@ -414,36 +328,13 @@ impl InstallUsb {
     pub(crate) fn command(&mut self, command: WireCommand) -> Result<[u8; 32]> {
         let mut out = [0; 32];
         match command {
-            WireCommand::Binding => {
-                ensure!(self.phase == 0, "Owner binding during flash");
-                out = self.binding;
-            }
             WireCommand::Read { address, count } => {
                 ensure!(
                     (1..=24).contains(&count) && address as usize + count as usize <= 65536,
                     "Invalid ROM read"
                 );
                 ensure!(self.phase == 0 || self.phase == 6, "ROM read during flash");
-                if self.native {
-                    let mut p = [0u8; 64];
-                    p[0] = 4;
-                    p[3] = 7;
-                    p[4] = count;
-                    p[5..7].copy_from_slice(&address.wrapping_sub(0x7077).to_le_bytes());
-                    let sum = p[3..].iter().map(|b| *b as u16).sum::<u16>();
-                    p[1..3].copy_from_slice(&sum.to_le_bytes());
-                    let dev = self.application.as_ref().context("No application")?;
-                    ensure!(dev.write(&p)? == 64, "Short OEM read request");
-                    let mut reply = [0; 64];
-                    ensure!(
-                        dev.read_timeout(&mut reply, 2500)? == 64
-                            && reply[0] == 4
-                            && reply[3..7] == p[3..7]
-                            && reply[7] == 0,
-                        "Invalid OEM ROM reply"
-                    );
-                    out[..count as usize].copy_from_slice(&reply[8..8 + count as usize]);
-                } else {
+                {
                     let p = [0xfd, 0, (address >> 8) as u8, address as u8, count];
                     let reply = self.raw(&p)?;
                     ensure!(reply[..5] == p, "ROM address differs");
@@ -452,7 +343,7 @@ impl InstallUsb {
             }
             WireCommand::Lock | WireCommand::StartHold | WireCommand::PollHold => {
                 ensure!(
-                    self.phase == 0 && !self.native,
+                    self.phase == 0,
                     "Physical hold requires project application"
                 );
                 let op = match command {
@@ -460,52 +351,30 @@ impl InstallUsb {
                     WireCommand::StartHold => 6,
                     _ => 7,
                 };
+                self.hold.require(op)?;
                 let reply = self.raw(&[0xfe, op])?;
+                validate_unlock_reply(op, &reply)?;
                 if op == 7 {
-                    ensure!(
-                        reply[0] <= 1
-                            && reply[1] <= 1
-                            && reply[2] <= 30
-                            && (reply[0] == 0 || reply[1..3] == [0, 0]),
-                        "Malformed physical hold status"
-                    );
                     out = reply;
-                } else {
-                    let mut expected = [0; 32];
-                    expected[..2].copy_from_slice(&[0xfe, op]);
-                    ensure!(reply == expected, "Physical hold command rejected");
-                    if op == 8 {
-                        let locked = self.raw(&[0xfe, 5])?;
-                        ensure!(
-                            locked[..6] == [0, 0, 0, 0, 0, 5]
-                                && locked[6..].iter().all(|b| *b == 0xff),
-                            "Physical unlock combination or fresh lock differs"
-                        );
-                    }
+                } else if op == 8 {
+                    let locked = self.raw(&[0xfe, 5])?;
+                    validate_unlock_reply(5, &locked)?;
+                    ensure!(locked[..2] == [0, 0], "Fresh lock differs");
                 }
+                self.hold.advance(op, reply[0] == 1);
             }
             WireCommand::Transition => {
                 ensure!(self.phase == 0, "Transition already attempted");
+                ensure!(self.hold == Hold::Confirmed, "Fresh physical hold required");
                 self.phase = 1;
-                if self.native {
-                    let mut p = [0; 64];
-                    p[..4].copy_from_slice(&[4, 0xee, 0xee, 0]);
-                    ensure!(
-                        self.application
-                            .as_ref()
-                            .context("No OEM application")?
-                            .write(&p)?
-                            == 64,
-                        "Short OEM transition"
-                    );
-                } else {
+                {
                     let reply = self.raw(&[0x0b])?;
                     let mut expected = [0; 32];
                     expected[0] = 0x0b;
                     ensure!(reply == expected, "Project loader transition rejected");
                 }
                 self.application.take();
-                let (dev, _) = self.find(true)?;
+                let dev = self.find(true)?;
                 self.loader = Some(dev);
             }
             WireCommand::Loader { command, checksum } => {
@@ -563,8 +432,7 @@ impl InstallUsb {
                     "Reconnect before successful flash sequence"
                 );
                 self.loader.take();
-                let (dev, native) = self.find(false)?;
-                self.native = native;
+                let dev = self.find(false)?;
                 self.application = Some(dev);
             }
         }

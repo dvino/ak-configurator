@@ -624,7 +624,17 @@ bool load_config(char configPath[PATH_MAX], struct config_params *p, struct erro
 
     FILE *fp;
     bool result;
+#ifdef CAVA_RAW_ONLY
+    // AK Configurator supplies its own temporary file. The raw spectrum
+    // helper needs neither a per-user CAVA directory nor graphics assets.
+    if (!configPath[0]) {
+        write_errorf(error, "A configuration file is required.\n");
+        return false;
+    }
+    char *cava_config_home = strdup("");
+#else
     char *cava_config_home = get_cava_config_home(error);
+#endif
     if (!cava_config_home) {
         return false;
     }
@@ -664,10 +674,19 @@ bool load_config(char configPath[PATH_MAX], struct config_params *p, struct erro
         // GetPrivateProfileString does not accept relative paths
         if (PathIsRelativeA(configPath) == TRUE) {
             char newPath[PATH_MAX];
+#ifdef CAVA_RAW_ONLY
+            DWORD length = GetFullPathNameA(configPath, sizeof(newPath), newPath, NULL);
+            if (length == 0 || length >= sizeof(newPath)) {
+                write_errorf(error, "Invalid configuration path.\n");
+                free(cava_config_home);
+                return false;
+            }
+#else
             GetCurrentDirectoryA(PATH_MAX - 1 - strlen(configPath), newPath);
             strcat(newPath, "\\");
             strcat(newPath, configPath);
             memset(configPath, 0, sizeof(configPath));
+#endif
             strcpy(configPath, newPath);
         }
 #endif
@@ -680,6 +699,7 @@ bool load_config(char configPath[PATH_MAX], struct config_params *p, struct erro
             return false;
         }
     }
+#ifndef CAVA_RAW_ONLY
     // create default shader files if they do not exist
     char *shaderPath = malloc(sizeof(char) * PATH_MAX);
     sprintf(shaderPath, "%s/shaders", cava_config_home);
@@ -744,6 +764,7 @@ bool load_config(char configPath[PATH_MAX], struct config_params *p, struct erro
         }
     }
     free(themePath);
+#endif
 
     char *themeFile;
 #ifndef _WIN32

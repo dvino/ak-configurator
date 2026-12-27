@@ -1,4 +1,4 @@
-use crate::ak820_help::{topics, Topic};
+use crate::ak820_help::{matching_topics, topics, Topic};
 use crate::i18n::Language;
 
 #[derive(Clone, Default)]
@@ -10,7 +10,7 @@ struct HelpState {
 }
 
 fn state_id() -> egui::Id {
-    egui::Id::new("ak820_help_window_state")
+    egui::Id::unique("ak820_help_window_state")
 }
 
 pub(super) fn open(ctx: &egui::Context) {
@@ -76,21 +76,6 @@ fn select(state: &mut HelpState, index: usize) {
     }
 }
 
-fn matching_topics(content: &[Topic], query: &str) -> Vec<usize> {
-    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-    content
-        .iter()
-        .enumerate()
-        .filter_map(|(index, topic)| {
-            let text = format!("{}\n{}", topic.title, topic.body).to_lowercase();
-            words
-                .iter()
-                .all(|word| text.contains(word))
-                .then_some(index)
-        })
-        .collect()
-}
-
 pub(super) fn show(ctx: &egui::Context, language: Language) {
     let mut state = ctx.data(|data| data.get_temp::<HelpState>(state_id()).unwrap_or_default());
     if !state.open {
@@ -107,7 +92,7 @@ pub(super) fn show(ctx: &egui::Context, language: Language) {
     crate::ui_style::utility_window(
         ctx,
         tr("AK Configurator Help", "Справка AK Configurator"),
-        egui::Id::new("ak820_help_window"),
+        egui::Id::unique("ak820_help_window"),
         &mut keep_open,
         size,
     )
@@ -209,7 +194,7 @@ pub(super) fn show(ctx: &egui::Context, language: Language) {
                     .unwrap_or(0);
                 if let (_, Some(index)) = crate::ui_style::modern_dropdown_select_sized(
                     ui,
-                    egui::Id::new("ak820_help_topics"),
+                    egui::Id::unique("ak820_help_topics"),
                     &labels,
                     selected,
                     ui.available_width(),
@@ -293,57 +278,12 @@ fn render_article(
             ui.add(egui::Label::new(paragraph).wrap());
             ui.add_space(8.0);
         }
-        if topic.id == "firmware-install-recovery" {
-            super::ak820_beta1_profiles_ui::profile_help(
-                ui,
-                if ru {
-                    Language::Russian
-                } else {
-                    Language::English
-                },
-            );
-        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn firmware_article_renders_historical_profile_help_in_both_languages() {
-        use egui_kittest::kittest::Queryable;
-        for language in Language::ALL {
-            let ru = language == Language::Russian;
-            let content = topics(language);
-            let selected = content
-                .iter()
-                .position(|topic| topic.id == "firmware-install-recovery")
-                .unwrap();
-            let mut harness = egui_kittest::Harness::builder()
-                .with_size(egui::vec2(1000.0, 10000.0))
-                .build_ui_state(
-                    move |ui, state: &mut HelpState| {
-                        render_article(ui, content, state, 10000.0, false, ru);
-                    },
-                    HelpState {
-                        selected,
-                        ..Default::default()
-                    },
-                );
-            harness.run();
-            let heading = format!(
-                "{} — {}",
-                if ru {
-                    "Исторический каталог профилей"
-                } else {
-                    "Historical profile catalog"
-                },
-                super::super::ak820_beta1_profiles::BETA_RELEASE
-            );
-            assert!(harness.query_by_label(&heading).is_some());
-        }
-    }
 
     #[test]
     fn reference_close_and_reopen_preserve_topic_query_and_scroll_state() {
@@ -386,7 +326,10 @@ mod tests {
         assert_eq!(content_id(&state), "backups-restore");
         assert!(state.query.is_empty() && state.reset_scroll);
         open_section(&ctx, "feature-one-shot");
-        assert!(ctx.data(|d| d.get_temp::<HelpState>(state_id()).unwrap().selected) >= 13);
+        assert_eq!(
+            content_id(&ctx.data(|d| d.get_temp::<HelpState>(state_id()).unwrap())),
+            "feature-one-shot"
+        );
     }
 
     fn content_id(state: &HelpState) -> &str {
@@ -400,9 +343,9 @@ mod tests {
         assert!(matching_topics(ru, "no-such-help-topic").is_empty());
         assert_eq!(matching_topics(ru, "").len(), ru.len());
         let en = topics(Language::English);
-        assert!(matching_topics(en, "safety backup").iter().all(|&i| {
-            let text = en[i].body.to_lowercase();
-            text.contains("safety") && text.contains("backup")
+        assert!(matching_topics(en, "local project").iter().all(|&i| {
+            let text = format!("{} {}", en[i].title, en[i].body).to_lowercase();
+            text.contains("local") && text.contains("project")
         }));
     }
 
@@ -420,16 +363,16 @@ mod tests {
                 let viewport =
                     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
                 for _ in 0..4 {
-                    let _ = ctx.run_ui(
+                    let _ = crate::app::discard_texture_deltas(ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(viewport),
                             ..Default::default()
                         },
                         |ui| show(ui.ctx(), language),
-                    );
+                    ));
                 }
                 let rect = ctx
-                    .memory(|m| m.area_rect(egui::Id::new("ak820_help_window")))
+                    .memory(|m| m.area_rect(egui::Id::unique("ak820_help_window")))
                     .unwrap();
                 assert!(
                     rect.width() <= viewport.width() && rect.height() <= viewport.height(),

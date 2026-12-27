@@ -108,6 +108,30 @@ impl PaletteData {
 }
 
 impl Scene {
+    /// A fixed color takes precedence on the chosen physical keys. Remove
+    /// only those keys from effect masks so no other pixel changes.
+    pub(crate) fn paint(&mut self, indices: &[usize], color: Rgb) -> Result<(), &'static str> {
+        if indices.is_empty() || indices.len() > LED_COUNT {
+            return Err("selection must contain 1..82 LED indices");
+        }
+        let mut selected = [false; LED_COUNT];
+        for &i in indices {
+            if i >= LED_COUNT || selected[i] {
+                return Err("invalid or duplicate LED index");
+            }
+            selected[i] = true;
+        }
+        for &i in indices {
+            self.base.colors[i] = color;
+        }
+        for layer in &mut self.layers {
+            layer
+                .mask
+                .retain(|i| !selected.get(*i).copied().unwrap_or(false));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         self.base.validate()?;
         if self.layers.len() > MAX_LAYERS {
@@ -153,6 +177,15 @@ impl Scene {
         elapsed_ms: u64,
         local_minute: u16,
     ) -> Result<[[u8; 3]; LED_COUNT], &'static str> {
+        self.render_capped(elapsed_ms, local_minute, RGB_MAX_BRIGHTNESS)
+    }
+
+    pub(crate) fn render_capped(
+        &self,
+        elapsed_ms: u64,
+        local_minute: u16,
+        limit: u8,
+    ) -> Result<[[u8; 3]; LED_COUNT], &'static str> {
         self.validate()?;
         if local_minute >= 1440 {
             return Err("local minute must be below 1440");
@@ -179,7 +212,7 @@ impl Scene {
                 }
             }
         }
-        let brightness = self.brightness_at(local_minute);
+        let brightness = self.brightness_at(local_minute).min(limit);
         Ok(frame.map(|rgb| rgb.map(|v| (u16::from(v) * u16::from(brightness) / 255) as u8)))
     }
 
@@ -237,7 +270,7 @@ impl Scene {
     }
 }
 
-// Exact physical LED centers, aligned by index with the beta2 SLOT_MAP. Source:
+// Exact physical LED centers, aligned by index with the beta.6 SLOT_MAP. Source:
 // firmware v0.6.0-beta.2 keymap.c ak820_led_points[] at commit
 // 2990ef877c5c6c54013b8821450c5a91878b8c3a.
 pub(crate) const LED_POINTS: [(u16, u16); LED_COUNT] = [
@@ -371,6 +404,33 @@ fn effect_color(l: &Layer, t: u64, p: u64, axis: u32, orth: u32) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fixed_color_always_shows_above_every_builtin_scene_and_does_not_change_other_keys() {
+        use crate::ak820_rgb_apps::Look;
+        for look in Look::ALL {
+            let mut scene = look.scene();
+            let original = scene.clone();
+            for wrong in [vec![], vec![3, 3], vec![LED_COUNT], vec![0, usize::MAX]] {
+                assert!(scene.paint(&wrong, Rgb([255, 0, 0])).is_err());
+                assert_eq!(scene, original);
+            }
+            scene
+                .paint(&[0, 4, LED_COUNT - 1], Rgb([255, 0, 0]))
+                .unwrap();
+            for t in [0, 400, 12300, u64::MAX] {
+                let mut expected = original.render(t, 0).unwrap();
+                for i in [0, 4, LED_COUNT - 1] {
+                    expected[i] = [scene.base.brightness, 0, 0];
+                }
+                assert_eq!(scene.render(t, 0).unwrap(), expected);
+            }
+            assert_eq!(
+                Scene::decode_preset(&scene.encode_preset().unwrap()).unwrap(),
+                scene
+            );
+        }
+    }
+
     #[test]
     fn composition_is_ordered_and_masked() {
         let mut s = Scene::default();

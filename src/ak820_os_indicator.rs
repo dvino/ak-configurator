@@ -11,6 +11,7 @@ pub(crate) fn should_send(mode: Mode, previous: Option<Mode>, refresh_due: bool)
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
 pub(crate) enum Mode {
     #[default]
     Normal,
@@ -27,11 +28,22 @@ impl Mode {
 
 /// Stored only in application preferences. Missing/unknown layouts release
 /// the override; several detected layouts may intentionally share one mode.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
     pub(crate) enabled: bool,
     pub(crate) layouts: std::collections::BTreeMap<String, Mode>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            layouts: [("en".into(), Mode::Off), ("ru".into(), Mode::On)]
+                .into_iter()
+                .collect(),
+        }
+    }
 }
 
 impl Settings {
@@ -157,6 +169,16 @@ mod tests {
         scheduler.completed(0, Mode::Off, true);
         assert!(!scheduler.due(SAMPLE_INTERVAL_MS, Mode::Off));
         assert!(scheduler.due(REFRESH_MS, Mode::Off));
+    }
+    #[test]
+    fn defaults_are_opt_in_and_explicit_empty_mapping_survives_reload() {
+        let fresh: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!fresh.enabled);
+        assert_eq!(fresh.layouts.get("en"), Some(&Mode::Off));
+        assert_eq!(fresh.layouts.get("ru"), Some(&Mode::On));
+        let saved: Settings = serde_json::from_str(r#"{"enabled":true,"layouts":{}}"#).unwrap();
+        assert_eq!(saved.mode(Some("en")), None);
+        assert_eq!(saved.mode(Some("ru")), None);
     }
     #[test]
     fn unknown_disabled_and_shared_layouts_have_explicit_policy() {

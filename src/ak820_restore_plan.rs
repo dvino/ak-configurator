@@ -7,10 +7,9 @@ use crate::ak820_settings_backup::{
 };
 use crate::ak820_settings_model::{settings_from_nvm, validate_nvm};
 use crate::ak820_typed_storage::{slot_offset, Extensions, QmkSettings, SCHEMA};
-use crate::app::ak820_beta1_profiles::{
-    firmware_matrix, historical_settings_identities, historical_settings_identity, matrix_profile,
-    KeycodeSource, ProfileId,
-};
+#[cfg(test)]
+use crate::app::ak820_profile::matrix_profile;
+use crate::app::ak820_profile::{KeycodeSource, ProfileId};
 use serde_json::{json, Value};
 
 /// Requirements for a future executor, never evidence that they were fulfilled.
@@ -161,28 +160,15 @@ fn hex_bytes(value: &Value) -> BackupResult<Vec<u8>> {
         })
         .collect()
 }
-fn identity(profile: ProfileId) -> BackupResult<ImageIdentity> {
-    let row = matrix_profile(profile);
-    let exact = row
-        .settings_identity
-        .as_ref()
-        .ok_or("Image lacks qualified packed settings identity")?;
-    Ok(ImageIdentity {
-        ihx_sha256: exact.ihx_sha256.clone(),
-        code_sha256: exact.code_sha256.clone(),
-        definition_sha256: exact.definition_sha256.clone(),
-        schema: exact.nvm_schema,
-    })
-}
 fn target_contract(
     profile: ProfileId,
     id: &ImageIdentity,
-) -> BackupResult<&'static crate::app::ak820_beta1_profiles::MatrixProfile> {
+) -> BackupResult<&'static crate::app::ak820_profile::MatrixProfile> {
     let image = crate::ak820::contract_for_hash(id.schema, &id.code_sha256)
         .ok_or("Unknown exact target image")?;
     require(
-        !matches!(image, crate::ak820::ImageContract::Beta5(_)),
-        "Beta.5 restore is not supported",
+        image == crate::ak820::ImageContract::Beta6 && profile == ProfileId::Main,
+        "Expected the current AK820 image",
     )?;
     let row = image
         .matrix_profile()
@@ -199,49 +185,14 @@ fn target_contract(
     )?;
     Ok(row)
 }
-fn transition_pairs() -> Vec<(String, String)> {
-    firmware_matrix()
-        .settings_transitions
-        .iter()
-        .chain(
-            crate::app::ak820_beta1_profiles::previous_firmware_matrix()
-                .settings_transitions
-                .iter(),
-        )
-        .map(|p| (p.source.clone(), p.target.clone()))
-        .collect()
-}
-const DEFINITION_SHA: &str = "72b2261e1f7da5ec8ba37b8276bab12f12642e3d6514ec76ca1e4cd9b499fa6e";
-fn historical_identity(id: &ImageIdentity) -> bool {
-    id.definition_sha256 == DEFINITION_SHA
-        && historical_settings_identity(&id.ihx_sha256, &id.code_sha256, id.schema).is_some()
-}
-fn trusted_identities() -> Vec<ImageIdentity> {
-    let mut result: Vec<_> = firmware_matrix()
-        .profiles
-        .iter()
-        .filter_map(|r| identity(r.profile).ok())
-        .collect();
-    result.extend(
-        historical_settings_identities()
-            .iter()
-            .map(|h| ImageIdentity {
-                ihx_sha256: h.ihx_sha256.into(),
-                code_sha256: h.code_sha256.into(),
-                definition_sha256: DEFINITION_SHA.into(),
-                schema: h.nvm_schema,
-            }),
-    );
-    result
-}
 fn source_rgb(raw: &[u8], selected: bool, profile: Option<ProfileId>) -> BackupResult<[u8; 6]> {
     match profile {
         Some(p) => rgb_wire_for_profile(raw, selected, p),
         None => rgb_wire(raw, selected),
     }
 }
-/// Production registry and transition pairs come only from the bundled exact
-/// settings catalog. Linked CODE identities and profile names grant nothing.
+/// Only the exact current source and target can be modeled offline. Creating
+/// this value grants neither archive nor device access.
 /// The source NVM is bound again to the archive manifest and derived settings.
 /// Target identity/read stability must be independently verified before execution.
 pub(crate) fn plan_restore(
@@ -251,50 +202,69 @@ pub(crate) fn plan_restore(
     target_identity: &ImageIdentity,
     target_nvm: &[u8],
 ) -> BackupResult<RestorePlan> {
-    let matrix = firmware_matrix();
-    let trusted = trusted_identities();
-    let pairs = transition_pairs();
     target_contract(target_profile, target_identity)?;
-    let source_profile = matrix
-        .profiles
-        .iter()
-        .find(|r| identity(r.profile).ok().as_ref() == Some(&archive.source))
-        .map(|r| r.profile);
     require(
-        source_profile.is_some() || historical_identity(&archive.source),
-        "Unknown exact source image",
+        archive.source == *target_identity,
+        "Settings must match the current build exactly",
     )?;
-    let source_combo = match source_profile {
-        Some(profile) => matrix_profile(profile).capabilities.dynamic_entries.combos > 0,
-        None => {
-            historical_settings_identity(
-                &archive.source.ihx_sha256,
-                &archive.source.code_sha256,
-                archive.source.schema,
-            )
-            .ok_or("Unknown historical Combo contract")?
-            .combos
-        }
-    };
     plan_with_registry(
         archive,
         source_nvm,
-        (
-            source_profile.or_else(|| {
-                historical_settings_identity(
-                    &archive.source.ihx_sha256,
-                    &archive.source.code_sha256,
-                    archive.source.schema,
-                )
-                .and_then(|h| h.profile)
-            }),
-            source_combo,
-        ),
+        (Some(ProfileId::Main), true),
         target_profile,
         target_identity,
         target_nvm,
-        (&trusted, &pairs),
+        (std::slice::from_ref(target_identity), &[]),
     )
+}
+
+fn current_settings(nvm: &[u8]) -> BackupResult<Value> {
+    use crate::ak820::ImageContract::Beta6;
+    crate::ak820_settings_model::validate_nvm_structure(nvm, SCHEMA)?;
+    crate::ak820_settings_model::settings_from_nvm_for_contract(
+        nvm,
+        &rgb_wire(&nvm[24..32], false)?,
+        true,
+        Some(Beta6),
+    )
+}
+
+fn current_extensions(plan: &mut RestorePlan, source: &[u8]) -> BackupResult<()> {
+    use crate::ak820_typed_storage::NonQsExtensions;
+    let desired = crate::ak820_current::decode_settings(&source[0x6a8..0x6c0])?;
+    let mut current = crate::ak820_current::decode_settings(&plan.before[0x6a8..0x6c0])?;
+    for &id in crate::ak820::ImageContract::Beta6.qsid_ids() {
+        let value = desired.get(id)?;
+        if current.get(id)? != value {
+            current.set(id, value)?;
+            plan.persist(
+                "set_setting",
+                json!([id, value]),
+                0x6a8,
+                &current.encode(),
+                Some(("get_setting", json!([id]), json!(value))),
+            );
+        }
+    }
+    require(current == desired, "Unexposed settings differ")?;
+    let extensions = NonQsExtensions::decode_nvm(source)?;
+    for (td, kind) in [(true, "tap_dance"), (false, "key_overrides")] {
+        for i in 0..8 {
+            let data = if td {
+                extensions.tap_dance[i].encode()?
+            } else {
+                extensions.key_overrides[i].encode()?
+            };
+            plan.persist(
+                "set_extension",
+                json!([kind, i, data.as_slice()]),
+                slot_offset(td, i)?,
+                &data,
+                Some(("get_extension", json!([kind, i]), json!(data.as_slice()))),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Reset the settings reachable through the reviewed setters to the selected
@@ -306,8 +276,8 @@ pub(crate) fn plan_factory_reset(
     target: &ImageIdentity,
     before: &[u8],
 ) -> BackupResult<RestorePlan> {
-    let contract = target_contract(profile, target)?;
-    validate_nvm(before, target.schema)?;
+    target_contract(profile, target)?;
+    current_settings(before)?;
     let image = crate::ak820::contract_for_hash(target.schema, &target.code_sha256)
         .ok_or("Unknown reset target")?;
     let defaults = crate::ak820_release::defaults_for_image(image)?;
@@ -317,23 +287,15 @@ pub(crate) fn plan_factory_reset(
     wanted[0x40..0x6a8].copy_from_slice(&defaults[0x40..0x6a8]);
     wanted[0x7f0..0x7f3].copy_from_slice(&defaults[0x7f0..0x7f3]);
     wanted[0x800..0x810].fill(0);
-    let mut typed = Extensions::decode_nvm(before)?;
-    let default_settings = QmkSettings::default();
-    for &id in &contract.capabilities.runtime_qmk_settings_ids {
-        typed.settings.set(id, default_settings.get(id)?)?;
+    current_settings(&defaults)?;
+    wanted[0x6a8..0x6c0].copy_from_slice(&defaults[0x6a8..0x6c0]);
+    for td in [true, false] {
+        for i in 0..8 {
+            let at = slot_offset(td, i)?;
+            wanted[at..at + 10].copy_from_slice(&defaults[at..at + 10]);
+        }
     }
-    if contract.capabilities.dynamic_entries.tap_dance > 0 {
-        typed.tap_dance.fill(Default::default());
-    }
-    if contract.capabilities.dynamic_entries.key_overrides > 0 {
-        typed.key_overrides.fill(Default::default());
-    }
-    wanted = typed.apply_to_nvm_for_contract(&wanted, contract)?;
-    let mut settings = settings_from_nvm(
-        &wanted,
-        &rgb_wire_for_profile(&wanted[24..32], false, profile)?,
-        true,
-    )?;
+    let mut settings = current_settings(&wanted)?;
     crate::ak820_settings_model::apply_image_limitations(&mut settings, target);
     let manifest = json!({"format":"ak820-derived-factory-reset-1","profile":profile.as_str(),
         "files":{"saved-nvm.bin":{"size":wanted.len(),"sha256":sha256(&wanted)}},
@@ -357,9 +319,12 @@ fn plan_with_registry(
     before: &[u8],
     (trusted, pairs): (&[ImageIdentity], &[(String, String)]),
 ) -> BackupResult<RestorePlan> {
-    // Unknown identities reach this fallback only through the private synthetic registry seam.
-    let target_row =
-        target_contract(target_profile, target).unwrap_or_else(|_| matrix_profile(target_profile));
+    let contract = target_contract(target_profile, target);
+    let current = contract.is_ok();
+    #[cfg(test)]
+    let target_row = contract.unwrap_or_else(|_| matrix_profile(target_profile));
+    #[cfg(not(test))]
+    let target_row = contract?;
     require(
         transition_allowed(&archive.source, target, pairs, trusted),
         "Unknown image, unreviewed exact transition, or schema03 downgrade",
@@ -369,19 +334,27 @@ fn plan_with_registry(
             && matches!(target.schema, 0x082002 | SCHEMA),
         "Schema01 migration semantic gate is unavailable",
     )?;
-    validate_nvm(source_nvm, archive.source.schema)?;
-    validate_nvm(before, target.schema)?;
+    if current {
+        current_settings(before)?;
+    } else {
+        validate_nvm(source_nvm, archive.source.schema)?;
+        validate_nvm(before, target.schema)?;
+    }
     require(
         archive.manifest["files"]["saved-nvm.bin"]["sha256"] == sha256(source_nvm)
             && archive.manifest["files"]["saved-nvm.bin"]["size"] == source_nvm.len(),
         "Source NVM differs from validated archive",
     )?;
     let target_combo = target_row.capabilities.dynamic_entries.combos > 0;
-    let mut settings = settings_from_nvm(
-        source_nvm,
-        &source_rgb(&source_nvm[24..32], false, source_profile)?,
-        source_combo,
-    )?;
+    let mut settings = if current {
+        current_settings(source_nvm)?
+    } else {
+        settings_from_nvm(
+            source_nvm,
+            &source_rgb(&source_nvm[24..32], false, source_profile)?,
+            source_combo,
+        )?
+    };
     crate::ak820_settings_model::apply_image_limitations(&mut settings, &archive.source);
     require(
         canonical(&settings)? == canonical(&archive.settings)?,
@@ -396,12 +369,25 @@ fn plan_with_registry(
             ));
         }
     }
-    let translated_rgb = translate_rgb(&source_nvm[24..32], source_profile, target_profile)?;
+    let translated_rgb = if current {
+        source_nvm[24..32]
+            .try_into()
+            .map_err(|_| "Invalid RGB settings")?
+    } else {
+        translate_rgb(&source_nvm[24..32], source_profile, target_profile)?
+    };
     let rgb = translated_rgb.as_slice();
-    let selected = rgb_wire_for_profile(rgb, true, target_profile)?;
-    let effective = rgb_wire_for_profile(rgb, false, target_profile)?;
+    let modes = |selected| {
+        if current {
+            rgb_wire(rgb, selected)
+        } else {
+            rgb_wire_for_profile(rgb, selected, target_profile)
+        }
+    };
+    let selected = modes(true)?;
+    let effective = modes(false)?;
     if selected[0] == 1 {
-        blockers.push("Direct RGB palette has no getter".into());
+        blockers.push("The Direct RAM palette is separate from saved settings".into());
     }
     if rgb[5..8] != before[29..32] || rgb[6..8] != [0, 0] {
         blockers.push("RGB flags/padding have no setter".into());
@@ -412,8 +398,7 @@ fn plan_with_registry(
     ] {
         for item in settings[name].as_array().ok_or("Missing assignments")? {
             let code = item["keycode"].as_u64().ok_or("Invalid keycode")? as u16;
-            if !crate::app::ak820_beta1_profiles::supports_keycode_for_row(target_row, code, source)
-            {
+            if !crate::app::ak820_profile::supports_keycode_for_row(target_row, code, source) {
                 blockers.push(format!("Unsupported {name} keycode {code:#06x}"));
             }
         }
@@ -447,13 +432,12 @@ fn plan_with_registry(
             if operands.len() == 2 && code > 0xff00 {
                 code = (code & 255) << 8;
             }
-            if !crate::app::ak820_beta1_profiles::supports_keycode_for_row(target_row, code, source)
-            {
+            if !crate::app::ak820_profile::supports_keycode_for_row(target_row, code, source) {
                 blockers.push(format!("Unsupported macro {name} keycode {code:#06x}"));
             }
         }
     }
-    let typed = if target.schema == SCHEMA {
+    let typed = if target.schema == SCHEMA && !current {
         let old = Extensions::decode_nvm(before)?;
         let wanted = if archive.source.schema == SCHEMA {
             Extensions::decode_nvm(source_nvm)?
@@ -715,6 +699,12 @@ fn plan_with_registry(
             "Unexposed extension state differs",
         )?;
     }
+    if current {
+        current_extensions(&mut plan, source_nvm)?;
+        plan.final_getters = current_settings(&plan.expected)?;
+        crate::ak820_settings_model::apply_image_limitations(&mut plan.final_getters, target);
+        return Ok(plan);
+    }
     validate_nvm(&plan.expected, target.schema)?;
     plan.final_getters = settings_from_nvm(
         &plan.expected,
@@ -761,44 +751,6 @@ impl RestorePlan {
 /// Test/reference-only catalog-bound offline migration; never a device operation.
 /// Schema01 remains unsupported: its semantic migration gate is unavailable.
 #[cfg(test)]
-pub(crate) fn migrate_schema02_to03(
-    source: &[u8],
-    from: &ImageIdentity,
-    target_profile: ProfileId,
-    to: &ImageIdentity,
-) -> BackupResult<Vec<u8>> {
-    require(
-        historical_identity(from),
-        "Source differs from exact profile identity",
-    )?;
-    require(
-        identity(target_profile)? == *to,
-        "Target differs from exact profile identity",
-    )?;
-    let matrix = firmware_matrix();
-    let trusted = trusted_identities();
-    let pairs: Vec<_> = matrix
-        .settings_transitions
-        .iter()
-        .map(|pair| (pair.source.clone(), pair.target.clone()))
-        .collect();
-    validate_nvm(source, from.schema)?;
-    let rgb = translate_rgb(&source[24..32], None, target_profile)?;
-    if !historical_settings_identity(&from.ihx_sha256, &from.code_sha256, from.schema)
-        .ok_or("Unknown historical Combo contract")?
-        .combos
-    {
-        require(
-            source[0x658..0x6a8].iter().all(|&byte| byte == 0),
-            "Legacy reserved Combo bytes are nonempty; explicit migration cannot interpret them",
-        )?;
-    }
-    let mut candidate = migrate_with_registry(source, from, to, &trusted, &pairs)?;
-    candidate[24..32].copy_from_slice(&rgb);
-    Ok(candidate)
-}
-// Private transform permits synthetic fixtures, never caller-supplied trust.
-#[cfg(test)]
 fn migrate_with_registry(
     source: &[u8],
     from: &ImageIdentity,
@@ -824,115 +776,53 @@ fn migrate_with_registry(
 mod tests {
     use super::*;
     #[test]
-    fn factory_reset_uses_public_defaults_and_preserves_inactive_and_reserved_bytes() {
-        for row in crate::app::ak820_beta1_profiles::previous_firmware_matrix()
-            .profiles
-            .iter()
-            .chain(firmware_matrix().profiles.iter())
-        {
-            let profile = row.profile;
-            let exact = row.settings_identity.as_ref().unwrap();
-            let target = ImageIdentity {
-                ihx_sha256: exact.ihx_sha256.clone(),
-                code_sha256: exact.code_sha256.clone(),
-                definition_sha256: exact.definition_sha256.clone(),
-                schema: exact.nvm_schema,
-            };
-            let image =
-                crate::ak820::contract_for_hash(target.schema, &target.code_sha256).unwrap();
-            let defaults = crate::ak820_release::defaults_for_image(image).unwrap();
-            let unchanged = plan_factory_reset(profile, &target, &defaults).unwrap();
-            assert!(
-                unchanged.steps().is_empty(),
-                "{}: {:?}",
-                profile.as_str(),
-                unchanged.steps()
-            );
-            let mut before = defaults.clone();
-            before[0x40..0x42].copy_from_slice(&4u16.to_be_bytes());
-            before[0x7a0] = 0x55; // unused extension padding
-            let mut typed = Extensions::decode_nvm(&before).unwrap();
-            typed.settings.set(7, 350).unwrap();
-            // QSID4 is stored in every image; exact image capabilities determine accessibility.
-            typed.settings.set(4, 250).unwrap();
-            before[0x6a8..0x6c0].copy_from_slice(&typed.settings.encode());
-            let plan = plan_factory_reset(profile, &target, &before).unwrap();
-            assert_eq!(plan.expected_nvm()[0x7a0], 0x55);
-            let after = Extensions::decode_nvm(plan.expected_nvm()).unwrap();
-            assert_eq!(
-                after.settings.get(7).unwrap(),
-                QmkSettings::default().get(7).unwrap()
-            );
-            assert_eq!(
-                after.settings.get(4).unwrap(),
-                if row.capabilities.runtime_qmk_settings_ids.contains(&4) {
-                    QmkSettings::default().get(4).unwrap()
-                } else {
-                    250
-                }
-            );
-            assert!(!plan.steps().is_empty());
-            assert!(plan.requires_fresh_physical_unlock());
-        }
-    }
-    #[test]
-    fn beta5_targets_are_blocked_before_restore_planning() {
-        for row in &crate::app::ak820_beta1_profiles::beta5_firmware_matrix().profiles {
-            let exact = row.settings_identity.as_ref().unwrap();
-            let id = ImageIdentity {
-                ihx_sha256: exact.ihx_sha256.clone(),
-                code_sha256: exact.code_sha256.clone(),
-                definition_sha256: exact.definition_sha256.clone(),
-                schema: exact.nvm_schema,
-            };
-            assert!(target_contract(row.profile, &id).is_err());
-        }
-    }
-    #[test]
-    fn previous_and_current_restore_targets_use_reviewed_direction_and_capabilities() {
-        use crate::ak820::ImageContract;
-        let old = ImageContract::Beta2(ProfileId::Main);
-        let new = ImageContract::Beta3(ProfileId::Main);
-        let image_id = |image: ImageContract| {
-            let exact = image
-                .matrix_profile()
-                .unwrap()
-                .settings_identity
-                .as_ref()
-                .unwrap();
-            ImageIdentity {
-                ihx_sha256: exact.ihx_sha256.clone(),
-                code_sha256: exact.code_sha256.clone(),
-                definition_sha256: exact.definition_sha256.clone(),
-                schema: exact.nvm_schema,
+    fn unapproved_images_cannot_create_a_reset_or_migration() {
+        use crate::ak820::ImageContract::*;
+        let raw = current_nvm();
+        for row in crate::app::ak820_profile::profiles() {
+            let p = row.profile;
+            for image in [Beta2(p), Beta3(p), Beta4(p), Beta5(p)] {
+                let id = id_for(image);
+                assert!(target_contract(p, &id).is_err());
+                assert!(plan_factory_reset(p, &id, &raw).is_err());
+                let mut a = current_archive(&raw);
+                a.source = id;
+                assert!(plan_restore(&a, &raw, ProfileId::Main, &id_for(Beta6), &raw).is_err());
             }
-        };
-        let old_id = image_id(old);
-        let new_id = image_id(new);
-        let old_nvm = crate::ak820_release::defaults_for_image(old).unwrap();
-        let new_nvm = crate::ak820_release::defaults_for_image(new).unwrap();
-        // Public NVM-only host models; these are not accepted full-ROM archives.
-        let old_archive = archive(&old_nvm, old_id.clone(), ProfileId::Main);
-        assert!(
-            plan_restore(&old_archive, &old_nvm, ProfileId::Main, &old_id, &old_nvm)
-                .unwrap()
-                .steps()
-                .is_empty()
-        );
-        assert!(plan_restore(&old_archive, &old_nvm, ProfileId::Main, &new_id, &new_nvm).is_ok());
-        let new_archive = archive(&new_nvm, new_id.clone(), ProfileId::Main);
-        assert!(plan_restore(&new_archive, &new_nvm, ProfileId::Main, &old_id, &old_nvm).is_err());
-        let old_game = ImageContract::Beta2(ProfileId::Game);
-        let game_id = image_id(old_game);
-        let game_nvm = crate::ak820_release::defaults_for_image(old_game).unwrap();
-        assert!(plan_restore(&old_archive, &old_nvm, ProfileId::Game, &game_id, &game_nvm).is_ok());
-        let mut unknown = old_id.clone();
-        unknown.ihx_sha256 = "0".repeat(64);
-        assert!(plan_factory_reset(ProfileId::Main, &unknown, &old_nvm).is_err());
-        assert!(plan_restore(&old_archive, &old_nvm, ProfileId::Main, &unknown, &old_nvm).is_err());
+        }
+        assert!(plan_factory_reset(ProfileId::Main, &id_for(Beta6), &raw).is_err());
     }
-    // These identities and bytes are synthetic offline models. Explicit test
-    // registries/pairs never establish production image or hardware qualification.
+    fn id_for(image: crate::ak820::ImageContract) -> ImageIdentity {
+        let row = image
+            .matrix_profile()
+            .unwrap()
+            .settings_identity
+            .as_ref()
+            .unwrap();
+        ImageIdentity {
+            ihx_sha256: row.ihx_sha256.clone(),
+            code_sha256: row.code_sha256.clone(),
+            definition_sha256: row.definition_sha256.clone(),
+            schema: row.nvm_schema,
+        }
+    }
+    fn current_nvm() -> Vec<u8> {
+        let mut bytes = nvm(SCHEMA);
+        let qs = crate::ak820_current::decode_settings(&[0xff; 24]).unwrap();
+        bytes[0x6a8..0x6c0].copy_from_slice(&qs.encode());
+        bytes
+    }
+    fn current_archive(raw: &[u8]) -> ValidatedArchive {
+        let source = id_for(crate::ak820::ImageContract::Beta6);
+        let mut settings = current_settings(raw).unwrap();
+        crate::ak820_settings_model::apply_image_limitations(&mut settings, &source);
+        ValidatedArchive {
+            source,
+            settings,
+            manifest_sha256: "synthetic".into(),
+            manifest: json!({"files":{"saved-nvm.bin":{"sha256":sha256(raw),"size":raw.len()}}}),
+        }
+    }
     fn image(tag: char, schema: u32) -> ImageIdentity {
         ImageIdentity {
             ihx_sha256: tag.to_string().repeat(64),
@@ -993,97 +883,68 @@ mod tests {
         )
     }
     #[test]
-    fn exact_historical_migration_and_rgb_translation() {
-        let h = &historical_settings_identities()[1];
-        let from = ImageIdentity {
-            ihx_sha256: h.ihx_sha256.into(),
-            code_sha256: h.code_sha256.into(),
-            definition_sha256: DEFINITION_SHA.into(),
-            schema: h.nvm_schema,
-        };
-        let mut raw = nvm(0x082002);
-        raw[24] = (6 << 2) | 1; // Legacy Reactive.
-        let snapshot = raw.clone();
-        let to = identity(ProfileId::Code).unwrap();
-        let migrated = migrate_schema02_to03(&raw, &from, ProfileId::Code, &to).unwrap();
-        assert_eq!(raw, snapshot);
-        assert_eq!(migrated[24], (5 << 2) | 1);
-        let saved_archive = archive(&raw, from.clone(), ProfileId::Main);
-        let before = nvm(SCHEMA);
-        let plan = plan_restore(&saved_archive, &raw, ProfileId::Code, &to, &before).unwrap();
-        assert_eq!(plan.expected_nvm()[24], (5 << 2) | 1);
-        let fixed = super::tests::archive(plan.expected_nvm(), to.clone(), ProfileId::Code);
-        assert!(plan_restore(
-            &fixed,
-            plan.expected_nvm(),
-            ProfileId::Code,
-            &to,
-            plan.expected_nvm()
-        )
-        .unwrap()
-        .steps()
-        .is_empty());
-        let mut unknown = from.clone();
-        unknown.definition_sha256 = "0".repeat(64);
-        assert!(migrate_schema02_to03(&raw, &unknown, ProfileId::Code, &to).is_err());
-        assert!(migrate_schema02_to03(&migrated, &to, ProfileId::Code, &from).is_err());
-        raw[24] = (5 << 2) | 1; // Historical Direct is unavailable on Code.
-        assert!(migrate_schema02_to03(&raw, &from, ProfileId::Code, &to)
-            .unwrap_err()
-            .contains("RGB effect"));
-        let direct = archive(&raw, from.clone(), ProfileId::Main);
-        assert!(plan_restore(&direct, &raw, ProfileId::Code, &to, &before).is_err());
-        assert_eq!(before, nvm(SCHEMA));
+    fn current_v3_model_preserves_direction_and_neighbors_with_all_extensions() {
+        let mut before = current_nvm();
+        before[0x6c0] = 77;
+        let mut raw = before.clone();
+        let mut settings = crate::ak820_current::decode_settings(&raw[0x6a8..0x6c0]).unwrap();
+        settings.set(3, 29).unwrap();
+        settings.set(22, 0).unwrap();
+        settings.set(23, 512).unwrap();
+        raw[0x6a8..0x6c0].copy_from_slice(&settings.encode());
+        raw[0x640..0x644].copy_from_slice(&[0, 4, 0, 5]);
+        let at = slot_offset(true, 7).unwrap();
+        raw[at..at + 10].copy_from_slice(
+            &crate::ak820_typed_storage::TapDance {
+                outputs: [4, 0, 0, 0],
+                term: 230,
+            }
+            .encode()
+            .unwrap(),
+        );
+        let source = current_archive(&raw);
+        let model = plan_restore(&source, &raw, ProfileId::Main, &source.source, &before).unwrap();
+        let directions: Vec<_> = model
+            .steps
+            .iter()
+            .filter(|s| s.command == "set_encoder")
+            .map(|s| s.arguments.clone())
+            .collect();
+        assert_eq!(directions, vec![json!([0, 0, 5]), json!([0, 1, 4])]);
+        assert_eq!(model.expected_nvm(), raw);
+        assert!(model.steps.iter().any(|s| s.arguments == json!([23, 512])));
+        assert_eq!(model.final_getters(), &source.settings);
+        assert!(plan_restore(&source, &raw, ProfileId::Game, &source.source, &before).is_err());
     }
     #[test]
-    fn current_reactive_mode_five_is_never_direct() {
-        let mut raw = nvm(SCHEMA);
-        raw[24] = (5 << 2) | 1;
-        let from = identity(ProfileId::Code).unwrap();
-        let to = identity(ProfileId::Main).unwrap();
-        let archive = archive(&raw, from, ProfileId::Code);
-        let plan = plan_restore(&archive, &raw, ProfileId::Main, &to, &nvm(SCHEMA)).unwrap();
-        assert_eq!(plan.expected_nvm()[24], (6 << 2) | 1);
-        assert_eq!(
-            plan.final_getters()["rgb"]["current_mode_hex"],
-            "1f0000000050"
-        );
+    fn current_model_rejects_old_qs_and_does_not_materialize_unchanged_blank_settings() {
+        let mut before = current_nvm();
+        let mut raw = before.clone();
+        let archive = current_archive(&raw);
+        for b in [0x00, 0xff] {
+            before[0x6a8..0x6c0].fill(b);
+            let plan =
+                plan_restore(&archive, &raw, ProfileId::Main, &archive.source, &before).unwrap();
+            assert!(plan.steps().is_empty());
+            assert_eq!(plan.expected_nvm(), before);
+        }
+        raw[0x6a8..0x6c0].copy_from_slice(&QmkSettings::default().encode());
+        assert!(current_settings(&raw).is_err());
+        assert!(plan_restore(&archive, &raw, ProfileId::Main, &archive.source, &raw).is_err());
     }
     #[test]
-    fn historical_source_without_combo_never_interprets_reserved_bytes_or_clears_target() {
-        let h = &historical_settings_identities()[0];
-        assert!(!h.combos);
-        let from = ImageIdentity {
-            ihx_sha256: h.ihx_sha256.into(),
-            code_sha256: h.code_sha256.into(),
-            definition_sha256: DEFINITION_SHA.into(),
-            schema: h.nvm_schema,
-        };
-        let mut raw = nvm(0x082002);
-        raw[0x658..0x6a8].fill(0xa5); // Captured evidence, never a Combo record.
-        let mut saved = archive(&nvm(0x082002), from.clone(), ProfileId::Main);
-        saved.manifest["files"]["saved-nvm.bin"]["sha256"] = json!(sha256(&raw));
-        saved.settings =
-            settings_from_nvm(&raw, &rgb_wire(&raw[24..32], false).unwrap(), false).unwrap();
-        assert!(saved.settings.get("combos").is_none());
-        let target = identity(ProfileId::Main).unwrap();
-        let mut before = nvm(SCHEMA);
-        let plan = plan_restore(&saved, &raw, ProfileId::Main, &target, &before).unwrap();
-        assert_eq!(plan.expected_nvm(), before);
-        before[0x658..0x65c].copy_from_slice(&[4, 0, 5, 0]);
-        before[0x660..0x662].copy_from_slice(&[6, 0]);
-        let snapshot = before.clone();
-        assert!(
-            plan_restore(&saved, &raw, ProfileId::Main, &target, &before)
-                .unwrap_err()
-                .contains("preserve existing nonempty Combos")
-        );
-        assert_eq!(before, snapshot);
-        assert!(migrate_schema02_to03(&raw, &from, ProfileId::Main, &target)
-            .unwrap_err()
-            .contains("reserved Combo"));
-        raw[0x658..0x6a8].fill(0);
-        assert!(migrate_schema02_to03(&raw, &from, ProfileId::Main, &target).is_ok());
+    fn current_direct_palette_is_separate_and_reactive_is_mode_six() {
+        let before = current_nvm();
+        for (saved, ok) in [(5, false), (6, true)] {
+            let mut raw = before.clone();
+            raw[24] = (saved << 2) | 1;
+            let source = current_archive(&raw);
+            let result = plan_restore(&source, &raw, ProfileId::Main, &source.source, &before);
+            assert_eq!(result.is_ok(), ok);
+            if let Ok(plan) = result {
+                assert_eq!(plan.expected_nvm(), raw);
+            }
+        }
     }
     #[test]
     fn read_only_restore_refuses_before_transport_and_callbacks() {

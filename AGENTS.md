@@ -73,9 +73,9 @@ Follow the host's RTK instructions when available. Prefix shell commands with
   error uploads. Cloud features are optional, opt-in and never include OEM data.
 - Coordinate firmware, companion and help releases by exact version and image
   identity. CI without hardware does not prove flashing, retention or input.
-- During beta, require firmware backward compatibility only with the immediately
-  preceding build, keeping its CODE budget bounded. Match companion firmware
-  support to that release policy; do not extend it back to alpha.
+- For beta.6, support only the pinned single main build. Do not select or
+  migrate from previous profiles, images, projects or backups. Historical
+  catalogs are test inputs only. The firmware repository controls its release.
 - Companion releases include Linux and Windows x86_64/arm64, macOS x86_64/arm64,
   SHA256 and matching EN/RU installation instructions. Do not add legacy 32-bit
   targets. These application targets do not change firmware installer policy.

@@ -78,7 +78,7 @@ impl KeycodePicker {
     }
 
     /// Recompute cached search results when the query or the searchable
-    /// picker state changed (device data, slot names, language...).
+    /// picker state changed, including its destination and composition phase.
     pub(super) fn refresh_vial_search_results(&mut self) {
         let query = normalized_query(&self.search.query);
         let fingerprint = self.row_fingerprint();
@@ -227,10 +227,12 @@ mod tests {
     #[test]
     fn collects_matches_across_keycodes_and_macro_names() {
         let mut picker = KeycodePicker {
+            supports_macro: true,
             macro_count: 2,
             macro_names: vec!["Email signature".into(), String::new()],
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
 
         search(&mut picker, "email");
         assert!(results_contain(&picker, 0x7700));
@@ -249,23 +251,29 @@ mod tests {
             language: crate::i18n::Language::English,
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
         let basic_heading = picker.tab_heading(KeycodeTab::Basic).unwrap();
         let results = search(&mut picker, "standard keyboard layout");
-        assert!(!results.is_empty());
-        assert!(results.iter().all(|row| row.tab == KeycodeTab::Basic));
-        assert!(results.iter().all(|row| row.section.is_empty()));
-        assert!(results
-            .iter()
-            .all(|row| row.matches("standard keyboard layout", Some(basic_heading))));
+        assert!(results.iter().any(|row| row.tab == KeycodeTab::Basic));
+        assert!(results.iter().any(|row| row.tab == KeycodeTab::Special));
+        for row in results {
+            match row.tab {
+                KeycodeTab::Basic => assert!(row.section.is_empty()),
+                // The supplemental non-grid Basic keys use the same heading.
+                KeycodeTab::Special => assert_eq!(row.section, basic_heading),
+                _ => panic!("unexpected search result: {row:?}"),
+            }
+        }
     }
 
     #[test]
     fn every_row_of_every_visible_tab_is_indexed() {
         let mut picker = KeycodePicker {
             supports_rmk_native_key_actions: true,
+            supports_universal_numero: false,
             supports_universal_symbols: true,
             supports_universal_russian_letters: true,
-            rmk_native_key_actions_allowed_for_target: true,
+            supports_extended_russian_letters: false,
             custom_keycodes: vec![
                 (
                     "BT0".into(),
@@ -280,9 +288,12 @@ mod tests {
                     0x7E01,
                 ),
             ],
+            supports_tap_dance: true,
             tap_dance_entries: vec![TapDanceEntry::default(); 2],
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        picker.set_native_endpoint_permission(true);
         let corpus = picker.search_rows();
         for tab in picker.visible_vial_tabs() {
             for row in picker.tab_rows(tab) {
@@ -296,15 +307,18 @@ mod tests {
     }
 
     #[test]
-    fn finds_rows_the_static_keycode_table_does_not_know() {
+    fn finds_catalog_and_builder_rows_with_reported_capabilities() {
         let mut picker = KeycodePicker {
-            language: crate::i18n::Language::English,
+            supports_rgb: true,
+            lighting_backend: crate::action_support::LightingBackend::BacklightRgbLight,
+            layer_count: 4,
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
 
-        // RGB tab rows are hardcoded keycodes.
+        // The curated RGB rows resolve identities from the shared catalog.
         let results = search(&mut picker, "backlight");
-        let toggle = hit(&results, PickerAction::Assign(KeyBinding::Vial(0x7800)))
+        let toggle = hit(&results, PickerAction::Assign(KeyBinding::Vial(0x7802)))
             .expect("backlight toggle should be searchable");
         assert_eq!(toggle.tab, KeycodeTab::Rgb);
         assert_eq!(
@@ -312,9 +326,9 @@ mod tests {
             special_section(&picker, "key_picker_text.backlight")
         );
         assert!(
-            results_contain(&picker, 0x7A00) || {
+            results_contain(&picker, 0x7820) || {
                 search(&mut picker, "rgb lighting");
-                results_contain(&picker, 0x7A00)
+                results_contain(&picker, 0x7820)
             }
         );
 
@@ -341,10 +355,18 @@ mod tests {
 
     #[test]
     fn results_keep_the_home_tab_and_section_users_see() {
+        use crate::firmware_action_evidence::{FirmwareActionEvidence, QmkOptionalAction};
+        let mut reply = [0; 32];
+        reply[4..10].copy_from_slice(b"QMAF\x01\x04");
+        reply[10] = QmkOptionalAction::SpaceCadet as u8;
         let mut picker = KeycodePicker {
             supports_mouse_keys: false,
+            action_firmware: crate::action_support::FirmwareFamily::Qmk,
+            action_evidence: FirmwareActionEvidence::from_vial_dynamic_entries(&reply),
+            magic_keycodes: 1,
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
 
         // Two different "Stop" keys stay apart by their QMK names but share
         // the section they are shown in.
@@ -403,6 +425,7 @@ mod tests {
     #[test]
     fn a_key_shown_on_two_tabs_is_listed_once_under_the_first() {
         let mut picker = KeycodePicker::default();
+        picker.open_full_key_picker(KeycodeTab::Basic);
         let results = search(&mut picker, "shift");
         let shifts: Vec<&PickerRow> = results
             .iter()
@@ -416,10 +439,12 @@ mod tests {
     fn results_follow_device_data_loaded_after_the_query() {
         // Macro names arrive with the deferred device load.
         let mut picker = KeycodePicker {
+            supports_macro: true,
             macro_count: 0,
             macro_names: Vec::new(),
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
         assert!(search(&mut picker, "signature").is_empty());
         picker.macro_count = 1;
         picker.macro_names = vec!["Email signature".into()];
@@ -438,6 +463,7 @@ mod tests {
         assert!(results_contain(&picker, 0x7E01));
 
         // A Tap Dance renamed in its editor is found by the new name.
+        picker.supports_tap_dance = true;
         picker.tap_dance_entries = vec![TapDanceEntry::default()];
         picker.tap_dance_names = vec![String::new()];
         assert!(search(&mut picker, "wave").is_empty());
@@ -452,6 +478,7 @@ mod tests {
             language: crate::i18n::Language::English,
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
         assert!(search(&mut picker, "нампад").is_empty());
         picker.language = crate::i18n::Language::Russian;
         picker.refresh_vial_search_results();
@@ -468,15 +495,17 @@ mod tests {
         use egui_kittest::kittest::Queryable;
 
         let mut picker = KeycodePicker {
-            open: true,
             language: crate::i18n::Language::English,
+            supports_macro: true,
             macro_count: 1,
             macro_names: vec![String::new()],
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
         picker.search.query = "signature".into();
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::vec2(1_400.0, 1_000.0))
+            .allow_missing_glyphs()
             .build_ui_state(
                 |ui, picker: &mut KeycodePicker| {
                     picker.show(
@@ -506,12 +535,15 @@ mod tests {
     #[test]
     fn finds_universal_symbols_when_firmware_supports_them() {
         let mut picker = KeycodePicker {
+            supports_universal_numero: false,
             supports_universal_symbols: true,
             supports_rmk_native_key_actions: true,
-            rmk_native_key_actions_allowed_for_target: true,
             supports_universal_russian_letters: true,
+            supports_extended_russian_letters: false,
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        picker.set_native_endpoint_permission(true);
         let results = search(&mut picker, "universal");
         let sync = crate::universal_symbols::binding(crate::universal_symbols::USER_SYNC);
         let ru_letter =
@@ -528,24 +560,59 @@ mod tests {
 
         // Without RMK actions allowed for the target, universal entries vanish.
         let mut gated = KeycodePicker {
+            supports_universal_numero: false,
             supports_universal_symbols: true,
             supports_rmk_native_key_actions: true,
-            rmk_native_key_actions_allowed_for_target: false,
             ..Default::default()
         };
+        gated.open_full_key_picker(KeycodeTab::Basic);
+        gated.set_native_endpoint_permission(false);
         let results = search(&mut gated, "universal");
         assert!(hit(&results, PickerAction::Assign(sync)).is_none());
     }
 
     #[test]
+    fn search_cache_follows_destination_and_pending_phase() {
+        let mut picker = KeycodePicker::default();
+        picker.open_full_key_picker(KeycodeTab::Basic);
+        assert!(!search(&mut picker, "kc_lctrl").is_empty());
+        let fingerprint = picker.row_fingerprint();
+        picker.set_assignment_target(BindingTarget::OverrideTrigger);
+        assert_ne!(fingerprint, picker.row_fingerprint());
+        picker.search.query = "kc_lctrl".into();
+        picker.refresh_vial_search_results();
+        assert!(!results_contain(&picker, 0x00E0));
+        assert!(picker.search.results().iter().all(|row| {
+            picker.picker_action_in_context(row.action) == Some(row.action)
+                && row.secondary.is_none_or(|action| picker.picker_action_in_context(action) == Some(action))
+        }));
+
+        picker.set_assignment_target(BindingTarget::Key);
+        picker.search.query = "mo".into();
+        picker.layer_count = 4;
+        picker.refresh_vial_search_results();
+        assert!(hit(picker.search.results(), PickerAction::PickLayer(0x5220)).is_some());
+        let fingerprint = picker.row_fingerprint();
+        assert!(picker.begin_picker_phase(PickerPhase::ModifierKey { base: 0x0100 }));
+        assert_ne!(fingerprint, picker.row_fingerprint());
+        assert!(picker.search.query.is_empty(), "the builder query must not hide follow-up keys");
+        picker.search.query = "mo".into();
+        picker.refresh_vial_search_results();
+        assert!(hit(picker.search.results(), PickerAction::PickLayer(0x5220)).is_none());
+    }
+
+    #[test]
     fn finds_special_captions_and_slot_entries() {
         let mut picker = KeycodePicker {
+            supports_macro: true,
             macro_count: 1,
             macro_names: vec![String::new()],
+            supports_tap_dance: true,
             tap_dance_entries: vec![TapDanceEntry::default(); 2],
             tap_dance_names: vec![String::new(), "Волна".into()],
             ..Default::default()
         };
+        picker.open_full_key_picker(KeycodeTab::Basic);
 
         search(&mut picker, "tap dan");
         assert!(results_contain(&picker, 0x5700));

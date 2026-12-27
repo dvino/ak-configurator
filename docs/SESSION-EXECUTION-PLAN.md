@@ -1,3 +1,5 @@
+> Historical record. For beta.6 see the [plan](PLAN.md), [status](STATUS.md) and [MCP](MCP.md).
+
 # Execution by independent sessions
 
 Status: future execution contracts, not implementation or device authorization. Date: 2026-11-01.

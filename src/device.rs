@@ -26,7 +26,16 @@ pub(crate) fn product_display_name(vendor_id: u16, product_id: u16, reported: &s
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Extract only a trailing advertised BT profile; never rewrite device identity.
+fn split_bluetooth_profile_name(name: &str) -> Option<(&str, &str)> {
+    let (model, profile) = name.trim().rsplit_once(char::is_whitespace)?;
+    let index = profile.strip_prefix("BT")?;
+    let model = model.trim_end();
+    (!model.is_empty() && !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((model, profile))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DeviceIdentity {
     vendor_id: u16,
     product_id: u16,
@@ -52,7 +61,7 @@ impl DeviceIdentity {
 
         serial_number.is_empty()
             && self.manufacturer == normalized_device_identity(&device.manufacturer)
-            && self.product_name == normalized_device_identity(&device.name)
+            && self.product_name == normalized_device_identity(device.storage_name())
     }
 }
 
@@ -76,11 +85,48 @@ pub struct Device {
     pub firmware: FirmwareProtocol,
 }
 
+fn describe_devices(devices: &[Device]) -> String {
+    let vial = devices
+        .iter()
+        .filter(|device| device.firmware == FirmwareProtocol::Vial)
+        .count();
+    let rynk = devices
+        .iter()
+        .filter(|device| device.firmware == FirmwareProtocol::Rynk)
+        .count();
+    match (vial, rynk) {
+        (0, 0) => "Found 0 device(s)".to_string(),
+        (_, 0) => format!("Found {vial} Vial device(s)"),
+        (0, _) => format!("Found {rynk} Rynk device(s)"),
+        (_, _) => format!("Found {vial} Vial and {rynk} Rynk device(s)"),
+    }
+}
+
 impl Device {
     /// Candidate model only. The connection checks the actual firmware CODE.
     pub(crate) fn is_ak820(&self) -> bool {
         crate::ak820::is_candidate(self.vendor_id, self.product_id)
             && !self.is_bluetooth_transport()
+    }
+    /// Explicit firmware product marker, never inferred from USB or shared PID alone.
+    pub(crate) fn is_named_k03_qube(&self) -> bool {
+        self.product_id == 0x0070 && self.named_classic_qube().is_some()
+    }
+    /// Firmware markers are board-scoped; standalone shares these product IDs.
+    pub(crate) fn classic_qube_names(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        let profile = self.classic_qube_profile()?;
+        Some((profile.caption, profile.storage, profile.asset?))
+    }
+    pub(crate) fn classic_qube_profile(&self) -> Option<&'static crate::qube_profile::QubeProfile> {
+        crate::qube_profile::classic_candidate(self.vendor_id, self.product_id, self.firmware, self.is_bluetooth_transport())
+    }
+    pub(crate) fn named_classic_qube(&self) -> Option<&'static str> {
+        self.classic_qube_profile().filter(|p| p.matches_caption(&self.name)).map(|p| p.caption)
+    }
+    /// Keep pre-rename user settings/cache namespaces, not transport diagnostics.
+    pub(crate) fn storage_name(&self) -> &str {
+        self.classic_qube_profile().filter(|p| p.matches_caption(&self.name))
+            .map_or(self.name.as_str(), |p| p.storage)
     }
     /// The dedicated customization page implements only these two protocols.
     /// Other LCD/OLED devices keep their definition-driven settings routes;
@@ -116,17 +162,18 @@ impl Device {
         {
             return true;
         }
-        // USB serials and Bluetooth addresses are unrelated namespaces, but
-        // Ergohaven's assigned product families are shared across transports.
-        // A display macropad and a different Ergohaven product therefore are
-        // proven distinct even when one endpoint is Bluetooth. This lets the
-        // macropad's already-open clock owner coexist with the selected board
-        // without weakening the conservative fallback for unknown products.
+        // USB serials and Bluetooth addresses are unrelated namespaces. Known
+        // Ergohaven product families, however, use the same assigned PID ranges
+        // on both transports. Distinct families may coexist; unknown products
+        // and two endpoints of the same family retain the conservative fallback.
         if self.vendor_id == ERGOHAVEN_VENDOR_ID
             && other.vendor_id == ERGOHAVEN_VENDOR_ID
             && self.product_id != 0
             && other.product_id != 0
-            && self.is_ergohaven_display_macropad() != other.is_ergohaven_display_macropad()
+            && ((self.is_ergohaven_display_macropad() != other.is_ergohaven_display_macropad())
+                || (self.is_ergohaven_sm62() != other.is_ergohaven_sm62())
+                || (self.is_ergohaven_phenom() != other.is_ergohaven_phenom())
+                || (self.is_k04_qube() != other.is_k04_qube()))
         {
             return false;
         }
@@ -333,7 +380,7 @@ impl Device {
             product_id: self.product_id,
             serial_number: normalized_device_identity(&self.serial_number),
             manufacturer: normalized_device_identity(&self.manufacturer),
-            product_name: normalized_device_identity(&self.name),
+            product_name: normalized_device_identity(self.storage_name()),
             bluetooth: self.is_bluetooth_transport(),
         }
     }
@@ -358,11 +405,33 @@ impl Device {
             self.product_id,
             self.manufacturer,
             self.serial_number,
-            self.name
+            self.storage_name()
         )
     }
 
+    /// K03 standalone and Qube share VID/PID and the USB product string.
+    /// Only the connected board's explicit model metadata qualifies this label;
+    /// USB transport, screen capabilities and six encoders alone do not.
+    pub(crate) fn definition_product_name(&self, definition: &serde_json::Value) -> Option<&'static str> {
+        // The release asset is also present on descriptor-sharing half boards.
+        // Display fields are advertised only by the actual Qube dongle.
+        let qube_display = definition.get("settings").and_then(serde_json::Value::as_array)
+            .is_some_and(|groups| groups.iter().any(|group| {
+                group.get("name").and_then(serde_json::Value::as_str) == Some("Qube display")
+                    && group.get("fields").and_then(serde_json::Value::as_array)
+                        .is_some_and(|fields| [336, 337, 338].into_iter().all(|id| {
+                            fields.iter().any(|field| field.get("qsid").and_then(serde_json::Value::as_u64) == Some(id))
+                        }))
+            }));
+        let (caption, _, asset) = self.classic_qube_names()?;
+        (qube_display
+            && definition.pointer("/firmware/name").and_then(serde_json::Value::as_str) == Some("RMK")
+            && definition.pointer("/entropy/firmwareUpdate/asset").and_then(serde_json::Value::as_str) == Some(asset))
+            .then_some(caption)
+    }
+
     pub fn display_name_with_transport(&self, display_name: &str) -> String {
+        if let Some(caption) = self.named_classic_qube() { return caption.to_owned(); }
         // Keep the firmware-reported model name for storage and device identity,
         // but expose the short product name requested by the desktop UI.
         if self.vendor_id == ERGOHAVEN_VENDOR_ID {
@@ -379,8 +448,19 @@ impl Device {
         // assigned VID/PID is the stable identity for both Macropad revisions.
         let display_name = display_name.trim();
         if self.is_bluetooth_transport() {
-            format!("{display_name} (Bluetooth)")
-        } else if self.is_k04_qube() {
+            let displayed = split_bluetooth_profile_name(display_name);
+            // Descriptor labels may omit a profile or retain an old one.
+            // Prefer the current advertised name without changing either source.
+            let reported = split_bluetooth_profile_name(&self.name);
+            if let Some((_, profile)) = reported.or(displayed) {
+                let model = displayed.map_or(display_name, |(model, _)| model);
+                format!("{model} ({profile})")
+            } else {
+                format!("{display_name} (Bluetooth)")
+            }
+        } else if self.is_k04_qube()
+            || self.classic_qube_names().is_some_and(|(caption, _, _)| display_name == caption)
+        {
             display_name.to_owned()
         } else {
             format!("{display_name} (USB)")
@@ -392,8 +472,60 @@ impl Device {
             && ERGOHAVEN_DISPLAY_MACROPAD_PRODUCT_IDS.contains(&self.product_id)
     }
 
+    pub(crate) fn application_layout_protocol_version(&self) -> Option<u8> {
+        if self.firmware != FirmwareProtocol::Vial { return None; }
+        if self.is_ergohaven_sm62() { Some(8) }
+        else if self.is_ergohaven_display_macropad() { Some(7) }
+        else if self.is_ergohaven_phenom() { Some(9) }
+        else { None }
+    }
+
+    pub(crate) fn sm62_host_rule_key(&self) -> Option<String> {
+        if !self.is_ergohaven_sm62() || self.firmware != FirmwareProtocol::Vial
+            || self.is_bluetooth_transport() {
+            return None;
+        }
+        // SM62 retains Vial GUI's magic prefix before the RP2040 hardware ID.
+        // Also accept the historical bare hardware format, with the same key.
+        // RP2040 firmware formats hardware_id_t as 32 hex digits:
+        // the flash's eight-byte unique ID followed by eight zero bytes.
+        // This is a half identity, NOT pair identity or HID authorization.
+        let serial = self.serial_number.trim().to_ascii_uppercase();
+        let serial = serial.strip_prefix("VIAL:F64C2B3C:").unwrap_or(&serial);
+        if serial.len() != 32 || !serial.bytes().all(|b| b.is_ascii_hexdigit())
+            || &serial[16..] != "0000000000000000"
+            || serial[..16].bytes().all(|b| b == b'0')
+            || serial[..16].bytes().all(|b| b == b'F') {
+            return None;
+        }
+        Some(format!("sm62-half-v1:{:04x}:{:04x}:{serial}", self.vendor_id, self.product_id))
+    }
+
+    pub(crate) fn application_layout_storage_key(&self, key: String) -> String {
+        if self.is_ergohaven_phenom() {
+            format!("{key}-phenom-{:04x}", self.product_id)
+        } else if self.is_ergohaven_sm62() {
+            // SM62's Vial UID and factory serial identify a model, not a unit.
+            // Scope cached drafts to the actual OS enumeration. This is a cache
+            // namespace only, never permission to skip device readback.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return crate::qmk_hid_host::sm62_owner_library_key(&key, &self.instance_token);
+            }
+            #[cfg(target_arch = "wasm32")]
+            { format!("{key}-sm62") }
+        }
+        else if self.is_ergohaven_display_macropad() && !self.is_m4cr0pad_v3() {
+            format!("{key}-m4cr0pad-v2")
+        } else { key }
+    }
+
     pub(crate) fn is_ergohaven_sm62(&self) -> bool {
         self.vendor_id == ERGOHAVEN_VENDOR_ID && self.product_id == SM62_PRODUCT_ID
+    }
+
+    pub(crate) fn is_ergohaven_phenom(&self) -> bool {
+        self.vendor_id == ERGOHAVEN_VENDOR_ID && matches!(self.product_id, 0x0052..=0x0054)
     }
 
     pub(crate) fn is_m4cr0pad_v3(&self) -> bool {
@@ -403,6 +535,63 @@ impl Device {
     fn is_k04_qube(&self) -> bool {
         self.vendor_id == ERGOHAVEN_VENDOR_ID
             && (K04_QUBE_PRODUCT_ID_START..=K04_QUBE_PRODUCT_ID_END).contains(&self.product_id)
+    }
+
+    /// The published standalone builds have a left central and a right
+    /// peripheral. On BLE the OS may omit modalias IDs; in that case use
+    /// the IDs in the board's own definition, not the advertised name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_k04_standalone(&self, definition: &serde_json::Value) -> bool {
+        Self::k04_series_definition_product(definition).is_some_and(|product| {
+            matches!(product, 0x0074..=0x0076)
+                && (self.vendor_id == 0 || self.vendor_id == ERGOHAVEN_VENDOR_ID)
+                && (self.product_id == 0 || self.product_id == product)
+        })
+    }
+
+    pub(crate) fn k04_series_definition_product(definition: &serde_json::Value) -> Option<u16> {
+        let definition_id = |key| {
+            let value = definition.get(key)?;
+            if let Some(raw) = value.as_str() {
+                u16::from_str_radix(raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"))?, 16).ok()
+            } else {
+                u16::try_from(value.as_u64()?).ok()
+            }
+        };
+        let vendor = definition_id("vendorId")?;
+        let product = definition_id("productId")?;
+        (vendor == ERGOHAVEN_VENDOR_ID && matches!(product, 0x0071..=0x0076)).then_some(product)
+    }
+
+    /// A Rynk board as its bus describes it; `path` is the link's id.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_rynk_board(board: crate::rynk::transport::FoundBoard) -> Self {
+        Self {
+            name: board
+                .product
+                .unwrap_or_else(|| "Unknown Keyboard".to_owned()),
+            vendor_id: board.vendor_id,
+            product_id: board.product_id,
+            manufacturer: board.manufacturer.unwrap_or_default(),
+            serial_number: board.serial.unwrap_or_default(),
+            bus_type: if board.bluetooth { "Bluetooth" } else { "Usb" }.to_owned(),
+            path: board.id.0,
+            instance_token: String::new(),
+            firmware: FirmwareProtocol::Rynk,
+        }
+    }
+}
+
+/// Rynk boards a scan found. Finding them opens nothing, so the USB-only scan
+/// may take the USB ones too.
+#[cfg(not(target_arch = "wasm32"))]
+fn rynk_devices(found: std::io::Result<Vec<crate::rynk::transport::FoundBoard>>) -> Vec<Device> {
+    match found {
+        Ok(boards) => boards.into_iter().map(Device::from_rynk_board).collect(),
+        Err(error) => {
+            log::warn!("Rynk scan failed: {error}");
+            Vec::new()
+        }
     }
 }
 
@@ -659,7 +848,7 @@ impl DeviceManager {
             }
         }
 
-        log::info!("Found {} Vial device(s)", self.devices.len());
+        log::info!("{}", describe_devices(&self.devices));
     }
 
     #[cfg(all(test, not(target_os = "macos")))]
@@ -669,7 +858,7 @@ impl DeviceManager {
 
     pub fn replace_devices(&mut self, devices: Vec<Device>) {
         self.devices = devices;
-        log::info!("Found {} Vial device(s)", self.devices.len());
+        log::info!("{}", describe_devices(&self.devices));
     }
 
     pub fn devices(&self) -> &[Device] {
@@ -737,9 +926,27 @@ fn merge_bluez_vial_devices(devices: &mut Vec<Device>, bluez_devices: Vec<Device
     }
 }
 
+/// A Rynk board over Bluetooth also shows HID endpoints a Vial scan may take
+/// for its own, and the board speaks no Vial on any of them: its Rynk entry
+/// is the only one listed.
+#[cfg(target_os = "linux")]
+fn drop_vial_twins_of_rynk_boards(devices: &mut Vec<Device>, rynk: &[Device]) {
+    let addresses: Vec<String> = rynk
+        .iter()
+        .filter(|board| board.is_bluetooth_transport())
+        .map(|board| normalized_bluetooth_identity(&board.serial_number))
+        .filter(|address| !address.is_empty())
+        .collect();
+    devices.retain(|device| {
+        !device.is_bluetooth_transport()
+            || !addresses.contains(&normalized_bluetooth_identity(&device.serial_number))
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("device_usb_identity_tests.rs");
 
     #[test]
     fn ordinary_device_manager_construction_is_empty_in_tests() {
@@ -794,6 +1001,26 @@ mod tests {
         assert!(b.may_share_physical_device(&a));
         b.name = "Not identity evidence".into();
         assert!(a.may_share_physical_device(&b));
+    }
+
+    #[test]
+    fn known_ergohaven_product_families_do_not_overlap_across_transports() {
+        for left_pid in [0x0041, 0x0052, 0x0071, 0x00b2] {
+            for right_pid in [0x0041, 0x0052, 0x0071, 0x00b2] {
+                let mut usb = test_device("Usb", "usb-endpoint");
+                usb.vendor_id = ERGOHAVEN_VENDOR_ID;
+                usb.product_id = left_pid;
+                usb.serial_number = "vial:f64c2b3c".into();
+                let mut bluetooth = test_device("Bluetooth", "bluetooth-endpoint");
+                bluetooth.vendor_id = ERGOHAVEN_VENDOR_ID;
+                bluetooth.product_id = right_pid;
+                bluetooth.serial_number = "AA:BB:CC:DD:EE:FF".into();
+                assert_eq!(usb.may_share_physical_device(&bluetooth), left_pid == right_pid);
+                assert_eq!(bluetooth.may_share_physical_device(&usb), left_pid == right_pid);
+                bluetooth.path = usb.path.clone();
+                assert!(usb.may_share_physical_device(&bluetooth));
+            }
+        }
     }
 
     #[test]
@@ -1070,6 +1297,36 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_profile_labels_preserve_reported_identity() {
+        let mut device = test_device("Bluetooth", "/dev/hidraw7");
+        for (reported, label, expected) in [
+            ("K:04 BT0", "K:04 BT0", "K:04 (BT0)"),
+            ("K:04 BT1", "K:04 BT1", "K:04 (BT1)"),
+            ("K:04 BT10", "K:04 BT10", "K:04 (BT10)"),
+            ("K:04 BT0", "K:04", "K:04 (BT0)"),
+            ("K:04 BT1", "K:04 BT0", "K:04 (BT1)"),
+            ("Other keyboard", "Custom model BT2", "Custom model (BT2)"),
+            (" K:04\tBT0 ", " K:04\tBT0 ", "K:04 (BT0)"),
+        ] {
+            device.name = reported.to_owned();
+            let identity = device.stable_identity();
+            let cache_key = device.display_name_cache_key();
+            assert_eq!(device.display_name_with_transport(label), expected);
+            assert_eq!(device.name, reported);
+            assert_eq!(device.stable_identity(), identity);
+            assert_eq!(device.display_name_cache_key(), cache_key);
+        }
+        for name in ["K:04", "K:04 BT", "K:04 XBT0", "K:04 BTeam", "K:04 BT0 Custom"] {
+            device.name = name.to_owned();
+            assert_eq!(device.display_name_with_transport(name), format!("{name} (Bluetooth)"));
+        }
+        device.bus_type = "Usb".to_owned();
+        device.path = "/dev/hidraw7".to_owned();
+        device.name = "K:04 BT0".to_owned();
+        assert_eq!(device.display_name_with_transport(&device.name), "K:04 BT0 (USB)");
+    }
+
+    #[test]
     fn bluetooth_identity_survives_hid_path_changes() {
         let mut before = test_device("Bluetooth", "/dev/hidraw4");
         before.serial_number = "C6:9E:29:C4:F4:C7".to_owned();
@@ -1120,6 +1377,41 @@ mod tests {
         assert_eq!(
             normalized_bluetooth_identity("AA:BB:CC:DD:EE:FF"),
             normalized_bluetooth_identity("aa-bb-cc-dd-ee-ff")
+        );
+    }
+
+    /// K:04 Mini on Rynk over Bluetooth: its Rynk-over-HID service passes for
+    /// a Vial one, so the board was listed twice.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rynk_board_over_bluetooth_is_listed_once() {
+        let mut rynk = test_device("Bluetooth", "ble:C6:57:73:4E:6B:51");
+        rynk.serial_number = "C6:57:73:4E:6B:51".to_owned();
+        rynk.firmware = FirmwareProtocol::Rynk;
+        let mut gatt_twin = test_device(
+            "Bluetooth",
+            "bluez-gatt:/org/bluez/hci0/dev_C6_57_73_4E_6B_51/service0033",
+        );
+        gatt_twin.serial_number = "C6:57:73:4E:6B:51".to_owned();
+        let mut hidraw_twin = test_device("Bluetooth", "/dev/hidraw2");
+        hidraw_twin.serial_number = "c6:57:73:4e:6b:51".to_owned();
+        let mut other = test_device(
+            "Bluetooth",
+            "bluez-gatt:/org/bluez/hci0/dev_C6_9E_29_C4_F4_C7/service002a",
+        );
+        other.serial_number = "C6:9E:29:C4:F4:C7".to_owned();
+        let usb = test_device("Usb", "/dev/hidraw0");
+        let mut devices = vec![gatt_twin, hidraw_twin, other, usb];
+
+        drop_vial_twins_of_rynk_boards(&mut devices, std::slice::from_ref(&rynk));
+
+        let paths: Vec<&str> = devices.iter().map(|device| device.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "bluez-gatt:/org/bluez/hci0/dev_C6_9E_29_C4_F4_C7/service002a",
+                "/dev/hidraw0",
+            ]
         );
     }
 

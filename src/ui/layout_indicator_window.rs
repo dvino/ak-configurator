@@ -33,8 +33,8 @@ fn sticky_layout_visuals(dark: bool) -> egui::Visuals {
 #[cfg(target_os = "windows")]
 fn set_windows_window_opacity_by_title(title: &str, opacity: f32) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE,
-        LWA_ALPHA, WS_EX_LAYERED,
+        FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, WS_EX_LAYERED,
     };
 
     let opacity = clamp_sticky_layout_opacity(opacity);
@@ -214,7 +214,7 @@ fn draw_sticky_layout_transparency_dropdown(
             (OPACITY_VALUES[selected_idx] * 100.0).round() as i32
         )
     };
-    let dropdown_id = ui.id().with("sticky_layout_transparency_dropdown");
+    let dropdown_id = ui.scope_id().with("sticky_layout_transparency_dropdown");
     let width = 136.0;
     let dropdown_resp = crate::ui_style::modern_dropdown_button_sized(
         ui,
@@ -446,7 +446,7 @@ fn sticky_layout_should_bring_window_forward(
 impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn poll_sticky_layout_background(&mut self, ctx: &egui::Context) {
-        if !self.app_settings.sticky_layout_window || self.is_vial_locked() {
+        if !self.app_settings.sticky_layout_window || self.is_matrix_locked() {
             return;
         }
 
@@ -538,7 +538,7 @@ impl EntropyApp {
         if self.app_settings.sticky_layout_window {
             self.app_settings.sticky_layout_window = false;
             self.pending_layout_indicator_open_after_unlock = false;
-        } else if self.is_vial_locked() {
+        } else if self.is_matrix_locked() {
             self.defer_sticky_layout_until_unlock();
             return;
         } else {
@@ -554,7 +554,7 @@ impl EntropyApp {
         self.unlock_open = true;
         self.status_msg = crate::i18n::tr_catalog(
             self.app_settings.language,
-            "matrix_tester.keyboard_is_locked_unlock_it_to_use_matrix_tester",
+            "ui.sticky_layout_window_unlock",
         )
         .into();
     }
@@ -572,7 +572,7 @@ impl EntropyApp {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        if self.is_vial_locked() {
+        if self.is_matrix_locked() {
             self.defer_sticky_layout_until_unlock();
             save_app_settings(&self.app_settings);
             return;
@@ -864,12 +864,12 @@ impl EntropyApp {
                     );
                     let title_drag_response = ui.interact(
                         title_drag_rect,
-                        ui.id().with("sticky_layout_window_title_drag"),
+                        ui.scope_id().with("sticky_layout_window_title_drag"),
                         Sense::click_and_drag(),
                     );
                     let footer_drag_response = ui.interact(
                         footer_drag_rect,
-                        ui.id().with("sticky_layout_window_footer_drag"),
+                        ui.scope_id().with("sticky_layout_window_footer_drag"),
                         Sense::click_and_drag(),
                     );
                     if title_drag_response.drag_started() || footer_drag_response.drag_started() {
@@ -937,7 +937,13 @@ impl EntropyApp {
                     );
                     crate::ui_style::allocate_ui_at_rect(ui, theme_rect, |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            draw_theme_selector_labels(ui, lang, &mut sticky_dark_mode, true);
+                            use egui::ThemePreference::{Dark, Light};
+                            let selected = if sticky_dark_mode { Dark } else { Light };
+                            if let Some(preference) = draw_theme_selector_labels(
+                                ui, lang, selected, sticky_dark_mode, &[Dark, Light],
+                            ) {
+                                sticky_dark_mode = preference == Dark;
+                            }
                         });
                     });
 
@@ -948,7 +954,7 @@ impl EntropyApp {
                         );
                         let resize_resp = ui.interact(
                             resize_rect,
-                            ui.id().with("sticky_layout_resize_grip"),
+                            ui.scope_id().with("sticky_layout_resize_grip"),
                             Sense::click_and_drag(),
                         );
                         if resize_resp.hovered() || resize_resp.dragged() {
@@ -992,7 +998,7 @@ impl EntropyApp {
                 } else {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE.fill(app_panel_fill(dark)))
-                        .show_inside(viewport_ui, |ui| {
+                        .show(viewport_ui, |ui| {
                             draw_contents(ui, &mut should_close);
                         });
                 }
@@ -1059,7 +1065,9 @@ mod tests {
         );
         app.vial_unlocked = Some(false);
 
+        app.app_settings.language = crate::i18n::Language::English;
         app.toggle_sticky_layout_window();
+        assert!(app.status_msg.contains("active layer window"));
         assert!(app.unlock_open);
         assert!(app.pending_layout_indicator_open_after_unlock);
         assert!(!app.app_settings.sticky_layout_window);
@@ -1068,7 +1076,9 @@ mod tests {
         assert!(!app.pending_layout_indicator_open_after_unlock);
 
         app.app_settings.sticky_layout_window = true;
+        app.app_settings.language = crate::i18n::Language::Russian;
         app.defer_sticky_layout_until_unlock();
+        assert!(app.status_msg.contains("окно активного слоя"));
         assert!(app.unlock_open);
         assert!(app.pending_layout_indicator_open_after_unlock);
         assert!(!app.app_settings.sticky_layout_window);
@@ -1082,8 +1092,10 @@ mod tests {
         expected_level: egui::WindowLevel,
         expected_resizable: bool,
     ) {
-        let [egui::ViewportCommand::WindowLevel(level), egui::ViewportCommand::Resizable(resizable)] =
-            sticky_layout_pin_viewport_commands(always_on_top)
+        let [
+            egui::ViewportCommand::WindowLevel(level),
+            egui::ViewportCommand::Resizable(resizable),
+        ] = sticky_layout_pin_viewport_commands(always_on_top)
         else {
             panic!("pin transition must update window level and resizability");
         };
@@ -1105,9 +1117,10 @@ mod tests {
             app.app_settings.sticky_layout_always_on_top = always_on_top;
             app.vial_unlocked = Some(true);
 
-            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                app.draw_sticky_layout_window(ui.ctx());
-            });
+            let output =
+                crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.draw_sticky_layout_window(ui.ctx());
+                }));
             let viewport = output
                 .viewport_output
                 .get(&sticky_layout_viewport_id())

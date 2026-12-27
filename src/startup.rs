@@ -79,16 +79,18 @@ impl LaunchGate {
 
 pub(crate) struct StartupApp {
     launch_minimized: bool,
+    launch_device: Option<String>,
     gate: LaunchGate,
     logo: Option<egui::TextureHandle>,
     inner: Option<Box<dyn eframe::App>>,
 }
 
 impl StartupApp {
-    pub(crate) fn new(launch_minimized: bool) -> Self {
+    pub(crate) fn new(launch_minimized: bool, launch_device: Option<String>) -> Self {
         mark("window_creator");
         Self {
             launch_minimized,
+            launch_device,
             // Windows creates --minimized windows invisible. Eframe calls logic
             // there but skips ui; initialize the tray/restore handlers directly.
             // Visible launches still require a completed splash frame.
@@ -106,7 +108,7 @@ impl eframe::App for StartupApp {
         // callback and must initialize from logic to install tray/restore handlers.
         if self.gate.take_initialization(ctx.cumulative_frame_nr()) {
             mark("editor_initialization_started");
-            self.inner = Some(crate::initialize_gui(ctx, self.launch_minimized));
+            self.inner = Some(crate::initialize_gui(ctx, self.launch_minimized, self.launch_device.take()));
             mark("editor_initialization_finished");
             ctx.request_repaint();
         }
@@ -150,7 +152,7 @@ impl eframe::App for StartupApp {
                 egui::TextureOptions::LINEAR,
             )
         });
-        egui::CentralPanel::default().show_inside(root, |ui| {
+        egui::CentralPanel::default().show(root, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() - 320.0).max(0.0) * 0.5);
                 ui.add(egui::Image::new(&*texture).fit_to_exact_size(egui::vec2(200.0, 200.0)));

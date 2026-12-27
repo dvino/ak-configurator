@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Network-only interoperability test; imports the supplied original SDK unchanged."""
 import sys,subprocess,json,time,argparse,hashlib,pathlib
-p=argparse.ArgumentParser(description="Original OpenRGB Python SDK against the actual Rust bridge, localhost only; no USB. Compile scripts/openrgb_interop_probe.rs with rustc --edition=2021 --extern serde=... --extern serde_json=... -L dependency=... first. Supply an unmodified pinned jath03/openrgb-python checkout.")
+p=argparse.ArgumentParser(description="Original OpenRGB Python SDK against the actual Rust bridge, localhost only; no USB. Compile scripts/openrgb_interop_probe.rs with rustc --edition=2021 --extern serde=... --extern serde_json=... --extern anyhow=... --extern tempfile=... -L dependency=... first. Supply an unmodified pinned jath03/openrgb-python checkout.")
 p.add_argument("--probe",required=True,help="Compiled openrgb_interop_probe executable")
 p.add_argument("--sdk-source",required=True,help="Pinned upstream checkout containing openrgb/")
 args=p.parse_args()
