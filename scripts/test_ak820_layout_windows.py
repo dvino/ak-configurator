@@ -45,6 +45,7 @@ def user_api():
     bind("DispatchMessageW", ctypes.c_ssize_t, w.LPMSG)
     bind("SetForegroundWindow", w.BOOL, w.HWND)
     bind("GetForegroundWindow", w.HWND)
+    bind("GetWindowThreadProcessId", w.DWORD, w.HWND, w.LPDWORD)
     bind("GetKeyboardLayout", w.HANDLE, w.DWORD)
     bind("GetKeyboardLayoutList", w.INT, w.INT, ctypes.POINTER(w.HANDLE))
     bind("LoadKeyboardLayoutW", w.HANDLE, w.LPCWSTR, w.UINT)
@@ -68,6 +69,64 @@ def pump(api):
     while api.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):  # PM_REMOVE
         api.TranslateMessage(ctypes.byref(message))
         api.DispatchMessageW(ctypes.byref(message))
+
+
+def reference(api):
+    """Do not substitute the calling thread when the desktop has no foreground."""
+    window = api.GetForegroundWindow()
+    if not window:
+        return (None, None, None)
+    owner = api.GetWindowThreadProcessId(window, None)
+    layout = api.GetKeyboardLayout(owner) if owner else None
+    if not layout or api.GetForegroundWindow() != window:
+        return None
+    return (window, owner, layout & 0xFFFF)
+
+
+def check_initial(api, client, indicator):
+    # Some hosted workers have no interactive desktop. Verify the actual
+    # unavailable reply separately from the six explicit language changes.
+    before = reference(api)
+    if before is None or before[2] not in (None, 0x0409, 0x0419, 0x0407):
+        print("::notice::No stable reference for the initial language sample")
+        return
+    reply = call(client, "ak820_preferences", "input_language")
+    if reference(api) != before:
+        print("::notice::Foreground changed during the initial language sample")
+        return
+    expected = {0x0409: "en", 0x0419: "ru"}.get(before[2])
+    check_indicator_reply(reply, indicator, expected)
+    label = "no foreground window" if before[0] is None else expected or "unsupported"
+    print(f"Initial Windows sample matched MCP ({label})")
+
+
+def focus(api, window, peer, *, now=time.monotonic, pause=time.sleep):
+    # A newly created window on the other thread may still be activating.
+    # Pump both queues, allow the focus to settle and do not fight a different
+    # application for the foreground. No input simulation or forced focus.
+    until = now() + 2.5
+    next_request = None
+    current = None
+    steady = None
+    while now() < until:
+        pump(api)
+        current = api.GetForegroundWindow()
+        t = now()
+        if current == window:
+            if steady is None:
+                steady = t
+            if t - steady >= 0.08:
+                return
+        else:
+            steady = None
+            if next_request is None or ((not current or current == peer) and t >= next_request):
+                api.SetForegroundWindow(window)
+                next_request = t + 0.25
+        pause(0.01)
+    reason = ("no foreground window" if not current else
+              "the other test window remained active" if current == peer else
+              "focus did not settle on the test window")
+    raise Unavailable(f"Windows withheld focus ({reason})")
 
 
 @contextmanager
@@ -97,15 +156,9 @@ def editor(api, name, loaded):
                     continue
                 if item is None:
                     return
-                language, answer = item
+                language, peer, answer = item
                 try:
-                    api.SetForegroundWindow(window)
-                    until = time.monotonic() + 2
-                    while api.GetForegroundWindow() != window and time.monotonic() < until:
-                        pump(api)
-                        time.sleep(0.01)
-                    if api.GetForegroundWindow() != window:
-                        raise Unavailable("Windows withheld focus from the test window")
+                    focus(api, window, peer)
                     handle = api.LoadKeyboardLayoutW(f"{language:08X}", 1)  # KLF_ACTIVATE
                     if not handle:
                         raise Unavailable(f"Layout {language:04X} is unavailable")
@@ -125,13 +178,13 @@ def editor(api, name, loaded):
     try:
         window = ready.result(timeout=5)
 
-        def activate(language):
+        def activate(language, peer):
             result = Future()
-            work.put((language, result))
+            work.put((language, peer, result))
             result.result(timeout=6)
             return window, thread.native_id
 
-        yield activate
+        yield window, activate
     finally:
         work.put(None)
         thread.join(timeout=5)
@@ -146,15 +199,18 @@ def exercise(binary):
     client = Client(binary, VERSIONS[0], backend="hid", access="read-only")
     try:
         indicator = call(client, "ak820_preferences", "read")["indicator"]
+        check_initial(api, client, indicator)
         with editor(api, "AK test A", loaded) as a, editor(api, "AK test B", loaded) as b:
-            for select, language, code in ((a, 0x0409, "en"), (b, 0x0419, "ru"),
-                                           (a, 0x0409, "en"), (b, 0x0407, None),
-                                           (a, 0x0419, "ru"), (b, 0x0409, "en")):
-                window, owner = select(language)
+            # Start on the active test window whichever one Windows chose.
+            if api.GetForegroundWindow() == b[0]:
+                a, b = b, a
+            for language, code in ((0x0409, "en"), (0x0419, "ru"), (0x0409, "en"),
+                                   (0x0407, None), (0x0419, "ru"), (0x0409, "en")):
+                window, owner = a[1](language, b[0])
+                a, b = b, a
 
                 def verify_focus():
-                    handle = api.GetKeyboardLayout(owner)
-                    if api.GetForegroundWindow() != window or not handle or handle & 0xFFFF != language:
+                    if reference(api) != (window, owner, language):
                         raise Unavailable(f"Unstable foreground or unavailable layout {language:04X}")
 
                 verify_focus()
