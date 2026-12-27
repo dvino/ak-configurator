@@ -35,6 +35,10 @@ Scope covers the single wired AK820 beta.6 build, the Entropy 0.10.0 merge, desk
 
 Independent source reviews covered device identity, backup and restore, connection ownership, lighting, unlock, update and MCP. The checks above include later integration fixes. No reviewer used a physical keyboard.
 
+## Beta.1 publication review
+
+The draft notes could be read as allowing a keyboard update without transferring settings. The published text rules out all keyboard installation and updates in the app and includes reset in the unavailable actions. It also distinguishes the isolated demo from a normal launch for checking the input language. See the [package review and verification limits](session-evidence/BETA1-PUBLICATION.md).
+
 ## Integrated review
 
 Separate reviews of the integrated source, guides and evidence covered device policy, desktop behavior, MCP and packaging. The guide conflict above came from packaging review. Approval of a device operation and qualification on a physical keyboard are outside this review.

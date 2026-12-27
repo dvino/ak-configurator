@@ -4,11 +4,12 @@
 
 Откройте [страницу версии 0.1.0-beta.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1). Выберите систему и процессор. Для большинства компьютеров с Intel или AMD подойдёт `x86_64`. Для Mac с процессором Apple и компьютеров с Windows или Linux на ARM64 выберите `arm64`.
 
-| Система | Окончание имени файла |
-| --- | --- |
-| Windows | `windows-x86_64-setup.exe` или `windows-arm64-setup.exe`. Для переносной копии выберите `windows-x86_64.zip` или `windows-arm64.zip`. |
-| Linux | `linux-x86_64.tar.gz` или `linux-arm64.tar.gz` |
-| macOS | `macos-arm64.app.zip` или `macos-x86_64.app.zip` |
+| Система | Intel / AMD · x86_64 | ARM64 |
+| --- | --- | --- |
+| Windows · установщик | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe.sha256) | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe.sha256) |
+| Windows · переносная | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64.zip.sha256) | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64.zip.sha256) |
+| Linux | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-x86_64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-x86_64.tar.gz.sha256) | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-arm64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-arm64.tar.gz.sha256) |
+| macOS | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-x86_64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-x86_64.app.zip.sha256) | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-arm64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-arm64.app.zip.sha256) |
 
 Имена начинаются с `ak-configurator-0.1.0-beta.1-`. Скачайте **один пакет и его файл `.sha256`** в новую пустую папку. Сохраните исходные имена. Выполняйте команды из этой папки. При необходимости подставьте в пример свою архитектуру. При любой ошибке остановитесь. Контрольная сумма позволяет обнаружить повреждение файла. Подлинность издателя она не подтверждает.
 
@@ -91,6 +92,8 @@ open -n AK-Configurator.app --args --demo-ak820
 Для обычного запуска откройте `AK-Configurator.app`. Для установки в домашний каталог закройте приложение и выполните `sh ./install-user.sh` из распакованной папки. Скрипт установит программу в `~/Applications/AK-Configurator.app`. Для удаления этой копии выполните `sh ./uninstall-user.sh`.
 
 ## Первый запуск и обновления
+
+Чтобы проверить [язык ввода](DESKTOP.md#настроить-индикатор-языка), запустите приложение без параметра `--demo-ak820`. Проверить язык можно уже на экране подключения, даже без клавиатуры.
 
 Попробуйте основную раскладку, слой Fn, [подсветку](RGB-PLAN.md) и справку по **F1**. Устанавливать Python и CAVA отдельно не требуется. [MCP](MCP.md) запускается только по явной команде.
 

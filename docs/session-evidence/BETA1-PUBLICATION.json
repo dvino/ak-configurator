@@ -1,0 +1,585 @@
+{
+  "format": "ak-configurator-beta1-publication-1",
+  "release": {
+    "id": 499291840,
+    "tag": "v0.1.0-beta.1",
+    "url": "https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1",
+    "published_at": "2026-12-27T07:32:35Z",
+    "draft": false,
+    "prerelease": true
+  },
+  "source_commit": "36e253303e34d2d5ddb00729a3a1e9031a2cccff",
+  "source_tree": "43831898aa21f3faabe407f164f7e3899fa95581",
+  "keyboard_receipt_sha256": "e4b44639d8b9552860c4ce1ae2293b0f5b39118c0e847aac9235b323622e1412",
+  "checks": {
+    "ci_candidate_files_equal_to_aggregate": 34,
+    "regenerated_manifests_equal": 2,
+    "draft_assets": 37,
+    "published_assets": 37,
+    "anonymous_downloads_matching_local_bytes": 37,
+    "bytes": 271063891,
+    "physical_keyboard_tested": false
+  },
+  "ci": {
+    "desktop": {
+      "url": "https://github.com/dvino/ak-configurator/actions/runs/52063003811",
+      "attempt": 1,
+      "conclusion": "success",
+      "job_count": 9
+    },
+    "tag": {
+      "ref": "v0.1.0-beta.1",
+      "source_commit": "36e253303e34d2d5ddb00729a3a1e9031a2cccff",
+      "attempt": 1,
+      "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877",
+      "conclusion": "success",
+      "jobs": [
+        {
+          "id": 160998913201,
+          "name": "Validate candidate tag and source version",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160998913201",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999558661,
+          "name": "Build and test all six targets / Windows signing preflight (arm64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999558661",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999558712,
+          "name": "Build and test all six targets / Windows signing preflight (x64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999558712",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999751179,
+          "name": "Build and test all six targets / Build (windows-x86_64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999751179",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999751185,
+          "name": "Build and test all six targets / Build (macos-x86_64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999751185",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999751196,
+          "name": "Build and test all six targets / Build (windows-arm64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999751196",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999751209,
+          "name": "Build and test all six targets / Build (linux-arm64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999751209",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999751269,
+          "name": "Build and test all six targets / Build (macos-arm64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999751269",
+          "conclusion": "success"
+        },
+        {
+          "id": 160999751315,
+          "name": "Build and test all six targets / Build (linux-x86_64)",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/160999751315",
+          "conclusion": "success"
+        },
+        {
+          "id": 161017220560,
+          "name": "Build and test all six targets / Verify all six desktop candidates",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/161017220560",
+          "conclusion": "success"
+        },
+        {
+          "id": 161017968010,
+          "name": "Verify and retain all candidate packages",
+          "url": "https://github.com/dvino/ak-configurator/actions/runs/52068896877/job/161017968010",
+          "conclusion": "success"
+        }
+      ],
+      "platforms": [
+        {
+          "platform": "linux-arm64",
+          "job_id": 160999751209,
+          "rust_test_groups": [
+            {
+              "passed": 3318,
+              "failed": 0,
+              "ignored": 38,
+              "filtered_out": 0
+            },
+            {
+              "passed": 37,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3378
+            },
+            {
+              "passed": 1,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3414
+            },
+            {
+              "passed": 1,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3414
+            }
+          ],
+          "mcp_stdio_both": true,
+          "mcp_xkb": true,
+          "lighting_window_focus": true,
+          "private_audio": true,
+          "private_dbus": [
+            "KDE",
+            "GNOME",
+            "Other"
+          ]
+        },
+        {
+          "platform": "linux-x86_64",
+          "job_id": 160999751315,
+          "rust_test_groups": [
+            {
+              "passed": 3318,
+              "failed": 0,
+              "ignored": 38,
+              "filtered_out": 0
+            },
+            {
+              "passed": 37,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3378
+            },
+            {
+              "passed": 1,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3414
+            },
+            {
+              "passed": 1,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3414
+            }
+          ],
+          "mcp_stdio_both": true,
+          "mcp_xkb": true,
+          "lighting_window_focus": true,
+          "private_audio": true,
+          "private_dbus": [
+            "KDE",
+            "GNOME",
+            "Other"
+          ]
+        },
+        {
+          "platform": "macos-arm64",
+          "job_id": 160999751269,
+          "rust_test_groups": [
+            {
+              "passed": 2,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3106
+            },
+            {
+              "passed": 3,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3105
+            },
+            {
+              "passed": 3,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3105
+            }
+          ],
+          "input_languages": [
+            {
+              "protocol": "2025-11-25",
+              "language": "en"
+            },
+            {
+              "protocol": "2026-07-28",
+              "language": "en"
+            }
+          ]
+        },
+        {
+          "platform": "macos-x86_64",
+          "job_id": 160999751185,
+          "rust_test_groups": [
+            {
+              "passed": 2,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3106
+            },
+            {
+              "passed": 3,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3105
+            },
+            {
+              "passed": 3,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3105
+            }
+          ],
+          "input_languages": [
+            {
+              "protocol": "2025-11-25",
+              "language": "en"
+            },
+            {
+              "protocol": "2026-07-28",
+              "language": "en"
+            }
+          ]
+        },
+        {
+          "platform": "windows-arm64",
+          "job_id": 160999751196,
+          "rust_test_groups": [
+            {
+              "passed": 3047,
+              "failed": 0,
+              "ignored": 26,
+              "filtered_out": 0
+            },
+            {
+              "passed": 37,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3095
+            }
+          ],
+          "mcp_stdio_both": true,
+          "initial_sample": "en",
+          "foreground_samples": [],
+          "six_changes": false,
+          "focus_withheld": true
+        },
+        {
+          "platform": "windows-x86_64",
+          "job_id": 160999751179,
+          "rust_test_groups": [
+            {
+              "passed": 3047,
+              "failed": 0,
+              "ignored": 26,
+              "filtered_out": 0
+            },
+            {
+              "passed": 37,
+              "failed": 0,
+              "ignored": 0,
+              "filtered_out": 3095
+            }
+          ],
+          "mcp_stdio_both": true,
+          "initial_sample": "en",
+          "foreground_samples": [
+            "en",
+            "ru",
+            "en",
+            "unsupported",
+            "ru",
+            "en"
+          ],
+          "six_changes": true,
+          "focus_withheld": false
+        }
+      ]
+    },
+    "tag_artifacts": [
+      {
+        "id": 17962351038,
+        "name": "ak-configurator-release-candidate-0.1.0-beta.1",
+        "bytes": 268729295,
+        "sha256": "bf93cfb434e967d9662655870eb8aa92373b138b479bc1859051350d6186c5fa"
+      },
+      {
+        "id": 17961014235,
+        "name": "desktop-candidate-linux-arm64",
+        "bytes": 32226160,
+        "sha256": "fa71393cc14e000561fca5d91aba4a1ec243675018f607fb844f97f1a13f42ed"
+      },
+      {
+        "id": 17960224154,
+        "name": "desktop-candidate-linux-x86_64",
+        "bytes": 33303839,
+        "sha256": "421c9972bad6077b5f012311017b245a4d7d724ed06a9cbece6176402b475450"
+      },
+      {
+        "id": 17959659005,
+        "name": "desktop-candidate-macos-arm64",
+        "bytes": 36196867,
+        "sha256": "a2ca825881b4108667c52809d80ac8c554228060c4d9eef2934eea77174a9c70"
+      },
+      {
+        "id": 17961735704,
+        "name": "desktop-candidate-macos-x86_64",
+        "bytes": 37120600,
+        "sha256": "b24077ea101ece51f714efb3380095824787c9722577c40ff986681be1184770"
+      },
+      {
+        "id": 17961544197,
+        "name": "desktop-candidate-windows-arm64",
+        "bytes": 64006930,
+        "sha256": "7b17d68ca25000b97febff3b36977f93946302a2095e84317ad3ee71b0d1c906"
+      },
+      {
+        "id": 17960928903,
+        "name": "desktop-candidate-windows-x86_64",
+        "bytes": 65865541,
+        "sha256": "477fad078934fee13c441392f94dc7335b9acbe195fe34c074a769b345a52888"
+      }
+    ]
+  },
+  "packages": {
+    "linux-arm64": {
+      "application_sha256": "2544257e99fbbce61b6487ed9f502cfce6d475d835225e2da51eb425cca705d5",
+      "audio_helper_sha256": "77e70b5728386fd44175822ebc68d67a54e24580ddf6aa79684784d28311d134",
+      "checked_gui_actions": [
+        "native_tray",
+        "native_tray_host_loss",
+        "render_after_navigation",
+        "rgb_navigation",
+        "settings_navigation",
+        "window_launch"
+      ],
+      "archive": "ak-configurator-0.1.0-beta.1-linux-arm64.tar.gz",
+      "rendered_frames": 18
+    },
+    "linux-x86_64": {
+      "application_sha256": "40ad8e612053ae30c5658491b9c82149b9bf5bfe42d31162cf8273d42134c1c3",
+      "audio_helper_sha256": "2d480a43870334d0ac745d62487b5ad2dec47517df8f066ddaf92d1d9924dec5",
+      "checked_gui_actions": [
+        "native_tray",
+        "native_tray_host_loss",
+        "render_after_navigation",
+        "rgb_navigation",
+        "settings_navigation",
+        "window_launch"
+      ],
+      "archive": "ak-configurator-0.1.0-beta.1-linux-x86_64.tar.gz",
+      "rendered_frames": 18
+    },
+    "macos-arm64": {
+      "application_sha256": "3ee1349d4e37bbe9447a90b4e16b061af9c80b91c80bbd347635af5ce0b50def",
+      "audio_helper_sha256": "c2324f648ea6ac9c2f81c562c24b0fd6e00587f31943cb473dc3fff184713676",
+      "checked_gui_actions": [
+        "native_tray",
+        "render_after_navigation",
+        "rgb_navigation",
+        "settings_navigation",
+        "window_launch"
+      ],
+      "archive": "ak-configurator-0.1.0-beta.1-macos-arm64.app.zip",
+      "rendered_frames": 15
+    },
+    "macos-x86_64": {
+      "application_sha256": "6e3c9324056e411657559e48f0b1aed74c330bcd1c046b0065f78a174e2eef05",
+      "audio_helper_sha256": "d2d2e9254a11d489ada129351092f00922a29311a5ea8ac7650ac852ac892327",
+      "checked_gui_actions": [
+        "native_tray",
+        "render_after_navigation",
+        "rgb_navigation",
+        "settings_navigation",
+        "window_launch"
+      ],
+      "archive": "ak-configurator-0.1.0-beta.1-macos-x86_64.app.zip",
+      "rendered_frames": 15
+    },
+    "windows-arm64": {
+      "application_sha256": "9088997f031d52b790167e3ff201363048be7872ad1934877156c91221d2945e",
+      "audio_helper_sha256": "5b9f4a6fda46f2a5e56bcbe9e6fab344a2297032792d6bca9d8e998768606181",
+      "checked_gui_actions": [
+        "native_tray",
+        "render_after_navigation",
+        "rgb_navigation",
+        "settings_navigation",
+        "window_launch"
+      ],
+      "archive": "ak-configurator-0.1.0-beta.1-windows-arm64.zip",
+      "rendered_frames": 15,
+      "installer": "ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe"
+    },
+    "windows-x86_64": {
+      "application_sha256": "7314c92a93c7e2997f6c2a45cc440541f93e57d2025e7fcb89d793ca3e873952",
+      "audio_helper_sha256": "cfc5d0c7f51510b7fc85a20b190831e97b7ed0a8c50aa23c6d6135f734a63c5f",
+      "checked_gui_actions": [
+        "native_tray",
+        "render_after_navigation",
+        "rgb_navigation",
+        "settings_navigation",
+        "window_launch"
+      ],
+      "archive": "ak-configurator-0.1.0-beta.1-windows-x86_64.zip",
+      "rendered_frames": 15,
+      "installer": "ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe"
+    }
+  },
+  "assets": {
+    "SHA256SUMS": {
+      "sha256": "55c70885eb027434d117de6292b76c3fce4da50fea37eefc8032647f33df7740",
+      "size": 3977
+    },
+    "ak-configurator-0.1.0-beta.1-linux-arm64.tar.gz": {
+      "sha256": "289844a0b70ec92b9735db2bee96d0ce7d95170655417f45a9c1a65bdde45122",
+      "size": 32319175
+    },
+    "ak-configurator-0.1.0-beta.1-linux-arm64.tar.gz.sha256": {
+      "sha256": "cb39fe82f454190bdbf82c22734cfabb72aef6b5fb6209009fa495f7758b0068",
+      "size": 114
+    },
+    "ak-configurator-0.1.0-beta.1-linux-x86_64.tar.gz": {
+      "sha256": "bac67679147625c9c5091a5dfa12af05263bb5cc6a78c8847036d4c82380083b",
+      "size": 33385436
+    },
+    "ak-configurator-0.1.0-beta.1-linux-x86_64.tar.gz.sha256": {
+      "sha256": "02f7505ff49eda3ef687c7e7005424545d3b2279ea5686cd2f6ee96c6ec3b710",
+      "size": 115
+    },
+    "ak-configurator-0.1.0-beta.1-macos-arm64.app.zip": {
+      "sha256": "b1047c83f04bd17a623f8711722891ec6967ba40e2852ae623697dd27554a30d",
+      "size": 36276271
+    },
+    "ak-configurator-0.1.0-beta.1-macos-arm64.app.zip.sha256": {
+      "sha256": "3c4fe56b5ec21fba08c5a1df265d4d36a71c0355861f231ac13fc5bfc6a8b7b7",
+      "size": 115
+    },
+    "ak-configurator-0.1.0-beta.1-macos-x86_64.app.zip": {
+      "sha256": "4b32771abc061503dc2fa4a79ccd69d3a08377eee26b211c3fd1c970ba32b662",
+      "size": 37192908
+    },
+    "ak-configurator-0.1.0-beta.1-macos-x86_64.app.zip.sha256": {
+      "sha256": "f4ad431e60b21dfe381d8eb71e8bdc94b4933734e9f97ad047f20ebbb0d91662",
+      "size": 116
+    },
+    "ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe": {
+      "sha256": "80d2894b0df14f710ebf1ed33dad78c3b8270ec07ab278157e9bf35ffec86a11",
+      "size": 31752480
+    },
+    "ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe.build.json": {
+      "sha256": "d2212f2b33127ff58128ae4737afb2321871fd9bde40fae48738aec119472d48",
+      "size": 1193
+    },
+    "ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe.build.p7s": {
+      "sha256": "7c7536bf674d5ec3d4aeb909db5a8783c6a5115670dd25e59a2131c074513b32",
+      "size": 1637
+    },
+    "ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe.sha256": {
+      "sha256": "3c4e76a23990a990c39970c1c68d598ba61af27f1d28c70c406180fe1292e692",
+      "size": 119
+    },
+    "ak-configurator-0.1.0-beta.1-windows-arm64.zip": {
+      "sha256": "3d3ff5a1aa689bda020c8330ec7cb1d30f781a49dcf4fe86ae13a133c9622f6d",
+      "size": 33196797
+    },
+    "ak-configurator-0.1.0-beta.1-windows-arm64.zip.sha256": {
+      "sha256": "1d030e618a130ee6160a40524b2c0a325f2b8887b190b5a9acab1649e122514f",
+      "size": 114
+    },
+    "ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe": {
+      "sha256": "16c61162d42d3be04301f37ff19706af68a78cbea91d8200770c5197dd3a105a",
+      "size": 32585488
+    },
+    "ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe.build.json": {
+      "sha256": "5c81b998c9c0639150d0fb9a25779f0f388d0c5971164486313edbdb102b71f8",
+      "size": 1196
+    },
+    "ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe.build.p7s": {
+      "sha256": "2f6b0a79aa3c747312795fe4ec8e4e85618bfa487e84fa59250d9b66b1e65d8b",
+      "size": 1637
+    },
+    "ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe.sha256": {
+      "sha256": "f971d775da0349afdcab814e09b38e45a309e0a26cbe16fa66051eb869a10b44",
+      "size": 120
+    },
+    "ak-configurator-0.1.0-beta.1-windows-x86_64.zip": {
+      "sha256": "f30870eff10403cd5922270ab806454740f309c5d677668d94081a7d7b6d772a",
+      "size": 34217882
+    },
+    "ak-configurator-0.1.0-beta.1-windows-x86_64.zip.sha256": {
+      "sha256": "3dd7ca6a2a4b3d680ea5e23abc0a2f805f12b6ff9124ce46027bebfb44f96195",
+      "size": 115
+    },
+    "app-update-index.json": {
+      "sha256": "e534f7943dff4ed7d578da16d067abb766b217bed1d7a84d02c82f282f6d0375",
+      "size": 2619
+    },
+    "install-smoke-linux-arm64.json": {
+      "sha256": "5b6b00ad00a1b90181d4f990e6dc0c436085685c51920f48a4cbd8923fdf44f7",
+      "size": 1462
+    },
+    "install-smoke-linux-x86_64.json": {
+      "sha256": "5d9d8c8575edd9ff10288440288a257c4186699e19e0a5593023db5ea3303c55",
+      "size": 1464
+    },
+    "install-smoke-macos-arm64.json": {
+      "sha256": "fa492f1a77e373a17634829970e045766855e1312eb941f3c3533ef07d6ca28f",
+      "size": 1462
+    },
+    "install-smoke-macos-x86_64.json": {
+      "sha256": "1382df7a5a37a83912d5838eccc5ebbf98a969f0449035479f9f2cdf09310813",
+      "size": 1464
+    },
+    "install-smoke-windows-arm64.json": {
+      "sha256": "e82cf9e2c88c530638700606433b3febe5bf5fcff972291110e36ee26eb5ba77",
+      "size": 1509
+    },
+    "install-smoke-windows-x86_64.json": {
+      "sha256": "f681b765c499b20eb8a44404d13a57516a8a10b2b2aa23ceb0ab8d254c5a6a54",
+      "size": 1511
+    },
+    "release-manifest.json": {
+      "sha256": "f80ddc42681d0153498e8bae36755147dc0d2650f7cddc4a93ee5ce511c63ca3",
+      "size": 72913
+    },
+    "runtime-smoke-linux-arm64.json": {
+      "sha256": "fc6c7a331aded48d8a8efaaec374a18c4a0798b654420de247983d33b634235f",
+      "size": 11189
+    },
+    "runtime-smoke-linux-x86_64.json": {
+      "sha256": "644ec8e89af9d8412484ca06c5076045eb4a2206ef50bb3d8358e434fdeede69",
+      "size": 11174
+    },
+    "runtime-smoke-macos-arm64.json": {
+      "sha256": "c3116e3dd2ff14967fb13d56fa0881e7a2bfcc8062ef4cb1258c822efe1b0e02",
+      "size": 3837
+    },
+    "runtime-smoke-macos-x86_64.json": {
+      "sha256": "913d4c3e7d6ac4869096b72ddd7b28731be4afe6941c8a355f7aea5fbf32c6f2",
+      "size": 3831
+    },
+    "runtime-smoke-windows-arm64.json": {
+      "sha256": "a7fdf109a0e2fef55a90eec7fbbb28f8ca0724bddf69e7d4516c7a32a7b9c89f",
+      "size": 4829
+    },
+    "runtime-smoke-windows-x86_64.json": {
+      "sha256": "05ad54dd0aa73496eb6b71570f74b267d648723ed0847cb06a1dbdb63330efc0",
+      "size": 4799
+    },
+    "setup-smoke-windows-arm64.json": {
+      "sha256": "d43f71eb59d537a9eaae19671f7ba4aecbaeaddfea590eee0eae1966930d708f",
+      "size": 1411
+    },
+    "setup-smoke-windows-x86_64.json": {
+      "sha256": "dc69f26c29315734fcd0737389ea299c6c96cfa9e5c50dccb41595689304904a",
+      "size": 1412
+    }
+  }
+}

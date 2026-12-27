@@ -35,6 +35,10 @@ On 27 December 2026 the [beta.6 tag](https://github.com/dvino/ak820/commit/fbcf3
 
 The keyboard project's catalog allows its own installer to use this image. It lists no compatible transition and disables settings writes. The app ships read-only metadata and no keyboard image. The C52 checks below ran again with the released files.
 
+## Published desktop beta
+
+[0.1.0-beta.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) is available for all six platforms. The [tag workflow](https://github.com/dvino/ak-configurator/actions/runs/52068896877) passed all 11 jobs. The [publication report](session-evidence/BETA1-PUBLICATION.md) covers the 37 downloads, package and desktop checks, Windows signing and the limits of these results.
+
 ## Desktop checks
 
 - Local beta.1 build on Linux · Rust 1.97.0 passed 3,318 tests with 38 skipped. With `mcp-mock`, 3,376 passed and 39 were skipped. All 81 Python packaging and contract tests passed. The UI check covered 11 screens at 800 × 500 in both languages and both themes.

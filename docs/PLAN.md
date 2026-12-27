@@ -18,6 +18,8 @@ The first desktop beta uses Entropy 0.10.0 [48c10912](https://github.com/ergohav
 
 ## Release checks
 
+[Desktop beta.1](session-evidence/BETA1-PUBLICATION.md) is published. Repeat the checks below for each release. The remaining device checks require access to a wired AK820 with beta.6. Windows ARM64 still needs a foreground language switch and macOS needs a non-English source.
+
 1. Reconcile the final beta.6 identity, capabilities, public defaults and permissions with the keyboard project. Regenerate the public metadata and repeat the independent byte comparison if any input changes.
 2. Run the offline suites and review the integrated code, guides and evidence independently. Resolve findings and repeat affected checks. Record results in [status](STATUS.md) and [review](REVIEW.md).
 3. Verify the app on native Windows, Linux and macOS, including ARM64. Test the input language in different windows and system audio on each supported platform.

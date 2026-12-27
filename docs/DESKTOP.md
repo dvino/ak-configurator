@@ -47,11 +47,13 @@ When prompted, hold Esc and left Ctrl together for three seconds. Release either
 
 ## Follow the input language
 
-Open **Config → Input language**. Switch between English and Russian. The first row shows what the system reports while the page is open. Enable the OS light and choose each language's behavior. For example, turn it off for English and select breathing for Russian. Normal hands control back to the keyboard.
+Start the app normally and open **Config → Input language**. Switch between English and Russian. The first row shows the current language even without a keyboard. If the row says **Demo**, close the demo and start the app without `--demo-ak820`.
+
+Enable the OS light and choose each language's behavior. For example, turn it off for English and select breathing for Russian. Normal hands control back to the keyboard.
 
 The helper reads the active Windows input thread or a supported macOS input source. On Linux it uses KDE's layout service, GNOME with IBus or X11/XKB. Wayland requires a supported desktop service. An unavailable source or another language leaves the keyboard in control once the three-second lease expires. The C and W lights work independently.
 
-To start without a window, enable **Launch at startup** and **Start in background** in **Config → App settings**. With the indicator enabled, only the helper starts. Leave one AK820 connected. To open the editor, launch AK Configurator again. With no keyboard connected, the first row still shows the detected language. After a communication error, use **Layout → Read again** once the connection is stable.
+To start without a window, enable **Launch at startup** and **Start in background** in **Config → App settings**. With the indicator enabled, only the helper starts. Leave one AK820 connected. To open the editor, launch AK Configurator again. After a communication error, use **Layout → Read again** once the connection is stable.
 
 ## Lighting
 
