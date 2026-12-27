@@ -10,7 +10,7 @@ The desktop executable can run a local MCP server. A single process holds the wo
 2. Set the client arguments to `["--mcp-stdio"]`. This starts in read-only mode. Discovery of tools and resources opens no keyboard. In-memory edits and previews are available immediately.
 3. To change desktop preferences or control a device, explicitly launch with `["--mcp-stdio", "--mcp-access=control"]`. Use **Quit** in the desktop app before writing preferences or taking ownership of the same keyboard. Closing the window can leave the indicator helper running. Reopen it by launching the app again. Access cannot be elevated in a running process.
 
-Give control only to a trusted client. Control can change the OS light and keyboard lighting, request a physical unlock or start local audio capture and an OpenRGB listener. **Control alone never authorizes a device operation.** Separate saved edits, backup creation and restore remain disabled. Keyboard updates in `desktop-dev` use the same release checks and physical hold as the app. The server applies the [desktop rules](DESKTOP.md). No caller can supply a raw packet, binary, address, path, unlock override or alternate target. Control also allows changes to sign-in settings and local logging, and explicit application update requests to GitHub.
+Give control only to a trusted client. It can change local preferences, sign-in settings and logging, check GitHub for updates, use audio capture and start a local OpenRGB listener. It can also access private backup files and request keyboard operations. [Device checks](DESKTOP.md) and physical confirmation still apply. The MCP client cannot supply a raw packet, binary, address, path, unlock override or alternate target.
 
 `--mcp-expose-bindings` is a separate, optional flag in either mode. A client with this flag can request personal key assignments and macro contents. Only add it for a private session. Local project data supplied by the client, desktop preferences and saved application rules can also contain private information.
 
@@ -70,20 +70,40 @@ After a successful download, read `release_url` and `install_hint` in `data.resu
 | `ak820_read` | Supply the session ID and `section`. Read identity, capabilities, storage or connection. A full session adds settings, RGB, layout, macros, combos, Tap Dance and overrides. |
 | `ak820_keyboard` | In a full session read the lock state or Direct palette. Control adds lock, physical unlock, indicator, layout tracking, typed edits, frames, palettes, playback, lights off and effect restoration. |
 | `ak820_update` | `check` returns the selected version and effect on settings. `start` requires control, both session fields, `offer_id` and `reset_settings`. |
-| `ak820_backup` | `check`, `list` and `create` use the private backup store. No raw backup content crosses MCP. |
-| `ak820_restore` | `check` or `start` by `backup_id`. Restore requires control and the same exact approved build. |
+| `ak820_backup` | `check` or `create` on a keyboard. Use `list`, `inspect` and `delete` to manage local copies. |
+| `ak820_restore` | `check` for availability. Use `compare` or `start` with the exact `backup_id` for this image. |
+| `ak820_reset` | `check` describes what resets. `start` restores factory settings without changing the firmware. |
 | `ak820_tests` | `list` or `run` with `suite_id: "protocol.smoke"`. The mock also provides `protocol.errors`. |
 | `ak820_trace` | `start` in `metadata` mode, `status` and `stop`. At most 60 seconds and 8 MiB. No payloads. Pages hold up to 128 records. |
 
 A full read checks the image and storage. Private sections return counts or lengths by default. To read values, start with `--mcp-expose-bindings` and add `include_values: true` to the individual `ak820_read` call. For `layout` select one `layer` from 0 to 5. For `macros` select one `slot` from 0 to 15 and follow the action offset, up to 64 actions per page. For `combos`, `tap_dance` and `key_overrides` omit the selectors.
 
-Send both session fields to `ak820_keyboard` and the three maintenance tools. For example, a `command` of `{"action":"unlock_status"}` reads the lock. `play` takes a lighting revision, a `source` with `kind` set to `scene`, `applications`, `spectrum_test`, `system_audio` or `open_rgb`, and a `duration_ms` of 100–3600000. Set `follow_layout` to `true` for the configured OS indicator during playback. The separate `follow_layout` action runs it alone. Stopping can leave a frame visible. Use `restore_effect` for an explicit verified return.
+Pass both session fields to each keyboard operation. For example, a `command` of `{"action":"unlock_status"}` reads the lock. `play` takes a lighting revision, a `source` with `kind` set to `scene`, `applications`, `spectrum_test`, `system_audio` or `open_rgb`, and a `duration_ms` of 100–3600000. Set `follow_layout` to `true` for the configured OS indicator during playback. The separate `follow_layout` action runs it alone. Stopping can leave a frame visible. Use `restore_effect` for an explicit verified return.
 
-The `unlock` prompt runs for up to 60 seconds. If the client cancels, closes the input stream or lets the prompt expire, the server ends its own pending hold on the same connection. It allows up to five more seconds for one lock command and one status read, even if the request has expired. It reports a locked keyboard only when that read confirms it. A USB timeout or invalid reply stops the session without a retry. The hold and its cancellation never authorize saved changes.
+The `unlock` prompt lasts up to 60 seconds. Hold Esc and left Ctrl together for three seconds when prompted. On cancellation, EOF or expiry the server ends its own pending hold on the same connection. It allows up to five extra seconds for one lock command and one status read. A USB timeout or invalid reply stops the session without a retry.
 
-## Keyboard updates in desktop-dev
+### Saving settings
 
-The published 0.1.0-beta.1 cannot update a keyboard. In the development build, a verified beta.5 connection returns `state: "update_only"`. It allows diagnostics and the [update flow](KEYBOARD-UPDATE.md). The editor and standalone backup tools stay unavailable. The static `ak820://catalog` resource describes the published target. Check the live session for current permissions.
+Use a `full` session on beta.6 with control access. Read the live capabilities for `writes`, `backup`, `restore` and `factory_reset`. They report supported operations. Check `unlock_status` separately. The installer catalog's `settings_writes_authorized` stays false. The desktop editor uses Vial on the verified keyboard.
+
+1. For a saved edit, request `{"action":"unlock"}` in the `command` field of `ak820_keyboard` and wait for confirmation. A request on a locked keyboard returns `DEVICE_LOCKED`.
+2. Send `command` with `action: "apply"` and an `edit` of kind `key`, `encoder`, `macros`, `combo`, `tap_dance`, `key_override`, `qsid` or `rgb`. For example, `{"action":"apply","edit":{"kind":"qsid","id":2,"value":65}}` sets the Combo interval to 65 ms. A macro edit supplies all 16 slots.
+3. For RGB, omitting `save` or setting it to false previews the effect and needs no unlock. Set `save: true` to store the built-in mode and parameters. Direct colors and streamed frames remain temporary.
+4. Check the operation result and readback. Use `{"action":"lock"}` when done.
+
+### Backups and factory reset
+
+- Use control access. `ak820_backup` with `action: "list"` returns `backups` with IDs and dates. `update_copies` contains dates of pre-update memory copies. The app keeps these safety copies locally. They cannot be selected for settings restore. No paths or backup bytes cross MCP.
+- `inspect` and `delete` require a unique `backup_id` from the configured desktop folder. Delete only at the user's request with `confirm_delete: true`. For the three file actions either pass both session fields or omit both. An incomplete or stale session fails.
+- Use `create` with a full session to save and verify the current keyboard settings. Call `ak820_restore` with `action: "compare"` to get `different` and the affected `sections`, without sending a setter.
+- Ask before starting a restore or reset. Send `action: "start"` with the session fields and, for restore only, the selected `backup_id`. The app checks the keyboard again and saves its current settings before any change. An exact match returns `changed: false` without a write.
+- Follow `ak820_operation`. Both procedures require a new three-second hold even when already unlocked. On success check `verification.nvm_readback` and retain `data.safety_backup_id` to return to the previous settings. Stopping after a write can leave partial changes. Reopen a stopped session and inspect the keyboard before continuing.
+
+If a full read reports `state: "interrupted_macros"`, all 16 macros are disabled. `ak820_reset` with `action: "check"` reports the reason and the `repair` option. Ordinary `start` cannot clear this state. With the user's agreement, send `action: "clear_interrupted_macros"` and both session fields in control mode. The server verifies and saves the full memory, requests a fresh hold and clears only the macros. Poll `ak820_operation` until the session is ready again. A successful result has `memory_copy: true` and `factory_reset: false`. The optional `interrupted_macro_copies` list contains dates of these snapshots. They cannot restore interrupted data.
+
+## Keyboard updates
+
+A verified beta.5 connection returns `state: "update_only"`. It allows diagnostics and the [update flow](KEYBOARD-UPDATE.md). Upgrade before editing or saving the keyboard settings. The static `ak820://catalog` describes the bundled release. Check the live session for current permissions.
 
 1. Call `ak820_update` with `action: "check"`, `device_session_id` and `session_generation`. The real keyboard can be opened with either load mode. The check is read-only. When `available` is false, report `reason` and `message`. Only `current` means there is no newer build. The same build republished under a new number can also return `current`. The reason `ambiguous_image` indicates conflicting records for the same program.
 2. When available, show `release`, `target`, `message` or `message_ru`, `offline`, `release_notes_url` and `target_editor_supported`. For beta.5 → beta.6, `settings_reason` is `no_backward_compatibility` and `reset_settings` is true. Do not start without the user's decision.

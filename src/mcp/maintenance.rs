@@ -7,7 +7,6 @@ use crate::ak820_backup_files as files;
 use crate::ak820_current as current;
 use crate::ak820_install_executor::{self as executor, HANDOFF};
 use crate::ak820_update::{self, Failure};
-use crate::app::ak820_profile::ProfileId;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -46,15 +45,76 @@ pub(super) enum Update {
 }
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Backup {
+pub(crate) enum Reset {
     Check,
-    List,
+    Start,
+    ClearInterruptedMacros,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum BackupRequest {
+    Check {
+        device_session_id: String,
+        session_generation: u64,
+    },
+    List {
+        device_session_id: String,
+        session_generation: u64,
+    },
+    Create {
+        device_session_id: String,
+        session_generation: u64,
+    },
+    Inspect {
+        device_session_id: String,
+        session_generation: u64,
+        backup_id: String,
+    },
+    Delete {
+        device_session_id: String,
+        session_generation: u64,
+        backup_id: String,
+        confirm_delete: bool,
+    },
+}
+
+// File-only calls can omit the keyboard session entirely. A partially
+// specified or stale session never falls back to local access.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub(crate) enum BackupInput {
+    Session(BackupRequest),
+    Local(LocalBackup),
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum LocalBackup {
+    List {},
+    Inspect {
+        backup_id: String,
+    },
+    Delete {
+        backup_id: String,
+        confirm_delete: bool,
+    },
+}
+
+pub(super) enum Backup {
+    Check,
     Create,
+    Local(LocalBackup),
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Restore {
+    Compare {
+        device_session_id: String,
+        session_generation: u64,
+        backup_id: String,
+    },
     Check {
         device_session_id: String,
         session_generation: u64,
@@ -84,6 +144,8 @@ pub(super) enum Action {
     Update(Update),
     Backup(Backup),
     Restore(Option<String>),
+    Compare(String),
+    Reset(Reset),
 }
 impl From<UpdateRequest> for Request<Action> {
     fn from(r: UpdateRequest) -> Self {
@@ -112,12 +174,61 @@ impl From<UpdateRequest> for Request<Action> {
         }
     }
 }
-impl From<Request<Backup>> for Request<Action> {
-    fn from(r: Request<Backup>) -> Self {
+impl From<Request<Reset>> for Request<Action> {
+    fn from(r: Request<Reset>) -> Self {
         Self {
             device_session_id: r.device_session_id,
             session_generation: r.session_generation,
-            action: Action::Backup(r.action),
+            action: Action::Reset(r.action),
+        }
+    }
+}
+impl From<BackupRequest> for Request<Action> {
+    fn from(r: BackupRequest) -> Self {
+        let (device_session_id, session_generation, action) = match r {
+            BackupRequest::Check {
+                device_session_id,
+                session_generation,
+            } => (device_session_id, session_generation, Backup::Check),
+            BackupRequest::List {
+                device_session_id,
+                session_generation,
+            } => (
+                device_session_id,
+                session_generation,
+                Backup::Local(LocalBackup::List {}),
+            ),
+            BackupRequest::Create {
+                device_session_id,
+                session_generation,
+            } => (device_session_id, session_generation, Backup::Create),
+            BackupRequest::Inspect {
+                device_session_id,
+                session_generation,
+                backup_id,
+            } => (
+                device_session_id,
+                session_generation,
+                Backup::Local(LocalBackup::Inspect { backup_id }),
+            ),
+            BackupRequest::Delete {
+                device_session_id,
+                session_generation,
+                backup_id,
+                confirm_delete,
+            } => (
+                device_session_id,
+                session_generation,
+                Backup::Local(LocalBackup::Delete {
+                    backup_id,
+                    confirm_delete,
+                }),
+            ),
+        };
+        Self {
+            device_session_id,
+            session_generation,
+            action: Action::Backup(action),
         }
     }
 }
@@ -131,6 +242,15 @@ impl From<Restore> for Request<Action> {
                 device_session_id,
                 session_generation,
                 action: Action::Restore(None),
+            },
+            Restore::Compare {
+                device_session_id,
+                session_generation,
+                backup_id,
+            } => Self {
+                device_session_id,
+                session_generation,
+                action: Action::Compare(backup_id),
             },
             Restore::Start {
                 device_session_id,
@@ -167,22 +287,48 @@ impl Backend {
         reply
     }
 
+    pub(super) async fn backup(&self, input: BackupInput) -> Value {
+        match input {
+            BackupInput::Session(request) => self.maintenance(request.into()).await,
+            BackupInput::Local(action) => {
+                self.work(move |_, s| {
+                    let mut reply = match local_backup(s, &action) {
+                        Ok(data) => envelope(s, "ok", data, None),
+                        Err(error) => envelope(s, "failed", Value::Null, Some(error)),
+                    };
+                    if !s.mock {
+                        reply["evidence"] = json!("local_backup");
+                    }
+                    reply
+                })
+                .await
+            }
+        }
+    }
+
     pub(super) async fn maintenance(&self, request: Request<Action>) -> Value {
         let stage = match &request.action {
             Action::Update(Update::Start { .. }) => "updating",
             Action::Backup(Backup::Create) => "backing_up",
+            Action::Compare(_) => "comparing",
             Action::Restore(Some(_)) => "restoring",
+            Action::Reset(Reset::Start) => "resetting",
+            Action::Reset(Reset::ClearInterruptedMacros) => "clearing_macros",
             _ => return self.work(move |e, s| e.maintenance(s, request)).await,
         };
-        if !self.inner.control && stage != "backing_up" {
+        if !self.inner.control {
             return self.error(
                 "authorization_denied",
                 "Device control requires --mcp-access=control",
             );
         }
-        self.start_operation(stage, Duration::from_secs(300), move |e, s| {
-            e.maintenance(s, request)
-        })
+        // A large restore can require hundreds of individually verified writes,
+        // each with a full settings readback. The hold and packet timeouts stay short.
+        let timeout = match request.action {
+            Action::Restore(Some(_)) => Duration::from_secs(1800),
+            _ => Duration::from_secs(300),
+        };
+        self.start_operation(stage, timeout, move |e, s| e.maintenance(s, request))
     }
 }
 
@@ -220,11 +366,25 @@ pub(super) fn operation(s: &Shared, op: &mut Value, cancel: bool) {
             op["progress"]["hold"] = hold_instructions();
             op["progress"]["hold"]["remaining_ms"] = json!(s.hold.remaining_ms());
         }
-    } else if op["stage"] == "restoring" || op["stage"] == "backing_up" {
-        op["progress"] = json!({"percent":p.min(100)});
-        if op["stage"] == "restoring" && p == 20 {
+    } else if matches!(
+        op["stage"].as_str(),
+        Some("restoring" | "resetting" | "clearing_macros")
+    ) {
+        let phase = match p {
+            0..=9 => "checking",
+            10..=19 => "backup",
+            20 => "physical_hold",
+            21..=29 => "confirming",
+            30..=94 => "writing",
+            _ => "verifying",
+        };
+        op["progress"] = json!({"phase":phase,"percent":p.min(100)});
+        if p == 20 {
             op["progress"]["hold"] = hold_instructions();
+            op["progress"]["hold"]["remaining_ms"] = json!(s.hold.remaining_ms());
         }
+    } else if op["stage"] == "backing_up" || op["stage"] == "comparing" {
+        op["progress"] = json!({"percent":p.min(100)});
     }
 }
 fn hold_instructions() -> Value {
@@ -336,9 +496,106 @@ fn update_evidence(reply: &mut Value, activity: super::super::boundary::InstallA
     }
 }
 
+fn open_by_id(
+    s: &Shared,
+    root: &std::path::Path,
+    id: &str,
+) -> Result<(files::LoadedBackup, std::path::PathBuf), Error> {
+    if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(("INVALID_ARGUMENT", "Use the exact backup ID"));
+    }
+    let history = files::scan_backup_history(root).map_err(|_| UNAVAILABLE)?;
+    check_cancel(s)?;
+    let mut matching = history
+        .entries
+        .into_iter()
+        .filter(|e| e.settings_id.as_deref() == Some(id));
+    let entry = matching.next().ok_or(UNAVAILABLE)?;
+    if matching.next().is_some() {
+        return Err(UNAVAILABLE);
+    }
+    let source = files::read_backup_auto(&entry.path, Some(id)).map_err(|_| UNAVAILABLE)?;
+    check_cancel(s)?;
+    Ok((source, entry.path))
+}
+
+fn local_backup(s: &Shared, action: &LocalBackup) -> Result<Value, Error> {
+    if !s.control {
+        return Err(("authorization_denied", "Control access is required"));
+    }
+    if s.mock {
+        return Err(NOT_AUTHORIZED);
+    }
+    check_cancel(s)?;
+    let root = crate::app::ak820_configured_backup_folder().ok_or(UNAVAILABLE)?;
+    match action {
+        LocalBackup::List {} => {
+            if crate::app::ak820_default_backup_folder().as_ref() == Some(&root)
+                && matches!(root.try_exists(), Ok(false))
+            {
+                return Ok(json!({"backups":[], "update_copies":[]}));
+            }
+            let mut history = files::scan_backup_history(&root).map_err(|_| UNAVAILABLE)?;
+            check_cancel(s)?;
+            history
+                .entries
+                .sort_by(|a, b| b.created_utc.cmp(&a.created_utc));
+            let mut backups = Vec::new();
+            let mut update_copies = Vec::new();
+            let mut interrupted = Vec::new();
+            for entry in history.entries {
+                if let Some(id) = entry.settings_id {
+                    backups.push(json!({"backup_id":id, "created_utc":entry.created_utc}));
+                } else if entry.interrupted_macros {
+                    interrupted.push(json!({"created_utc":entry.created_utc}));
+                } else {
+                    update_copies.push(json!({"created_utc":entry.created_utc}));
+                }
+            }
+            let mut result = json!({"backups":backups, "update_copies":update_copies});
+            if !interrupted.is_empty() {
+                result["interrupted_macro_copies"] = json!(interrupted);
+            }
+            Ok(result)
+        }
+        LocalBackup::Inspect { backup_id: id } => {
+            let (source, _) = open_by_id(s, &root, id)?;
+            let identity = &source.archive().source;
+            Ok(json!({
+                "backup_id":id, "created_utc":source.archive().manifest["created_utc"],
+                "validated":true, "schema":identity.schema, "ihx_sha256":identity.ihx_sha256,
+                "packed_code_sha256":identity.code_sha256, "definition_sha256":identity.definition_sha256,
+                "layers":6, "keys":83, "encoder_assignments":12, "macro_slots":16,
+                "includes_direct_palette":false
+            }))
+        }
+        LocalBackup::Delete {
+            backup_id: id,
+            confirm_delete,
+        } => {
+            if !confirm_delete {
+                return Err((
+                    "INVALID_ARGUMENT",
+                    "Confirm deletion of the selected backup",
+                ));
+            }
+            let (_, path) = open_by_id(s, &root, id)?;
+            // Reopen under the same identity and remove only the validated archive.
+            files::delete_validated_archive(&path, id).map_err(|_| UNAVAILABLE)?;
+            Ok(json!({"backup_id":id, "deleted":true}))
+        }
+    }
+}
+
 impl Engine {
     pub(super) fn maintenance(&mut self, s: &Shared, request: Request<Action>) -> Value {
-        let ready = if matches!(request.action, Action::Update(_)) && !s.mock {
+        let repair = matches!(request.action, Action::Reset(_))
+            && self
+                .hid
+                .as_ref()
+                .and_then(|h| h.ak820_interrupted_macros())
+                .is_some();
+        let ready = if (matches!(request.action, Action::Update(_)) || repair) && !s.mock {
             self.require_live_session(&request.device_session_id, request.session_generation)
         } else {
             self.require_session(&request.device_session_id, request.session_generation)
@@ -369,9 +626,24 @@ impl Engine {
             reply["image"] = self.image.clone();
         }
         if !s.mock {
+            if matches!(request.action, Action::Backup(Backup::Local(_))) {
+                reply["evidence"] = json!("local_backup");
+            }
             reply["verification"]["setters_sent"] = json!(super::super::boundary::attempts());
             if matches!(request.action, Action::Update(Update::Start { .. })) {
                 update_evidence(&mut reply, super::super::boundary::install_activity());
+            } else if matches!(
+                request.action,
+                Action::Reset(Reset::Start | Reset::ClearInterruptedMacros)
+                    | Action::Compare(_)
+                    | Action::Restore(Some(_))
+                    | Action::Backup(Backup::Create)
+            ) {
+                if reply["status"] == "ok" {
+                    reply["verification"]["nvm_readback"] = json!("verified");
+                } else if reply["verification"]["setters_sent"].as_u64().unwrap_or(0) > 0 {
+                    reply["verification"]["nvm_readback"] = json!("unverified");
+                }
             }
         }
         reply
@@ -412,7 +684,7 @@ impl Engine {
             return Err(("authorization_denied", "Control access is required"));
         }
         let offer = accept_update(&mut self.update, &source, offer_id, *reset_settings)?;
-        let root = crate::app::ak820_default_backup_folder().ok_or(UNAVAILABLE)?;
+        let root = crate::app::ak820_configured_backup_folder().ok_or(UNAVAILABLE)?;
         let observation = crate::app::read_release_observation()
             .map_err(|_| {
                 (
@@ -447,9 +719,77 @@ impl Engine {
         }
     }
 
+    fn repair_macros(
+        &mut self,
+        s: &Shared,
+        plan: Arc<crate::ak820_restore_plan::RestorePlan>,
+    ) -> Result<Value, Error> {
+        if !s.control || s.mock {
+            return Err(("authorization_denied", "Control access is required"));
+        }
+        let hid = self.hid.as_ref().ok_or(STOPPED)?;
+        if !hid.ak820_update_control()
+            || self.keyboard.stream.is_some()
+            || !self
+                .keyboard
+                .device
+                .as_ref()
+                .is_some_and(|dev| hid.is_bound_to(dev))
+        {
+            return Err(STOPPED);
+        }
+        check_cancel(s)?;
+        let root = crate::app::ak820_configured_backup_folder().ok_or(UNAVAILABLE)?;
+        let op =
+            crate::app::ak820_restore_request::PreparedRestore::interrupted_macros(plan, &root);
+        if let Err(error) = op.run(hid, &s.cancel, &s.progress, &s.hold) {
+            self.stop_session(s);
+            return Err(maintenance_failure(&error));
+        }
+        if self.refresh_settings(s).is_err() {
+            self.stop_session(s);
+            return Err(STOPPED);
+        }
+        if let Some(session) = &mut s.cached.lock().unwrap().session {
+            session["settings_ready"] = json!(true);
+            session["allowed_operations"] = json!(self.read_sections());
+            session["state"] = json!("ready");
+        }
+        Ok(
+            json!({"changed":true, "settings":"verified", "session":"ready",
+            "factory_reset":false, "cleared":["macros"], "memory_copy":true}),
+        )
+    }
+
     fn run_maintenance(&mut self, s: &Shared, action: &Action) -> Result<Value, Error> {
         if let Action::Update(action) = action {
             return self.run_update(s, action);
+        }
+        if let Action::Reset(reset) = action {
+            if let Some(plan) = self
+                .hid
+                .as_ref()
+                .and_then(|hid| hid.ak820_interrupted_macros())
+            {
+                return match reset {
+                    Reset::Check => Ok(json!({"available":false,"reason":"interrupted_macros",
+                        "repair":{"action":"clear_interrupted_macros", "available":s.control && !s.mock,
+                            "clears":["macros"], "memory_copy":true, "restorable":false},
+                        "requires_control":true, "changes_firmware":false,
+                        "physical_confirmation":hold_instructions()})),
+                    Reset::Start => Err((
+                        "INTERRUPTED_MACROS",
+                        "Clear the interrupted macros before a full reset",
+                    )),
+                    Reset::ClearInterruptedMacros => self.repair_macros(s, plan),
+                };
+            }
+            if matches!(reset, Reset::ClearInterruptedMacros) {
+                return Err((
+                    "NO_INTERRUPTED_MACROS",
+                    "No verified interrupted upload in this session",
+                ));
+            }
         }
         let image = ImageContract::Beta6;
         if !s.mock
@@ -466,69 +806,76 @@ impl Engine {
             self.stop_session(s);
             return Err(STOPPED);
         }
-        let backup = image.backup_authorized() && !s.mock;
-        let restore = backup && current::RESTORE_AUTHORIZED && current::SAVED_WRITES_AUTHORIZED;
-        let available = match action {
-            Action::Update(_) => unreachable!(),
-            Action::Backup(_) => backup,
-            Action::Restore(_) => restore,
-        };
+        let eligible = !s.mock
+            && image.backup_authorized()
+            && self
+                .hid
+                .as_ref()
+                .is_some_and(|h| h.ak820_saved_writes_allowed());
         if matches!(
             action,
-            Action::Backup(Backup::Check) | Action::Restore(None)
+            Action::Backup(Backup::Check) | Action::Restore(None) | Action::Reset(Reset::Check)
         ) {
-            let mut state = json!({"available":available,"release":current::RELEASE,"synthetic":s.mock,
-                "requires_control":!matches!(action,Action::Backup(_)),
-                "reason":if available {None}else{Some("no_approved_operation")}});
+            let reason = if s.mock {
+                Some("no_approved_operation")
+            } else if !s.control {
+                Some("control_required")
+            } else if !eligible {
+                Some("unsupported_image")
+            } else if self.keyboard.stream.is_some() {
+                Some("lighting_active")
+            } else {
+                None
+            };
+            let mut state = json!({"available":reason.is_none(), "release":current::RELEASE,
+                "synthetic":s.mock, "requires_control":true, "reason":reason});
             if !matches!(action, Action::Backup(_)) {
-                state["physical_confirmation"] = hold_instructions()
+                state["physical_confirmation"] = hold_instructions();
+                state["safety_backup"] = json!(true);
+            }
+            if matches!(action, Action::Reset(_)) {
+                state["resets"] = json!([
+                    "keys",
+                    "encoder",
+                    "layout",
+                    "macros",
+                    "combos",
+                    "tap_dance",
+                    "key_overrides",
+                    "settings",
+                    "saved_lighting"
+                ]);
+                state["changes_firmware"] = json!(false);
             }
             return Ok(state);
         }
-        if !available {
+        if s.mock {
             return Err(NOT_AUTHORIZED);
         }
-        if !s.control && !matches!(action, Action::Backup(_)) {
+        if !s.control {
             return Err(("authorization_denied", "Control access is required"));
+        }
+        if !eligible {
+            return Err(NOT_AUTHORIZED);
         }
         if self.keyboard.stream.is_some() {
             return Err(("LIGHTING_ACTIVE", "End the live lighting preview first"));
         }
-        let root = crate::app::ak820_default_backup_folder().ok_or(UNAVAILABLE)?;
-        if let Action::Backup(Backup::List) = action {
-            let history = files::scan_backup_history(&root).map_err(|_| UNAVAILABLE)?;
-            let entries: Vec<_> = history
-                .entries
-                .iter()
-                .filter(|e| e.source_profile == Some(ProfileId::Main))
-                .map(|e| json!({"backup_id":e.manifest_sha256,"created_utc":e.created_utc}))
-                .collect();
-            return Ok(json!({"backups":entries}));
+        if let Action::Backup(Backup::Local(action)) = action {
+            return local_backup(s, action);
         }
+        let root = crate::app::ak820_configured_backup_folder().ok_or(UNAVAILABLE)?;
         check_cancel(s)?;
         let hid = self.hid.as_ref().ok_or(STOPPED)?;
-        let source = if let Action::Restore(Some(id)) = action {
-            if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err(("INVALID_ARGUMENT", "Use the exact backup ID"));
-            }
-            let history = files::scan_backup_history(&root).map_err(|_| UNAVAILABLE)?;
-            let mut matching = history
-                .entries
-                .into_iter()
-                .filter(|e| e.manifest_sha256 == *id && e.source_profile == Some(ProfileId::Main));
-            let entry = matching.next().ok_or(UNAVAILABLE)?;
-            if matching.next().is_some() {
-                return Err(UNAVAILABLE);
-            }
-            let source = files::read_backup_auto(&entry.path, Some(id)).map_err(|_| UNAVAILABLE)?;
-            Some((source, entry.path))
-        } else {
-            None
+        let source = match action {
+            Action::Compare(id) | Action::Restore(Some(id)) => Some(open_by_id(s, &root, id)?),
+            _ => None,
         };
         crate::app::ensure_ak820_backup_folder(&root).map_err(|_| UNAVAILABLE)?;
         check_cancel(s)?;
         let scratch = AtomicU32::new(0);
-        let progress = if source.is_some() {
+        let resetting = matches!(action, Action::Reset(Reset::Start));
+        let progress = if (source.is_some() && !matches!(action, Action::Compare(_))) || resetting {
             &scratch
         } else {
             &s.progress
@@ -541,34 +888,47 @@ impl Engine {
             }
         };
         check_cancel(s)?;
-        if let Some((source, path)) = source {
-            if source.archive().source != *capture.identity() {
+        if source.is_some() || resetting {
+            use crate::app::ak820_restore_request::PreparedRestore;
+            let file = source.as_ref().map(|(file, _)| file);
+            if file.is_some_and(|file| file.archive().source != *capture.identity()) {
                 return Err(NOT_AUTHORIZED);
             }
-            let plan = crate::ak820_restore_plan::plan_restore(
-                source.archive(),
-                source.nvm(),
-                ProfileId::Main,
-                capture.identity(),
-                capture.nvm(),
-            )
-            .map_err(|_| NOT_AUTHORIZED)?;
-            if plan.steps().is_empty() {
-                return Ok(json!({"changed":false}));
+            let plan =
+                crate::ak820_restore_plan::plan_for_capture(&capture, file).map_err(|_| {
+                    (
+                        "INCOMPATIBLE_SETTINGS",
+                        "The saved settings cannot be applied to this keyboard",
+                    )
+                })?;
+            if let Action::Compare(id) = action {
+                check_cancel(s)?;
+                return Ok(json!({
+                    "backup_id":id, "different":!plan.steps().is_empty(), "sections":plan.changed_sections(),
+                }));
             }
-            let operation = crate::app::ak820_restore_request::PreparedRestore::new(
-                std::sync::Arc::new(plan),
-                source,
-                path,
-                &root,
-            )
+            if plan.steps().is_empty() {
+                return Ok(json!({"changed":false,"settings":"verified"}));
+            }
+            let operation = if let Some((source, path)) = source {
+                PreparedRestore::new(Arc::new(plan), source, path, &root)
+            } else {
+                PreparedRestore::factory_defaults(Arc::new(plan), capture.profile(), &root)
+            }
             .map_err(|_| UNAVAILABLE)?;
-            let result = operation.run(hid, &s.cancel, &s.progress);
-            self.stop_session(s);
+            let result = operation.run(hid, &s.cancel, &s.progress, &s.hold);
             if let Err(error) = result {
+                self.stop_session(s);
                 return Err(maintenance_failure(&error));
             }
-            return Ok(json!({"changed":true,"settings":"verified","session":"stopped"}));
+            if self.refresh_settings(s).is_err() {
+                self.stop_session(s);
+                return Err(STOPPED);
+            }
+            return Ok(
+                json!({"changed":true,"settings":"verified","session":"ready",
+                "safety_backup_id": operation.safety_id(),"factory_reset":resetting}),
+            );
         }
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
         let archive = files::publish_validated_archive(

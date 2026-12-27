@@ -154,7 +154,14 @@ fn definition<T: schemars::JsonSchema>(
             schema.as_object().expect("schema object").clone(),
         )
         .with_annotations(ToolAnnotations::new().read_only(read_only).destructive(
-            matches!(name, "ak820_keyboard" | "ak820_update" | "ak820_restore"),
+            matches!(
+                name,
+                "ak820_keyboard"
+                    | "ak820_update"
+                    | "ak820_backup"
+                    | "ak820_restore"
+                    | "ak820_reset"
+            ),
         ));
     let mut output = serde_json::to_value(schemars::schema_for!(dto::ResultEnvelope))
         .expect("static output schema");
@@ -178,7 +185,7 @@ fn tools() -> Vec<Tool> {
         ),
         definition::<backend::keyboard::Request>(
             "ak820_keyboard",
-            "Use the session ID and generation from a full read. Read unlock state or Direct palette. With control access, request physical unlock, lock, set the OS indicator, apply one typed edit or play lighting. Track with ak820_operation. Never retries or automatically restores. Use follow_layout for the enabled layout indicator alone or pass follow_layout=true to play.",
+            "Use the session ID and generation from a full read. Read unlock state or Direct palette. With control access, request physical unlock, lock, set the OS indicator, apply one typed edit or play lighting. An rgb edit previews by default. Set save=true to persist the mode, speed, color and brightness, excluding the Direct palette. Track with ak820_operation. Never retries or automatically restores. Use follow_layout for the enabled layout indicator alone or pass follow_layout=true to play.",
             false,
         ),
         definition::<backend::maintenance::UpdateRequest>(
@@ -186,14 +193,19 @@ fn tools() -> Vec<Tool> {
             "Check the newest official release for this verified keyboard. Show the version, settings effect and reason before starting. Start requires control access, the returned offer_id and exact reset_settings value, a verified local copy and a fresh physical hold. Poll ak820_operation. No image, URL or target selection.",
             false,
         ),
-        definition::<backend::maintenance::Request<backend::maintenance::Backup>>(
+        definition::<backend::maintenance::BackupInput>(
             "ak820_backup",
-            "Check, list or create private backups of the current keyboard. No paths or backup bytes. Separate backup creation is disabled for beta.6.",
+            "Check or create a backup with a full keyboard session. List, inspect and delete local backups with or without a session. Control access required for files. Use the exact backup_id. Delete only on explicit request with confirm_delete=true. No paths or backup bytes.",
             false,
         ),
         definition::<backend::maintenance::Restore>(
             "ak820_restore",
-            "Check or restore a validated private backup by ID in a full control session. Only the exact same image is eligible. A fresh physical hold is required. Disabled for beta.6.",
+            "Use check, compare or start with a full control session. Compare reads the keyboard and lists sections that differ from backup_id without writing. Start rechecks the exact image and backup, saves a safety copy and requires a fresh physical hold. Poll ak820_operation.",
+            false,
+        ),
+        definition::<backend::maintenance::Request<backend::maintenance::Reset>>(
+            "ak820_reset",
+            "Check or start a factory reset. Resets keys, encoder, behavior, macros and saved lighting without changing firmware. For an interrupted_macros session, clear_interrupted_macros clears only macros after saving a full memory copy. Requires full control and a fresh three-second Esc + Left Ctrl hold. Poll ak820_operation.",
             false,
         ),
         definition::<backend::maintenance::Help>(
@@ -359,6 +371,7 @@ mod schema_tests {
                 "ak820_update",
                 "ak820_backup",
                 "ak820_restore",
+                "ak820_reset",
                 "ak820_help",
                 "ak820_lighting",
                 "ak820_preferences",

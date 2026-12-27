@@ -95,8 +95,12 @@ pub(crate) use runtime_smoke_app::{smoke_result, RuntimeSmokeApp};
 
 #[path = "app_storage.rs"]
 mod app_storage;
-pub(crate) use app_storage::{ak820_default_backup_folder,ensure_ak820_backup_folder,read_release_observation};
+#[cfg(feature = "mcp")]
+pub(crate) use app_storage::ak820_configured_backup_folder;
 use app_storage::*;
+pub(crate) use app_storage::{
+    ak820_default_backup_folder, ensure_ak820_backup_folder, read_release_observation,
+};
 
 #[cfg(test)]
 pub(crate) fn test_config_base_dir() -> std::path::PathBuf {

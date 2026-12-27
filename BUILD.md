@@ -67,6 +67,14 @@ python3 -B scripts/check_ak820_session.py --source "$SOURCE" --build "$PROFILE" 
 
 The Rust test `replay_linked_connection_rgb_restore_and_lock` starts after image verification. It reads the keyboard, changes the temporary language indicator, plays two frames, restores lighting and checks the lock. The CPU model uses the same packets with public layout defaults and synthetic storage, timing, matrix input and endpoint registers. One run starts playback in a built-in effect. The other starts in Direct with 82 distinct colors. The check stops on a storage write or an unexpected reply. No physical input, USB timing or device persistence is tested.
 
+## Check factory reset and restore
+
+```sh
+python3 -B scripts/check_ak820_maintenance.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51"
+```
+
+The same C52 simulator uses the tagged storage model and synthetic settings. The command checks the [maintenance trace](tests/fixtures/ak820-beta6-maintenance.json), including a separate hold for each operation, acknowledgements, storage health and the return to a locked state. The Rust test `replay_linked_factory_reset_and_restore_with_complete_storage` checks the actual command sequence, getter replies and the digest of all 10,240 settings bytes after each step. The final comparison includes an unused byte beyond the active macro data. No USB device or personal backup is needed.
+
 ## Verification and packages
 
 - `--self-check` verifies the compiled editor metadata, the four embedded beta.6 update inputs and their linked defaults without starting the GUI, accessing the network or opening USB. `--demo-ak820` opens an isolated example. `--runtime-smoke` runs a separate window lifecycle check and needs a graphical desktop.

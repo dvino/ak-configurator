@@ -11,6 +11,46 @@ use std::sync::{mpsc, Arc, Mutex};
 pub(crate) const OPEN_ID: &str = "ak820_backup_inspection_open";
 const STATE_ID: &str = "ak820_backup_inspection_state";
 
+pub(super) fn title(lang: crate::i18n::Language, connected: bool) -> &'static str {
+    let ru = lang == crate::i18n::Language::Russian;
+    if connected {
+        tr(ru, "Backups and reset", "Копии и сброс")
+    } else {
+        tr(ru, "Backups", "Резервные копии")
+    }
+}
+
+fn on_device(app: &EntropyApp) -> bool {
+    !app.ak820_demo && app.selected_device.is_some() && app.layout.is_some()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn open(app: &mut EntropyApp, ctx: &egui::Context) {
+    app.main_menu_tab = super::MainMenuTab::Settings;
+    app.settings_tab = super::SettingsTab::Backups;
+    let mut state = ctx
+        .data(|d| d.get_temp::<WindowState>(egui::Id::unique(STATE_ID)))
+        .unwrap_or_default();
+    state.invalidate_target(app.connection_generation);
+    state.root = app
+        .app_settings
+        .ak820_backup_folder
+        .clone()
+        .or_else(super::ak820_default_backup_folder);
+    state.refresh_history = true;
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique(OPEN_ID), true);
+        d.insert_temp(egui::Id::unique(STATE_ID), state);
+    });
+    ctx.request_repaint();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadFor {
+    Reset,
+    Restore,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Problem {
     File,
@@ -100,45 +140,11 @@ fn short_text(value: &str) -> String {
 struct TargetSnapshot {
     data: Arc<CapturedBackup>,
     generation: u64,
-    read_at: String,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Preview {
-    source_profile: Option<ProfileId>,
-    target_profile: ProfileId,
-    groups: Vec<(&'static str, usize)>,
-    changed_bytes: usize,
-    commands: usize,
-}
-fn preview(
-    source: &LoadedBackup,
-    target: &CapturedBackup,
-) -> Result<(Preview, Arc<crate::ak820_restore_plan::RestorePlan>), Problem> {
-    let plan = crate::ak820_restore_plan::plan_restore(
-        source.archive(),
-        source.nvm(),
-        target.profile(),
-        target.identity(),
-        target.nvm(),
-    )
-    .map_err(|_| Problem::Incompatible)?;
-    let mut counts = std::collections::BTreeMap::new();
-    for step in plan.steps() {
-        *counts.entry(step.command()).or_insert(0) += 1;
-    }
-    let summary = Preview {
-        source_profile: source.source_profile(),
-        target_profile: target.profile(),
-        groups: counts.into_iter().collect(),
-        commands: plan.steps().len(),
-        changed_bytes: plan
-            .before_nvm()
-            .iter()
-            .zip(plan.expected_nvm())
-            .filter(|(a, b)| a != b)
-            .count(),
-    };
-    Ok((summary, Arc::new(plan)))
+    changed: bool,
 }
 
 #[derive(Clone)]
@@ -153,6 +159,7 @@ enum FilePayload {
     Source {
         path: PathBuf,
         source: LoadedBackup,
+        compare_generation: Option<u64>,
     },
     Saved {
         name: String,
@@ -185,6 +192,9 @@ struct WindowState {
     #[cfg(not(target_arch = "wasm32"))]
     waiting_for_indicator: Option<super::ak820_os_indicator::WaitingForIndicator>,
     save_after_capture: bool,
+    read_for: Option<ReadFor>,
+    resume_confirm: bool,
+    refresh_history: bool,
     capture_after_folder: bool,
     folder_generation: Option<u64>,
     source: Option<LoadedBackup>,
@@ -193,6 +203,8 @@ struct WindowState {
     restore_pending: Option<(u64, u64)>,
     undo_backup: Option<BackupLocation>,
     restore_verified: bool,
+    macro_repair: bool,
+    cancelled_before_write: bool,
     reset_preview: bool,
     delete_confirm: bool,
     target: Option<TargetSnapshot>,
@@ -203,20 +215,61 @@ struct WindowState {
     target_stale: bool,
 }
 impl WindowState {
-    fn actions(&self, busy: bool, can_capture: bool, files_supported: bool) -> [bool; 4] {
-        let current = self.target.is_some() && !self.target_stale;
-        [
-            !busy && current && self.root.is_some() && files_supported,
-            !busy && current && can_capture,
-            !busy && current && self.source.is_some(),
-            !busy
-                && current
-                && can_capture
-                && self.preview.as_ref().is_some_and(|p| p.commands > 0)
-                && self.preview_plan.is_some()
-                && (self.reset_preview || self.source_path.is_some())
-                && self.root.is_some(),
-        ]
+    fn prepare_preview(&mut self, reason: ReadFor) {
+        let Some(target) = self.target.as_ref() else {
+            return;
+        };
+        let source = match reason {
+            ReadFor::Restore => {
+                let Some(source) = self.source.as_ref() else {
+                    self.error = Some(Problem::Changed);
+                    return;
+                };
+                Some(source)
+            }
+            ReadFor::Reset => None,
+        };
+        match crate::ak820_restore_plan::plan_for_capture(&target.data, source) {
+            Ok(plan) => {
+                self.preview = Some(Preview {
+                    changed: !plan.steps().is_empty(),
+                });
+                self.preview_plan = Some(Arc::new(plan));
+                self.reset_preview = reason == ReadFor::Reset;
+                self.error = None;
+            }
+            Err(_) => self.error = Some(Problem::Incompatible),
+        }
+    }
+
+    fn can_confirm(&self, busy: bool, can_capture: bool) -> bool {
+        !busy
+            && can_capture
+            && self.target.is_some()
+            && !self.target_stale
+            && self.preview.as_ref().is_some_and(|p| p.changed)
+            && self.preview_plan.is_some()
+            && (self.reset_preview || (self.source.is_some() && self.source_path.is_some()))
+            && self.root.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn prepare_request(&self, generation: u64) -> Result<PreparedRestore, Problem> {
+        let target = self
+            .target
+            .as_ref()
+            .filter(|target| target.generation == generation && !self.target_stale)
+            .ok_or(Problem::Changed)?;
+        let plan = self.preview_plan.clone().ok_or(Problem::Changed)?;
+        let root = self.root.as_deref().ok_or(Problem::File)?;
+        if self.reset_preview {
+            PreparedRestore::factory_defaults(plan, target.data.profile(), root)
+        } else {
+            let source = self.source.clone().ok_or(Problem::Changed)?;
+            let path = self.source_path.clone().ok_or(Problem::Changed)?;
+            PreparedRestore::new(plan, source, path, root)
+        }
+        .map_err(|_| Problem::Incompatible)
     }
     fn id(&mut self) -> u64 {
         self.next_id = self.next_id.wrapping_add(1);
@@ -246,13 +299,15 @@ impl WindowState {
                 self.reset_preview = false;
                 self.delete_confirm = false;
                 self.history = None;
+                self.refresh_history = true;
                 self.saved_name = None;
             }
             Ok(Some(FilePayload::History { root, history })) => {
                 self.root = Some(root);
                 self.history = Some(Arc::new(history));
             }
-            Ok(Some(FilePayload::Source { path, source })) => {
+            Ok(Some(FilePayload::Source { path, source, .. })) => {
+                self.cancelled_before_write = false;
                 self.reset_preview = false;
                 self.delete_confirm = false;
                 self.source_path = Some(path);
@@ -267,7 +322,8 @@ impl WindowState {
                 self.saved_name = Some(name);
                 self.source = Some(source);
                 self.preview = None;
-                self.history = None; // explicit refresh revalidates the complete directory list
+                self.history = None;
+                self.refresh_history = true;
             }
             Ok(None) => {}
             Err(error) => self.error = Some(error),
@@ -286,8 +342,11 @@ impl WindowState {
             self.capture_pending = None;
             self.save_after_capture = false;
             self.capture_after_folder = false;
+            self.read_for = None;
+            self.resume_confirm = false;
             // Keep the request token until its worker reports a safety copy.
             self.preview_plan = None;
+            self.preview = None;
             self.target_stale = true;
             self.error = Some(Problem::Changed);
         }
@@ -306,6 +365,10 @@ impl WindowState {
         self.capture_pending = None;
         self.save_after_capture = false;
         self.capture_after_folder = false;
+        self.read_for = None;
+        self.resume_confirm = false;
+        // Keep the comparison for this generation. A fresh click and
+        // physical confirmation are still required after reopening.
         // A cancelled restore may already have saved a safety copy. Keep its
         // token until the worker reports the final outcome.
         self.error = None;
@@ -321,7 +384,10 @@ pub(super) fn capture_finished(
     result: Result<CapturedBackup, super::vial_hid_task::CaptureFailure>,
 ) {
     ctx.data_mut(|d| {
-        if !d.get_temp::<bool>(egui::Id::unique(OPEN_ID)).unwrap_or(false) {
+        if !d
+            .get_temp::<bool>(egui::Id::unique(OPEN_ID))
+            .unwrap_or(false)
+        {
             return;
         }
         let Some(mut state) = d.get_temp::<WindowState>(egui::Id::unique(STATE_ID)) else {
@@ -340,19 +406,38 @@ pub(super) fn capture_finished(
                 state.target = Some(TargetSnapshot {
                     data: Arc::new(snapshot),
                     generation,
-                    read_at: chrono::Local::now().format("%H:%M:%S").to_string(),
                 });
                 state.saved_name = None;
                 state.error = None;
             }
             Err(cause) => {
                 state.save_after_capture = false;
+                state.read_for = None;
                 state.capture_error = Some(cause);
             }
         }
         d.insert_temp(egui::Id::unique(STATE_ID), state);
     });
     ctx.request_repaint();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn test_reset_preview(ctx: &egui::Context, generation: u64) {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique(STATE_ID);
+        let mut state = d.get_temp::<WindowState>(id).unwrap_or_default();
+        state.refresh_history = false;
+        state.reset_preview = true;
+        state.target = Some(TargetSnapshot {
+            data: Arc::new(CapturedBackup::untrusted_ui_fixture()),
+            generation,
+        });
+        state.preview_plan = Some(Arc::new(
+            crate::ak820_restore_plan::RestorePlan::untrusted_ui_fixture(),
+        ));
+        state.preview = Some(Preview { changed: true });
+        d.insert_temp(id, state);
+    });
 }
 
 #[cfg(test)]
@@ -382,7 +467,9 @@ pub(super) fn test_frame_state(ctx: &egui::Context) -> Option<TestFrameState> {
 pub(super) fn test_set_frame_state(ctx: &egui::Context, generation: u64) {
     test_capture_pending(ctx, 42, generation);
     ctx.data_mut(|d| {
-        let mut state = d.get_temp::<WindowState>(egui::Id::unique(STATE_ID)).unwrap();
+        let mut state = d
+            .get_temp::<WindowState>(egui::Id::unique(STATE_ID))
+            .unwrap();
         state.choosing_path = Some(false);
         state.path_entry = "synthetic inspection".into();
         d.insert_temp(egui::Id::unique(STATE_ID), state);
@@ -397,13 +484,19 @@ pub(super) fn test_capture_failure(
         .and_then(|state| state.capture_error)
 }
 
+pub(super) enum RestoreOutcome {
+    Verified(RestoreCompleted),
+    Cancelled,
+    Failed,
+}
+
 /// The worker has already checked the complete result. The editor reloads via
 /// its normal read-only connection path; stale UI values are never reused.
 pub(super) fn restore_finished(
     ctx: &egui::Context,
     id: u64,
     generation: u64,
-    result: Result<RestoreCompleted, ()>,
+    result: RestoreOutcome,
 ) {
     ctx.data_mut(|d| {
         let Some(mut state) = d.get_temp::<WindowState>(egui::Id::unique(STATE_ID)) else {
@@ -418,16 +511,26 @@ pub(super) fn restore_finished(
         state.preview_plan = None;
         state.history = None;
         state.saved_name = None;
+        state.cancelled_before_write = matches!(result, RestoreOutcome::Cancelled);
         match result {
-            Ok(completed) => {
+            RestoreOutcome::Verified(completed) => {
                 // Keep only the file reference after verified success, not a
                 // potentially stale target snapshot across the editor reload.
                 let _verified_profile = completed.snapshot.profile();
                 state.undo_backup = completed.safety;
+                state.source = None;
+                state.source_path = None;
+                state.refresh_history = true;
                 state.restore_verified = true;
                 state.error = None;
             }
-            Err(()) => {
+            RestoreOutcome::Cancelled => {
+                state.target_stale = false;
+                state.restore_verified = false;
+                state.refresh_history = true;
+                state.error = None;
+            }
+            RestoreOutcome::Failed => {
                 state.restore_verified = false;
                 state.error = Some(Problem::Restore);
             }
@@ -455,7 +558,7 @@ pub(super) fn restore_failed(
         }
         d.insert_temp(egui::Id::unique(STATE_ID), state);
     });
-    restore_finished(ctx, id, generation, Err(()));
+    restore_finished(ctx, id, generation, RestoreOutcome::Failed);
 }
 
 fn backup_directory_from_manifest(path: &std::path::Path) -> Result<PathBuf, Problem> {
@@ -477,7 +580,9 @@ enum FileAction {
         manifest_sha256: String,
     },
     Open(PathBuf, Option<String>),
+    Undo(BackupLocation, u64),
     History(PathBuf),
+    Scan(PathBuf),
     Save {
         root: PathBuf,
         snapshot: Arc<CapturedBackup>,
@@ -519,12 +624,46 @@ fn start_file(ctx: &egui::Context, state: &mut WindowState, action: FileAction) 
                 FileAction::OpenManifest(manifest) => {
                     let path = backup_directory_from_manifest(&manifest)?;
                     files::read_backup_inspection(&path, None)
-                        .map(|source| Some(FilePayload::Source { path, source }))
+                        .map(|source| {
+                            Some(FilePayload::Source {
+                                path,
+                                source,
+                                compare_generation: None,
+                            })
+                        })
                         .map_err(Problem::Inspection)
                 }
                 FileAction::Open(path, pin) => files::read_backup_inspection(&path, pin.as_deref())
-                    .map(|source| Some(FilePayload::Source { path, source }))
+                    .map(|source| {
+                        Some(FilePayload::Source {
+                            path,
+                            source,
+                            compare_generation: None,
+                        })
+                    })
                     .map_err(Problem::Inspection),
+                FileAction::Undo(location, generation) => {
+                    files::read_backup_inspection(&location.path, Some(&location.manifest_sha256))
+                        .map(|source| {
+                            Some(FilePayload::Source {
+                                path: location.path,
+                                source,
+                                compare_generation: Some(generation),
+                            })
+                        })
+                        .map_err(Problem::Inspection)
+                }
+                FileAction::Scan(root) => {
+                    let history = if root.try_exists().map_err(|_| Problem::File)? {
+                        files::scan_backup_history(&root).map_err(|_| Problem::File)?
+                    } else {
+                        BackupHistory {
+                            entries: Vec::new(),
+                            invalid_skipped: 0,
+                        }
+                    };
+                    Ok(Some(FilePayload::History { root, history }))
+                }
                 FileAction::History(root) => {
                     super::ensure_ak820_backup_folder(&root).map_err(|_| Problem::File)?;
                     let history = files::scan_backup_history(&root).map_err(|_| Problem::File)?;
@@ -675,40 +814,86 @@ fn draw_raw_manifest(
     })
 }
 
-fn draw_preview(ui: &mut egui::Ui, value: &Preview, ru: bool) {
-    ui.label(format!(
-        "{} → {}",
-        profile_label(value.source_profile, ru),
-        profile_label(Some(value.target_profile), ru)
-    ));
-    if value.commands == 0 {
-        ui.label(tr(
-            ru,
-            "Durable settings already match this snapshot.",
-            "Сохранённые настройки уже совпадают с этим снимком.",
-        ));
-    } else {
-        for (kind, count) in &value.groups {
-            let label = match *kind {
-                "set_key" => tr(ru, "Key assignments", "Назначения клавиш"),
-                "set_encoder" => tr(ru, "Encoder assignments", "Назначения энкодера"),
-                "set_layout_options" => tr(ru, "Layout options", "Параметры раскладки"),
-                "upload_macro_chunk" => tr(ru, "Macro data chunks", "Блоки данных макросов"),
-                "set_rgb_mode" => tr(ru, "Lighting operations", "Операции подсветки"),
-                "set_combo" => "Combo",
-                "set_setting" => "QMK Settings",
-                "set_extension" => tr(ru, "Typed module entries", "Записи таблиц модулей"),
-                _ => tr(ru, "Other operations", "Другие операции"),
-            };
-            ui.label(format!("{label}: {count}"));
-        }
-        ui.label(format!(
-            "{}: {}",
-            tr(ru, "Changed saved bytes", "Изменяемых сохранённых байтов"),
-            value.changed_bytes
-        ));
+fn backup_date(utc: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(utc)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%d.%m.%Y · %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| short_text(utc))
+}
+
+fn changed_sections(plan: &crate::ak820_restore_plan::RestorePlan, ru: bool) -> String {
+    use crate::ak820_restore_plan::SettingsSection::*;
+    let sections = plan
+        .changed_sections()
+        .into_iter()
+        .map(|section| match section {
+            Keys => tr(ru, "key assignments", "назначения клавиш"),
+            Encoder => tr(ru, "encoder", "энкодер"),
+            Layout => tr(ru, "layout", "раскладка"),
+            Macros => tr(ru, "macros", "макросы"),
+            Combos => tr(ru, "combos", "комбинации"),
+            Settings => tr(ru, "key behavior", "поведение клавиш"),
+            TapDance => "Tap Dance",
+            KeyOverrides => "Key Overrides",
+            Lighting => tr(ru, "saved lighting", "сохранённая подсветка"),
+            LightingPreview => tr(ru, "lighting preview", "предпросмотр подсветки"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}: {sections}", tr(ru, "Changes", "Изменения"))
+}
+
+fn draw_preview(
+    ui: &mut egui::Ui,
+    value: &Preview,
+    plan: Option<&crate::ak820_restore_plan::RestorePlan>,
+    reset: bool,
+    ru: bool,
+) {
+    if !value.changed {
+        ui.strong(if reset {
+            tr(
+                ru,
+                "Factory settings are already in use.",
+                "На клавиатуре уже заводские настройки.",
+            )
+        } else {
+            tr(
+                ru,
+                "The keyboard already matches this backup.",
+                "Настройки клавиатуры уже совпадают с копией.",
+            )
+        });
+        return;
     }
-    ui.label(tr(ru, "Before restore, the source and keyboard are checked again and a complete safety backup is saved. A fresh Esc + left Ctrl hold confirms this operation. Any error stops without retry or rollback.", "Перед восстановлением копия и клавиатура проверяются снова, затем сохраняется полный защитный бэкап. Новое удержание Esc + левого Ctrl подтверждает эту операцию. При ошибке запись останавливается без повтора или отката."));
+    ui.strong(if reset {
+        tr(
+            ru,
+            "Reset the keyboard to factory settings?",
+            "Вернуть заводские настройки?",
+        )
+    } else {
+        tr(
+            ru,
+            "Restore this backup?",
+            "Восстановить настройки из копии?",
+        )
+    });
+    ui.add_space(6.0);
+    if reset {
+        ui.label(tr(ru,
+            "Keys, encoder, behavior and lighting will return to their defaults. Macros will be cleared. The firmware version stays the same.",
+            "Назначения и поведение клавиш, энкодер и подсветка вернутся к заводским настройкам. Все макросы будут удалены. Версия прошивки останется прежней."));
+    } else if let Some(plan) = plan {
+        ui.label(changed_sections(plan, ru));
+    }
+    ui.add_space(6.0);
+    ui.label(tr(ru,
+        "The app saves a copy of your current settings first. When prompted, hold Esc and left Ctrl for 3 seconds.",
+        "Сначала приложение сохранит текущие настройки. Когда появится подсказка, удерживайте Esc и левый Ctrl 3 секунды."));
 }
 
 /// Invalidate stale snapshots even while the page is closed. Restore completion
@@ -758,20 +943,789 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
     super::settings_page(
         ui,
         rect,
-        tr(ru, "Backups", "Резервные копии"),
+        title(app.app_settings.language, on_device(app)),
         tr(
             ru,
-            "Save and inspect keyboard settings",
-            "Сохранение и проверка настроек клавиатуры",
+            "Keep a copy of the keyboard settings on this computer.",
+            "Копии настроек клавиатуры хранятся на этом компьютере.",
         ),
         |ui| show(app, ui),
     );
 }
 
+#[derive(Clone, Copy)]
+struct BackupView {
+    ru: bool,
+    busy: bool,
+    connected: bool,
+    can_capture: bool,
+    metrics: crate::ui_style::ResponsiveMetrics,
+}
+
+#[derive(Default)]
+struct BackupActions {
+    file: Option<FileAction>,
+    read: Option<ReadFor>,
+    restore: bool,
+    repair: bool,
+    capture: bool,
+    cancel: bool,
+}
+
+fn draw_picker(
+    ui: &mut egui::Ui,
+    app: &mut EntropyApp,
+    state: &mut WindowState,
+    view: BackupView,
+    history: bool,
+    output: &mut BackupActions,
+) {
+    let BackupView {
+        ru, busy, metrics, ..
+    } = view;
+    let ctx = ui.ctx().clone();
+    let ctx = &ctx;
+    let path_label = ui.label(if history {
+        tr(
+            ru,
+            "Select or enter the backup folder path",
+            "Выберите папку копий или введите путь к ней",
+        )
+    } else {
+        tr(
+            ru,
+            "Select or enter the backup manifest.json file",
+            "Выберите файл manifest.json резервной копии или введите путь к нему",
+        )
+    });
+    let path_response = crate::ui_style::modern_text_field_sized(
+        ui,
+        egui::Id::unique("ak820_backup_path"),
+        &mut state.path_entry,
+        egui::vec2(ui.available_width(), metrics.settings_control_height()),
+        "",
+        4096,
+        egui::Align::Min,
+    )
+    .labelled_by(path_label.id);
+    let submit = path_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if escape {
+        path_response.surrender_focus();
+        state.choosing_path = None;
+        state.capture_after_folder = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            state.browser = None;
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        if (crate::ui_style::action_button(
+            ui,
+            tr(ru, "Open", "Открыть"),
+            !busy && !state.path_entry.trim().is_empty(),
+        )
+        .clicked()
+            || submit)
+            && !escape
+            && !busy
+            && !state.path_entry.trim().is_empty()
+        {
+            let path = PathBuf::from(&state.path_entry);
+            output.file = Some(if history {
+                FileAction::History(path)
+            } else {
+                FileAction::OpenManifest(path)
+            });
+            state.choosing_path = None;
+        }
+        if crate::ui_style::action_button(ui, tr(ru, "Cancel", "Отмена"), true).clicked() {
+            state.choosing_path = None;
+            state.capture_after_folder = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.browser = None;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if crate::ui_style::action_button(ui, tr(ru, "Browse…", "Обзор…"), !busy).clicked()
+        {
+            let mode = if history {
+                super::file_browser::BrowserMode::Directory
+            } else {
+                super::file_browser::BrowserMode::File
+            };
+            let start = if history && !state.path_entry.trim().is_empty() {
+                PathBuf::from(&state.path_entry)
+            } else {
+                dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+            };
+            state.browser = Some(Arc::new(Mutex::new(
+                super::file_browser::FileBrowser::pick(app, start, mode, ctx),
+            )));
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    if !busy {
+        let result = state.browser.as_ref().and_then(|browser| {
+            browser
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .show(ui, ru)
+        });
+        if let Some(result) = result {
+            state.browser = None;
+            match result {
+                super::file_browser::BrowserResult::Selected(path) => {
+                    output.file = Some(FileAction::OpenManifest(path));
+                    state.choosing_path = None;
+                }
+                super::file_browser::BrowserResult::Cancelled => {
+                    state.choosing_path = None;
+                    state.capture_after_folder = false;
+                }
+                super::file_browser::BrowserResult::Directory(path) => {
+                    if history {
+                        output.file = Some(FileAction::History(path));
+                        state.choosing_path = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_controls(
+    ui: &mut egui::Ui,
+    app: &mut EntropyApp,
+    state: &mut WindowState,
+    view: BackupView,
+    output: &mut BackupActions,
+) {
+    let BackupView {
+        ru,
+        busy,
+        metrics,
+        connected,
+        can_capture,
+    } = view;
+    let ctx = ui.ctx().clone();
+    let ctx = &ctx;
+    let row_width = ui.available_width();
+    let control_width = metrics.value(190.0).min(row_width * 0.5);
+    let control_size = egui::vec2(control_width, metrics.settings_control_height());
+    let mut select = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.interrupted_macro_plan().is_some() {
+        ui.strong(tr(
+            ru,
+            "Macro upload interrupted",
+            "Запись макросов прервалась",
+        ));
+        ui.label(tr(ru,
+            "The keyboard has disabled all 16 macros. Clear them to reopen the editor. Keys, lighting and other settings will stay as they are.",
+            "Клавиатура отключила все 16 макросов. Очистите их, чтобы открыть редактор. Раскладка, подсветка и остальные настройки сохранятся.",
+        ));
+        ui.label(tr(ru,
+            "A memory copy will be saved first. To get your macros back you need an earlier settings backup.",
+            "Сначала сохранится снимок памяти. Чтобы вернуть макросы, понадобится более ранняя копия настроек.",
+        ));
+        if crate::ui_style::action_button(
+            ui,
+            tr(ru, "Clear macros…", "Очистить макросы…"),
+            !busy && state.root.is_some(),
+        )
+        .clicked()
+        {
+            output.repair = true;
+        }
+        ui.add_space(metrics.value(12.0));
+    }
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if connected {
+        crate::ui_style::settings_list_row(
+            ui,
+            row_width,
+            metrics.value(45.0),
+            tr(ru, "Factory settings", "Заводские настройки"),
+            true,
+            control_width,
+            |ui| {
+                if crate::ui_style::modern_button(
+                    ui,
+                    tr(ru, "Reset keyboard…", "Сбросить настройки…"),
+                    control_size,
+                    !busy && can_capture && state.root.is_some(),
+                )
+                .clicked()
+                {
+                    output.read = Some(ReadFor::Reset);
+                }
+            },
+        );
+    }
+    crate::ui_style::settings_list_row(
+        ui,
+        row_width,
+        metrics.value(45.0),
+        tr(ru, "From a file", "Из файла"),
+        true,
+        control_width,
+        |ui| {
+            if crate::ui_style::modern_button(
+                ui,
+                tr(ru, "Open backup…", "Открыть копию…"),
+                control_size,
+                !busy,
+            )
+            .clicked()
+            {
+                select = Some(false);
+            }
+        },
+    );
+    crate::ui_style::settings_list_row(
+        ui,
+        row_width,
+        metrics.value(45.0),
+        tr(ru, "Save location", "Где хранить копии"),
+        true,
+        control_width,
+        |ui| {
+            if crate::ui_style::modern_button(
+                ui,
+                tr(ru, "Choose backup folder…", "Папка для копий…"),
+                control_size,
+                !busy,
+            )
+            .clicked()
+            {
+                select = Some(true);
+            }
+        },
+    );
+    if let Some(history) = select {
+        state.capture_after_folder = false;
+        state.folder_generation = None;
+        state.choosing_path = Some(history);
+        state.path_entry.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use super::file_browser::{BrowserMode, FileBrowser};
+            state.browser = None;
+            if FileBrowser::native_available(app) {
+                let mode = if history {
+                    BrowserMode::Directory
+                } else {
+                    BrowserMode::File
+                };
+                let directory = state
+                    .root
+                    .clone()
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_default();
+                let browser = FileBrowser::pick(app, directory, mode, ctx);
+                state.browser = Some(Arc::new(Mutex::new(browser)));
+            }
+        }
+    }
+    ui.spacing_mut().item_spacing.y = metrics.value(4.0);
+    ui.add_space(metrics.value(6.0));
+    if let Some(root) = &state.root {
+        let name = root.file_name().unwrap_or_else(|| root.as_os_str());
+        let folder = format!(
+            "{} · {}",
+            tr(ru, "Folder", "Папка"),
+            short_text(&name.to_string_lossy())
+        );
+        let path = root
+            .to_string_lossy()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>();
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(folder)
+                    .size(metrics.value(12.0))
+                    .color(crate::ui_style::muted_text(ui.visuals().dark_mode)),
+            )
+            .truncate(),
+        )
+        .on_hover_text(path);
+    } else {
+        ui.label(tr(
+            ru,
+            "Choose a folder for new backups.",
+            "Выберите папку для новых копий.",
+        ));
+    }
+    if app.ak820_demo {
+        ui.label(tr(
+            ru,
+            "Connect a supported keyboard to save its settings.",
+            "Подключите поддерживаемую клавиатуру, чтобы сохранить её настройки.",
+        ));
+    } else if !connected {
+        ui.label(tr(
+            ru,
+            "Connect the AK820 via USB to save or restore settings.",
+            "Чтобы сохранить или вернуть настройки, подключите AK820 по USB.",
+        ));
+    } else if !can_capture && state.capture_pending.is_none() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let super::vial_hid_task::CaptureAvailability::Unavailable(cause) =
+            app.capture_availability()
+        {
+            if cause == super::vial_hid_task::CaptureFailure::Disconnected
+                && app.selected_device.is_none()
+            {
+                ui.label(tr(
+                    ru,
+                    "Connect the AK820 via USB to save its settings.",
+                    "Для сохранения настроек подключите AK820 по USB.",
+                ));
+            } else {
+                ui.label(capture_problem_text(cause, ru));
+            }
+        }
+    }
+    if state.cancelled_before_write {
+        ui.label(tr(
+            ru,
+            "Cancelled. Keyboard settings are unchanged.",
+            "Отменено. Настройки клавиатуры не изменились.",
+        ));
+    }
+    if state.restore_verified {
+        ui.label(if state.macro_repair {
+            tr(
+                ru,
+                "Macros cleared. Other settings are unchanged.",
+                "Макросы очищены. Остальные настройки не изменились.",
+            )
+        } else if state.reset_preview {
+            tr(
+                ru,
+                "Factory settings restored and verified.",
+                "Заводские настройки восстановлены и проверены.",
+            )
+        } else {
+            tr(
+                ru,
+                "Settings restored and verified.",
+                "Настройки восстановлены и проверены.",
+            )
+        });
+    }
+}
+
+fn draw_selected(
+    ui: &mut egui::Ui,
+    app: &EntropyApp,
+    state: &mut WindowState,
+    view: BackupView,
+    output: &mut BackupActions,
+) {
+    let BackupView {
+        ru,
+        busy,
+        connected,
+        can_capture,
+        ..
+    } = view;
+    if let Some(location) = state.undo_backup.as_ref().filter(|_| connected) {
+        if crate::ui_style::action_button(
+            ui,
+            tr(
+                ru,
+                "Restore previous settings…",
+                "Вернуть прежние настройки…",
+            ),
+            !busy && can_capture && state.root.is_some(),
+        )
+        .clicked()
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                output.file = Some(FileAction::Undo(
+                    location.clone(),
+                    app.connection_generation,
+                ));
+            }
+        }
+    }
+    if state.target_stale {
+        ui.label(tr(
+            ru,
+            "The connection changed. Read the keyboard again.",
+            "Подключение изменилось. Снова прочитайте настройки клавиатуры.",
+        ));
+    }
+    if state.saved_name.is_some() {
+        ui.label(tr(
+            ru,
+            "Backup saved and verified.",
+            "Копия сохранена и проверена.",
+        ));
+    }
+    if let Some(source) = &state.source {
+        ui.separator();
+        ui.strong(backup_date(
+            source.archive().manifest["created_utc"]
+                .as_str()
+                .unwrap_or(""),
+        ));
+        ui.horizontal_wrapped(|ui| {
+            if connected
+                && crate::ui_style::action_button(
+                    ui,
+                    tr(ru, "Restore backup…", "Восстановить копию…"),
+                    !busy && can_capture && state.source_path.is_some() && state.root.is_some(),
+                )
+                .clicked()
+            {
+                output.read = Some(ReadFor::Restore);
+            }
+            if crate::ui_style::action_button(
+                ui,
+                tr(ru, "Delete…", "Удалить…"),
+                !busy && state.source_path.is_some(),
+            )
+            .clicked()
+            {
+                state.delete_confirm = true;
+            }
+        });
+        ui.collapsing(tr(ru, "Details", "Подробности"), |ui| {
+            draw_source(ui, source, ru)
+        });
+        if state.delete_confirm {
+            let name = state
+                .source_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|p| p.to_string_lossy())
+                .unwrap_or_default();
+            ui.label(format!(
+                "{}: {}",
+                tr(
+                    ru,
+                    "Permanently delete all files of this validated backup",
+                    "Безвозвратно удалить все файлы этой проверенной копии"
+                ),
+                short_text(&name)
+            ));
+            ui.horizontal_wrapped(|ui| {
+                if crate::ui_style::action_button(
+                    ui,
+                    tr(ru, "Delete permanently", "Удалить безвозвратно"),
+                    !busy,
+                )
+                .clicked()
+                {
+                    if let Some(path) = &state.source_path {
+                        output.file = Some(FileAction::Delete {
+                            path: path.clone(),
+                            manifest_sha256: source.archive().manifest_sha256.clone(),
+                        });
+                    }
+                    state.delete_confirm = false;
+                }
+                if crate::ui_style::action_button(
+                    ui,
+                    tr(ru, "Keep backup", "Сохранить копию"),
+                    true,
+                )
+                .clicked()
+                {
+                    state.delete_confirm = false;
+                }
+            });
+        }
+    }
+}
+
+fn draw_history(
+    ui: &mut egui::Ui,
+    state: &WindowState,
+    view: BackupView,
+    output: &mut BackupActions,
+) {
+    let BackupView { ru, busy, .. } = view;
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(tr(ru, "Saved backups", "Сохранённые копии"));
+        if crate::ui_style::action_button(
+            ui,
+            tr(ru, "Refresh list", "Обновить список"),
+            !busy && state.root.is_some(),
+        )
+        .clicked()
+        {
+            output.file = state.root.clone().map(FileAction::Scan);
+        }
+    });
+    if let Some(history) = &state.history {
+        if history.entries.is_empty() {
+            ui.label(tr(
+                ru,
+                "No backups in this folder yet.",
+                "В этой папке пока нет копий.",
+            ));
+        }
+        let mut entries = history.entries.iter().collect::<Vec<_>>();
+        entries.sort_by(|a, b| b.created_utc.cmp(&a.created_utc));
+        for entry in entries {
+            let Some(id) = &entry.settings_id else {
+                ui.label(format!(
+                    "{} · {}",
+                    backup_date(&entry.created_utc),
+                    if entry.interrupted_macros {
+                        tr(
+                            ru,
+                            "Interrupted macro upload · memory copy only",
+                            "Запись макросов прервалась · только снимок памяти",
+                        )
+                    } else {
+                        tr(
+                            ru,
+                            "Before update · memory copy, cannot restore settings",
+                            "До обновления · копия памяти, из неё нельзя перенести настройки",
+                        )
+                    }
+                ));
+                continue;
+            };
+            let suffix = if entry.name.starts_with("ak820-before-reset-") {
+                tr(ru, " · Before reset", " · До сброса")
+            } else if entry.name.starts_with("ak820-before-restore-") {
+                tr(ru, " · Before restore", " · До восстановления")
+            } else {
+                ""
+            };
+            let selected = state.source_path.as_ref() == Some(&entry.path);
+            let label = format!("{}{}", backup_date(&entry.created_utc), suffix);
+            if ui
+                .add_enabled(!busy, egui::Button::selectable(selected, label).wrap())
+                .on_hover_text(short_text(&entry.name))
+                .clicked()
+            {
+                output.file = Some(FileAction::Open(entry.path.clone(), Some(id.clone())));
+            }
+        }
+        draw_history_warning(ui, history.invalid_skipped, ru);
+    }
+}
+
+fn draw_operation(
+    ui: &mut egui::Ui,
+    app: &EntropyApp,
+    state: &mut WindowState,
+    view: BackupView,
+    output: &mut BackupActions,
+) {
+    let BackupView {
+        ru,
+        busy,
+        can_capture,
+        metrics,
+        ..
+    } = view;
+    let ctx = ui.ctx().clone();
+    let ctx = &ctx;
+    if let Some((id, _)) = state.capture_pending {
+        #[cfg(not(target_arch = "wasm32"))]
+        let progress = app.ak820_backup_capture_progress(id).unwrap_or(0.0);
+        #[cfg(target_arch = "wasm32")]
+        let progress = 0.0;
+        ui.label(tr(
+            ru,
+            "Reading keyboard settings…",
+            "Чтение настроек клавиатуры…",
+        ));
+        ui.add(egui::ProgressBar::new(progress).show_percentage());
+        if crate::ui_style::action_button(ui, tr(ru, "Cancel", "Отмена"), true).clicked() {
+            output.cancel = true;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    if state.restore_pending.is_none() {
+        if let Some(value) = &state.preview {
+            draw_preview(
+                ui,
+                value,
+                state.preview_plan.as_deref(),
+                state.reset_preview,
+                ru,
+            );
+            if !state.reset_preview {
+                if let Some(source) = &state.source {
+                    ui.label(backup_date(
+                        source.archive().manifest["created_utc"]
+                            .as_str()
+                            .unwrap_or(""),
+                    ));
+                }
+            }
+            let needed = value.changed;
+            ui.add_space(metrics.value(12.0));
+            ui.horizontal_wrapped(|ui| {
+                if needed {
+                    let label = if state.reset_preview {
+                        tr(ru, "Reset", "Сбросить")
+                    } else {
+                        tr(ru, "Restore", "Восстановить")
+                    };
+                    if crate::ui_style::action_button(
+                        ui,
+                        label,
+                        state.can_confirm(busy, can_capture) && !app.ak820_read_only_for_display(),
+                    )
+                    .clicked()
+                    {
+                        output.restore = true;
+                    }
+                }
+                let back = if needed {
+                    tr(ru, "Cancel", "Отмена")
+                } else {
+                    tr(ru, "Back", "Назад")
+                };
+                if crate::ui_style::action_button(ui, back, !busy).clicked() {
+                    state.preview = None;
+                    state.preview_plan = None;
+                    state.target = None;
+                }
+            });
+        }
+    }
+    if let Some((id, _)) = state.restore_pending {
+        #[cfg(not(target_arch = "wasm32"))]
+        let progress = app.ak820_restore_progress(id).unwrap_or(0);
+        #[cfg(target_arch = "wasm32")]
+        let progress = 0;
+        let label = match progress {
+            0..=9 => tr(ru, "Checking the keyboard…", "Проверка клавиатуры…"),
+            10..=19 => tr(
+                ru,
+                "Saving and checking a backup…",
+                "Сохранение и проверка копии…",
+            ),
+            20 => tr(
+                ru,
+                "Release the keys, then hold Esc and left Ctrl for 3 seconds.",
+                "Отпустите клавиши, затем удерживайте Esc и левый Ctrl 3 секунды.",
+            ),
+            21..=29 => tr(ru, "Checking settings…", "Проверка настроек…"),
+            30..=94 if state.macro_repair => tr(ru, "Clearing macros…", "Очистка макросов…"),
+            30..=94 if state.reset_preview => tr(
+                ru,
+                "Restoring factory settings…",
+                "Возврат к заводским настройкам…",
+            ),
+            30..=94 => tr(ru, "Restoring settings…", "Восстановление настроек…"),
+            _ => tr(ru, "Verifying the result…", "Проверка результата…"),
+        };
+        ui.label(label);
+        if progress == 20 {
+            #[cfg(not(target_arch = "wasm32"))]
+            let ms = app.ak820_restore_hold_ms(id).unwrap_or(3000);
+            #[cfg(target_arch = "wasm32")]
+            let ms = 3000u16;
+            let seconds = ms / 1000;
+            let fraction = ms % 1000 / 100;
+            let text = if ru {
+                format!("Осталось {seconds},{fraction} с")
+            } else {
+                format!("{seconds}.{fraction} s left")
+            };
+            ui.add(egui::ProgressBar::new(1.0 - f32::from(ms) / 3000.0).text(text));
+        } else {
+            ui.add(egui::ProgressBar::new(progress as f32 / 100.0).show_percentage());
+        }
+        if crate::ui_style::action_button(ui, tr(ru, "Stop", "Остановить"), true).clicked()
+        {
+            output.cancel = true;
+        }
+        if progress >= 30 && state.macro_repair {
+            ui.label(tr(
+                ru,
+                "Stopping cannot undo a macro clear.",
+                "Остановка не вернёт очищенные макросы.",
+            ));
+        } else if progress >= 30 {
+            ui.label(tr(ru, "Stopping keeps any changes already written. The previous settings are in your backup.", "Записанные изменения сохранятся. Прежние настройки можно вернуть из копии."));
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+fn draw_status(ui: &mut egui::Ui, state: &WindowState, ru: bool) {
+    if let Some(cause) = state.capture_error {
+        ui.colored_label(egui::Color32::LIGHT_RED, capture_problem_text(cause, ru));
+    }
+    if let Some(error) = state.error {
+        ui.colored_label(egui::Color32::LIGHT_RED, problem_text(error, ru));
+    }
+    if state.file_busy() {
+        ui.spinner();
+        ui.label(tr(
+            ru,
+            "Checking local files…",
+            "Проверка локальных файлов…",
+        ));
+    }
+}
+
+fn draw_save(
+    ui: &mut egui::Ui,
+    app: &EntropyApp,
+    state: &mut WindowState,
+    view: BackupView,
+    output: &mut BackupActions,
+) {
+    let BackupView {
+        ru,
+        busy,
+        can_capture,
+        metrics,
+        ..
+    } = view;
+    if crate::ui_style::modern_button(
+        ui,
+        tr(ru, "Save backup", "Сохранить копию"),
+        metrics.size(168.0, 32.0),
+        !busy && can_capture,
+    )
+    .clicked()
+    {
+        state.saved_name = None;
+        state.restore_verified = false;
+        state.read_for = None;
+        state.target = None;
+        output.file = None;
+        if state.root.is_some() {
+            output.capture = true;
+            state.save_after_capture = true;
+        } else {
+            state.capture_after_folder = true;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.folder_generation = Some(app.connection_generation);
+            }
+            state.choosing_path = Some(true);
+            state.path_entry.clear();
+        }
+    }
+}
+
 pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
-    if !ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(OPEN_ID)).unwrap_or(false)) {
+    if !ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::unique(OPEN_ID))
+            .unwrap_or(false)
+    }) {
         return;
     }
     let ru = app.app_settings.language == crate::i18n::Language::Russian;
@@ -787,6 +1741,7 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
             state.root = super::ak820_default_backup_folder();
         }
     }
+    let mut start_read = None;
     if let Some(pending) = &state.pending {
         let outcome = pending
             .receiver
@@ -795,9 +1750,23 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
             .try_recv();
         match outcome {
             Ok(message) => {
-                let selected = matches!(&message.result, Ok(Some(FilePayload::History { .. })));
-                state.accept(message);
-                if selected {
+                let selected = matches!(&message.result, Ok(Some(FilePayload::History { root, .. })) if Some(root) != state.root.as_ref());
+                let compare = match &message.result {
+                    Ok(Some(FilePayload::Source {
+                        compare_generation, ..
+                    })) => *compare_generation,
+                    _ => None,
+                };
+                let accepted = state.accept(message);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(generation) = compare.filter(|_| accepted) {
+                    if generation == app.connection_generation {
+                        start_read = Some(ReadFor::Restore);
+                    } else {
+                        state.error = Some(Problem::Changed);
+                    }
+                }
+                if accepted && selected {
                     app.app_settings.ak820_backup_folder = state.root.clone();
                     super::save_app_settings(&app.app_settings);
                 } else if state.error.is_some() {
@@ -814,6 +1783,7 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
         }
     }
     let mut capture = false;
+    let mut restore = false;
     #[cfg(not(target_arch = "wasm32"))]
     let waiting = if let Some(token) = state.waiting_for_indicator.take() {
         if app.ak820_os_indicator_owns_hid() && token.same_selection(app) {
@@ -821,9 +1791,12 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
             ctx.request_repaint_after(std::time::Duration::from_millis(20));
             true
         } else {
+            let confirm = std::mem::take(&mut state.resume_confirm);
             if token.returned(app) {
-                capture = true;
+                restore = confirm && !state.target_stale;
+                capture = !confirm;
             } else {
+                state.read_for = None;
                 state.save_after_capture = false;
                 state.error = Some(Problem::Changed);
             }
@@ -835,6 +1808,7 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
     #[cfg(target_arch = "wasm32")]
     let waiting = false;
     let busy = waiting
+        || restore
         || capture
         || state.file_busy()
         || state.capture_pending.is_some()
@@ -845,19 +1819,19 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
         || app.wait_for_indicator().is_some();
     #[cfg(target_arch = "wasm32")]
     let can_capture = false;
-    let actions = state.actions(
-        busy,
-        can_capture,
-        cfg!(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "windows"
-        )),
-    );
+    if !busy && !state.target_stale && state.target.is_some() {
+        if let Some(reason) = state.read_for.take() {
+            state.prepare_preview(reason);
+        }
+    }
     if state.file_in_flight.load(Ordering::Acquire) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     let mut file_action = None;
+    if state.refresh_history && !busy && state.choosing_path.is_none() {
+        state.refresh_history = false;
+        file_action = state.root.clone().map(FileAction::Scan);
+    }
     if state.capture_after_folder && state.root.is_some() && !busy {
         state.capture_after_folder = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -891,303 +1865,89 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
             }
         }
     }
-    let mut cancel = false;
-    let mut compare = false;
-    let mut reset = false;
-    let mut restore = false;
     let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ctx);
     let width = crate::ui_style::settings_page_list_width(ui);
     let choosing = state.choosing_path.is_some();
-    let reserve = if choosing { 0.0 } else { metrics.value(56.0) };
+    let normal = !choosing
+        && start_read.is_none()
+        && state.preview.is_none()
+        && state.restore_pending.is_none()
+        && state.capture_pending.is_none();
+    let connected = on_device(app);
+    let reserve = if normal && connected {
+        metrics.value(56.0)
+    } else {
+        0.0
+    };
     let scroll_height = (ui.available_height() - reserve).max(metrics.value(80.0));
+
+    let view = BackupView {
+        ru,
+        busy,
+        connected,
+        can_capture,
+        metrics,
+    };
+    let mut output = BackupActions {
+        file: file_action,
+        read: start_read,
+        restore,
+        capture,
+        ..Default::default()
+    };
     ui.vertical_centered(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(width, scroll_height), egui::Layout::top_down(egui::Align::Min), |ui| {
-            egui::ScrollArea::vertical().id_salt(("ak820_backup_inspection_page", choosing))
-                .max_height(scroll_height).auto_shrink([false, true]).show(ui, |ui| {
-            if let Some(history) = state.choosing_path {
-                let path_label = ui.label(if history { tr(ru, "Select or enter the backup folder path", "Выберите папку копий или введите путь к ней") } else { tr(ru, "Select or enter the backup manifest.json file", "Выберите файл manifest.json резервной копии или введите путь к нему") });
-                let path_response = crate::ui_style::modern_text_field_sized(ui, egui::Id::unique("ak820_backup_path"), &mut state.path_entry, egui::vec2(ui.available_width(), metrics.settings_control_height()), "", 4096, egui::Align::Min).labelled_by(path_label.id);
-                let submit = path_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                if escape {
-                    path_response.surrender_focus();
-                    state.choosing_path = None;
-                    state.capture_after_folder = false;
-                    #[cfg(not(target_arch = "wasm32"))] { state.browser = None; }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if (crate::ui_style::action_button(ui, tr(ru, "Open", "Открыть"), !busy && !state.path_entry.trim().is_empty()).clicked() || submit) && !escape && !busy && !state.path_entry.trim().is_empty() {
-                        let path = PathBuf::from(&state.path_entry);
-                        file_action = Some(if history { FileAction::History(path) } else { FileAction::OpenManifest(path) });
-                        state.choosing_path = None;
-                    }
-                    if crate::ui_style::action_button(ui, tr(ru, "Cancel", "Отмена"), true).clicked() { state.choosing_path = None; state.capture_after_folder = false; #[cfg(not(target_arch = "wasm32"))] { state.browser = None; } }
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if crate::ui_style::action_button(ui, tr(ru, "Browse…", "Обзор…"), !busy).clicked() {
-                        let mode = if history { super::file_browser::BrowserMode::Directory } else { super::file_browser::BrowserMode::File };
-                        let start = if history && !state.path_entry.trim().is_empty() {
-                            PathBuf::from(&state.path_entry)
-                        } else {
-                            dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
-                        };
-                        state.browser = Some(Arc::new(Mutex::new(super::file_browser::FileBrowser::pick(app, start, mode, ctx))));
-                    }
-                });
-                #[cfg(not(target_arch = "wasm32"))]
-                if !busy {
-                    let result = state.browser.as_ref().and_then(|browser| browser.lock().unwrap_or_else(|e| e.into_inner()).show(ui, ru));
-                    if let Some(result) = result {
-                        state.browser = None;
-                        match result {
-                            super::file_browser::BrowserResult::Selected(path) => { file_action = Some(FileAction::OpenManifest(path)); state.choosing_path = None; }
-                            super::file_browser::BrowserResult::Cancelled => { state.choosing_path = None; state.capture_after_folder = false; }
-                            super::file_browser::BrowserResult::Directory(path) => { if history { file_action = Some(FileAction::History(path)); state.choosing_path = None; } }
-                        }
-                    }
-                }
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, scroll_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("ak820_backup_inspection_page", choosing))
+                    .max_height(scroll_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(history) = state.choosing_path {
+                            draw_picker(ui, app, &mut state, view, history, &mut output);
                             return;
-            }
-
-            let row_width = ui.available_width();
-            let control_width = metrics.value(190.0).min(row_width * 0.5);
-            let control_size = egui::vec2(control_width, metrics.settings_control_height());
-            let mut select = None;
-            ui.spacing_mut().item_spacing.y = 0.0;
-            crate::ui_style::settings_list_row(ui, row_width, metrics.value(45.0),
-                tr(ru, "Saved backups", "Сохранённые копии"), true, control_width, |ui| {
-                let label = if state.history.is_some() {
-                    tr(ru, "Refresh list", "Обновить список")
-                } else {
-                    tr(ru, "Show backups", "Показать копии")
-                };
-                if crate::ui_style::modern_button(ui, label, control_size, !busy && state.root.is_some()).clicked() {
-                    file_action = state.root.clone().map(FileAction::History);
-                }
-            });
-            crate::ui_style::settings_list_row(ui, row_width, metrics.value(45.0),
-                tr(ru, "From a file", "Из файла"), true, control_width, |ui| {
-                if crate::ui_style::modern_button(ui, tr(ru, "Open backup…", "Открыть копию…"), control_size, !busy).clicked() {
-                    select = Some(false);
-                }
-            });
-            crate::ui_style::settings_list_row(ui, row_width, metrics.value(45.0),
-                tr(ru, "Save location", "Где хранить копии"), true, control_width, |ui| {
-                if crate::ui_style::modern_button(ui, tr(ru, "Choose backup folder…", "Папка для копий…"), control_size, !busy).clicked() {
-                    select = Some(true);
-                }
-            });
-            if let Some(history) = select {
-                state.capture_after_folder = false;
-                state.folder_generation = None;
-                state.choosing_path = Some(history);
-                state.path_entry.clear();
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    use super::file_browser::{BrowserMode, FileBrowser};
-                    state.browser = None;
-                    if FileBrowser::native_available(app) {
-                        let mode = if history { BrowserMode::Directory } else { BrowserMode::File };
-                        let directory = state.root.clone().or_else(dirs::home_dir).unwrap_or_default();
-                        let browser = FileBrowser::pick(app, directory, mode, ctx);
-                        state.browser = Some(Arc::new(Mutex::new(browser)));
-                    }
-                }
-            }
-            ui.spacing_mut().item_spacing.y = metrics.value(4.0);
-            ui.add_space(metrics.value(6.0));
-            if let Some(root) = &state.root {
-                let folder = format!("{}: {}", tr(ru, "Folder", "Папка"),
-                    root.to_string_lossy().chars().filter(|c| !c.is_control()).collect::<String>());
-                ui.add(egui::Label::new(egui::RichText::new(&folder).size(metrics.value(12.0))
-                    .color(crate::ui_style::muted_text(ui.visuals().dark_mode))).truncate()).on_hover_text(folder);
-            } else {
-                ui.label(tr(ru, "Choose a folder for new backups.", "Выберите папку для новых копий."));
-            }
-            if app.ak820_demo {
-                ui.label(tr(ru, "Connect a supported keyboard to save its settings.", "Подключите поддерживаемую клавиатуру, чтобы сохранить её настройки."));
-            } else if !can_capture && state.capture_pending.is_none() {
-                #[cfg(not(target_arch = "wasm32"))]
-                if let super::vial_hid_task::CaptureAvailability::Unavailable(cause) = app.capture_availability() {
-                    if cause == super::vial_hid_task::CaptureFailure::Disconnected && app.selected_device.is_none() {
-                        ui.label(tr(ru, "Connect the AK820 via USB to save its settings.", "Для сохранения настроек подключите AK820 по USB."));
-                    } else {
-                        ui.label(capture_problem_text(cause, ru));
-                    }
-                }
-            }
-            if let Some((id, _)) = state.capture_pending {
-                #[cfg(not(target_arch = "wasm32"))]
-                let progress = app.ak820_backup_capture_progress(id).unwrap_or(0.0);
-                #[cfg(target_arch = "wasm32")]
-                let progress = 0.0;
-                ui.add(egui::ProgressBar::new(progress).show_percentage().text(tr(ru, "Reading and checking…", "Чтение и проверка…")));
-                if crate::ui_style::action_button(ui, tr(ru, "Cancel reading", "Отменить чтение"), true).clicked() { cancel = true; }
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            if let Some(name) = &state.saved_name { ui.label(format!("{}: {}", tr(ru, "Saved and rechecked", "Сохранено и проверено повторно"), short_text(name))); }
-            if let Some(history) = &state.history {
-                if history.entries.is_empty() {
-                    ui.label(tr(ru, "No verified backups in this folder.", "В этой папке пока нет проверенных копий."));
-                }
-                for entry in &history.entries {
-                    let label = format!("{} · {} · {}", short_text(&entry.created_utc), profile_label(entry.source_profile, ru), short_text(&entry.name));
-                    if ui.add_enabled(!busy, egui::Button::new(label).wrap()).clicked() {
-                        file_action = Some(FileAction::Open(entry.path.clone(), Some(entry.manifest_sha256.clone())));
-                    }
-                }
-                draw_history_warning(ui, history.invalid_skipped, ru);
-            }
-            if state.source.is_some() || state.target.is_some() {
-                ui.separator();
-                ui.strong(tr(ru, "Current keyboard", "Текущая клавиатура"));
-                if crate::ui_style::action_button(ui, tr(ru, "Read complete snapshot", "Прочитать полный снимок"), !busy && can_capture).clicked() { capture = true; }
-            }
-            if let Some(target) = &state.target {
-                if state.target_stale { ui.colored_label(egui::Color32::LIGHT_RED, tr(ru, "This snapshot is stale. Read current settings again before using it.", "Этот снимок устарел. Перед использованием снова прочитайте текущие настройки.")); }
-                ui.label(format!("{} · {}", profile_label(Some(target.data.profile()), ru), target.read_at));
-                ui.label(tr(ru, "64 KiB ROM and 10 KiB saved settings checked. This snapshot reflects the time it was read.", "Проверены 64 КиБ ROM и 10 КиБ сохранённых настроек. Снимок соответствует моменту чтения."));
-                if state.saved_name.is_none() { ui.label(tr(ru, "Snapshot is in memory; no backup file has been saved yet.", "Снимок в памяти; файл резервной копии ещё не сохранён.")); }
-                if state.saved_name.is_none() && crate::ui_style::action_button(ui, tr(ru, "Save captured snapshot", "Сохранить снимок"), actions[0]).clicked() {
-                    file_action = Some(FileAction::Save { root: state.root.clone().unwrap(), snapshot: target.data.clone() });
-                }
-                if crate::ui_style::action_button(ui, tr(ru, "Preview reset to release defaults…", "Предпросмотр сброса к настройкам выпуска…"), actions[1]).clicked() { reset = true; }
-            }
-            if state.restore_verified {
-                ui.colored_label(egui::Color32::LIGHT_GREEN, tr(ru, "Restore verified. The editor reads the current settings again.", "Восстановление проверено. Редактор повторно читает текущие настройки."));
-            }
-            if let Some(location) = &state.undo_backup {
-                if crate::ui_style::action_button(ui, tr(ru, "Open safety backup to undo restore", "Открыть защитную копию для отмены восстановления"), !busy).clicked() {
-                    file_action = Some(FileAction::Open(location.path.clone(), Some(location.manifest_sha256.clone())));
-                }
-                ui.label(tr(ru, "Undo uses the same preview, fresh confirmation and verified restore workflow.", "Для отмены используются тот же предпросмотр, новое подтверждение и проверяемое восстановление."));
-            }
-            if let Some(source) = &state.source {
-                ui.separator(); draw_source(ui, source, ru);
-
-                if crate::ui_style::action_button(ui, tr(ru, "Preview restore to this snapshot", "Предпросмотр восстановления в этот снимок"), actions[2]).clicked() { compare = true; }
-                if crate::ui_style::action_button(ui, tr(ru, "Delete this backup…", "Удалить эту копию…"), !busy && state.source_path.is_some()).clicked() { state.delete_confirm = true; }
-                if state.delete_confirm {
-                    let name = state.source_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy()).unwrap_or_default();
-                    ui.label(format!("{}: {}", tr(ru, "Permanently delete all files of this validated backup", "Безвозвратно удалить все файлы этой проверенной копии"), short_text(&name)));
-                    ui.horizontal_wrapped(|ui| {
-                        if crate::ui_style::action_button(ui, tr(ru, "Delete permanently", "Удалить безвозвратно"), !busy).clicked() {
-                            if let Some(path) = &state.source_path { file_action = Some(FileAction::Delete { path:path.clone(), manifest_sha256:source.archive().manifest_sha256.clone() }); }
-                            state.delete_confirm = false;
                         }
-                        if crate::ui_style::action_button(ui, tr(ru, "Keep backup", "Сохранить копию"), true).clicked() { state.delete_confirm = false; }
+                        if normal {
+                            draw_controls(ui, app, &mut state, view, &mut output);
+                            draw_selected(ui, app, &mut state, view, &mut output);
+                            draw_history(ui, &state, view, &mut output);
+                        }
+                        draw_operation(ui, app, &mut state, view, &mut output);
+                        draw_status(ui, &state, ru);
                     });
-                }
-            }
-            if let Some(value) = &state.preview {
-                ui.separator(); draw_preview(ui, value, ru);
-                if state.reset_preview { ui.label(tr(ru, "Reset supported keys, encoder mappings, macros, lighting and enabled modules. Inactive and inaccessible data remain intact. A verified safety backup is required before fresh confirmation.", "Сбрасываются поддерживаемые назначения клавиш и энкодера, макросы, подсветка и включённые модули. Неактивные и недоступные данные сохраняются. Перед новым подтверждением обязательна проверенная защитная копия.")); }
-                let ready = actions[3] && !app.ak820_persistent_edits_blocked();
-                if app.ak820_read_only_for_display() && app.ak820_display_image().is_some() {
-                    ui.label(tr(ru, "This version allows backup and inspection only.", "В этой версии доступны только сохранение и просмотр копий."));
-                }
-                let label = if state.reset_preview { tr(ru, "Reset these settings…", "Сбросить эти настройки…") } else { tr(ru, "Restore these settings…", "Восстановить эти настройки…") };
-                if crate::ui_style::action_button(ui, label, ready).clicked() { restore = true; }
-                if state.root.is_none() { ui.label(tr(ru, "Choose a backup folder before restore.", "Перед восстановлением выберите папку для защитной копии.")); }
-            }
-            if let Some((id, _)) = state.restore_pending {
-                #[cfg(not(target_arch = "wasm32"))]
-                let progress = app.ak820_restore_progress(id).unwrap_or(0);
-                #[cfg(target_arch = "wasm32")]
-                let progress = 0;
-                let label = match progress {
-                    0..=9 => tr(ru, "Checking source and current keyboard…", "Проверка копии и текущей клавиатуры…"),
-                    10..=19 => tr(ru, "Saving and rechecking safety backup…", "Сохранение и повторная проверка защитной копии…"),
-                    20..=29 => tr(ru, "Release keys, then hold Esc + left Ctrl for 3 seconds", "Отпустите клавиши, затем удерживайте Esc + левый Ctrl 3 секунды"),
-                    30..=94 => tr(ru, "Restoring and verifying settings…", "Восстановление и проверка настроек…"),
-                    _ => tr(ru, "Final complete verification…", "Итоговая полная проверка…"),
-                };
-                ui.add(egui::ProgressBar::new(progress as f32 / 100.0).text(label));
-                if crate::ui_style::action_button(ui, tr(ru, "Stop restore", "Остановить восстановление"), true).clicked() { cancel = true; }
-                ui.label(tr(ru, "Stopping leaves already written changes in place. The safety copy remains available.", "При остановке уже записанные изменения сохраняются. Защитная копия остаётся доступной."));
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
-            if let Some(cause) = state.capture_error { ui.colored_label(egui::Color32::LIGHT_RED, capture_problem_text(cause, ru)); }
-            if let Some(error) = state.error { ui.colored_label(egui::Color32::LIGHT_RED, problem_text(error, ru)); }
-            if state.file_busy() { ui.spinner(); ui.label(tr(ru, "Checking local files…", "Проверка локальных файлов…")); }
-                });
-        });
-        if choosing { return; }
-        ui.add_space(metrics.value(8.0));
-    if crate::ui_style::modern_button(
-        ui,
-        tr(ru, "Save backup", "Сохранить копию"),
-        metrics.size(168.0, 32.0),
-        !busy && can_capture,
-    )
-    .clicked()
-    {
-        state.saved_name = None;
-        state.target = None;
-        if state.root.is_some() {
-            capture = true;
-            state.save_after_capture = true;
-        } else {
-            state.capture_after_folder = true;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                state.folder_generation = Some(app.connection_generation);
-            }
-            state.choosing_path = Some(true);
-            state.path_entry.clear();
+            },
+        );
+        if normal && connected {
+            ui.add_space(metrics.value(8.0));
+            draw_save(ui, app, &mut state, view, &mut output);
         }
-    }
     });
-    if compare {
-        if let (Some(source), Some(target)) = (&state.source, &state.target) {
-            match preview(source, &target.data) {
-                Ok((value, plan)) => {
-                    state.preview = Some(value);
-                    state.preview_plan = Some(plan);
-                    state.reset_preview = false;
-                    state.error = None;
-                }
-                Err(error) => {
-                    state.error = Some(error);
-                }
-            }
-        }
-    }
-    if reset {
-        if let Some(target) = &state.target {
-            match crate::ak820_restore_plan::plan_factory_reset(
-                target.data.profile(),
-                target.data.identity(),
-                target.data.nvm(),
-            ) {
-                Ok(plan) => {
-                    let mut groups = std::collections::BTreeMap::new();
-                    for step in plan.steps() {
-                        *groups.entry(step.command()).or_insert(0) += 1;
-                    }
-                    state.preview = Some(Preview {
-                        source_profile: Some(target.data.profile()),
-                        target_profile: target.data.profile(),
-                        groups: groups.into_iter().collect(),
-                        commands: plan.steps().len(),
-                        changed_bytes: plan
-                            .before_nvm()
-                            .iter()
-                            .zip(plan.expected_nvm())
-                            .filter(|(a, b)| a != b)
-                            .count(),
-                    });
-                    state.preview_plan = Some(Arc::new(plan));
-                    state.reset_preview = true;
-                    state.error = None;
-                }
-                Err(_) => {
-                    state.error = Some(Problem::Incompatible);
-                }
-            }
-        }
+    let BackupActions {
+        file: mut file_action,
+        read: start_read,
+        mut capture,
+        mut restore,
+        repair,
+        cancel,
+    } = output;
+    if let Some(reason) = start_read {
+        state.read_for = Some(reason);
+        state.target = None;
+        state.preview_plan = None;
+        state.preview = None;
+        state.saved_name = None;
+        state.restore_verified = false;
+        state.delete_confirm = false;
+        state.error = None;
+        state.save_after_capture = false;
+        file_action = None;
+        capture = true;
     }
     #[cfg(not(target_arch = "wasm32"))]
     if capture {
+        state.cancelled_before_write = false;
         state.choosing_path = None;
         state.browser = None;
         state.capture_error = None;
@@ -1200,6 +1960,7 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
                 Ok(()) => state.capture_pending = Some((id, app.connection_generation)),
                 Err(cause) => {
                     state.save_after_capture = false;
+                    state.read_for = None;
                     state.capture_error = Some(cause);
                 }
             }
@@ -1207,53 +1968,41 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if restore {
+        if let Some(token) = app.wait_for_indicator() {
+            state.waiting_for_indicator = Some(token);
+            state.resume_confirm = true;
+            ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            restore = false;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if restore || repair {
         state.choosing_path = None;
         state.browser = None;
-        if state.reset_preview {
-            if let (Some(plan), Some(target), Some(root)) = (
-                state.preview_plan.clone(),
-                state.target.as_ref(),
-                state.root.as_ref(),
-            ) {
-                match PreparedRestore::factory_defaults(plan, target.data.profile(), root) {
-                    Ok(request) => {
-                        let id = state.id();
-                        if app.start_ak820_restore(ctx, id, Arc::new(request))
-                            == super::vial_hid_task::VialHidTaskStart::Started
-                        {
-                            state.restore_pending = Some((id, app.connection_generation));
-                            state.error = None;
-                            state.restore_verified = false;
-                        } else {
-                            state.error = Some(Problem::Restore);
-                        }
-                    }
-                    Err(_) => state.error = Some(Problem::Incompatible),
-                }
-            }
+        let prepared = if repair {
+            app.interrupted_macro_plan()
+                .zip(state.root.as_deref())
+                .map(|(plan, root)| PreparedRestore::interrupted_macros(plan, root))
+                .ok_or(Problem::Changed)
         } else {
-            if let (Some(plan), Some(source), Some(path), Some(root)) = (
-                state.preview_plan.clone(),
-                state.source.clone(),
-                state.source_path.clone(),
-                state.root.as_ref(),
-            ) {
-                match PreparedRestore::new(plan, source, path, root) {
-                    Ok(request) => {
-                        let id = state.id();
-                        if app.start_ak820_restore(ctx, id, Arc::new(request))
-                            == super::vial_hid_task::VialHidTaskStart::Started
-                        {
-                            state.restore_pending = Some((id, app.connection_generation));
-                            state.error = None;
-                            state.restore_verified = false;
-                        } else {
-                            state.error = Some(Problem::Restore);
-                        }
-                    }
-                    Err(_) => state.error = Some(Problem::Incompatible),
+            state.prepare_request(app.connection_generation)
+        };
+        match prepared {
+            Ok(request) => {
+                let id = state.id();
+                if app.start_ak820_restore(ctx, id, Arc::new(request))
+                    == super::vial_hid_task::VialHidTaskStart::Started
+                {
+                    state.restore_pending = Some((id, app.connection_generation));
+                    state.macro_repair = repair;
+                    state.cancelled_before_write = false;
+                    state.error = None;
+                    state.restore_verified = false;
+                } else {
+                    state.error = Some(Problem::Changed);
                 }
             }
+            Err(error) => state.error = Some(error),
         }
     }
     if cancel {
@@ -1271,6 +2020,8 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
         // outcome. Close discards it only after signalling cancellation.
         state.save_after_capture = false;
         state.capture_after_folder = false;
+        state.read_for = None;
+        state.resume_confirm = false;
         state.waiting_for_indicator = None;
         if state.capture_pending.take().is_some() {
             state.capture_error = Some(super::vial_hid_task::CaptureFailure::Cancelled);
@@ -1575,7 +2326,10 @@ mod tests {
         };
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique(STATE_ID), state));
         close_page(&ctx);
-        let state = ctx.data(|d| d.get_temp::<WindowState>(egui::Id::unique(STATE_ID)).unwrap());
+        let state = ctx.data(|d| {
+            d.get_temp::<WindowState>(egui::Id::unique(STATE_ID))
+                .unwrap()
+        });
         assert!(!state.delete_confirm);
         assert!(state.choosing_path.is_none());
         assert!(state.path_entry.is_empty());
@@ -1654,13 +2408,7 @@ mod tests {
     fn navigation_and_failed_capture_preserve_the_previous_preview() {
         use crate::app::vial_hid_task::CaptureFailure;
         let ctx = egui::Context::default();
-        let previous = Preview {
-            source_profile: Some(ProfileId::Main),
-            target_profile: ProfileId::Main,
-            groups: vec![],
-            changed_bytes: 1,
-            commands: 1,
-        };
+        let previous = Preview { changed: true };
         let mut state = WindowState {
             preview: Some(previous.clone()),
             capture_pending: Some((3, 7)),
@@ -1701,16 +2449,9 @@ mod tests {
             target: Some(TargetSnapshot {
                 data: target.clone(),
                 generation: 7,
-                read_at: "fixture".into(),
             }),
             preview_plan: Some(plan.clone()),
-            preview: Some(Preview {
-                source_profile: Some(ProfileId::Main),
-                target_profile: ProfileId::Main,
-                groups: vec![],
-                changed_bytes: 1,
-                commands: 1,
-            }),
+            preview: Some(Preview { changed: true }),
             capture_pending: Some((3, 7)),
             ..Default::default()
         };
@@ -1744,7 +2485,7 @@ mod tests {
         assert!(Arc::ptr_eq(state.preview_plan.as_ref().unwrap(), &plan));
         state.invalidate_target(8);
         assert!(state.target_stale);
-        assert!(state.preview.is_some());
+        assert!(state.preview.is_none());
         assert!(state.preview_plan.is_none());
         assert!(Arc::ptr_eq(&state.target.as_ref().unwrap().data, &target));
         state.capture_pending = Some((5, 8));
@@ -1765,16 +2506,9 @@ mod tests {
                 target: Some(TargetSnapshot {
                     data: target.clone(),
                     generation: 7,
-                    read_at: "fixture".into(),
                 }),
                 preview_plan: Some(plan.clone()),
-                preview: Some(Preview {
-                    source_profile: Some(ProfileId::Main),
-                    target_profile: ProfileId::Main,
-                    groups: vec![],
-                    changed_bytes: 1,
-                    commands: 1,
-                }),
+                preview: Some(Preview { changed: true }),
                 ..Default::default()
             };
             let temp = tempfile::tempdir().unwrap();
@@ -1818,23 +2552,18 @@ mod tests {
             target: Some(TargetSnapshot {
                 data: Arc::new(CapturedBackup::untrusted_ui_fixture()),
                 generation: 7,
-                read_at: "fixture".into(),
             }),
             preview_plan: Some(Arc::new(
                 crate::ak820_restore_plan::RestorePlan::untrusted_ui_fixture(),
             )),
-            preview: Some(Preview {
-                source_profile: Some(ProfileId::Main),
-                target_profile: ProfileId::Main,
-                groups: vec![],
-                changed_bytes: 1,
-                commands: 1,
-            }),
+            preview: Some(Preview { changed: true }),
             ..Default::default()
         };
-        assert_eq!(state.actions(false, true, true), [true; 4]);
+        assert!(state.can_confirm(false, true));
+        assert!(!state.can_confirm(true, true));
+        assert!(!state.can_confirm(false, false));
         state.invalidate_target(8);
-        assert_eq!(state.actions(false, true, true), [false; 4]);
+        assert!(!state.can_confirm(false, true));
     }
 
     #[test]
@@ -1862,7 +2591,9 @@ mod tests {
                     .build_ui_state(
                         move |ui, app: &mut EntropyApp| {
                             ui.ctx().data_mut(|d| {
-                                if d.get_temp::<WindowState>(egui::Id::unique(STATE_ID)).is_none() {
+                                if d.get_temp::<WindowState>(egui::Id::unique(STATE_ID))
+                                    .is_none()
+                                {
                                     d.insert_temp(egui::Id::unique(OPEN_ID), true);
                                     d.insert_temp(
                                         egui::Id::unique(STATE_ID),
@@ -1885,11 +2616,8 @@ mod tests {
         }
     }
     #[test]
-    fn stale_snapshot_is_visible_and_comparison_is_disabled() {
-        use egui_kittest::{
-            kittest::{NodeT, Queryable},
-            Harness,
-        };
+    fn stale_snapshot_is_visible_but_no_restore_is_offered_offline() {
+        use egui_kittest::{kittest::Queryable, Harness};
         for (language, ru) in [
             (crate::i18n::Language::English, false),
             (crate::i18n::Language::Russian, true),
@@ -1903,7 +2631,7 @@ mod tests {
                         d.insert_temp(egui::Id::unique(OPEN_ID), true);
                         d.insert_temp(egui::Id::unique(STATE_ID), WindowState {
                             source: Some(LoadedBackup::untrusted_ui_fixture()),
-                            target: Some(TargetSnapshot { data: Arc::new(CapturedBackup::untrusted_ui_fixture()), generation: u64::MAX, read_at: "fixture".into() }),
+                            target: Some(TargetSnapshot { data: Arc::new(CapturedBackup::untrusted_ui_fixture()), generation: u64::MAX }),
                             preview_plan: Some(Arc::new(crate::ak820_restore_plan::RestorePlan::untrusted_ui_fixture())),
                             ..Default::default()
                         });
@@ -1915,18 +2643,13 @@ mod tests {
             assert!(harness
                 .query_by_label(tr(
                     ru,
-                    "This snapshot is stale. Read current settings again before using it.",
-                    "Этот снимок устарел. Перед использованием снова прочитайте текущие настройки."
+                    "The connection changed. Read the keyboard again.",
+                    "Подключение изменилось. Снова прочитайте настройки клавиатуры."
                 ))
                 .is_some());
             assert!(harness
-                .get_by_label(tr(
-                    ru,
-                    "Preview restore to this snapshot",
-                    "Предпросмотр восстановления в этот снимок"
-                ))
-                .accesskit_node()
-                .is_disabled());
+                .query_by_label(tr(ru, "Restore backup…", "Восстановить копию…"))
+                .is_none());
         }
     }
     #[test]
@@ -2051,18 +2774,12 @@ mod tests {
     fn reconnect_invalidates_inflight_capture_and_restore_preview() {
         let mut state = WindowState {
             capture_pending: Some((9, 3)),
-            preview: Some(Preview {
-                source_profile: Some(ProfileId::Main),
-                target_profile: ProfileId::Main,
-                groups: vec![],
-                changed_bytes: 0,
-                commands: 0,
-            }),
+            preview: Some(Preview { changed: false }),
             ..Default::default()
         };
         state.invalidate_target(4);
         assert!(state.capture_pending.is_none());
-        assert!(state.preview.is_some());
+        assert!(state.preview.is_none());
         assert!(state.target_stale);
         assert_eq!(state.error, Some(Problem::Changed));
     }
@@ -2144,7 +2861,7 @@ mod tests {
     }
 
     #[test]
-    fn current_keyboard_menu_never_offers_unsupported_backup_actions() {
+    fn isolated_demo_does_not_open_private_backup_management() {
         use egui_kittest::{kittest::Queryable, Harness};
         for (language, layout, backups, _, _, open, choose) in [
             (
@@ -2200,17 +2917,17 @@ mod tests {
     #[test]
     fn backup_page_controls_fit_small_viewport_in_both_languages() {
         use egui_kittest::{kittest::Queryable, Harness};
-        for (language, save, open, cancel, guidance) in [
+        for (language, folder, open, cancel, guidance) in [
             (
                 crate::i18n::Language::Russian,
-                "Сохранить копию",
+                "Папка для копий…",
                 "Открыть копию…",
                 "Отмена",
                 "Подключите поддерживаемую клавиатуру, чтобы сохранить её настройки.",
             ),
             (
                 crate::i18n::Language::English,
-                "Save backup",
+                "Choose backup folder…",
                 "Open backup…",
                 "Cancel",
                 "Connect a supported keyboard to save its settings.",
@@ -2234,7 +2951,7 @@ mod tests {
                     (app, false),
                 );
             harness.run();
-            for label in [save, open, guidance] {
+            for label in [folder, open, guidance] {
                 let rect = harness.get_by_label(label).rect();
                 assert!(
                     rect.min.x >= 0.0
@@ -2253,7 +2970,7 @@ mod tests {
                 cancel_rect.bottom() <= 424.0,
                 "picker action below footer: {cancel_rect:?}"
             );
-            assert!(harness.query_by_label(save).is_none());
+            assert!(harness.query_by_label(folder).is_none());
             harness.key_press(egui::Key::Escape);
             harness.run();
             assert!(harness.query_by_label(cancel).is_none());

@@ -4,6 +4,19 @@
 
 Scope covers the single wired AK820 beta.6 build, the Entropy 0.10.0 merge, desktop controls, MCP, packaging, bilingual guides and [verification limits](STATUS.md). The [earlier reviews](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/REVIEW.md) apply to their original versions.
 
+## Changes reviewed for desktop beta.2
+
+| Area | Finding | Correction and check |
+| --- | --- | --- |
+| Access | The desktop inherited the installer's read-only settings policy. Enabling the editor for any release with a matching layout would also grant access to unverified builds. | Keep the published catalog intact. Require the exact beta.6 identity, bundled defaults, a healthy owner and a complete settings read for desktop Vial writes. The tests vary image fields and session state. |
+| Factory reset | VIA 06 resets the keymap and modules but leaves the macro set, layout options and lighting in place. | Use the keyboard's separate commands for the affected groups. Validate the first copy, require a fresh hold and compare the complete settings after each write. The [C52 trace](../tests/fixtures/ak820-beta6-maintenance.json) covers reset and restore. |
+| Macro interruption | A partial upload disables macros. The interrupted bytes cannot be decoded into a usable backup, so normal restore must stop. | Only a verified busy marker with a healthy store admits a separate macro clear. Keep a complete, verified memory copy in a distinct format. Confirm the hold, lock and settings again. No ordinary editor opens until the subsequent read succeeds. |
+| Lighting | Restore refused saved Direct mode even when both sides matched. | Handle the saved mode separately from its temporary palette. Restore a changed preview even if the stored bytes match. Saving an effect requires a separate action. |
+| Vial and MCP | The ten key behavior fields still had a display-only path. MCP had no factory reset and built-in help described the previous restrictions. | Route the ten typed changes through the owner. Use separate namespaces for 22 and 23. Match desktop and MCP maintenance checks and document the new controls. |
+| Test coverage | The first hand-built Combo command included the marker that belongs only in storage. The keyboard rejected it. | Check every acknowledgement and keep the marker out of the wire format. Compare the Rust requests, live getter checks and the digest of all settings against the linked handlers. |
+
+Hardware tests are still pending. [Status](STATUS.md) distinguishes offline tests from measurements on a keyboard.
+
 ## Keyboard updates after desktop beta.1
 
 The [development checks](session-evidence/KEYBOARD-UPDATE.md) cover the updated eligibility rules, settings decisions and physical confirmation model. The absence of approved updates described below applies to desktop beta.1.

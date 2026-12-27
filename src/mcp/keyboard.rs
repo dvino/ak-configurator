@@ -177,8 +177,9 @@ impl Engine {
         json!({"settings_ready":full,"reads":self.read_sections(),"writes":saved,"unlock":control && !s.mock,
             "control":s.control,"current_only":true,"synthetic":s.mock,"simulated_edits":control && s.mock,
             "direct_v1":full,"volatile_lighting":control,"indicator":control,"follow_layout":control,
-            "backup":full && !s.mock && crate::ak820_current::BACKUP_AUTHORIZED,
-            "restore":saved && crate::ak820_current::RESTORE_AUTHORIZED && crate::ak820_current::BACKUP_AUTHORIZED,
+            "backup":saved, "restore":saved, "factory_reset":saved,
+            "clear_interrupted_macros": s.control && !s.mock && !self.stopped
+                && self.hid.as_ref().is_some_and(|hid| hid.ak820_update_control() && hid.ak820_interrupted_macros().is_some()),
             "update":s.control && !s.mock && !self.stopped && self.update.is_some(),
             "update_check":!s.mock && !self.stopped && self.hid.as_ref().is_some_and(|h| h.ak820_update_source().is_some()),
             "physical_behavior_validated":false})
@@ -488,17 +489,22 @@ impl Engine {
             Err(_) => return Err(failed()),
         }
         progress(s, "verifying_settings", json!({}));
-        let device = self.keyboard.device.as_ref().ok_or_else(failed)?;
-        let hid = self.hid.take().ok_or_else(failed)?;
+        self.refresh_settings(s).map_err(|_| failed())?;
+        Ok(json!({"scope":"saved","readback":"verified"}))
+    }
+
+    pub(super) fn refresh_settings(&mut self, s: &Shared) -> std::result::Result<(), ()> {
+        let device = self.keyboard.device.as_ref().ok_or(())?;
+        let hid = self.hid.take().ok_or(())?;
         let (owner, snapshot) =
             crate::app::ak820_snapshot::load(device, hid, s.expose_bindings, || {
                 boundary::check().map_err(|_| "stopped".into())
             })
-            .map_err(|_| failed())?;
+            .map_err(|_| ())?;
         self.hid = Some(owner);
         self.snapshot = Some(snapshot);
         self.keyboard.stream = None;
-        Ok(json!({"scope":"saved","readback":"verified"}))
+        Ok(())
     }
 
     fn simulated_palette(&self) -> Palette {

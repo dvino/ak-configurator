@@ -6,6 +6,12 @@ The first desktop beta uses Entropy 0.10.0 [48c10912](https://github.com/ergohav
 
 ## Current work
 
+Desktop beta.2 stays in development until the keyboard project publishes beta.7. The beta.6 editor, device backups, reset and recovery commands form an intermediate test baseline. Qualify beta.7 against the published assets before tagging the app. Keep the public release in the beta channel until the owner has tested it on the keyboard.
+
+- Adapt the editor, local projects, MCP, backup, restore, reset and update packaging to the new settings format. Cover both namespaces, tapping, mouse keys, modifier swaps and Alternate Repeat.
+- Keep one editor target. Recognize verified beta.5 and beta.6 keyboards as update sources. Use the actual transfer declarations of the target and explain any reset before installation.
+- Repeat the C52, private model and six-platform checks on the final release inputs. Document the effective capabilities and limits in both languages.
+
 | Area | Implemented | Acceptance check |
 | --- | --- | --- |
 | Navigation | Layout, Advanced and Config use the native menu bar. Device details contain the update action. | Russian and English, Auto, Light and Dark, 800 × 500 and larger. No second toolbar, profile choice, installation plan or duplicate device selection. |
@@ -16,6 +22,7 @@ The first desktop beta uses Entropy 0.10.0 [48c10912](https://github.com/ergohav
 | Lighting | Built-in effects, scenes, per-key colors, groups, quiet hours, music, OpenRGB and application switching. | Match all LEDs and return to the desktop scene after leaving the app. Check startup, stop, explicit restore, faults and exit. See [lighting](RGB-PLAN.md). |
 | MCP | Local editors, preferences, discovery, diagnostics and the same device gates as the desktop. | Check both protocol versions with independent clients. Exercise denied actions, privacy boundaries, physical confirmation and stale sessions. See [MCP](MCP.md). |
 | Distribution | Desktop builds with MCP, an isolated demo and a separate audio helper. | Check locked builds, self-check, package contents, startup, tray behavior and checksums. Keep unsigned test builds distinct from published packages. |
+| Backup and reset | Inspect local copies offline. Capture the current settings before restore or factory reset. Desktop and MCP use the same verified operations. | Check cancellation, fresh confirmation, the lock and all settings bytes after each write. Compare a reset and restore with the linked C52 handlers. |
 
 ## Release checks
 

@@ -198,11 +198,12 @@ impl Backend {
                 self.maintenance(parse!(maintenance::UpdateRequest).into())
                     .await
             }
-            "ak820_backup" => {
-                self.maintenance(parse!(maintenance::Request<maintenance::Backup>).into())
+            "ak820_backup" => self.backup(parse!(maintenance::BackupInput)).await,
+            "ak820_restore" => self.maintenance(parse!(maintenance::Restore).into()).await,
+            "ak820_reset" => {
+                self.maintenance(parse!(maintenance::Request<maintenance::Reset>).into())
                     .await
             }
-            "ak820_restore" => self.maintenance(parse!(maintenance::Restore).into()).await,
             "ak820_keyboard" => {
                 let request = parse!(keyboard::Request);
                 if !self.inner.control && !request.read_only() {
@@ -807,7 +808,26 @@ impl Engine {
             };
             self.image = image_json(&image);
             self.stopped = status.ensure_ready().is_err();
-            let hid = if full && !self.stopped && image.editor_compatible {
+            let full_read = full && !self.stopped && image.editor_compatible;
+            let interrupted = if full_read {
+                match hid.ak820_probe_interrupted_macros() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        return envelope(
+                            s,
+                            "failed",
+                            Value::Null,
+                            Some((
+                                "READBACK_MISMATCH",
+                                "Macro status check failed before loading settings",
+                            )),
+                        )
+                    }
+                }
+            } else {
+                false
+            };
+            let hid = if full_read && !interrupted {
                 if let Some((_, operation)) = s.cached.lock().unwrap().operations.last_mut() {
                     operation["stage"] = json!("reading_settings");
                 }
@@ -854,7 +874,7 @@ impl Engine {
                 s.sequence.fetch_add(1, Ordering::Relaxed)
             );
             self.session = Some(session.clone());
-            let data = json!({"device_session_id":session,"session_generation":self.generation,"state":if self.stopped{"stopped"}else if !image.editor_compatible {"update_only"}else if full {"ready"}else{"diagnostic"},"image":self.image,"storage":status,"settings_ready":self.snapshot.is_some(),"allowed_operations":self.read_sections()});
+            let data = json!({"device_session_id":session,"session_generation":self.generation,"state":if self.stopped{"stopped"}else if !image.editor_compatible {"update_only"}else if interrupted {"interrupted_macros"}else if full {"ready"}else{"diagnostic"},"image":self.image,"storage":status,"settings_ready":self.snapshot.is_some(),"allowed_operations":self.read_sections()});
             s.cached.lock().unwrap().session = Some(data.clone());
             return envelope(
                 s,
@@ -1221,6 +1241,383 @@ mod tests {
             test_owner: None,
         }
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+    fn private_current_mcp_interrupted_macros() {
+        use super::super::boundary;
+        use std::os::unix::fs::PermissionsExt;
+        let config = crate::app::test_config_base_dir().join(crate::APP_ID);
+        std::fs::create_dir_all(&config).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            config.join("app_settings.json"),
+            serde_json::to_vec(&json!({"ak820_backup_folder":root})).unwrap(),
+        )
+        .unwrap();
+        let mut s = fixture_shared();
+        let (hid, log) = crate::hid::hid_ak820::factory_tests::interrupted_keyboard();
+        let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
+        log.bind_device(device.clone());
+        let mut hid = Some(hid);
+        let mut e = fixture_engine(TestIo {
+            candidates: vec![device],
+            open: Box::new(move |_| Ok((hid.take().unwrap(), Box::new(())))),
+        });
+        let l = e.devices(&s, true);
+        let result = e.open(
+            &s,
+            l["data"]["devices"][0]["device_id"].as_str().unwrap(),
+            true,
+        );
+        let session = &result["data"];
+        assert_eq!(
+            session["state"], "interrupted_macros",
+            "{}",
+            result["error"]["code"]
+        );
+        assert_eq!(session["settings_ready"], false);
+        assert!(e.snapshot.is_none());
+        let reset = |action: &str| {
+            let r: maintenance::Request<maintenance::Reset> =
+                serde_json::from_value(json!({"device_session_id":session["device_session_id"],
+                   "session_generation":session["session_generation"],"action":action}))
+                .unwrap();
+            r.into()
+        };
+        let clear = "clear_interrupted_macros";
+        assert_eq!(
+            e.maintenance(&s, reset("check"))["data"]["repair"]["available"],
+            false
+        );
+        assert_eq!(
+            e.maintenance(&s, reset(clear))["error"]["code"],
+            "authorization_denied"
+        );
+        Arc::get_mut(&mut s).unwrap().control = true;
+        assert_eq!(
+            e.maintenance(&s, reset("check"))["data"]["repair"]["available"],
+            true
+        );
+        assert_eq!(
+            e.maintenance(&s, reset("start"))["error"]["code"],
+            "INTERRUPTED_MACROS"
+        );
+        let stale: maintenance::Request<maintenance::Reset> = serde_json::from_value(
+            json!({"device_session_id":session["device_session_id"],"session_generation":0,"action":clear})
+        ).unwrap();
+        assert_eq!(
+            e.maintenance(&s, stale.into())["error"]["code"],
+            "SESSION_STALE"
+        );
+        assert!(!log
+            .requests()
+            .iter()
+            .any(|p| p[0] == 16 || p[..2] == [0xfe, 6]));
+        let _scope = boundary::ReadScope::new(s.cancel.clone(), std::time::Duration::from_secs(30));
+        let _activity = boundary::ControlTrace::new(crate::hid::ReadOnlyHidSession::default());
+        let result = e.maintenance(&s, reset(clear));
+        assert_eq!(result["status"], "ok", "{}", result["error"]["code"]);
+        assert_eq!(result["data"]["memory_copy"], true);
+        assert_eq!(result["data"]["factory_reset"], false);
+        assert_eq!(result["verification"]["nvm_readback"], "verified");
+        assert!(!result.to_string().contains(root.to_str().unwrap()));
+        assert!(e.snapshot.is_some() && e.hid.as_ref().unwrap().ak820_editing_ready());
+        assert_eq!(
+            s.cached.lock().unwrap().session.as_ref().unwrap()["state"],
+            "ready"
+        );
+        assert_eq!(
+            e.maintenance(&s, reset(clear))["error"]["code"],
+            "NO_INTERRUPTED_MACROS"
+        );
+        let packets = log.requests();
+        assert_eq!(packets.iter().filter(|p| p[0] == 16).count(), 1);
+        assert_eq!(packets.iter().filter(|p| p[0] == 6).count(), 0);
+        let scan = crate::ak820_backup_files::scan_backup_history(&root).unwrap();
+        assert_eq!(scan.entries.len(), 1);
+        let entry = &scan.entries[0];
+        assert!(entry.interrupted_macros && entry.settings_id.is_none());
+        assert!(crate::ak820_backup_files::read_backup_auto(&entry.path, None).is_err());
+        let bytes = std::fs::read(entry.path.join("before-full-rom.bin")).unwrap();
+        assert_eq!(bytes.len(), 65536);
+        assert_eq!(bytes[0xcef0], 1);
+        assert!(bytes[0xcf00..0xcf1c] == [b'y'; 28]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+    fn private_current_mcp_maintenance_cycle() {
+        use super::super::boundary;
+        use std::os::unix::fs::PermissionsExt;
+        // The private runner launches this single case in an isolated process.
+        let config = crate::app::test_config_base_dir().join(crate::APP_ID);
+        std::fs::create_dir_all(&config).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            config.join("app_settings.json"),
+            serde_json::to_vec(&json!({"ak820_backup_folder":root})).unwrap(),
+        )
+        .unwrap();
+        let mut s = fixture_shared();
+        let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
+        let mut e = fixture_engine(TestIo {
+            candidates: vec![],
+            open: Box::new(|_| panic!("unexpected open")),
+        });
+        let (hid, log) = crate::hid::hid_ak820::factory_tests::modeled_keyboard();
+        log.bind_device(device.clone());
+        let (source, _) = hid.ak820_diagnostic_bootstrap(&s.cancel).unwrap();
+        assert_eq!(source, crate::ak820_update::Source::current());
+        e.hid = Some(hid);
+        e.keyboard.device = Some(device);
+        e.session = Some("session".into());
+        e.generation = 12;
+        e.image = image_json(&source);
+        if e.refresh_settings(&s).is_err() {
+            let packets = log.requests();
+            let last = packets.last().unwrap();
+            panic!(
+                "initial full settings load stopped after {} packets at {:02x} {:02x}",
+                packets.len(),
+                last[0],
+                last[1]
+            );
+        }
+        let request = |action: &str| json!({"device_session_id":"session","session_generation":12,"action":action});
+        let reset = |action: &str| {
+            let r: maintenance::Request<maintenance::Reset> =
+                serde_json::from_value(request(action)).unwrap();
+            r.into()
+        };
+        let backup = |action: &str| {
+            let r: maintenance::BackupRequest = serde_json::from_value(request(action)).unwrap();
+            r.into()
+        };
+        assert_eq!(
+            e.maintenance(&s, reset("check"))["data"]["reason"],
+            "control_required"
+        );
+        assert_eq!(
+            e.maintenance(&s, reset("start"))["error"]["code"],
+            "authorization_denied"
+        );
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        Arc::get_mut(&mut s).unwrap().control = true;
+        let check = e.maintenance(&s, reset("check"));
+        assert_eq!(check["data"]["available"], true);
+        assert_eq!(check["data"]["changes_firmware"], false);
+        assert_eq!(check["data"]["physical_confirmation"]["seconds"], 3);
+        let run = |e: &mut Engine, action| {
+            let _scope =
+                boundary::ReadScope::new(s.cancel.clone(), std::time::Duration::from_secs(30));
+            let _activity = boundary::ControlTrace::new(crate::hid::ReadOnlyHidSession::default());
+            let response = e.maintenance(&s, action);
+            assert_eq!(response["status"], "ok", "{}", response["error"]["code"]);
+            assert!(!response.to_string().contains(root.to_str().unwrap()));
+            assert!(!e.stopped && e.snapshot.is_some() && e.hid.is_some());
+            response
+        };
+        let created = run(&mut e, backup("create"));
+        let id = &created["data"]["backup_id"];
+        assert_eq!(id.as_str().unwrap().len(), 64);
+        assert_eq!(created["verification"]["nvm_readback"], "verified");
+        assert_eq!(created["verification"]["setters_sent"], 0);
+        let copy = crate::ak820_backup_files::publish_install_snapshot(
+            &root.join("ak820-install-before-test"),
+            &[0x55; 65536],
+            None,
+        )
+        .unwrap();
+        let saved = run(&mut e, backup("list"));
+        assert_eq!(saved["data"]["backups"][0]["backup_id"], *id);
+        assert_eq!(saved["data"]["backups"].as_array().unwrap().len(), 1);
+        assert!(saved["data"]["update_copies"][0]["created_utc"].is_string());
+        assert_eq!(
+            saved["data"]["update_copies"][0].as_object().unwrap().len(),
+            1
+        );
+        for private in [copy.manifest_sha256, copy.rom_sha256] {
+            assert!(!saved.to_string().contains(&private));
+        }
+        let compare = || {
+            let mut action = request("compare");
+            action["backup_id"] = id.clone();
+            let r: maintenance::Restore = serde_json::from_value(action).unwrap();
+            r.into()
+        };
+        let matching = run(&mut e, compare());
+        assert_eq!(matching["data"]["different"], false);
+        assert_eq!(matching["data"]["sections"], json!([]));
+        assert_eq!(matching["verification"]["setters_sent"], 0);
+        let changed = run(&mut e, reset("start"));
+        assert_eq!(changed["data"]["factory_reset"], true);
+        assert_eq!(changed["verification"]["nvm_readback"], "verified");
+        assert_eq!(
+            changed["data"]["safety_backup_id"].as_str().unwrap().len(),
+            64
+        );
+        assert_eq!(run(&mut e, reset("start"))["data"]["changed"], false);
+        let before_compare = log.requests().len();
+        let delta = run(&mut e, compare());
+        assert_eq!(delta["data"]["different"], true);
+        let sections = delta["data"]["sections"].as_array().unwrap();
+        for section in ["keys", "encoder", "macros", "lighting", "settings"] {
+            assert!(
+                sections.contains(&json!(section)),
+                "missing section {section}"
+            );
+        }
+        assert_eq!(sections.iter().filter(|s| **s == "macros").count(), 1);
+        assert_eq!(delta["verification"]["setters_sent"], 0);
+        assert!(log.requests()[before_compare..]
+            .iter()
+            .all(|p| p[..2] != [0xfe, 6]));
+        assert_eq!(
+            run(&mut e, backup("list"))["data"]["backups"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let mut restore = request("start");
+        restore["backup_id"] = id.clone();
+        let r: maintenance::Restore = serde_json::from_value(restore).unwrap();
+        let result = run(&mut e, r.into());
+        assert_eq!(result["data"]["changed"], true);
+        assert_eq!(result["data"]["factory_reset"], false);
+        assert_eq!(result["verification"]["nvm_readback"], "verified");
+        assert_eq!(
+            run(&mut e, backup("list"))["data"]["backups"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let selected = |action: &str, confirm: Option<bool>| {
+            let mut input = request(action);
+            input["backup_id"] = id.clone();
+            if let Some(confirm) = confirm {
+                input["confirm_delete"] = json!(confirm);
+            }
+            let r: maintenance::BackupRequest = serde_json::from_value(input).unwrap();
+            r.into()
+        };
+        let checked = run(&mut e, selected("inspect", None));
+        assert_eq!(checked["data"]["validated"], true);
+        assert!(checked["data"].get("macros").is_none());
+        let count = log.requests().len();
+        assert_eq!(
+            e.maintenance(&s, selected("delete", Some(false)))["error"]["code"],
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(
+            run(&mut e, selected("delete", Some(true)))["data"]["deleted"],
+            true
+        );
+        assert_eq!(
+            e.maintenance(&s, selected("delete", Some(true)))["error"]["code"],
+            "BACKUP_UNAVAILABLE"
+        );
+        assert_eq!(
+            run(&mut e, backup("list"))["data"]["backups"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(log.requests().len(), count);
+        assert!(!config.join("backups").exists());
+        let requests = log.requests();
+        assert_eq!(requests.iter().filter(|p| p[0] == 6).count(), 1);
+        assert_eq!(requests.iter().filter(|p| p[..2] == [0xfe, 6]).count(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+    fn private_current_mcp_typed_settings() {
+        use super::super::boundary;
+        let mut s = fixture_shared();
+        Arc::get_mut(&mut s).unwrap().control = true;
+        let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
+        let mut e = fixture_engine(TestIo {
+            candidates: vec![],
+            open: Box::new(|_| panic!("unexpected open")),
+        });
+        let (hid, log) = crate::hid::hid_ak820::factory_tests::modeled_keyboard();
+        log.bind_device(device.clone());
+        let (source, _) = hid.ak820_diagnostic_bootstrap(&s.cancel).unwrap();
+        e.hid = Some(hid);
+        e.keyboard.device = Some(device);
+        e.session = Some("session".into());
+        e.generation = 12;
+        e.image = image_json(&source);
+        e.refresh_settings(&s).unwrap();
+        let run = |e: &mut Engine, command: Value| {
+            let _scope =
+                boundary::ReadScope::new(s.cancel.clone(), std::time::Duration::from_secs(30));
+            let _activity = boundary::ControlTrace::new(crate::hid::ReadOnlyHidSession::default());
+            let request = serde_json::from_value(json!({
+                "device_session_id":"session","session_generation":12, "command":command,
+            }))
+            .unwrap();
+            e.keyboard_request(&s, request)
+        };
+        let apply = |e: &mut Engine, edit: Value| run(e, json!({"action":"apply","edit":edit}));
+        let light =
+            json!({"kind":"rgb","effect":2,"speed":90,"hue":35,"saturation":154,"brightness":128});
+        let mut save = light.clone();
+        save["save"] = json!(true);
+        assert_eq!(apply(&mut e, light)["data"]["scope"], "volatile");
+        assert_eq!(
+            apply(&mut e, save.clone())["error"]["code"],
+            "DEVICE_LOCKED"
+        );
+        assert!(log.requests().iter().all(|p| p[0] != 9));
+        let unlock = run(&mut e, json!({"action":"unlock"}));
+        assert_eq!(unlock["data"]["unlocked"], true);
+        let mut macros = vec![json!([]); 16];
+        macros[0] = json!([{"kind":"tap","value":4},{"kind":"text","value":"demo"}]);
+        let edits = [
+            json!({"kind":"key","layer":0,"row":0,"column":0,"binding":5}),
+            json!({"kind":"encoder","layer":2,"direction":"counterclockwise","binding":9}),
+            json!({"kind":"encoder","layer":2,"direction":"clockwise","binding":7}),
+            json!({"kind":"macros","slots":macros}),
+            json!({"kind":"combo","index":2,"keys":[4,5,0,0],"output":6}),
+            json!({"kind":"tap_dance","index":5,"outputs":[4,5,6,7],"term":250}),
+            json!({"kind":"key_override","index":6,"trigger":4,"replacement":7,"layers":63,
+                   "trigger_mods":1,"negative_mod_mask":0,"suppressed_mods":0,"options":7}),
+            json!({"kind":"qsid","id":2,"value":10000}),
+            json!({"kind":"qsid","id":22,"value":1}),
+            json!({"kind":"qsid","id":23,"value":600}),
+            save,
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let reply = apply(&mut e, edit);
+            assert!(
+                reply["status"] == "ok",
+                "edit {index} failed with {}",
+                reply["error"]["code"]
+            );
+            assert_eq!(reply["verification"]["nvm_readback"], "verified");
+            assert!(reply["data"].get("macros").is_none());
+        }
+        let lock = run(&mut e, json!({"action":"lock"}));
+        assert_eq!(lock["data"]["unlocked"], false);
+        let requests = log.requests();
+        assert_eq!(requests.iter().filter(|p| p[0] == 9).count(), 1);
+        assert_eq!(requests.iter().filter(|p| p[..2] == [0xfe, 6]).count(), 1);
+        assert!(requests.iter().any(|p| p[..3] == [0xfd, 11, 22]));
+        assert!(requests.iter().any(|p| p[..3] == [0xfd, 11, 23]));
+        assert!(requests.iter().all(|p| p[..2] != [0xfe, 11] || p[2] < 22));
+    }
+
     #[test]
     fn update_only_mcp_session_binds_the_exact_offer_reset_and_generation() {
         use crate::ak820_update::{self, Issue, Source};

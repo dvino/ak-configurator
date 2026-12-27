@@ -970,6 +970,9 @@ enum VialHidOutcome {
     Ak820RgbWritten,
     Ak820BackupCaptured(crate::ak820_backup_capture::CapturedBackup),
     Ak820Restored(super::ak820_restore_request::RestoreCompleted),
+    Ak820RestoreCancelled {
+        phase: u32,
+    },
     ResidentExportPrepared(String),
     UniversalGeometryWritten,
     Sm62Fps([u8;32]),
@@ -1123,9 +1126,23 @@ fn run_vial_hid_operation_with_progress(
             )?;
             Ok(VialHidOutcome::Ak820RgbWritten)
         }
-        VialHidOperation::Ak820Restore { request, .. } => request
-            .run(hid.require_vial()?, cancel, progress)
-            .map(VialHidOutcome::Ak820Restored),
+        VialHidOperation::Ak820Restore { request, .. } => {
+            let device = hid.require_vial()?;
+            match request.run(device, cancel, progress, &request.hold) {
+                Ok(result) => Ok(VialHidOutcome::Ak820Restored(result)),
+                Err(error) => {
+                    let phase = progress.load(std::sync::atomic::Ordering::Acquire);
+                    if phase < 30
+                        && crate::hid::HidDevice::ak820_cancelled(&error)
+                        && device.ak820_failure().is_none()
+                        && hid.is_transport_available()
+                    {
+                        return Ok(VialHidOutcome::Ak820RestoreCancelled { phase });
+                    }
+                    Err(error)
+                }
+            }
+        }
         VialHidOperation::Ak820BackupCapture { .. } => hid.require_vial()?
             .ak820_capture_backup(cancel, progress)
             .map(VialHidOutcome::Ak820BackupCaptured),
@@ -1525,7 +1542,26 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn can_capture_ak820_backup(&self) -> bool {
+    pub(super) fn interrupted_macro_plan(
+        &self,
+    ) -> Option<std::sync::Arc<crate::ak820_restore_plan::RestorePlan>> {
+        if self.ak820_demo || self.headless || self.layout.is_some() {
+            return None;
+        }
+        let device = self.device_manager.devices().get(self.selected_device?)?;
+        let hid = self.hid_device.as_ref()?.as_vial()?;
+        if !device.is_ak820()
+            || !hid.is_transport_available()
+            || !hid.is_bound_to(device)
+            || !hid.ak820_update_control()
+        {
+            return None;
+        }
+        hid.ak820_interrupted_macros()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn maintenance_idle(&self) -> bool {
         !self.ak820_demo
             && !self.headless
             && matches!(self.connect_state, ConnectState::Idle)
@@ -1533,17 +1569,22 @@ impl EntropyApp {
             && self.pending_layer_write.is_none()
             && !self.pending_layout_undo
             && !self.combo_dirty
+            && !self.key_override_dirty
             && !self.keycode_picker.macros_dirty
             && !self.import_pending()
             && self.pending_file_dialog.is_none()
             && self.pending_device_connect.is_none()
             && !self.unlock_open
             && !self.exit_after_hid_write
-            && self.hid_device.as_ref().is_some_and(|hid| {
-                hid.ak820_editing_ready()
-                    && hid
-                        .ak820_image()
-                        .is_some_and(|image| image.backup_authorized())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn can_capture_ak820_backup(&self) -> bool {
+        self.maintenance_idle()
+            && self.current_connection_view().is_some_and(|view| {
+                self.hid_device.as_ref().is_some_and(|hid| {
+                    hid.is_bound_to(&view.device) && hid.ak820_saved_writes_allowed()
+                })
             })
     }
 
@@ -1589,6 +1630,9 @@ impl EntropyApp {
         if let CaptureAvailability::Unavailable(cause) = self.capture_availability() {
             return Err(cause);
         }
+        // A paused scene still owns its last Direct frame. Release it before
+        // taking a consistent snapshot. Capturing never sends a restore command.
+        self.ak820_rgb_scene_stop();
         match self
             .start_vial_hid_operation(ctx, VialHidOperation::Ak820BackupCapture { request_id })
         {
@@ -1605,7 +1649,12 @@ impl EntropyApp {
         request_id: u64,
         request: std::sync::Arc<super::ak820_restore_request::PreparedRestore>,
     ) -> VialHidTaskStart {
-        if !self.can_capture_ak820_backup() {
+        let ready = if request.is_macro_repair() {
+            self.maintenance_idle() && self.interrupted_macro_plan().is_some()
+        } else {
+            self.can_capture_ak820_backup()
+        };
+        if !ready {
             return VialHidTaskStart::Busy;
         }
         // Playback can never resume using a pre-restore volatile RGB state.
@@ -1625,6 +1674,17 @@ impl EntropyApp {
             matches!(task.operation, VialHidOperation::Ak820Restore { request_id: id, .. } if id == request_id)
                 .then(|| task.progress.load(std::sync::atomic::Ordering::Acquire).min(100))
         })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn ak820_restore_hold_ms(&self, request_id: u64) -> Option<u16> {
+        match &self.vial_hid_task.as_ref()?.operation {
+            VialHidOperation::Ak820Restore {
+                request_id: id,
+                request,
+            } if *id == request_id => request.hold.remaining_ms(),
+            _ => None,
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2324,10 +2384,42 @@ impl EntropyApp {
                     log::debug!("RGB request {} completed", request.request_id);
                     if self.rgb_target_matches(&request) && !self.exit_after_hid_write {
                         self.rgb_settings = request.value;
+                        if request.save {
+                            self.ak820_rgb_status(
+                                "Подсветка сохранена в клавиатуре",
+                                "Lighting saved to the keyboard",
+                            );
+                        }
                         if let Some(draft) = &mut self.rgb_draft {
                             draft.old = self.rgb_settings.clone();
                         }
                         self.rgb_uncertain = None;
+                    }
+                }
+            }
+            Ok(VialHidOutcome::Ak820RestoreCancelled { phase }) => {
+                if let VialHidOperation::Ak820Restore { request_id, .. } = result.operation {
+                    if !self.validate_selected_hid_owner() {
+                        super::ak820_backup_inspection::restore_failed(
+                            ctx,
+                            request_id,
+                            result.generation,
+                            None,
+                        );
+                    } else {
+                        // The executor verifies FE08 + FE05 on a local stop in the hold.
+                        // A stop between the initial lock and status may have no proof.
+                        if phase >= 20 {
+                            self.vial_unlocked = Some(false);
+                        } else if phase >= 10 {
+                            self.vial_unlocked = None;
+                        }
+                        super::ak820_backup_inspection::restore_finished(
+                            ctx,
+                            request_id,
+                            result.generation,
+                            super::ak820_backup_inspection::RestoreOutcome::Cancelled,
+                        );
                     }
                 }
             }
@@ -2337,7 +2429,7 @@ impl EntropyApp {
                         ctx,
                         request_id,
                         result.generation,
-                        Ok(completed),
+                        super::ak820_backup_inspection::RestoreOutcome::Verified(completed),
                     );
                     // Retire the old editor values and perform the ordinary
                     // verified read-only load. No setter or retry is scheduled.
@@ -5071,7 +5163,9 @@ mod tests {
             assert!(!app.unlock_open);
             if clean {
                 assert!(app.status_msg.contains("locked"), "{}", app.status_msg);
-                assert!(!app
+                // The lock controls physical authorization independently
+                // of the current image's settings support.
+                assert!(app
                     .hid_device
                     .as_ref()
                     .unwrap()
@@ -5944,9 +6038,29 @@ mod ak820_backup_task_tests {
 
     fn ready_app() -> EntropyApp {
         let mut app = EntropyApp::new_inert_for_test();
-        let (hid, _) = crate::hid::HidDevice::test_loaded_ak820_image(
-            crate::ak820::ImageContract::Beta6,
-        );
+        let image = crate::ak820::ImageContract::Beta6;
+        let (hid, recorder) = crate::hid::HidDevice::test_loaded_ak820_image(image);
+        let device = crate::device::Device {
+            name: "AK820".into(),
+            manufacturer: "AJAZZ".into(),
+            vendor_id: crate::ak820::VID,
+            product_id: crate::ak820::PID,
+            serial_number: String::new(),
+            bus_type: "USB".into(),
+            path: "backup-test".into(),
+            instance_token: "offline".into(),
+            firmware: crate::firmware::FirmwareProtocol::Vial,
+        };
+        recorder.bind_device(device.clone());
+        app.selected_device = Some(0);
+        app.device_manager.replace_devices(vec![device.clone()]);
+        app.ak820_connected_image = Some(crate::app::ak820_status::ConnectedImage {
+            generation: app.connection_generation,
+            device,
+            image,
+            saved_writes: true,
+            key_behavior: None,
+        });
         app.hid_device = Some(hid.into());
         app.connect_state = ConnectState::Idle;
         app
@@ -5955,10 +6069,13 @@ mod ak820_backup_task_tests {
     #[test]
     fn backup_capture_admission_blocks_queued_edits_demo_and_failed_session() {
         let mut app = ready_app();
-        assert!(!app.can_capture_ak820_backup());
+        assert!(app.can_capture_ak820_backup());
         app.combo_dirty = true;
         assert!(!app.can_capture_ak820_backup());
         app.combo_dirty = false;
+        app.key_override_dirty = true;
+        assert!(!app.can_capture_ak820_backup());
+        app.key_override_dirty = false;
         app.keycode_picker.macros_dirty = true;
         assert!(!app.can_capture_ak820_backup());
         app.keycode_picker.macros_dirty = false;

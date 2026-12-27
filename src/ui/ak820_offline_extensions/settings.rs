@@ -1,4 +1,4 @@
-//! Same ten settings for a local project and a connected, read-only snapshot.
+//! The same ten settings for local projects and connected keyboards.
 use super::{text, Language, SettingsRecord};
 use crate::ui_style::{self as style, ResponsiveMetrics};
 

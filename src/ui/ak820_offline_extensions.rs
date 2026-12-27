@@ -205,7 +205,7 @@ impl super::EntropyApp {
     }
 }
 
-/// Projects own an editable draft. A connected keyboard supplies a bound read-only snapshot.
+/// Projects own their draft. The connected editor starts from verified values and overlays pending changes.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: egui::Rect) {
     let lang = app.app_settings.language;
@@ -247,19 +247,45 @@ pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: eg
             return;
         }
     } else if let Some(mut loaded) = app.ak820_key_behavior_snapshot().cloned() {
-        super::settings_page(
-            ui,
-            rect,
-            title,
+        let editable = !app.ak820_read_only_for_display();
+        let pending = app.qmk_settings_write_pending()
+            || app.settings_write_task.is_some()
+            || !app.settings_write_queue.is_empty();
+        for &id in crate::ak820_current::SETTING_IDS {
+            if let Some(value) = app
+                .pending_qmk_settings_write_value(id)
+                .or_else(|| app.pending_settings_write_value(id))
+            {
+                let _ = loaded.set(id, value);
+            }
+        }
+        let hint = if !editable {
             text(
                 lang,
                 "Keyboard settings · Read only",
                 "Настройки клавиатуры · Только чтение",
-            ),
-            |ui| {
-                settings::show(ui, lang, &mut loaded, false);
-            },
-        );
+            )
+        } else if pending {
+            text(lang, "Saving changes…", "Сохранение изменений…")
+        } else {
+            text(
+                lang,
+                "Changes are saved on the keyboard",
+                "Изменения сохраняются в клавиатуре",
+            )
+        };
+        super::settings_page(ui, rect, title, hint, |ui| {
+            let previous = loaded.clone();
+            if settings::show(ui, lang, &mut loaded, editable) && editable {
+                for &id in crate::ak820_current::SETTING_IDS {
+                    if let (Ok(old), Ok(new)) = (previous.get(id), loaded.get(id)) {
+                        if old != new {
+                            app.debounce_key_behavior(ui.ctx(), id, old, new);
+                        }
+                    }
+                }
+            }
+        });
         return;
     }
     app.main_menu_tab = super::MainMenuTab::Keyboard;

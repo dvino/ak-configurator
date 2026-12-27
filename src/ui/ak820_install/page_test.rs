@@ -24,6 +24,15 @@ fn model(
     recorder.bind_device(device.clone());
     app.device_manager.replace_devices(vec![device]);
     app.hid_device = Some(hid.into());
+    if image == ImageContract::Beta6 {
+        app.ak820_connected_image = Some(crate::app::ak820_status::ConnectedImage {
+            generation: app.connection_generation,
+            device: app.device_manager.devices()[0].clone(),
+            image,
+            saved_writes: true,
+            key_behavior: Some(crate::ak820_current::decode_settings(&[0; 24]).unwrap()),
+        });
+    }
     app.ak820_demo = false;
     app.ak820_demo_profile = None;
     app.current_device_name = "AK820".to_owned();
@@ -459,7 +468,13 @@ fn lighting_tabs_allow_preview_without_writes_or_a_foreground_window() {
                     Some(egui::accesskit::Toggled::True),
                     "{label}"
                 );
-                assert!(h.query_by_label(status).is_some());
+                assert!(h.query_by_label(status).is_none());
+                assert!(h
+                    .state()
+                    .hid_device
+                    .as_ref()
+                    .unwrap()
+                    .ak820_saved_writes_allowed());
                 if label == tr(ru, "Music", "Музыка") {
                     h.get_by_label(tr(ru, "Sensitivity", "Чувствительность"))
                         .click();
@@ -662,6 +677,18 @@ fn render_native_update_states() {
                 .position(|&tab| tab == scene);
             match scene.as_str() {
                 _ if lighting_tab.is_some() => app.settings_tab = SettingsTab::Rgb,
+                "backups" => crate::app::ak820_backup_inspection::open(&mut app, ctx),
+                "reset" => {
+                    crate::app::ak820_backup_inspection::open(&mut app, ctx);
+                    crate::app::ak820_backup_inspection::test_reset_preview(
+                        ctx,
+                        app.connection_generation,
+                    );
+                }
+                "behavior" => {
+                    app.main_menu_tab = crate::app::MainMenuTab::Advanced;
+                    app.settings_tab = SettingsTab::KeyBehavior;
+                }
                 "ready" => app.ak820_install_runtime.simulated_offer = true,
                 "hold" | "holding" => {
                     model_progress(&mut app, 10);
@@ -713,4 +740,301 @@ fn render_native_update_states() {
         }),
     )
     .unwrap();
+}
+
+#[test]
+fn current_keyboard_offers_native_backups_and_reset_without_opening_a_device() {
+    let _scope = ScopedTempConfig::new();
+    for lang in [Language::Russian, Language::English] {
+        let ru = lang == Language::Russian;
+        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta6);
+        let mut h = Harness::builder()
+            .with_context_setup(crate::install_editor_fonts)
+            .with_size(egui::vec2(1400., 900.))
+            .build_ui_state(
+                |ui, app: &mut EntropyApp| {
+                    eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+                },
+                app,
+            );
+        h.run();
+        h.get_by_label(tr(ru, "Layout", "Раскладка")).hover();
+        h.run();
+        let menu = h.get_by_label(crate::app::ak820_backup_inspection::title(lang, true));
+        assert!(!menu.accesskit_node().is_disabled());
+        menu.click();
+        h.run();
+        assert!(h.state().settings_tab == SettingsTab::Backups);
+        assert!(h
+            .query_by_label(tr(ru, "Reset keyboard…", "Сбросить настройки…"))
+            .is_some());
+        assert!(h
+            .query_by_label(tr(ru, "Save backup", "Сохранить копию"))
+            .is_some());
+        assert!(h
+            .query_by_label(tr(ru, "Read complete snapshot", "Прочитать полный снимок"))
+            .is_none());
+        assert!(recorder.requests().is_empty());
+    }
+}
+
+#[test]
+fn current_key_behavior_drops_drafts_after_reconnect_and_replaced_owners() {
+    let _scope = ScopedTempConfig::new();
+    for change in ["generation", "selection", "owner"] {
+        let ctx = egui::Context::default();
+        let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta6);
+        app.debounce_key_behavior(&ctx, 23, 300, 450);
+        match change {
+            "generation" => app.connection_generation += 1,
+            "selection" => {
+                let mut other = app.device_manager.devices()[0].clone();
+                other.instance_token.push('2');
+                app.device_manager.replace_devices(vec![other]);
+            }
+            _ => {
+                let mut other = app.device_manager.devices()[0].clone();
+                other.path.push('2');
+                recorder.bind_device(other);
+            }
+        }
+        app.flush_pending_qmk_setting_writes();
+        assert!(!app.hid_write_task_active());
+        assert!(recorder.requests().is_empty());
+        assert!(!app.can_capture_ak820_backup());
+    }
+}
+
+#[cfg(all(feature = "mcp", target_os = "linux"))]
+#[test]
+#[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+fn private_current_ui_reset_cycle() {
+    maintenance_cycle(false);
+}
+
+#[cfg(all(feature = "mcp", target_os = "linux"))]
+#[test]
+#[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+fn private_current_ui_interrupted_macros() {
+    maintenance_cycle(true);
+}
+
+#[cfg(all(feature = "mcp", target_os = "linux"))]
+fn maintenance_cycle(interrupted: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let _scope = ScopedTempConfig::new();
+    let (mut app, _) = model(
+        &egui::Context::default(),
+        Language::Russian,
+        ImageContract::Beta6,
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    app.app_settings.ak820_backup_folder = Some(root.clone());
+    let device = app.device_manager.devices()[0].clone();
+    let sessions = crate::hid::hid_ak820::factory_tests::modeled_sessions(interrupted);
+    let (hid, log) = sessions();
+    log.bind_device(device.clone());
+    if interrupted {
+        app.hid_device = None;
+        app.layout = None;
+        app.ak820_connected_image = None;
+        app.connect_hid = Some(hid);
+        app.start_connect(0);
+    } else {
+        hid.ak820_diagnostic_bootstrap(&AtomicBool::new(false))
+            .unwrap();
+        let (hid, _) = crate::app::ak820_snapshot::load(&device, hid, false, || Ok(())).unwrap();
+        app.hid_device = Some(hid.into());
+    }
+    let (reload, reload_log) = sessions();
+    reload_log.bind_device(device.clone());
+    app.connect_hid = Some(reload);
+    let mut opened = interrupted;
+    let mut h = Harness::builder()
+        .with_context_setup(crate::install_editor_fonts)
+        .with_size(egui::vec2(800., 500.))
+        .build_ui_state(
+            move |ui, app: &mut EntropyApp| {
+                if !opened {
+                    crate::app::ak820_backup_inspection::open(app, ui.ctx());
+                    opened = true;
+                }
+                app.poll_connect(ui.ctx());
+                // build_ui_state runs only the UI callback. Deliver the same
+                // worker completions as the desktop logic loop, without discovery.
+                app.poll_vial_hid_task(ui.ctx());
+                eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+            },
+            app,
+        );
+    h.run_steps(4);
+    let next = |h: &mut Harness<'_, EntropyApp>, label: &str| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            h.run_steps(1);
+            if h.query_by_label(label)
+                .is_some_and(|node| !node.accesskit_node().is_disabled())
+            {
+                return;
+            }
+            assert!(std::time::Instant::now() < until,
+                "missing enabled action {label} (packets {}, busy {}, can read {}, preview {}, reset {})",
+                log.requests().len(), h.state().vial_hid_task_active(), h.state().can_capture_ak820_backup(),
+                h.query_by_label("Вернуть заводские настройки?").is_some(),
+                h.query_by_label("Сбросить настройки…").is_some());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let reloaded = |h: &mut Harness<'_, EntropyApp>| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            h.run_steps(1);
+            if h.state().can_capture_ak820_backup() && !reload_log.requests().is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < until,
+                "reset did not reload editor after {} reads", reload_log.requests().len());
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        let reads = reload_log.requests();
+        assert!(reads.iter().all(|p| !matches!(p[0], 5 | 6 | 7 | 9 | 15 | 16)));
+        assert!(h.state().layout.is_some());
+        assert_eq!(h.state().rgb_settings.effect, if interrupted {31} else {2});
+        assert!(h.state().interrupted_macro_plan().is_none());
+    };
+    if interrupted {
+        next(&mut h, "Очистить макросы…");
+        assert!(!h.state().can_capture_ak820_backup());
+        assert!(h.query_by_label("Сбросить настройки…").is_none());
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        h.get_by_label("Очистить макросы…").click();
+        next(&mut h, "Остановить");
+        next(
+            &mut h,
+            "Отпустите клавиши, затем удерживайте Esc и левый Ctrl 3 секунды.",
+        );
+        let copies = crate::ak820_backup_files::scan_backup_history(&root).unwrap();
+        assert_eq!(copies.entries.len(), 1);
+        assert!(copies.entries[0].interrupted_macros);
+        assert!(!log.requests().iter().any(|p| p[0] == 16));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while h.state().vial_hid_task_active() {
+            h.run_steps(1);
+            assert!(std::time::Instant::now() < until, "reset did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let packets = log.requests();
+        assert_eq!(packets.iter().filter(|p| p[0] == 16).count(), 1);
+        assert_eq!(packets.iter().filter(|p| p[0] == 6).count(), 0);
+        assert_eq!(packets.iter().filter(|p| p[..2] == [0xfe, 8]).count(), 2);
+        reloaded(&mut h);
+        return;
+    }
+    next(&mut h, "Сбросить настройки…");
+    h.get_by_label("Сбросить настройки…").click();
+    next(&mut h, "Сбросить");
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+    assert!(log
+        .requests()
+        .iter()
+        .all(|p| p[0] != 6 && p[..2] != [0xfe, 6]));
+    h.get_by_label("Сбросить").click();
+    next(&mut h, "Остановить");
+    let cancel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !log.requests().iter().any(|p| p[..2] == [0xfe, 7]) {
+        h.run_steps(1);
+        assert!(std::time::Instant::now() < cancel_deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.get_by_label("Остановить").click();
+    next(&mut h, "Отменено. Настройки клавиатуры не изменились.");
+    assert!(h.state().can_capture_ak820_backup());
+    assert_eq!(h.state().vial_unlocked, Some(false));
+    assert!(log.requests().iter().all(|p| p[0] != 6 && p[0] != 16));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    next(&mut h, "Сбросить настройки…");
+    h.get_by_label("Сбросить настройки…").click();
+    next(&mut h, "Сбросить");
+    h.get_by_label("Сбросить").click();
+    next(&mut h, "Остановить");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut held = false;
+    while h.state().vial_hid_task_active() {
+        h.run_steps(1);
+        if !held && h.query_by_label_contains("левый Ctrl").is_some() {
+            held = true;
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+            h.key_press(egui::Key::Escape);
+            h.run_steps(1);
+            assert!(h.state().settings_tab == SettingsTab::Backups);
+            assert!(h.query_by_label("Остановить").is_some());
+        }
+        assert!(std::time::Instant::now() < until, "reset did not complete");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(held);
+    let packets = log.requests();
+    assert_eq!(packets.iter().filter(|p| p[0] == 6).count(), 1);
+    assert_eq!(packets.iter().filter(|p| p[0] == 16).count(), 1);
+    assert_eq!(packets.iter().filter(|p| p[..2] == [0xfe, 6]).count(), 2);
+    assert_eq!(packets.iter().filter(|p| p[..2] == [0xfe, 8]).count(), 4);
+    reloaded(&mut h);
+    assert_eq!(
+        crate::ak820_backup_files::scan_backup_history(&root)
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn current_key_behavior_coalesces_drag_and_confirms_all_ten_fields_on_the_owner() {
+    let _scope = ScopedTempConfig::new();
+    let ctx = egui::Context::default();
+    let (mut app, _) = model(&ctx, Language::Russian, ImageContract::Beta6);
+    let initial = crate::ak820_update::current_defaults().unwrap().to_vec();
+    let (hid, recorder) = crate::hid::hid_ak820::qsid_transaction(initial, |_, _| Ok(()));
+    recorder.bind_device(app.device_manager.devices()[0].clone());
+    app.hid_device = Some(hid.into());
+    let values = [
+        (1, 15),
+        (2, 75),
+        (3, 127),
+        (4, 199),
+        (6, 4000),
+        (7, 310),
+        (18, 100),
+        (19, 90),
+        (22, 0),
+        (23, 410),
+    ];
+    app.debounce_key_behavior(&ctx, 23, 300, 390);
+    for &(id, value) in &values {
+        let old = app.ak820_key_behavior_snapshot().unwrap().get(id).unwrap();
+        app.debounce_key_behavior(&ctx, id, old, value);
+    }
+    assert!(recorder.requests().is_empty());
+    app.flush_pending_qmk_setting_writes();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.hid_write_task_active() {
+        assert!(std::time::Instant::now() < deadline);
+        app.poll_settings_write(&ctx);
+        app.continue_pending_settings_writes(&ctx);
+        std::thread::yield_now();
+    }
+    let settings = app.ak820_key_behavior_snapshot().unwrap();
+    let sent = recorder.requests();
+    assert_eq!(sent.iter().filter(|p| p[1] == 11).count(), 10);
+    for &(id, value) in &values {
+        assert_eq!(settings.get(id).unwrap(), value);
+        let packet = ImageContract::Beta6.setting_set(id, value).unwrap();
+        assert_eq!(sent.iter().filter(|p| p[..6] == packet).count(), 1);
+    }
+    assert_eq!(app.combo_term, Some(75));
+    assert_eq!(app.one_shot_settings.timeout, 4000);
+    assert_eq!(app.tap_hold_settings.tapping_term, 310);
+    assert_eq!(app.grave_escape_settings.bits, 15);
 }

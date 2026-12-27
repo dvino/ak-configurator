@@ -81,12 +81,26 @@ impl EntropyApp {
                     .and_then(|i| self.device_manager.devices().get(i))
                     .is_some_and(|dev| dev.is_ak820());
             let show_import = loaded && !self.keycode_picker.ak820_profile;
+            #[cfg(not(target_arch = "wasm32"))]
+            let show_backups = (!self.ak820_demo && self.selected_device.is_none())
+                || self.interrupted_macro_plan().is_some()
+                || (show_reread
+                    && loaded
+                    && self.ak820_display_image() == Some(crate::ak820::ImageContract::Beta6)
+                    && !self.ak820_read_only_for_display());
+            #[cfg(target_arch = "wasm32")]
+            let show_backups = false;
+            let backups_label =
+                super::ak820_backup_inspection::title(lang, self.selected_device.is_some());
             let project_label = crate::i18n::tr_catalog(lang, "ak820_ui.project");
             let reread_label = crate::i18n::tr_catalog(lang, "ak820_ui.reread");
             let file_rows = if cfg!(target_arch = "wasm32") {
                 0
             } else {
-                self.ak820_demo as usize + 2 * show_import as usize + loaded as usize
+                self.ak820_demo as usize
+                    + 2 * show_import as usize
+                    + loaded as usize
+                    + show_backups as usize
             };
             let row_count = device_count.max(1)
                 + show_reread as usize
@@ -126,6 +140,9 @@ impl EntropyApp {
             {
                 if self.ak820_demo {
                     device_menu_labels.push(project_label.to_owned());
+                }
+                if show_backups {
+                    device_menu_labels.push(backups_label.to_owned());
                 }
                 if show_import {
                     device_menu_labels.push(entlayout_import_label(lang).to_owned());
@@ -360,6 +377,22 @@ impl EntropyApp {
                             self.main_menu_tab = MainMenuTab::Settings;
                             self.settings_tab = SettingsTab::OfflineProject;
                             super::ak820_offline_files::open(ctx);
+                            device_clicked = true;
+                        }
+                        if show_backups
+                            && top_dropdown_icon_item(
+                                ui,
+                                dropdown_size.x - 16.0,
+                                TopMenuIcon::Backups,
+                                backups_label,
+                                !self.service_navigation_busy(ctx),
+                                self.main_menu_tab == MainMenuTab::Settings
+                                    && self.settings_tab == SettingsTab::Backups,
+                            )
+                            .clicked()
+                        {
+                            self.close_top_dropdowns(ctx);
+                            super::ak820_backup_inspection::open(self, ctx);
                             device_clicked = true;
                         }
                         if show_import

@@ -51,10 +51,9 @@ pub(super) struct Ak820Session {
     source: Option<crate::ak820_update::Source>,
     image: Option<ImageContract>,
     loaded: bool,
+    interrupted_macros: Option<std::sync::Arc<crate::ak820_restore_plan::RestorePlan>>,
     failure: Option<String>,
     rgb_owner: Option<std::sync::Arc<()>>,
-    #[cfg(test)]
-    scripted_setters: bool,
 }
 impl Ak820Session {
     // When playback is stopped between frames, only this weakly scoped
@@ -66,13 +65,11 @@ impl Ak820Session {
     }
 
     fn permits_settings(&self) -> bool {
-        // Only the in-memory recorder constructor can exercise the dormant
-        // setter/readback machinery. Production has no fixture capability.
-        #[cfg(test)]
-        if self.scripted_setters && self.image == Some(ImageContract::Beta6) {
-            return true;
-        }
-        self.image.is_some_and(saved_writes_authorized)
+        self.image == Some(ImageContract::Beta6)
+            && self
+                .source
+                .as_ref()
+                .is_some_and(crate::ak820_current::desktop_vial)
     }
 }
 
@@ -356,13 +353,13 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
     let volatile_rgb = p[..2] == [7, 0x41] && image.is_some_and(ImageContract::volatile_rgb);
     ensure!(
         !write || session_control || volatile_rgb || saved,
-        "AK820 release metadata does not authorize saved settings writes"
+        "The current AK820 session does not allow saved settings writes"
     );
     Ok(write)
 }
 
 fn saved_writes_authorized(image: ImageContract) -> bool {
-    image == ImageContract::Beta6 && crate::ak820_current::SAVED_WRITES_AUTHORIZED
+    image == ImageContract::Beta6 && crate::ak820_update::bundled_identity().is_ok()
 }
 
 fn typed_setter(p: &[u8; MSG_LEN]) -> bool {
@@ -423,19 +420,23 @@ fn capture_check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn capture_decode_rom(image: ImageContract, rom: &[u8], nvm: &[u8]) -> Result<serde_json::Value> {
+fn capture_identity(image: ImageContract) -> Result<crate::ak820_settings_backup::ImageIdentity> {
     let exact = image
         .matrix_profile()
         .context("Missing exact image profile")?
         .settings_identity
         .as_ref()
         .context("Image lacks qualified settings identity")?;
-    let identity = crate::ak820_settings_backup::ImageIdentity {
+    Ok(crate::ak820_settings_backup::ImageIdentity {
         ihx_sha256: exact.ihx_sha256.clone(),
         code_sha256: exact.code_sha256.clone(),
         definition_sha256: exact.definition_sha256.clone(),
         schema: exact.nvm_schema,
-    };
+    })
+}
+
+fn capture_decode_rom(image: ImageContract, rom: &[u8], nvm: &[u8]) -> Result<serde_json::Value> {
+    let identity = capture_identity(image)?;
     crate::ak820_settings_model::decode_trusted_rom_for_image(rom, nvm, &identity, image)
         .map_err(anyhow::Error::msg)
 }
@@ -639,7 +640,7 @@ impl HidDevice {
         );
         let image = state.image.context("AK820 image is not verified")?;
         ensure!(
-            image.backup_authorized(),
+            state.permits_settings() && state.rgb_released() && image.backup_authorized(),
             "Backup is unavailable for this image"
         );
         let profile = image
@@ -1215,7 +1216,7 @@ impl HidDevice {
             })
     }
 
-    /// Saved settings require both a healthy verified owner and release authorization.
+    /// Saved settings require a healthy owner and the exact desktop Vial contract.
     pub(crate) fn ak820_saved_writes_allowed(&self) -> bool {
         self.read_only.is_none()
             && self.ak820.as_ref().is_some_and(|state| {
@@ -1271,8 +1272,8 @@ impl HidDevice {
         let state = self.ak820.as_ref().context("Not an AK820 session")?;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
-            state.image.is_some() && state.failure.is_none(),
-            "AK820 image is not verified"
+            state.image.is_some() && state.failure.is_none() && state.interrupted_macros.is_none(),
+            "AK820 image is not verified or macros require recovery"
         );
         state.rgb_owner = None;
         state.loaded = true;
@@ -1341,6 +1342,7 @@ impl HidDevice {
         if !source.editor_compatible {
             state.loaded = false;
         }
+        state.interrupted_macros = None;
         state.image = source.editor_compatible.then_some(ImageContract::Beta6);
         state.source = Some(source);
     }
@@ -1786,9 +1788,9 @@ impl HidDevice {
             source: None,
             image: ready.then_some(ImageContract::Alpha3),
             loaded: ready,
+            interrupted_macros: None,
             failure: None,
             rgb_owner: None,
-            scripted_setters: false,
         })));
         (hid, recorder)
     }
@@ -1802,9 +1804,7 @@ impl HidDevice {
 
     #[cfg(test)]
     pub(crate) fn test_scripted_settings_transport() -> (Self, super::TestHidRecorder) {
-        let (hid, recorder) = Self::test_loaded_ak820_image(ImageContract::Beta6);
-        hid.ak820.as_ref().unwrap().lock().unwrap().scripted_setters = true;
-        (hid, recorder)
+        Self::test_loaded_ak820_image(ImageContract::Beta6)
     }
 
     #[cfg(test)]
@@ -1924,7 +1924,8 @@ mod settings_write_policy_tests {
                     valid.then_some(false),
                     "get {prefix:x} {id}"
                 );
-                assert!(allowed_request(&write, current).is_err());
+                assert_eq!(allowed_request(&write, current).ok(), valid.then_some(true));
+                assert!(validate_request(&write, current, false).is_err());
                 assert_eq!(
                     validate_request(&write, current, true).ok(),
                     valid.then_some(true),
@@ -2088,6 +2089,8 @@ mod os_indicator_tests {
 #[cfg(test)]
 #[path = "hid_ak820_beta2_tests.rs"]
 mod beta2_transaction_tests;
+#[cfg(test)]
+pub(crate) use beta2_transaction_tests::qsid_transaction;
 
 #[cfg(test)]
 mod tests {
@@ -2254,6 +2257,10 @@ mod tests {
 #[cfg(test)]
 #[path = "hid_ak820_backup_tests.rs"]
 pub(crate) mod backup_tests;
+
+#[cfg(all(test, feature = "mcp", target_os = "linux"))]
+#[path = "hid_ak820_factory_tests.rs"]
+pub(crate) mod factory_tests;
 
 #[path = "ak820_restore_executor.rs"]
 mod restore_executor;

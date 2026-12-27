@@ -67,6 +67,13 @@ def expected(current, build, native):
         require(link_map == archive.read("profiles/main/firmware/application.map")
                 and (build / "ajazz_ak820_vial.ihx").read_bytes() ==
                 archive.read("profiles/main/firmware/application.ihx"), "Unexpected beta.6 build")
+    defaults = factory_nvm(pack, code, symbols, link_map)
+    payload = pack.pack(code, symbols, native, defaults, False, target_build_id=pack.EXTENSION_BUILD_ID)
+    pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
+    return payload, synthetic_successor(pack, code, symbols, native, defaults)
+
+
+def factory_nvm(pack, code, symbols, link_map):
     clean = pack.empty_nvm()
     clean[3] = 1
     clean[24:32] = bytes([5, 0, 255, 80, 96, 255, 0, 0])
@@ -76,9 +83,7 @@ def expected(current, build, native):
     struct.pack_into(">4H", clean, 0x640, *encoder)
     defaults, _ = pack.nvm_for_target(clean, pack.BUILD_ID, target_build_id=pack.EXTENSION_BUILD_ID,
                                       code=code, map_bytes=link_map)
-    payload = pack.pack(code, symbols, native, defaults, False, target_build_id=pack.EXTENSION_BUILD_ID)
-    pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
-    return payload, synthetic_successor(pack, code, symbols, native, defaults)
+    return defaults
 
 
 def synthetic_successor(pack, code, symbols, native, defaults):

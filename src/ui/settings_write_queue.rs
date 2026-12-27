@@ -32,6 +32,9 @@ pub(super) enum SettingsWriteStatus {
 
 #[derive(Clone, Debug)]
 enum SettingsWriteTarget {
+    Ak820 {
+        display_label: String,
+    },
     Module {
         group_title: String,
         field_title: String,
@@ -78,6 +81,7 @@ impl SettingsWriteTarget {
     fn display_label(&self) -> &str {
         match self {
             Self::Module { display_label, .. }
+            | Self::Ak820 { display_label }
             | Self::Touchpad { display_label }
             | Self::TapHold { display_label }
             | Self::OneShot { display_label }
@@ -89,6 +93,7 @@ impl SettingsWriteTarget {
 
     fn log_context(&self) -> String {
         match self {
+            Self::Ak820 { .. } => "AK820 key behavior".to_owned(),
             Self::Module {
                 group_title,
                 field_title,
@@ -191,7 +196,7 @@ impl SettingsWriteTarget {
                 layer_led_settings.set_value(qsid, readback);
             }
             Self::Display { .. } => display_settings.reconcile_display_readback(qsid, readback),
-            Self::AutoShift { .. } => {} // Applied on every successful SET below.
+            Self::Ak820 { .. } | Self::AutoShift { .. } => {} // Applied on every successful SET below.
         }
     }
 }
@@ -333,6 +338,33 @@ fn run_settings_write(
     hid: &crate::device_session::DeviceSession,
     request: &SettingsWriteRequest,
 ) -> (Result<u16, ModuleSettingWritebackError>, bool) {
+    if matches!(request.target, SettingsWriteTarget::Ak820 { .. }) {
+        let send = || -> anyhow::Result<()> {
+            let device = hid.require_vial()?;
+            anyhow::ensure!(
+                device.ak820_saved_writes_allowed(),
+                "AK820 settings session changed"
+            );
+            let packet = crate::ak820::ImageContract::Beta6
+                .setting_set(request.qsid, request.requested)
+                .ok_or_else(|| anyhow::anyhow!("Invalid AK820 setting"))?;
+            // The checked path validates the namespace, status, value and
+            // complete neighboring storage. Never retry a failed write.
+            device.usb_send(&packet)?;
+            Ok(())
+        };
+        return match send() {
+            Ok(()) => (Ok(request.requested), false),
+            Err(error) => {
+                let disconnected = !hid.is_transport_available()
+                    || crate::hid::is_transport_disconnect_error(&error);
+                (
+                    Err(ModuleSettingWritebackError::SetFailed(error.to_string())),
+                    disconnected,
+                )
+            }
+        };
+    }
     // Check the physical session at dispatch as well as enqueue: a queued
     // generic request must never acquire AK820's different QSID 22 meaning.
     if request.qsid == 22
@@ -653,6 +685,28 @@ impl EntropyApp {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn queue_ak820_setting_write(&mut self, qsid: u16, old_value: u16, requested: u16) {
+        // Committing a value in Combo supersedes an unflushed edit of the same
+        // interval in Key behavior. Keep the other drafts in their original order.
+        self.qmk_settings_write_queue.discard_ak820_draft(qsid);
+        let display_label = crate::app::application_layout_runtime::app_layout_text(
+            self.app_settings.language,
+            "Поведение клавиш",
+            "Key behavior",
+        )
+        .to_owned();
+        self.queue_settings_write(SettingsWriteRequest {
+            id: 0,
+            generation: self.settings_write_generation,
+            qsid,
+            width: if matches!(qsid, 1 | 3 | 22) { 1 } else { 2 },
+            old_value,
+            requested,
+            target: SettingsWriteTarget::Ak820 { display_label },
+        });
+    }
+
     pub(super) fn queue_touchpad_setting_write(
         &mut self,
         display_label: String,
@@ -847,6 +901,27 @@ impl EntropyApp {
         let Some(request) = self.settings_write_queue.pop_front() else {
             return;
         };
+        if matches!(request.target, SettingsWriteTarget::Ak820 { .. })
+            && (request.generation != self.settings_write_generation
+                || !self.validate_selected_hid_owner()
+                || !self
+                    .current_connection_view()
+                    .is_some_and(|view| view.saved_writes))
+        {
+            let error = crate::i18n::tr_catalog(
+                self.app_settings.language,
+                "settings_write.device_disconnected",
+            )
+            .to_owned();
+            self.settings_write_queue.complete(
+                request.id,
+                request.qsid,
+                SettingsWriteStatus::Failed(error.clone()),
+            );
+            self.settings_write_queue.fail_pending(&error);
+            self.status_msg = error;
+            return;
+        }
         let Some(hid_device) = self.hid_device.take() else {
             let error = crate::i18n::tr_catalog(
                 self.app_settings.language,
@@ -999,6 +1074,36 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn accept_ak820_behavior(&mut self, id: u16, value: u16) {
+        if let Some(record) = self
+            .ak820_connected_image
+            .as_mut()
+            .filter(|view| view.generation == self.connection_generation)
+            .and_then(|view| view.key_behavior.as_mut())
+        {
+            if record.set(id, value).is_err() {
+                return;
+            }
+        }
+        match id {
+            1 => self.grave_escape_settings.bits = value as u8,
+            2 => self.combo_term = Some(value),
+            3 => {
+                self.auto_shift_options = AutoShiftOptionsState::from_bits(value as u8);
+                self.auto_shift_options.loaded = true;
+            }
+            4 => self.auto_shift_timeout = Some(value),
+            6 => self.one_shot_settings.timeout = value,
+            7 => self.tap_hold_settings.tapping_term = value,
+            18 => self.tap_hold_settings.tap_code_delay = value,
+            19 => self.tap_hold_settings.tap_hold_caps_delay = value,
+            // Caps Word language and Leader delay belong to the typed
+            // AK820 record only, never generic tap-hold IDs 22 and 23.
+            _ => {}
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn finish_settings_write(&mut self, result: SettingsWriteResult) {
         let SettingsWriteResult {
             hid_device,
@@ -1040,9 +1145,14 @@ impl EntropyApp {
             .flatten();
         match result {
             Ok(readback) => {
-                if request.target.is_touchpad() {
+                if request.target.is_touchpad()
+                    || matches!(request.target, SettingsWriteTarget::Ak820 { .. })
+                {
                     self.qmk_settings_write_queue
                         .record_confirmed_value(request.qsid, readback);
+                }
+                if matches!(request.target, SettingsWriteTarget::Ak820 { .. }) {
+                    self.accept_ak820_behavior(request.qsid, readback);
                 }
                 if matches!(request.target, SettingsWriteTarget::AutoShift { .. }) {
                     // Track the last acknowledged value even when there is a
@@ -1107,6 +1217,13 @@ impl EntropyApp {
                     }
                 }
                 let error_text = error.to_string();
+                if matches!(request.target, SettingsWriteTarget::Ak820 { .. }) {
+                    self.qmk_settings_write_queue.clear();
+                    self.settings_write_queue.fail_pending(&error_text);
+                    self.combo_term = self
+                        .ak820_key_behavior_snapshot()
+                        .and_then(|v| v.get(2).ok());
+                }
                 let current = self.settings_write_queue.complete(
                     request.id,
                     request.qsid,

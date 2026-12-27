@@ -39,8 +39,14 @@ class CandidateTest(unittest.TestCase):
                 self.assertIn('"' + pin + '"', catalog)
                 continue
             self.assertIn('"' + pin + '"', implementation)
-        for flag in ['SAVED_WRITES', 'BACKUP', 'RESTORE']:
-            self.assertIn(f'const {flag}_AUTHORIZED: bool = false;', implementation)
+        # These are published installer declarations. The desktop session
+        # and its separate Vial access rules are exercised by the Rust tests.
+        assets = ROOT / 'assets/ak820'
+        release = json.loads((assets / 'beta6-release-catalog.json').read_bytes())
+        capabilities = json.loads((assets / 'beta6-capability-catalog.json').read_bytes())
+        self.assertEqual(len(capabilities['images']), 1)
+        for item in (release, capabilities, capabilities['images'][0]):
+            self.assertIs(item['settings_writes_authorized'], False)
 
     def test_editor_matches_the_published_keyboard_receipt(self):
         receipt = json.loads((ROOT / 'docs/session-evidence/BETA1-KEYBOARD.json').read_bytes())

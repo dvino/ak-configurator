@@ -8,7 +8,7 @@ fn status() -> [u8; 32] {
     r
 }
 
-fn qsid_transaction(
+pub(crate) fn qsid_transaction(
     initial: Vec<u8>,
     fault: impl Fn(&[u8; 32], &mut [u8; 32]) -> Result<(), String> + Send + 'static,
 ) -> (HidDevice, super::super::TestHidRecorder) {
@@ -161,6 +161,9 @@ fn mcp_setting_edits_use_the_exact_namespace_only_after_authorization() {
     ] {
         let edit = Edit::Qsid { id, value };
         let (locked, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+        let mut other = crate::ak820_update::Source::current();
+        other.code = "ee".repeat(32);
+        locked.test_set_update_source(other);
         assert_eq!(
             edit.execute(&locked, &cancel).unwrap_err(),
             "saved_writes_unavailable"

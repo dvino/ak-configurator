@@ -19,6 +19,7 @@ enum RestoreSource {
         location: BackupLocation,
     },
     Defaults(crate::app::ak820_profile::ProfileId),
+    InterruptedMacros,
 }
 #[derive(Clone)]
 pub(crate) struct PreparedRestore {
@@ -26,6 +27,7 @@ pub(crate) struct PreparedRestore {
     source: RestoreSource,
     safety_path: PathBuf,
     saved: Arc<std::sync::Mutex<Option<BackupLocation>>>,
+    pub(super) hold: Arc<crate::ak820_update::HoldProgress>,
 }
 
 pub(crate) struct RestoreCompleted {
@@ -59,10 +61,11 @@ impl PreparedRestore {
             },
             safety_path: backup_root.join(name),
             saved: Default::default(),
+            hold: Default::default(),
         })
     }
 
-    pub(super) fn factory_defaults(
+    pub(crate) fn factory_defaults(
         plan: Arc<RestorePlan>,
         profile: crate::app::ak820_profile::ProfileId,
         backup_root: &std::path::Path,
@@ -71,7 +74,8 @@ impl PreparedRestore {
             profile,
             plan.target(),
             plan.before_nvm(),
-        )?;
+        )?
+        .with_lighting_preview(plan.applies_rgb())?;
         if checked.expected_nvm() != plan.expected_nvm()
             || checked.steps() != plan.steps()
             || plan.steps().is_empty()
@@ -86,7 +90,33 @@ impl PreparedRestore {
                 chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
             )),
             saved: Default::default(),
+            hold: Default::default(),
         })
+    }
+
+    pub(crate) fn interrupted_macros(
+        plan: Arc<RestorePlan>,
+        backup_root: &std::path::Path,
+    ) -> Self {
+        Self {
+            plan,
+            source: RestoreSource::InterruptedMacros,
+            safety_path: backup_root.join(format!(
+                "ak820-before-macro-repair-{}",
+                chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ")
+            )),
+            saved: Default::default(),
+            hold: Default::default(),
+        }
+    }
+
+    pub(super) fn is_macro_repair(&self) -> bool {
+        matches!(self.source, RestoreSource::InterruptedMacros)
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(crate) fn safety_id(&self) -> Option<String> {
+        self.safety_location().map(|saved| saved.manifest_sha256)
     }
 
     pub(super) fn safety_location(&self) -> Option<BackupLocation> {
@@ -99,14 +129,34 @@ impl PreparedRestore {
         hid: &crate::hid::HidDevice,
         cancel: &AtomicBool,
         progress: &AtomicU32,
+        hold: &crate::ak820_update::HoldProgress,
     ) -> anyhow::Result<RestoreCompleted> {
+        if self.is_macro_repair() {
+            let root = self
+                .safety_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Missing backup directory"))?;
+            let snapshot =
+                hid.ak820_clear_interrupted_macros(&self.plan, cancel, progress, hold, |rom| {
+                    super::ensure_ak820_backup_folder(root)?;
+                    files::publish_interrupted_macros(&self.safety_path, rom)
+                        .map_err(anyhow::Error::msg)
+                })?;
+            // This complete memory snapshot cannot undo an interrupted upload.
+            return Ok(RestoreCompleted {
+                snapshot,
+                safety: None,
+            });
+        }
         let mut safety = None;
         let snapshot = hid.ak820_restore_backup(
             &self.plan,
             cancel,
             progress,
+            hold,
             || {
                 match &self.source {
+                    RestoreSource::InterruptedMacros => anyhow::bail!("Incorrect recovery command"),
                     RestoreSource::Archive { data, location } => {
                         let reopened = files::read_backup_auto(
                             &location.path,
@@ -125,6 +175,7 @@ impl PreparedRestore {
                             self.plan.target(),
                             self.plan.before_nvm(),
                         )
+                        .and_then(|plan| plan.with_lighting_preview(self.plan.applies_rgb()))
                         .map_err(anyhow::Error::msg)?;
                         anyhow::ensure!(
                             checked.expected_nvm() == self.plan.expected_nvm()

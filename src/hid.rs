@@ -1589,6 +1589,9 @@ fn is_optional_dynamic_entry_count_request(data: &[u8]) -> bool {
 fn usb_read_timeout_ms(transport: HidTransport, data: &[u8]) -> i32 {
     if transport.is_bluetooth() {
         WINDOWS_BLE_READ_TIMEOUT_MS
+    } else if transport == HidTransport::Ak820Usb && data.first() == Some(&0x06) {
+        // A single keymap reset updates several storage pages before its ACK.
+        5_000
     } else if data.first() == Some(&0xC9) {
         PICTOGRAM_SLOT_COMMIT_READ_TIMEOUT_MS
     } else if data.len() >= 4

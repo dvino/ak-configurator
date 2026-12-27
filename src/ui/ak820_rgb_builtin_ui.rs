@@ -274,6 +274,35 @@ impl EntropyApp {
                 });
             });
         }
+        if !self.ak820_demo && !self.ak820_read_only_for_display() {
+            ui.add_space(6.);
+            let ready = can_write
+                && self.active_rgb_request().is_none()
+                && self.rgb_draft.is_none()
+                && self.ak820_rgb_controls_ready();
+            if crate::ui_style::modern_button(
+                ui,
+                if ru {
+                    "Сохранить в клавиатуре"
+                } else {
+                    "Save to keyboard"
+                },
+                egui::vec2(198., 32.),
+                ready,
+            )
+            .clicked()
+            {
+                self.queue_ak820_builtin(ui.ctx(), true, |_| {});
+            }
+            if active == 1 {
+                ui.weak(if ru {
+                    "Цвета отдельных клавиш хранятся в сцене на компьютере."
+                } else {
+                    "Per-key colors belong to the scene on this computer."
+                });
+            }
+            return;
+        }
         let note = match (ru, self.ak820_demo, enabled) {
             (true, _, false) => "Подсветка выключена.",
             (false, _, false) => "Lighting is off.",

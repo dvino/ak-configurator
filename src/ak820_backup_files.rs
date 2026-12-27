@@ -22,7 +22,6 @@ use std::sync::Arc;
 const MANIFEST: &str = "manifest.json";
 const MANIFEST_LIMIT: usize = 65_536;
 const ENTRY_COUNT: usize = FILES.len() + 1;
-const HISTORY_LIMIT: usize = 128;
 const HISTORY_ENTRY_LIMIT: usize = 1024;
 
 type BackupDirectoryContents = (Vec<u8>, BTreeMap<String, Vec<u8>>);
@@ -76,8 +75,10 @@ pub(crate) struct BackupHistoryEntry {
     pub(crate) name: String,
     pub(crate) path: std::path::PathBuf,
     pub(crate) created_utc: String,
-    pub(crate) source_profile: Option<ProfileId>,
-    pub(crate) manifest_sha256: String,
+    /// Only fully validated settings archives have an addressable ID.
+    /// Memory copies are listed by date and reason only.
+    pub(crate) settings_id: Option<String>,
+    pub(crate) interrupted_macros: bool,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct BackupHistory {
@@ -634,8 +635,91 @@ fn inspect_loaded_bytes(
     })
 }
 
-/// Scan immediate child directories only. Every advertised candidate has
-/// passed complete archive validation; malformed entries are counted.
+const UPDATE_COPY: &str = "ak820-install-safety-1";
+const MACRO_COPY: &str = "ak820-macro-safety-1";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallReceipt {
+    format: String,
+    created_utc: String,
+    rom_file: String,
+    rom_bytes: usize,
+    rom_sha256: String,
+    recovery_provenance: Option<crate::ak820_install_executor::RecoveryProvenance>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn checked_snapshot(
+    dir: &File,
+    manifest: &[u8],
+    receipt: &InstallReceipt,
+) -> BackupResult<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    use windows as anchored;
+    if !(receipt.format == UPDATE_COPY
+        || (receipt.format == MACRO_COPY && receipt.recovery_provenance.is_none()))
+        || receipt.rom_file != "before-full-rom.bin"
+        || receipt.rom_bytes != 65536
+        || chrono::DateTime::parse_from_rfc3339(&receipt.created_utc).is_err()
+    {
+        return Err("Invalid installation snapshot format".into());
+    }
+    let rom = anchored::regular(dir, "before-full-rom.bin", 65536)?;
+    if rom.len() != 65536
+        || sha256(&rom) != receipt.rom_sha256
+        || anchored::regular(dir, MANIFEST, MANIFEST_LIMIT)? != manifest
+    {
+        return Err("Installation snapshot changed since its capture".into());
+    }
+    Ok(rom)
+}
+
+/// This check can show a date, never confer OEM recovery trust. The trusted
+/// manifest pins in read_install_recovery are independent of the history.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn history_entry(
+    dir: &File,
+    root: &Path,
+    name: &std::ffi::OsStr,
+) -> BackupResult<BackupHistoryEntry> {
+    #[cfg(target_os = "windows")]
+    use windows as anchored;
+    let manifest = anchored::regular(dir, MANIFEST, MANIFEST_LIMIT)?;
+    let (created_utc, settings_id, interrupted_macros) =
+        if let Ok(receipt) = serde_json::from_slice::<InstallReceipt>(&manifest) {
+            if receipt.recovery_provenance.is_some() {
+                return Err(invalid());
+            }
+            checked_snapshot(dir, &manifest, &receipt)?;
+            (receipt.created_utc, None, receipt.format == MACRO_COPY)
+        } else {
+            let (raw, files) = anchored::read(dir)?;
+            if raw != manifest {
+                return Err(invalid());
+            }
+            let loaded = validate_loaded_bytes(raw, files, None)?;
+            let archive = loaded.archive();
+            let date = archive.manifest["created_utc"]
+                .as_str()
+                .ok_or_else(invalid)?;
+            (
+                date.to_owned(),
+                Some(archive.manifest_sha256.clone()),
+                false,
+            )
+        };
+    Ok(BackupHistoryEntry {
+        name: name.to_string_lossy().into_owned(),
+        path: root.join(name),
+        created_utc,
+        settings_id,
+        interrupted_macros,
+    })
+}
+
+/// Scan immediate child directories only. Each entry passes validation for
+/// its format. A full memory snapshot is never a settings archive.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn scan_backup_history(root: &Path) -> BackupResult<BackupHistory> {
     let root_dir = anchored::directory(root)?;
@@ -646,34 +730,14 @@ fn scan_open_history(root: &Path, root_dir: &File) -> BackupResult<BackupHistory
     let children = anchored::children(root_dir)?;
     let mut entries = Vec::new();
     let mut invalid_skipped = 0usize;
-    let mut backups_seen = 0usize;
     for (name, is_dir) in children {
         if !is_dir {
             continue;
         }
-        backups_seen += 1;
-        if backups_seen > HISTORY_LIMIT {
-            return Err("Backup history exceeds the 128 backup limit".into());
-        }
-        let path = root.join(&name);
-        let loaded = anchored::open_at(root_dir, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
-            .and_then(|child| anchored::read(&child))
-            .and_then(|(raw, files)| validate_loaded_bytes(raw, files, None));
-        match loaded {
-            Ok(loaded) => {
-                let name = name.to_string_lossy().into_owned();
-                let created_utc = loaded.archive().manifest["created_utc"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_owned();
-                entries.push(BackupHistoryEntry {
-                    name,
-                    path,
-                    created_utc,
-                    source_profile: loaded.source_profile(),
-                    manifest_sha256: loaded.archive().manifest_sha256.clone(),
-                });
-            }
+        match anchored::open_at(root_dir, &name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+            .and_then(|child| history_entry(&child, root, &name))
+        {
+            Ok(entry) => entries.push(entry),
             Err(_) => invalid_skipped += 1,
         }
     }
@@ -852,7 +916,7 @@ fn mcp_backup_private_container_rejects_unknown_and_duplicate_schema() {
 #[cfg(all(test, feature = "mcp"))]
 #[test]
 #[ignore = "requires the isolated, synthetic beta.6 ROM model in AK820_BETA6_MODEL_ROM"]
-fn private_current_model_decodes_without_granting_archive_authority() {
+fn private_current_model_roundtrips_native_and_mcp_archives() {
     use crate::ak820::ImageContract;
     use crate::ak820_backup_capture::CapturedBackup;
     use crate::ak820_installer::{classify_snapshot, SnapshotKind};
@@ -875,11 +939,39 @@ fn private_current_model_decodes_without_granting_archive_authority() {
             .definition_sha256
     );
     assert!(capture.nvm() == &rom[0xc700..0xef00]);
-    // The local decoder is useful for verification. A device operation or
-    // export still needs independent admission for this exact image.
-    assert!(!capture.image().backup_authorized());
-    assert!(validate_captured(&capture).is_err());
-    assert!(encode_private_capture(&capture).is_err());
+    assert!(capture.image().backup_authorized());
+    let archive = validate_captured(&capture).unwrap();
+    let (payload, exported) = encode_private_capture(&capture).unwrap();
+    let imported = decode_private_loaded_capture(&payload, capture.image()).unwrap();
+    assert!(imported.files() == capture.files());
+    assert!(imported.archive().settings == archive.settings);
+    assert_eq!(imported.archive().manifest_sha256, exported.manifest_sha256);
+    let temp = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = temp.path().canonicalize().unwrap().join("backup");
+    let saved = publish_validated_archive(&path, capture.profile(), capture.files()).unwrap();
+    let opened = read_backup_auto(&path, Some(&saved.manifest_sha256)).unwrap();
+    assert!(opened.files() == capture.files());
+    let restore = crate::ak820_restore_plan::plan_restore(
+        opened.archive(),
+        capture.nvm(),
+        capture.profile(),
+        capture.identity(),
+        capture.nvm(),
+    )
+    .unwrap();
+    assert!(restore.steps().is_empty());
+    assert!(restore.expected_nvm() == capture.nvm());
+    let _reset = crate::ak820_restore_plan::plan_factory_reset(
+        capture.profile(),
+        capture.identity(),
+        capture.nvm(),
+    )
+    .unwrap();
     for off in [
         0x100,
         0x27c1,
@@ -916,6 +1008,25 @@ pub(crate) fn publish_install_snapshot(
     rom: &[u8],
     provenance: Option<&crate::ak820_install_executor::RecoveryProvenance>,
 ) -> BackupResult<InstallSnapshotReceipt> {
+    publish_memory_snapshot(path, rom, provenance, UPDATE_COPY)
+}
+
+/// Keep every interrupted byte without labelling the result as a usable
+/// settings archive. It cannot provide any OEM recovery provenance.
+pub(crate) fn publish_interrupted_macros(path: &Path, rom: &[u8]) -> BackupResult<()> {
+    if rom.len() != 65536 || rom[0xcef0] != 1 {
+        return Err("Missing interrupted macro upload".into());
+    }
+    publish_memory_snapshot(path, rom, None, MACRO_COPY)?;
+    Ok(())
+}
+
+fn publish_memory_snapshot(
+    path: &Path,
+    rom: &[u8],
+    provenance: Option<&crate::ak820_install_executor::RecoveryProvenance>,
+    format: &str,
+) -> BackupResult<InstallSnapshotReceipt> {
     if rom.len() != 65536 {
         return Err("Installation safety snapshot must contain the complete ROM".into());
     }
@@ -930,7 +1041,7 @@ pub(crate) fn publish_install_snapshot(
         use windows as anchored;
         let digest = sha256(rom);
         let manifest = canonical(
-            &json!({"format":"ak820-install-safety-1", "created_utc":chrono::Utc::now().to_rfc3339(), "rom_file":"before-full-rom.bin", "rom_bytes":65536,"rom_sha256":digest,"recovery_provenance":provenance}),
+            &json!({"format":format, "created_utc":chrono::Utc::now().to_rfc3339(), "rom_file":"before-full-rom.bin", "rom_bytes":65536,"rom_sha256":digest,"recovery_provenance":provenance}),
         )?;
         let target = path.file_name().ok_or_else(invalid)?;
         let parent = path
@@ -951,6 +1062,14 @@ pub(crate) fn publish_install_snapshot(
         stage.publish(target)?;
         #[cfg(not(target_os = "windows"))]
         stage.parent.sync_all().map_err(|_| invalid())?;
+        if format == MACRO_COPY {
+            let committed = anchored::directory(path)?;
+            if anchored::regular(&committed, "before-full-rom.bin", 65536)? != rom
+                || anchored::regular(&committed, MANIFEST, MANIFEST_LIMIT)? != manifest
+            {
+                return Err("Published macro snapshot reread differs".into());
+            }
+        }
         Ok(InstallSnapshotReceipt {
             #[cfg(all(test, target_os = "linux"))]
             rom_sha256: digest,
@@ -975,16 +1094,6 @@ pub(crate) fn read_install_recovery(
     {
         #[cfg(target_os = "windows")]
         use windows as anchored;
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Receipt {
-            format: String,
-            created_utc: String,
-            rom_file: String,
-            rom_bytes: usize,
-            rom_sha256: String,
-            recovery_provenance: Option<crate::ak820_install_executor::RecoveryProvenance>,
-        }
         let dir = anchored::directory(path)?;
         let manifest = anchored::regular(&dir, MANIFEST, MANIFEST_LIMIT)?;
         if !trusted_manifest_pins.contains(&sha256(&manifest)) {
@@ -992,22 +1101,12 @@ pub(crate) fn read_install_recovery(
                 "OEM snapshot was not recorded by this application; ownership is unproven".into(),
             );
         }
-        let receipt: Receipt = serde_json::from_slice(&manifest)
+        let receipt: InstallReceipt = serde_json::from_slice(&manifest)
             .map_err(|_| "Invalid installation snapshot manifest")?;
-        if receipt.format != "ak820-install-safety-1"
-            || receipt.rom_file != "before-full-rom.bin"
-            || receipt.rom_bytes != 65536
-            || receipt.created_utc.is_empty()
-        {
-            return Err("Invalid installation snapshot format".into());
+        if receipt.format != UPDATE_COPY {
+            return Err("This snapshot is not an installation copy".into());
         }
-        let rom = anchored::regular(&dir, "before-full-rom.bin", 65536)?;
-        if rom.len() != 65536
-            || sha256(&rom) != receipt.rom_sha256
-            || anchored::regular(&dir, MANIFEST, MANIFEST_LIMIT)? != manifest
-        {
-            return Err("OEM snapshot changed since its capture".into());
-        }
+        let rom = checked_snapshot(&dir, &manifest, &receipt)?;
         Ok((
             rom,
             receipt
@@ -1187,7 +1286,7 @@ mod inspection_tests {
             }
         };
         let raw = canonical(&manifest).unwrap();
-        check(&raw, BackupInspectionError::Policy); // Exact identity never grants backup permission.
+        check(&raw, BackupInspectionError::Invalid); // A matching manifest cannot authenticate a fabricated ROM.
         let mut changed = manifest.clone();
         changed["code_sha256"] = json!("00".repeat(32));
         check(&canonical(&changed).unwrap(), BackupInspectionError::Image);
@@ -1222,7 +1321,10 @@ mod inspection_tests {
         );
         changed = manifest.clone();
         changed["files"]["settings.json"]["sha256"] = json!("00".repeat(32));
-        check(&canonical(&changed).unwrap(), BackupInspectionError::Policy);
+        check(
+            &canonical(&changed).unwrap(),
+            BackupInspectionError::Invalid,
+        );
         std::fs::write(path.join(MANIFEST), &raw).unwrap();
         assert!(matches!(
             read_backup_inspection(&path, Some(&"00".repeat(32))),
@@ -1261,9 +1363,20 @@ mod tests {
         );
         assert!(publish_install_snapshot(&path, &rom, None).is_err());
         assert!(read_install_recovery(&path, &Default::default()).is_err());
+        let history = scan_backup_history(temp.path()).unwrap();
+        assert_eq!(history.invalid_skipped, 0);
+        assert_eq!(history.entries.len(), 1);
+        assert!(history.entries[0].settings_id.is_none());
+        assert!(chrono::DateTime::parse_from_rfc3339(&history.entries[0].created_utc).is_ok());
+        assert!(read_backup_auto(&path, None).is_err());
+        assert!(delete_validated_archive(&path, &receipt.manifest_sha256).is_err());
         let trusted = std::collections::BTreeSet::from([receipt.manifest_sha256]);
         assert!(read_install_recovery(&path, &trusted).is_err()); // no OEM provenance
         assert!(publish_install_snapshot(&temp.path().join("short"), &rom[..65535], None).is_err());
+        fs::write(path.join("before-full-rom.bin"), [0; 65536]).unwrap();
+        let history = scan_backup_history(temp.path()).unwrap();
+        assert_eq!(history.invalid_skipped, 1);
+        assert!(history.entries.is_empty());
     }
     #[test]
     fn deletion_rejects_unvalidated_or_changed_archives_without_removing_files() {
@@ -1354,12 +1467,16 @@ mod tests {
         assert_eq!(history.invalid_skipped, 2);
         fs::remove_dir_all(&other).unwrap();
         fs::remove_dir_all(&candidate).unwrap();
-        for i in 0..=HISTORY_LIMIT {
+        for i in 0..129 {
+            fs::create_dir(root.join(format!("d{i}"))).unwrap();
+        }
+        assert_eq!(scan_backup_history(&root).unwrap().invalid_skipped, 129);
+        for i in 129..HISTORY_ENTRY_LIMIT {
             fs::create_dir(root.join(format!("d{i}"))).unwrap();
         }
         assert!(scan_backup_history(&root)
             .unwrap_err()
-            .contains("128 backup limit"));
+            .contains("too many entries"));
     }
     #[test]
     fn history_scan_stays_anchored_after_root_rename_and_replacement() {

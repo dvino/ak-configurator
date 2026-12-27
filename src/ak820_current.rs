@@ -1,5 +1,5 @@
-//! The native editor and MCP share one read-only settings contract.
-//! An exact CODE match never authorizes backup, installation or saved changes.
+//! The native editor and MCP share an exact Vial settings contract.
+//! Installer catalog flags, session controls and local archives have distinct scopes.
 use crate::app::ak820_profile::{self as profiles, FixedLimits, KeycodeSource, MatrixProfile};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -30,9 +30,13 @@ pub(crate) const IHX_SHA256: &str =
     "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a";
 pub(crate) const DEFINITION_SHA256: &str =
     "2906dee1f52483f582df8f81be064b7e05a559d710164f9f615aabbee303ea49";
-pub(crate) const SAVED_WRITES_AUTHORIZED: bool = false;
-pub(crate) const BACKUP_AUTHORIZED: bool = false;
-pub(crate) const RESTORE_AUTHORIZED: bool = false;
+/// The published installer does not grant saved-setting writes. The desktop
+/// application implements the wired Vial controls independently. Never infer
+/// these operations from a compatible editor, a downloaded catalog or a UID.
+pub(crate) fn desktop_vial(source: &crate::ak820_update::Source) -> bool {
+    source == &crate::ak820_update::Source::current()
+        && crate::ak820_update::bundled_identity().is_ok()
+}
 pub(crate) const LEADER_TIMEOUT_MS: u16 = 300;
 /// Editor order. Classic Vial only discovers the first eight settings.
 pub(crate) const SETTING_IDS: &[u16] = &[1, 2, 3, 4, 6, 7, 18, 19, 22, 23];
@@ -163,9 +167,11 @@ pub(crate) fn catalog_resource() -> serde_json::Value {
     let approved = crate::ak820_update::bundled_identity().is_ok();
     serde_json::json!({
         "release": RELEASE, "status": "beta", "profile": "main", "modules": MODULES,
-        "hardware_validated": false, "settings_writes_authorized": SAVED_WRITES_AUTHORIZED,
-        "backup_authorized": BACKUP_AUTHORIZED, "flashing_authorized": approved,
-        "restore_authorized": RESTORE_AUTHORIZED, "release_approved": approved,
+        "hardware_validated": false, "settings_writes_authorized": false,
+        "backup_authorized": false, "flashing_authorized": approved,
+        "restore_authorized": false, "release_approved": approved,
+        "desktop_vial": {"requires_exact_session":true, "settings":approved, "backup":approved,
+            "restore":approved, "factory_reset":approved, "restore_and_reset_require_hold":true},
         "authorization_scope": "published_target", "update_requires_check": true,
         "update_requires_physical_confirmation": true,
         "ihx_sha256": IHX_SHA256, "packed_code_sha256": PACKED_CODE_SHA256,
@@ -223,7 +229,24 @@ mod tests {
     }
 
     #[test]
-    fn one_exact_read_only_target() {
+    fn only_a_verified_current_release_allows_desktop_vial() {
+        let current = crate::ak820_update::Source::current();
+        assert!(desktop_vial(&current));
+        for change in 0..5 {
+            let mut other = current.clone();
+            match change {
+                0 => other.tag.push_str(".1"),
+                1 => other.code = IHX_SHA256.into(),
+                2 => other.ihx = DEFINITION_SHA256.into(),
+                3 => other.catalog.clear(),
+                _ => other.editor_compatible = false,
+            }
+            assert!(!desktop_vial(&other));
+        }
+    }
+
+    #[test]
+    fn one_exact_editor_target() {
         let row = matrix();
         assert_eq!(row.capabilities.optional_modules.len(), 17);
         assert!(MODULES

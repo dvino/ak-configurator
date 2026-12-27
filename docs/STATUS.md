@@ -2,15 +2,19 @@
 
 # AK Configurator · desktop status
 
-[**0.1.0-beta.1**](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) integrates [Entropy 0.10.0](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). Use the [desktop guide](DESKTOP.md) for the editor, [lighting guide](RGB-PLAN.md) for effects and [MCP guide](MCP.md) for local automation. [Earlier publication and checks](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/STATUS.md) describe different software.
+The desktop editor integrates [Entropy 0.10.0](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). [Desktop guide](DESKTOP.md) · [Lighting](RGB-PLAN.md) · [MCP](MCP.md) · [Earlier builds](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/STATUS.md).
 
-## Development build · keyboard updates
+## Desktop beta.2 development
 
-The `desktop-dev` source identifies the ten exact beta.5 images for updating only. It can install the bundled beta.6 or discover later approved releases. A reset warning is shown before the single **Update** action and again at the physical hold. The desktop and MCP share this decision. [Update guide](KEYBOARD-UPDATE.md) · [Verification and limits](session-evidence/KEYBOARD-UPDATE.md).
+This intermediate build tests the beta.6 editor. The planned release waits for the published beta.7 keyboard package and a new verification run.
 
-No new desktop release has been published for this change. The results below describe **0.1.0-beta.1**.
+The app recognizes ten exact beta.5 images for updating only. It can install the bundled beta.6 or find a newer release. The single **Update** action and the physical hold prompt both show what will happen to settings. See [eligibility and transfer rules](KEYBOARD-UPDATE.md) and [update checks](session-evidence/KEYBOARD-UPDATE.md).
 
-## Supported keyboard in beta.1
+On beta.6 the desktop app and MCP support saved edits, backup, restore and factory reset. A reset changes settings without entering the loader. It clears the active macros without securely erasing unused storage. The previous configuration remains in a private local backup. Direct colors, host scenes and operating system preferences are outside the keyboard's saved settings.
+
+**Hardware qualification is pending.** No physical installation, USB readback, long-term retention, key behavior, encoder or LED response has been established by the offline tests. Keep distribution in the beta channel until the owner tests the keyboard.
+
+## Supported keyboard
 
 The wired AK820 has one [beta.6 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) with 17 modules. The editor uses six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs, 16 macro slots and eight slots each for Combo, Tap Dance and Key Overrides. Version 3 projects require the current identity. Older images and files have no migration path.
 
@@ -20,7 +24,7 @@ The wired AK820 has one [beta.6 build](https://github.com/dvino/ak820/releases/t
 | Packed CODE region | `2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00` |
 | Public editor metadata | `2906dee1f52483f582df8f81be064b7e05a559d710164f9f615aabbee303ea49` |
 
-The linked file, packed program and editor metadata serve different purposes. A full editing session requires an exact program match. A complete read and healthy storage are required for temporary lighting and the language indicator. The [editor metadata](../assets/ak820/beta6-main.json) allows inspection. **Beta.1 blocks saved settings, device backup, restore, reset and installation.** A project, mock device, name, release tag or MCP flag cannot change this.
+The linked file, packed program and editor metadata serve different purposes. A full session requires an exact program match, healthy storage and a complete settings read. Device requests are bound to that connection. A local project, a matching product name or control access alone cannot authorize a write.
 
 ## Reports from the Windows alpha
 
@@ -28,7 +32,7 @@ The table distinguishes checks on a computer from observations that require a ke
 
 | Issue | Change | Evidence and remaining limit |
 | --- | --- | --- |
-| [#2](https://github.com/dvino/ak-configurator/issues/2) | The device identity stays visible while the app owns a read. Local projects are separate from device backups. | Session and snapshot tests cover stale and failed reads. Live restore is unavailable. |
+| [#2](https://github.com/dvino/ak-configurator/issues/2) | Device identity stays visible during reads. Local projects and keyboard backups are separate. | Failed and stale reads, backup validation, reset and restore ran on models. Physical retention remains untested. |
 | [#3](https://github.com/dvino/ak-configurator/issues/3) | RGB commands run off the UI thread. Pending changes collapse to the latest value. | Scripted delays, cancellation, exit and bad replies. Hardware latency is unmeasured. |
 | [#4](https://github.com/dvino/ak-configurator/issues/4) and [#8](https://github.com/dvino/ak-configurator/issues/8) | Lock checks the returned state. Unlock keeps a single device owner and reports confirmation, cancellation or failure. | Tests include invalid key pairs, a restarted countdown, cancellation in the app and MCP, shutdown, stale results and failed lock checks. Physical keys were not pressed. |
 | [#5](https://github.com/dvino/ak-configurator/issues/5) | The indicator shares the session with lighting and keeps the editor visible during refresh. | Repeated frame tests and ordered exchanges with injected failures. Native Windows flicker still needs observation. |
@@ -39,13 +43,19 @@ The table distinguishes checks on a computer from observations that require a ke
 
 On 27 December 2026 the [beta.6 tag](https://github.com/dvino/ak820/commit/fbcf381a96d0a611764f66a7d476fbf7837ed77a) matched the source used in the model. All 16 downloads matched the [published sizes and checksums](session-evidence/BETA1-KEYBOARD.json). The IHX and MEM files were byte-identical to the local build. The MAP matched after replacing the two build paths. All 518 input hashes and all 81 symbol listings matched the published report. The editor uses the published MAP, report and source manifest hashes.
 
-The keyboard release authorizes installation of the exact approved image. The only settings transition is beta.6 to itself. Standalone settings writes are disabled. The published desktop beta.1 ships editor metadata only. The C52 checks below ran again with the released files.
+The [installer catalog](session-evidence/BETA1-KEYBOARD.json) allows installation of the exact approved image. Its sole transfer pair is beta.6 to itself. It does not grant separate settings writes. The desktop editor uses the keyboard's [Vial protocol](https://github.com/dvino/ak820/blob/v0.6.0-beta.6/README.md) independently. Firmware update eligibility does not enable editing on a different image.
 
-## Published desktop beta
+## Beta.2 checks
+
+A build at the release path reproduced the IHX, MAP and MEM files byte for byte. Its generated build report differed. The C52 checks used the published report and compared all 81 listings with it. All 63 settings replies and both session traces matched, including 967 connection exchanges and 21 lock exchanges in each run.
+
+The [maintenance test](../BUILD.md#check-factory-reset-and-restore) runs the linked handlers on a simulated C52. The Rust test matched five reset commands, fifteen restore commands and the SHA256 of all 10,240 settings bytes after each step. An interrupted macro transfer stayed disabled after the handlers were initialized again. A separate macro clear changed only the active length, marker and first sixteen bytes of macro storage. The full sequence produced 414 storage events in the peripheral model. These are simulated events, with synthetic input and temporary storage.
+
+## Desktop beta.1 publication
 
 [0.1.0-beta.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) is available for all six platforms. The [tag workflow](https://github.com/dvino/ak-configurator/actions/runs/52068896877) passed all 11 jobs. The [publication report](session-evidence/BETA1-PUBLICATION.md) covers the 37 downloads, package and desktop checks, Windows signing and the limits of these results.
 
-## Desktop checks
+## Desktop beta.1 checks
 
 - Local beta.1 build on Linux · Rust 1.97.0 passed 3,318 tests with 38 skipped. With `mcp-mock`, 3,376 passed and 39 were skipped. All 81 Python packaging and contract tests passed. The UI check covered 11 screens at 800 × 500 in both languages and both themes.
 - App updates · 21 targeted tests passed. With only preview releases on GitHub, the app and both MCP versions reported no stable release. Enabling previews checked the preview channel. A separate offline run reported a connection failure.

@@ -35,8 +35,15 @@ pub(crate) fn release_notes_url(tag: &str) -> Option<String> {
 /// This reports public assets only. A matching source, its protected bytes
 /// and a physical hold still have to be checked at installation time.
 pub(crate) fn bundled_identity() -> Result<(&'static str, &'static str), String> {
+    current_defaults()?;
+    Ok((catalog::BASE_CATALOG, catalog::BASE_BUNDLE))
+}
+
+/// The same pinned data drives self-check, installation and Vial factory
+/// defaults. No network request, previous profile, project or user file.
+pub(crate) fn current_defaults() -> Result<&'static [u8], String> {
     use std::sync::OnceLock;
-    static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
+    static CHECKED: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     CHECKED
         .get_or_init(|| {
             let source = catalog::first_previous();
@@ -47,15 +54,10 @@ pub(crate) fn bundled_identity() -> Result<(&'static str, &'static str), String>
             )
             .map_err(|_| "Invalid bundled release")?;
             let symbols = crate::ak820_image_pack::read_symbols(&inputs.map)?;
-            crate::ak820_image_pack::update_defaults(
-                &inputs.ihx,
-                &symbols,
-                offer.release.leader_ms,
-            )?;
-            Ok(())
+            crate::ak820_image_pack::update_defaults(&inputs.ihx, &symbols, offer.release.leader_ms)
         })
-        .clone()?;
-    Ok((catalog::BASE_CATALOG, catalog::BASE_BUNDLE))
+        .as_deref()
+        .map_err(Clone::clone)
 }
 
 #[cfg(test)]

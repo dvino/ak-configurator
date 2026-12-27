@@ -1637,10 +1637,12 @@ impl EntropyApp {
                 let bound = self
                     .selected_device
                     .and_then(|i| self.device_manager.devices().get(i));
+                let interrupted = hid.ak820_interrupted_macros().is_some();
                 if !hid.is_transport_available()
-                    || !hid
-                        .ak820_update_source()
-                        .is_some_and(|s| !s.editor_compatible)
+                    || !(interrupted
+                        || hid
+                            .ak820_update_source()
+                            .is_some_and(|s| !s.editor_compatible))
                     || !bound.is_some_and(|dev| dev.is_ak820() && hid.is_bound_to(dev))
                 {
                     self.show_connection_failure("Keyboard changed during verification".into());
@@ -1654,7 +1656,11 @@ impl EntropyApp {
                 self.keycode_picker.ak820_profile = false;
                 self.hid_device = Some((*hid).into());
                 self.status_msg.clear();
-                self.open_about_device_page();
+                if interrupted {
+                    super::ak820_backup_inspection::open(self, ctx);
+                } else {
+                    self.open_about_device_page();
+                }
                 return;
             }
             Ok(Connected::Editor(result)) => result.require_live_transport(),
@@ -1918,6 +1924,10 @@ impl EntropyApp {
                         generation: self.connection_generation,
                         device: device.clone(),
                         image,
+                        saved_writes: r
+                            .hid_device
+                            .as_ref()
+                            .is_some_and(|hid| hid.ak820_saved_writes_allowed()),
                         key_behavior: r.ak820_key_behavior.take(),
                     })
                 });

@@ -11,7 +11,7 @@ pub(super) enum Action {
     Palette(Option<crate::ak820_rgb::direct::Snapshot>),
     Base(Frame),
     Off,
-    Builtin(RgbSettingsState),
+    Builtin(RgbSettingsState, bool),
 }
 
 pub(super) struct Click {
@@ -53,18 +53,22 @@ impl EntropyApp {
     pub(in crate::app) fn deferred_builtin(&self) -> Option<&RgbSettingsState> {
         let click = self.ak820_rgb_runtime.pending.as_deref()?;
         match &click.action {
-            Action::Builtin(value) if click.token.same_selection(self) => Some(value),
+            Action::Builtin(value, _) if click.token.same_selection(self) => Some(value),
             _ => None,
         }
     }
 
-    pub(in crate::app) fn defer_builtin(&mut self, edit: impl FnOnce(&mut RgbSettingsState)) {
+    pub(in crate::app) fn defer_builtin(
+        &mut self,
+        save: bool,
+        edit: impl FnOnce(&mut RgbSettingsState),
+    ) {
         let mut next = self
             .deferred_builtin()
             .unwrap_or(&self.rgb_settings)
             .clone();
         edit(&mut next);
-        self.defer_rgb(Action::Builtin(next));
+        self.defer_rgb(Action::Builtin(next, save));
     }
 
     pub(super) fn resume_rgb_after_indicator(&mut self, ctx: &egui::Context) {
@@ -97,8 +101,8 @@ impl EntropyApp {
             Action::Palette(snapshot) => self.ak820_rgb_palette_request(ctx, snapshot),
             Action::Base(frame) => self.ak820_rgb_apply_base(frame),
             Action::Off => self.ak820_rgb_scene_off(),
-            Action::Builtin(value) => {
-                self.queue_ak820_rgb(ctx, |actual| {
+            Action::Builtin(value, save) => {
+                self.queue_ak820_builtin(ctx, save, |actual| {
                     actual.effect = value.effect;
                     actual.brightness = value.brightness;
                     actual.hue = value.hue;

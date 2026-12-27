@@ -399,6 +399,9 @@ impl HidProxy {
         }
         if self.transport.is_bluetooth() {
             BLE_COMMAND_TIMEOUT
+        } else if self.transport == HidTransport::Ak820Usb && data.first() == Some(&0x06) {
+            // The local read can take five seconds while the reset updates several pages.
+            Duration::from_secs(7)
         } else if data.len() >= 4
             && data[0] == super::CMD_VIA_VIAL_PREFIX
             && matches!(
@@ -1516,6 +1519,21 @@ pub(super) mod tests {
         .unwrap();
         proxy.timeout = Some(TEST_TIMEOUT);
         proxy
+    }
+
+    #[test]
+    fn ak820_reset_proxy_outlives_the_local_read_only_for_the_reset_command() {
+        let _serial = serial_test();
+        let mut proxy = start("echo", "ak820-reset");
+        proxy.timeout = None;
+        proxy.transport = HidTransport::Usb;
+        assert_eq!(proxy.command_timeout(&[6]), USB_COMMAND_TIMEOUT);
+        proxy.transport = HidTransport::Ak820Usb;
+        let local = super::super::usb_read_timeout_ms(proxy.transport, &[6]);
+        assert!(proxy.command_timeout(&[6]) > Duration::from_millis(local as u64));
+        for other in [&[0x10][..], &[0x05], &[0xfe, 7], &[]] {
+            assert_eq!(proxy.command_timeout(other), USB_COMMAND_TIMEOUT);
+        }
     }
 
     #[cfg(feature = "mcp")]

@@ -119,7 +119,7 @@ impl ImageContract {
         }
     }
     pub(crate) fn backup_authorized(self) -> bool {
-        self == Self::Beta6 && crate::ak820_current::BACKUP_AUTHORIZED
+        self == Self::Beta6 && crate::ak820_update::bundled_identity().is_ok()
     }
 
     pub(crate) fn valid_combo_record(self, record: &[u8]) -> bool {
@@ -139,8 +139,7 @@ impl ImageContract {
                     .is_some_and(|i| i.combo_actions.iter().any(|a| a == "caps-word-toggle"))
                 && valid_combo(keys, 4))
     }
-    /// Only volatile VialRGB operations have been admitted on the pinned
-    /// beta.6 build. This does not admit VIA Save or persistent setters.
+    /// Temporary VialRGB control is independent of permission to save.
     pub(crate) fn volatile_rgb(self) -> bool {
         self == Self::Beta6
             && self.direct_protocol() == Some(1)

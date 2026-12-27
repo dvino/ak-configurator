@@ -3594,7 +3594,7 @@ mod ak820_navigation_tests {
     use egui_kittest::{kittest::Queryable, Harness};
 
     #[test]
-    fn disconnected_layout_menu_does_not_offer_backups_in_both_languages() {
+    fn disconnected_layout_menu_offers_local_backups_without_device_actions() {
         let _config = ScopedTempConfig::new();
         for (language, layout, backups) in [
             (crate::i18n::Language::English, "Layout", "Backups"),
@@ -3614,9 +3614,26 @@ mod ak820_navigation_tests {
                 harness.run();
                 harness.get_by_label(layout).hover();
                 harness.run();
-                assert!(harness.query_by_label(backups).is_none());
+                harness.get_by_label(backups).click();
+                harness.run_steps(3);
+                let ru = language == crate::i18n::Language::Russian;
                 assert!(harness.state().hid_device.is_none());
-                assert!(harness.state().main_menu_tab == MainMenuTab::Keyboard);
+                assert!(harness.state().settings_tab == SettingsTab::Backups);
+                assert!(harness
+                    .query_by_label(if ru {
+                        "Открыть копию…"
+                    } else {
+                        "Open backup…"
+                    })
+                    .is_some());
+                for label in [
+                    "Reset keyboard…",
+                    "Сбросить настройки…",
+                    "Save backup",
+                    "Сохранить копию",
+                ] {
+                    assert!(harness.query_by_label(label).is_none());
+                }
             }
         }
     }

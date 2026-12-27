@@ -23,11 +23,13 @@ AK Configurator is a desktop editor for the wired AK820 built on [Entropy](https
 
 The published app **0.1.0-beta.1** reads the wired [AK820 beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6), with all 17 modules in one build. It can show the input language and run temporary lighting. Edits are saved in a project on this computer. The published app cannot update the keyboard.
 
-## Keyboard updates in desktop-dev
+## Connect the keyboard in desktop-dev
 
-The [development build](docs/KEYBOARD-UPDATE.md) automatically checks for newer keyboard releases. Connect a keyboard running beta.5 to see the update page. Moving to beta.6 resets keyboard settings because that release has no backward compatibility. Check the message, click **Update** and wait for the three-second Esc and left Ctrl prompt. No manual file or profile selection is needed.
+The editor supports the wired [AK820 with beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). All 17 modules are in one build. Click a key or the knob to edit its action. **Advanced** includes macros, Combo, Tap Dance, Key Overrides and key behavior. You can try lighting effects and save the one you want to the keyboard.
 
-Saving settings to the keyboard, separate device backups, restore and manual reset remain unavailable. Physical installation has yet to be verified.
+On beta.5 the [update page](docs/KEYBOARD-UPDATE.md) opens first. **Moving to beta.6 resets keyboard settings because there is no backward compatibility.** Review the warning, click **Update** and wait for the prompt to hold Esc and left Ctrl for three seconds. The app finds newer releases automatically.
+
+Open **Layout → Backups and reset** to save a copy, restore a previous one or reset the keyboard to factory settings. The app saves the current settings before a reset or restore and asks you to confirm on the keyboard. These operations have been tested on models. Verification on a physical keyboard is pending.
 
 The optional [MCP interface](docs/MCP.md) shares the editor and device policies. It starts read-only. Control requires a separate launch option.
 

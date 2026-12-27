@@ -26,6 +26,7 @@ pub(crate) struct CapturedBackup {
     profile: ProfileId,
     image: crate::ak820::ImageContract,
     identity: ImageIdentity,
+    rgb_matches_saved: bool,
     files: BTreeMap<String, Vec<u8>>,
 }
 impl CapturedBackup {
@@ -44,6 +45,7 @@ impl CapturedBackup {
         Self {
             profile,
             image: crate::ak820::ImageContract::Beta4(profile),
+            rgb_matches_saved: true,
             identity,
             files,
         }
@@ -59,6 +61,9 @@ impl CapturedBackup {
     }
     pub(crate) fn files(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.files
+    }
+    pub(crate) fn rgb_matches_saved(&self) -> bool {
+        self.rgb_matches_saved
     }
     pub(crate) fn nvm(&self) -> &[u8] {
         &self.files["saved-nvm.bin"]
@@ -112,6 +117,7 @@ impl CapturedBackup {
             profile,
             image,
             identity,
+            rgb_matches_saved,
             files,
         })
     }

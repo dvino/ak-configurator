@@ -4,6 +4,7 @@ const QMK_SETTINGS_WRITE_DEBOUNCE: std::time::Duration = std::time::Duration::fr
 
 #[derive(Clone, Debug)]
 struct QmkSettingWriteRequest {
+    ak820_generation: Option<u64>,
     qsid: u16,
     old_value: u16,
     requested: u16,
@@ -26,7 +27,9 @@ impl QmkSettingsWriteQueue {
         // Keep the last verified pre-burst value. An active worker may not have
         // reached readback yet, so its optimistic value is not safe to restore.
         request.old_value = confirmed_value;
-        if request.requested == request.old_value {
+        // For AK820 a previous SET can still be in flight. Its device
+        // transaction checks the actual value again before sending a setter.
+        if request.ak820_generation.is_none() && request.requested == request.old_value {
             self.pending.remove(&request.qsid);
             return false;
         }
@@ -56,6 +59,16 @@ impl QmkSettingsWriteQueue {
 
     fn pending_value(&self, qsid: u16) -> Option<u16> {
         self.pending.get(&qsid).map(|request| request.requested)
+    }
+
+    pub(super) fn discard_ak820_draft(&mut self, qsid: u16) {
+        if self
+            .pending
+            .get(&qsid)
+            .is_some_and(|request| request.ak820_generation.is_some())
+        {
+            self.pending.remove(&qsid);
+        }
     }
 
     pub(super) fn record_confirmed_value(&mut self, qsid: u16, value: u16) {
@@ -93,11 +106,38 @@ impl EntropyApp {
         requested: u16,
     ) {
         let request = QmkSettingWriteRequest {
+            ak820_generation: None,
             qsid,
             old_value,
             requested,
             due_at: std::time::Instant::now() + QMK_SETTINGS_WRITE_DEBOUNCE,
             display_label,
+        };
+        if self.qmk_settings_write_queue.enqueue(request) {
+            ctx.request_repaint_after(QMK_SETTINGS_WRITE_DEBOUNCE);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn debounce_key_behavior(
+        &mut self,
+        ctx: &egui::Context,
+        qsid: u16,
+        old_value: u16,
+        requested: u16,
+    ) {
+        let request = QmkSettingWriteRequest {
+            ak820_generation: Some(self.connection_generation),
+            qsid,
+            old_value,
+            requested,
+            due_at: std::time::Instant::now() + QMK_SETTINGS_WRITE_DEBOUNCE,
+            display_label: crate::app::application_layout_runtime::app_layout_text(
+                self.app_settings.language,
+                "Поведение клавиш",
+                "Key behavior",
+            )
+            .to_owned(),
         };
         if self.qmk_settings_write_queue.enqueue(request) {
             ctx.request_repaint_after(QMK_SETTINGS_WRITE_DEBOUNCE);
@@ -119,7 +159,9 @@ impl EntropyApp {
     fn enqueue_debounced_qmk_setting_writes(&mut self, requests: Vec<QmkSettingWriteRequest>) {
         for request in requests {
             if !self.qmk_setting_transport_available() {
-                self.set_touchpad_numeric_value(request.qsid, request.old_value);
+                if request.ak820_generation.is_none() {
+                    self.set_touchpad_numeric_value(request.qsid, request.old_value);
+                }
                 let error = crate::i18n::tr_catalog(
                     self.app_settings.language,
                     "settings_write.device_not_connected",
@@ -133,6 +175,19 @@ impl EntropyApp {
             }
             // The worker queue owns the HID handle and retains this request while a
             // layer write is in flight. It also provides verified readback.
+            if let Some(generation) = request.ak820_generation {
+                #[cfg(not(target_arch = "wasm32"))]
+                if generation == self.connection_generation
+                    && self.current_connection_view().is_some()
+                {
+                    self.queue_ak820_setting_write(
+                        request.qsid,
+                        request.old_value,
+                        request.requested,
+                    );
+                }
+                continue;
+            }
             self.queue_touchpad_setting_write(
                 request.display_label,
                 request.qsid,
@@ -145,7 +200,9 @@ impl EntropyApp {
 
     pub(super) fn cancel_pending_qmk_setting_writes(&mut self) {
         for request in self.qmk_settings_write_queue.take_all() {
-            self.set_touchpad_numeric_value(request.qsid, request.old_value);
+            if request.ak820_generation.is_none() {
+                self.set_touchpad_numeric_value(request.qsid, request.old_value);
+            }
         }
     }
 }
@@ -191,6 +248,7 @@ mod tests {
         due_at: std::time::Instant,
     ) -> QmkSettingWriteRequest {
         QmkSettingWriteRequest {
+            ak820_generation: None,
             qsid,
             old_value,
             requested,

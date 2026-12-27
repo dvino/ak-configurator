@@ -373,6 +373,26 @@ pub(crate) fn decode_trusted_rom_for_image(
     identity: &ImageIdentity,
     image: crate::ak820::ImageContract,
 ) -> BackupResult<Value> {
+    validate_rom_envelope(rom, nvm, identity, image)?;
+    let rgb = rgb_wire(&nvm[24..32], false)?;
+    let combos = crate::ak820_current::matrix()
+        .capabilities
+        .dynamic_entries
+        .combos
+        > 0;
+    let mut settings = settings_from_nvm_for_contract(nvm, &rgb, combos, Some(image))?;
+    apply_image_limitations(&mut settings, identity);
+    Ok(settings)
+}
+
+/// Identity, protected regions, boot marker and journal. This does not certify
+/// any setting or macro. An interrupted write can only use the dedicated repair.
+pub(crate) fn validate_rom_envelope(
+    rom: &[u8],
+    nvm: &[u8],
+    identity: &ImageIdentity,
+    image: crate::ak820::ImageContract,
+) -> BackupResult<()> {
     require(
         image == crate::ak820::ImageContract::Beta6,
         "Unknown settings image",
@@ -424,12 +444,7 @@ pub(crate) fn decode_trusted_rom_for_image(
         rom[0xef40..0xef80].iter().all(|&b| b == 0),
         "Journal header is not empty",
     )?;
-    require(&rom[0xc700..0xef00] == nvm, "Saved NVM differs from ROM")?;
-    let rgb = rgb_wire(&nvm[24..32], false)?;
-    let combos = contract.capabilities.dynamic_entries.combos > 0;
-    let mut settings = settings_from_nvm_for_contract(nvm, &rgb, combos, Some(image))?;
-    apply_image_limitations(&mut settings, identity);
-    Ok(settings)
+    require(&rom[0xc700..0xef00] == nvm, "Saved NVM differs from ROM")
 }
 #[cfg(test)]
 pub(crate) fn exact_qs_format(image: crate::ak820::ImageContract) -> BackupResult<ImageFormat> {

@@ -208,6 +208,23 @@ impl EntropyApp {
             .is_some_and(|state| state.set_combo_term(value).is_ok()) {
             return false;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.keycode_picker.ak820_profile && !self.ak820_demo {
+            let Some(old) = self.combo_term else {
+                return false;
+            };
+            if self.ak820_read_only_for_display()
+                || crate::ak820::ImageContract::Beta6
+                    .setting_set(2, value)
+                    .is_none()
+            {
+                return false;
+            }
+            self.combo_term = Some(value);
+            self.combo_term_dirty = false;
+            self.queue_ak820_setting_write(2, old, value);
+            return true;
+        }
         self.combo_term = Some(value);
         self.combo_term_dirty = !self.ak820_demo;
         true
@@ -764,7 +781,7 @@ impl EntropyApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             let edit_id = egui::Id::unique("combo_term");
-                                            let max_digits = if app.ak820_demo { 5 } else { 4 };
+                                            let max_digits = if app.keycode_picker.ak820_profile { 5 } else { 4 };
                                             let mut combo_term_text = ui.ctx().data_mut(|d| {
                                                 d.get_temp::<String>(edit_id).unwrap_or_else(|| {
                                                     current_combo_term.to_string()
@@ -809,7 +826,7 @@ impl EntropyApp {
                                             if commit {
                                                 match combo_term_text.trim().parse::<u16>() {
                                                     Ok(parsed) => {
-                                                        let next_combo_term = if app.ak820_demo {
+                                                        let next_combo_term = if app.keycode_picker.ak820_profile {
                                                             let (low, high) = crate::ak820_qs_versioned_offline::SettingsRecord::bounds(2).unwrap();
                                                             parsed.clamp(low, high)
                                                         } else { parsed.max(1) };

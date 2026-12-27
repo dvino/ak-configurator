@@ -14,7 +14,7 @@ import threading
 import time
 
 VERSIONS = ("2025-11-25", "2026-07-28")
-TOOLS = {"ak820_devices", "ak820_session", "ak820_project", "ak820_keycodes", "ak820_preferences", "ak820_startup", "ak820_application", "ak820_lighting", "ak820_keyboard", "ak820_backup", "ak820_restore", "ak820_update", "ak820_help", "ak820_read", "ak820_tests", "ak820_trace", "ak820_operation"}
+TOOLS = {"ak820_devices", "ak820_session", "ak820_project", "ak820_keycodes", "ak820_preferences", "ak820_startup", "ak820_application", "ak820_lighting", "ak820_keyboard", "ak820_backup", "ak820_restore", "ak820_reset", "ak820_update", "ak820_help", "ak820_read", "ak820_tests", "ak820_trace", "ak820_operation"}
 
 
 class Client:
@@ -214,6 +214,9 @@ def assert_catalog(catalog):
     assert catalog["status"] == "beta" and catalog["profile"] == "main", catalog
     assert catalog["release_approved"] and catalog["flashing_authorized"]
     assert catalog["authorization_scope"] == "published_target"
+    assert catalog["desktop_vial"] == {
+        "requires_exact_session": True, "settings": True, "backup": True,
+        "restore": True, "factory_reset": True, "restore_and_reset_require_hold": True}
     assert catalog["update_requires_check"] and catalog["update_requires_physical_confirmation"]
     settings = {s["qsid"]: s for s in catalog["settings"]}
     assert catalog["runtime_qmk_settings_ids"] == [1, 2, 3, 4, 6, 7, 18, 19]
@@ -245,6 +248,9 @@ def exercise(binary, version):
     try:
         tools = client.request("tools/list", {})["tools"]
         assert {tool["name"] for tool in tools} == TOOLS
+        annotations = {tool["name"]: tool["annotations"] for tool in tools}
+        for name in ("ak820_keyboard", "ak820_backup", "ak820_restore", "ak820_reset", "ak820_update"):
+            assert annotations[name]["destructiveHint"] and not annotations[name]["readOnlyHint"]
         for query in ("KC_VOLU", "Volume Up", "громкость выше", "0xa9"):
             result = client.tool("ak820_keycodes", {"target": "encoder", "query": query})
             assert result["data"]["entries"][0]["keycode"] == 0xa9
@@ -258,6 +264,9 @@ def exercise(binary, version):
         resources = client.request("resources/list", {})["resources"]
         assert {"ak820://server", "ak820://inputs", "ak820://catalog"}.issubset({r["uri"] for r in resources})
         assert client.resource("ak820://server")["access"] == "read-only"
+        client.tool("ak820_backup", {"action": "list"}, "authorization_denied")
+        client.tool("ak820_backup", {"action": "delete", "backup_id": "a" * 64,
+                                     "confirm_delete": True}, "authorization_denied")
         assert client.resource("ak820://inputs")["inputs"] == []
         assert_catalog(client.resource("ak820://catalog"))
         # rmcp 3.8's bounded transport discards malformed/oversize lines and

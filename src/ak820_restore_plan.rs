@@ -12,10 +12,31 @@ use crate::app::ak820_profile::matrix_profile;
 use crate::app::ak820_profile::{KeycodeSource, ProfileId};
 use serde_json::{json, Value};
 
-/// Requirements for a future executor, never evidence that they were fulfilled.
+/// The same set of affected sections is shown in the desktop confirmation
+/// and returned by MCP. No key assignments or macro contents leave the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SettingsSection {
+    Keys,
+    Encoder,
+    Layout,
+    Macros,
+    Combos,
+    Settings,
+    TapDance,
+    KeyOverrides,
+    Lighting,
+    LightingPreview,
+}
+
+/// The executor checks these requirements again before a live operation.
 /// Owned values are exposed only by shared reference, including on every setter.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RestorePrecondition {
+    InterruptedMacroUpload,
+    FactoryDefaults {
+        sha256: String,
+    },
     PinnedSource {
         archive_manifest_sha256: String,
         identity: ImageIdentity,
@@ -132,6 +153,33 @@ impl RestorePlan {
     pub(crate) fn expected_nvm(&self) -> &[u8] {
         &self.expected
     }
+    pub(crate) fn changed_sections(&self) -> Vec<SettingsSection> {
+        use SettingsSection::*;
+        let mut sections = Vec::new();
+        let saves_rgb = self.steps.iter().any(|s| s.command == "save_rgb");
+        for step in &self.steps {
+            let section = match step.command {
+                "set_key" => Keys,
+                "set_encoder" => Encoder,
+                "set_layout_options" => Layout,
+                "reset_macros" | "upload_macro_chunk" => Macros,
+                "set_combo" => Combos,
+                "set_extension" if step.arguments[0] == "tap_dance" => TapDance,
+                "set_extension" if step.arguments[0] == "key_overrides" => KeyOverrides,
+                "set_rgb_mode" if !saves_rgb => LightingPreview,
+                "set_rgb_mode" | "save_rgb" => Lighting,
+                "reset_keymap" => {
+                    sections.extend([Keys, Encoder, Combos, TapDance, KeyOverrides]);
+                    Settings
+                }
+                _ => Settings,
+            };
+            if !sections.contains(&section) {
+                sections.push(section);
+            }
+        }
+        sections
+    }
     pub(crate) fn steps(&self) -> &[RestoreStep] {
         &self.steps
     }
@@ -218,6 +266,25 @@ pub(crate) fn plan_restore(
     )
 }
 
+/// The device can be previewing a different mode even when its persisted
+/// lighting already matches the requested data. Both UI and MCP use this path.
+pub(crate) fn plan_for_capture(
+    target: &crate::ak820_backup_capture::CapturedBackup,
+    source: Option<&crate::ak820_backup_files::LoadedBackup>,
+) -> BackupResult<RestorePlan> {
+    let plan = match source {
+        Some(file) => plan_restore(
+            file.archive(),
+            file.nvm(),
+            target.profile(),
+            target.identity(),
+            target.nvm(),
+        )?,
+        None => plan_factory_reset(target.profile(), target.identity(), target.nvm())?,
+    };
+    plan.with_lighting_preview(!target.rgb_matches_saved())
+}
+
 fn current_settings(nvm: &[u8]) -> BackupResult<Value> {
     use crate::ak820::ImageContract::Beta6;
     crate::ak820_settings_model::validate_nvm_structure(nvm, SCHEMA)?;
@@ -267,47 +334,157 @@ fn current_extensions(plan: &mut RestorePlan, source: &[u8]) -> BackupResult<()>
     Ok(())
 }
 
-/// Reset the settings reachable through the reviewed setters to the selected
-/// release's compiled defaults. Inactive modules, reserved bytes and values
-/// without a setter remain unchanged. This is a derived local reset plan, not
-/// an imported or supposedly captured settings archive.
+fn reset_macros(plan: &mut RestorePlan, before: &[u8]) {
+    if before[0x7f0..0x7f3] != [0, 16, 0] || before[0x800..0x810] != [0; 16] {
+        // VIA 10 publishes sixteen empty macros. It leaves inaccessible
+        // storage past the sixteenth terminator alone.
+        let mut cleared = before[0x7f0..0x810].to_vec();
+        cleared[..3].copy_from_slice(&[0, 16, 0]);
+        cleared[16..].fill(0);
+        plan.persist(
+            "reset_macros",
+            json!([]),
+            0x7f0,
+            &cleared,
+            Some(("macros", json!([]), json!(vec![0u8; 8192]))),
+        );
+    }
+}
+
+/// Only the durable busy marker from a stopped macro transfer admits this
+/// operation. The old length must be plausible, but its bytes may be a mix
+/// of old and new data. They are never decoded as a restorable macro set.
+pub(crate) fn plan_interrupted_macros(
+    target: &ImageIdentity,
+    before: &[u8],
+) -> BackupResult<RestorePlan> {
+    let row = target_contract(ProfileId::Main, target)?;
+    crate::ak820_settings_model::validate_nvm_structure(before, SCHEMA)?;
+    let length = u16::from_le_bytes([before[0x7f1], before[0x7f2]]);
+    require(
+        before[0x7f0] == 1 && (16..=8192).contains(&length),
+        "No interrupted macro upload with a valid previous length",
+    )?;
+    let mut plan = initial_plan(
+        target,
+        target,
+        ProfileId::Main,
+        before,
+        row,
+        RestorePrecondition::InterruptedMacroUpload,
+    );
+    reset_macros(&mut plan, before);
+    plan.final_getters = current_settings(&plan.expected)?;
+    crate::ak820_settings_model::apply_image_limitations(&mut plan.final_getters, target);
+    Ok(plan)
+}
+
+/// VIA 06 resets the keymap and all v3 modules, but not macros, VIA layout
+/// options or VialRGB. It is not Vial FE 0C (classic settings only). The
+/// board rewrites the complete six-layer map, emits marked empty combos and
+/// a 200 ms term for empty dances. It preserves unused slot gaps and does
+/// not materialize an already-default, blank settings record.
 pub(crate) fn plan_factory_reset(
     profile: ProfileId,
     target: &ImageIdentity,
     before: &[u8],
 ) -> BackupResult<RestorePlan> {
-    target_contract(profile, target)?;
+    let row = target_contract(profile, target)?;
     current_settings(before)?;
-    let image = crate::ak820::contract_for_hash(target.schema, &target.code_sha256)
-        .ok_or("Unknown reset target")?;
-    let defaults = crate::ak820_release::defaults_for_image(image)?;
-    let mut wanted = before.to_vec();
-    wanted[24..29].copy_from_slice(&defaults[24..29]);
-    wanted[40] = defaults[40];
-    wanted[0x40..0x6a8].copy_from_slice(&defaults[0x40..0x6a8]);
-    wanted[0x7f0..0x7f3].copy_from_slice(&defaults[0x7f0..0x7f3]);
-    wanted[0x800..0x810].fill(0);
-    current_settings(&defaults)?;
-    wanted[0x6a8..0x6c0].copy_from_slice(&defaults[0x6a8..0x6c0]);
-    for td in [true, false] {
-        for i in 0..8 {
-            let at = slot_offset(td, i)?;
-            wanted[at..at + 10].copy_from_slice(&defaults[at..at + 10]);
+    let defaults = crate::ak820_update::current_defaults()?;
+    let mut plan = initial_plan(
+        target,
+        target,
+        profile,
+        before,
+        row,
+        RestorePrecondition::FactoryDefaults {
+            sha256: sha256(defaults),
+        },
+    );
+    let mut core = before.to_vec();
+    core[0x40..0x658].copy_from_slice(&defaults[0x40..0x658]);
+    let user_qs = crate::ak820_current::decode_settings(&before[0x6a8..0x6c0])?;
+    if user_qs != crate::ak820_current::decode_settings(&defaults[0x6a8..0x6c0])? {
+        core[0x6a8..0x6c0].copy_from_slice(&defaults[0x6a8..0x6c0]);
+    }
+    let mut changed = core != before;
+    for i in 0..8 {
+        let c = 0x658 + 10 * i;
+        let td = slot_offset(true, i)?;
+        let ko = slot_offset(false, i)?;
+        core[c..c + 10].copy_from_slice(&[0, 0, 0, 0, 0x20, 8, 1, 0, 0, 0]);
+        core[td..td + 10].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 200, 0]);
+        core[ko..ko + 10].fill(0);
+        // Installation uses zeros for unused records. Avoid a multi-page
+        // reset just to change the representation of those empty slots.
+        for at in [c, td, ko] {
+            let old = &before[at..at + 10];
+            changed |= old != [0; 10] && old != &core[at..at + 10];
         }
     }
-    let mut settings = current_settings(&wanted)?;
-    crate::ak820_settings_model::apply_image_limitations(&mut settings, target);
-    let manifest = json!({"format":"ak820-derived-factory-reset-1","profile":profile.as_str(),
-        "files":{"saved-nvm.bin":{"size":wanted.len(),"sha256":sha256(&wanted)}},
-        "compiled_ihx_sha256":target.ihx_sha256});
-    let archive = ValidatedArchive {
-        manifest_sha256: sha256(&canonical(&manifest)?),
-        manifest,
-        settings,
-        source: target.clone(),
-    };
-    plan_restore(&archive, &wanted, profile, target, before)
+    if changed {
+        plan.persist("reset_keymap", json!([]), 0, &core, None);
+    }
+    reset_macros(&mut plan, before);
+    plan.persist(
+        "set_layout_options",
+        json!([defaults[40]]),
+        40,
+        &defaults[40..41],
+        Some(("get_layout_options", json!([]), json!(defaults[40]))),
+    );
+    let mut rgb = before[24..32].to_vec();
+    rgb[..5].copy_from_slice(&defaults[24..29]);
+    plan.restore_rgb(&rgb, rgb_wire(&rgb, true)?, rgb_wire(&rgb, false)?);
+    plan.final_getters = current_settings(&plan.expected)?;
+    crate::ak820_settings_model::apply_image_limitations(&mut plan.final_getters, target);
+    Ok(plan)
 }
+
+fn initial_plan(
+    source: &ImageIdentity,
+    target: &ImageIdentity,
+    target_profile: ProfileId,
+    before: &[u8],
+    target_row: &crate::app::ak820_profile::MatrixProfile,
+    origin: RestorePrecondition,
+) -> RestorePlan {
+    let mut plan = RestorePlan {
+        source: source.clone(),
+        target: target.clone(),
+        before: before.to_vec(),
+        expected: before.to_vec(),
+        steps: Vec::new(),
+        preconditions: vec![
+            origin,
+            RestorePrecondition::SelectedTarget {
+                profile: target_profile,
+                identity: target.clone(),
+                nvm: before.to_vec(),
+            },
+            RestorePrecondition::RevalidateSourceBeforeFirstSetter,
+            RestorePrecondition::FreshPhysicalUnlockAfterPlanning {
+                reject_preexisting_unlock: true,
+            },
+            RestorePrecondition::FreshUnlockedStatusBeforeEachSetter,
+            RestorePrecondition::MatchingAckAndReadbackBeforeNextSetter,
+            RestorePrecondition::StopOnTimeoutStorageFaultDisconnectOrMismatch,
+            RestorePrecondition::QueriedActiveQsid {
+                expected: target_row.capabilities.runtime_qmk_settings_ids.clone(),
+            },
+            RestorePrecondition::FinalGetterReconciliation,
+        ],
+        final_getters: Value::Null,
+        final_extensions: None,
+    };
+    if target_row.capabilities.dynamic_entries.combos > 0 {
+        plan.preconditions
+            .push(RestorePrecondition::DiscoveredComboCount { expected: 8 });
+    }
+    plan
+}
+
 // Private registry injection exists for pure synthetic tests only. No caller can
 // replace the production trusted registry or bypass catalog admission.
 fn plan_with_registry(
@@ -386,9 +563,11 @@ fn plan_with_registry(
     };
     let selected = modes(true)?;
     let effective = modes(false)?;
-    if selected[0] == 1 {
-        blockers.push("The Direct RAM palette is separate from saved settings".into());
+    if !current && selected[0] == 1 {
+        blockers.push("No Direct palette contract for this older format".into());
     }
+    // Only the saved RGB mode is restored. The live Direct RAM palette
+    // is never read from a settings archive or written by this operation.
     if rgb[5..8] != before[29..32] || rgb[6..8] != [0, 0] {
         blockers.push("RGB flags/padding have no setter".into());
     }
@@ -497,42 +676,18 @@ fn plan_with_registry(
             blockers.join("\n")
         ),
     )?;
-    let mut plan = RestorePlan {
-        source: archive.source.clone(),
-        target: target.clone(),
-        before: before.to_vec(),
-        expected: before.to_vec(),
-        steps: Vec::new(),
-        preconditions: vec![
-            RestorePrecondition::PinnedSource {
-                archive_manifest_sha256: archive.manifest_sha256.clone(),
-                identity: archive.source.clone(),
-                nvm: source_nvm.to_vec(),
-            },
-            RestorePrecondition::SelectedTarget {
-                profile: target_profile,
-                identity: target.clone(),
-                nvm: before.to_vec(),
-            },
-            RestorePrecondition::RevalidateSourceBeforeFirstSetter,
-            RestorePrecondition::FreshPhysicalUnlockAfterPlanning {
-                reject_preexisting_unlock: true,
-            },
-            RestorePrecondition::FreshUnlockedStatusBeforeEachSetter,
-            RestorePrecondition::MatchingAckAndReadbackBeforeNextSetter,
-            RestorePrecondition::StopOnTimeoutStorageFaultDisconnectOrMismatch,
-            RestorePrecondition::QueriedActiveQsid {
-                expected: target_row.capabilities.runtime_qmk_settings_ids.clone(),
-            },
-            RestorePrecondition::FinalGetterReconciliation,
-        ],
-        final_getters: Value::Null,
-        final_extensions: None,
-    };
-    if target_combo {
-        plan.preconditions
-            .push(RestorePrecondition::DiscoveredComboCount { expected: 8 });
-    }
+    let mut plan = initial_plan(
+        &archive.source,
+        target,
+        target_profile,
+        before,
+        target_row,
+        RestorePrecondition::PinnedSource {
+            archive_manifest_sha256: archive.manifest_sha256.clone(),
+            identity: archive.source.clone(),
+            nvm: source_nvm.to_vec(),
+        },
+    );
     for item in settings["keys"].as_array().unwrap() {
         let layer = item["layer"].as_u64().unwrap() as usize;
         let row = item["row"].as_u64().unwrap() as usize;
@@ -602,31 +757,7 @@ fn plan_with_registry(
         step.expectations
             .push(ReadExpectation::FullNvm(plan.expected.clone()));
     }
-    if plan.expected[24..32] != *rgb {
-        plan.steps.push(RestoreStep {
-            preconditions: plan.preconditions.clone(),
-            command: "set_rgb_mode",
-            arguments: json!(selected),
-            expectations: vec![ReadExpectation::Getter {
-                command: "rgb_mode",
-                arguments: json!([]),
-                expected: json!(selected),
-            }],
-        });
-        if rgb[0] & 3 == 0 {
-            plan.steps.push(RestoreStep {
-                preconditions: plan.preconditions.clone(),
-                command: "set_rgb_mode",
-                arguments: json!(effective),
-                expectations: vec![ReadExpectation::Getter {
-                    command: "rgb_mode",
-                    arguments: json!([]),
-                    expected: json!(effective),
-                }],
-            });
-        }
-        plan.persist("save_rgb", json!([]), 24, rgb, None);
-    }
+    plan.restore_rgb(rgb, selected, effective);
     if source_combo {
         for (i, value) in settings["combos"]["entries_hex"]
             .as_array()
@@ -719,6 +850,49 @@ fn plan_with_registry(
     Ok(plan)
 }
 impl RestorePlan {
+    pub(crate) fn applies_rgb(&self) -> bool {
+        self.steps.iter().any(|s| s.command == "set_rgb_mode")
+    }
+
+    pub(crate) fn with_lighting_preview(mut self, active: bool) -> BackupResult<Self> {
+        if active && !self.applies_rgb() {
+            let rgb = &self.expected[24..32];
+            self.select_rgb(rgb[0] & 3 == 0, rgb_wire(rgb, true)?, rgb_wire(rgb, false)?);
+        }
+        Ok(self)
+    }
+
+    fn restore_rgb(&mut self, rgb: &[u8], selected: [u8; 6], effective: [u8; 6]) {
+        if self.expected[24..32] != *rgb {
+            self.select_rgb(rgb[0] & 3 == 0, selected, effective);
+            self.persist("save_rgb", json!([]), 24, rgb, None);
+        }
+    }
+
+    fn select_rgb(&mut self, disabled: bool, selected: [u8; 6], effective: [u8; 6]) {
+        self.steps.push(RestoreStep {
+            preconditions: self.preconditions.clone(),
+            command: "set_rgb_mode",
+            arguments: json!(selected),
+            expectations: vec![ReadExpectation::Getter {
+                command: "rgb_mode",
+                arguments: json!([]),
+                expected: json!(selected),
+            }],
+        });
+        if disabled {
+            self.steps.push(RestoreStep {
+                preconditions: self.preconditions.clone(),
+                command: "set_rgb_mode",
+                arguments: json!(effective),
+                expectations: vec![ReadExpectation::Getter {
+                    command: "rgb_mode",
+                    arguments: json!([]),
+                    expected: json!(effective),
+                }],
+            });
+        }
+    }
     fn persist(
         &mut self,
         command: &'static str,
@@ -773,6 +947,8 @@ fn migrate_with_registry(
     Ok(candidate)
 }
 #[cfg(test)]
+pub(crate) use tests::current_archive as test_current_archive;
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -790,7 +966,78 @@ mod tests {
                 assert!(plan_restore(&a, &raw, ProfileId::Main, &id_for(Beta6), &raw).is_err());
             }
         }
-        assert!(plan_factory_reset(ProfileId::Main, &id_for(Beta6), &raw).is_err());
+        let mut unknown = id_for(Beta6);
+        unknown.code_sha256 = "ee".repeat(32);
+        assert!(plan_factory_reset(ProfileId::Main, &unknown, &raw).is_err());
+    }
+
+    #[test]
+    fn interrupted_upload_requires_one_busy_marker_and_otherwise_healthy_storage() {
+        let identity = id_for(crate::ak820::ImageContract::Beta6);
+        let mut raw = crate::ak820_update::current_defaults().unwrap().to_vec();
+        let check = |bytes: &[u8]| plan_interrupted_macros(&identity, bytes);
+        assert!(check(&raw).is_err());
+        raw[0x7f0] = 1;
+        raw[0x800..0x81c].fill(0xff);
+        let plan = check(&raw).unwrap();
+        assert_eq!(plan.steps().len(), 1);
+        assert_eq!(plan.steps()[0].command(), "reset_macros");
+        assert_eq!(plan.changed_sections(), [SettingsSection::Macros]);
+        assert_eq!(plan.expected_nvm()[0x810..], raw[0x810..]);
+        assert_eq!(plan.expected_nvm()[..0x7f0], raw[..0x7f0]);
+        for (index, bad) in [(0, 0), (37, 0), (0x7f0, 2), (0x7f0, 255), (0x7f1, 15),
+                             (0x7f2, 33), (0x6a8, 0)] {
+            let mut damaged = raw.clone();
+            damaged[index] = bad;
+            assert!(check(&damaged).is_err(), "accepted invalid byte at {index:x}");
+        }
+        assert!(check(&raw[..0x7f0]).is_err());
+    }
+
+    #[test]
+    fn current_factory_defaults_reset_all_sections_and_keep_unused_neighbors() {
+        let id = id_for(crate::ak820::ImageContract::Beta6);
+        let defaults = crate::ak820_update::current_defaults().unwrap();
+        let initial = plan_factory_reset(ProfileId::Main, &id, defaults).unwrap();
+        assert!(initial.steps().is_empty());
+        let preview = initial.with_lighting_preview(true).unwrap();
+        assert_eq!(preview.steps().len(), 1);
+        assert_eq!(preview.steps()[0].command(), "set_rgb_mode");
+        assert_eq!(preview.before_nvm(), preview.expected_nvm());
+        let mut raw = defaults.to_vec();
+        raw[0x40..0x42].copy_from_slice(&5_u16.to_be_bytes());
+        raw[0x640..0x642].copy_from_slice(&4_u16.to_be_bytes());
+        raw[0x7f1] = 17;
+        raw[0x800] = b'a';
+        raw[0x82b] = 0x77;
+        raw[40] = 1;
+        raw[27] = 50;
+        let result = plan_factory_reset(ProfileId::Main, &id, &raw).unwrap();
+        assert_eq!(
+            result
+                .steps()
+                .iter()
+                .map(|s| s.command())
+                .collect::<Vec<_>>(),
+            [
+                "reset_keymap",
+                "reset_macros",
+                "set_layout_options",
+                "set_rgb_mode",
+                "save_rgb"
+            ]
+        );
+        let restored = result.expected_nvm();
+        assert!(restored[0x40..0x658] == defaults[0x40..0x658]);
+        assert_eq!(&restored[0x7f0..0x7f3], &[0, 16, 0]);
+        assert_eq!(&restored[0x800..0x810], &[0; 16]);
+        assert_eq!(restored[0x82b], 0x77);
+        assert_eq!(&restored[24..32], &defaults[24..32]);
+        assert_eq!(restored[40], defaults[40]);
+        assert!(plan_factory_reset(ProfileId::Main, &id, restored)
+            .unwrap()
+            .steps()
+            .is_empty());
     }
     fn id_for(image: crate::ak820::ImageContract) -> ImageIdentity {
         let row = image
@@ -812,7 +1059,7 @@ mod tests {
         bytes[0x6a8..0x6c0].copy_from_slice(&qs.encode());
         bytes
     }
-    fn current_archive(raw: &[u8]) -> ValidatedArchive {
+    pub(crate) fn current_archive(raw: &[u8]) -> ValidatedArchive {
         let source = id_for(crate::ak820::ImageContract::Beta6);
         let mut settings = current_settings(raw).unwrap();
         crate::ak820_settings_model::apply_image_limitations(&mut settings, &source);
@@ -935,15 +1182,17 @@ mod tests {
     #[test]
     fn current_direct_palette_is_separate_and_reactive_is_mode_six() {
         let before = current_nvm();
-        for (saved, ok) in [(5, false), (6, true)] {
+        for saved in [5, 6] {
             let mut raw = before.clone();
             raw[24] = (saved << 2) | 1;
             let source = current_archive(&raw);
-            let result = plan_restore(&source, &raw, ProfileId::Main, &source.source, &before);
-            assert_eq!(result.is_ok(), ok);
-            if let Ok(plan) = result {
-                assert_eq!(plan.expected_nvm(), raw);
-            }
+            let plan =
+                plan_restore(&source, &raw, ProfileId::Main, &source.source, &before).unwrap();
+            assert_eq!(plan.expected_nvm(), raw);
+            assert_eq!(
+                plan.steps().iter().map(|s| s.command()).collect::<Vec<_>>(),
+                ["set_rgb_mode", "save_rgb"]
+            );
         }
     }
     #[test]
@@ -961,6 +1210,7 @@ mod tests {
                 &restore,
                 &cancelled,
                 &progress,
+                &Default::default(),
                 || panic!("read-only restore must not reopen a source"),
                 |_| panic!("read-only restore must not create a backup"),
             )

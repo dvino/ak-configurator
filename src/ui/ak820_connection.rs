@@ -406,7 +406,7 @@ pub(super) fn load_verified_ak820(
                 18 => tap_hold_settings.tap_code_delay = actual,
                 19 => tap_hold_settings.tap_hold_caps_delay = actual,
                 22 => caps_word_ruleset = Some(actual as u8),
-                23 => {} // Reconciled read-only; no setter is admitted here.
+                23 => {} // Leader delay stays in the AK820 key behavior record.
                 _ => return Err("Unknown AK820 QSID".into()),
             }
             if matches!(id, 7 | 18 | 19) {

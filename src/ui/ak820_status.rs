@@ -10,6 +10,7 @@ pub(super) struct ConnectedImage {
     pub(super) generation: u64,
     pub(super) device: crate::device::Device,
     pub(super) image: crate::ak820::ImageContract,
+    pub(super) saved_writes: bool,
     pub(super) key_behavior: Option<crate::ak820_qs_versioned_offline::SettingsRecord>,
 }
 
@@ -75,7 +76,7 @@ impl EntropyApp {
         Some(self.current_connection_view()?.image)
     }
 
-    fn current_connection_view(&self) -> Option<&ConnectedImage> {
+    pub(super) fn current_connection_view(&self) -> Option<&ConnectedImage> {
         let view = self.ak820_connected_image.as_ref()?;
         let bound = &view.device;
         let current = self.device_manager.devices().get(self.selected_device?)?;

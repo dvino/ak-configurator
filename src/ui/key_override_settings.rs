@@ -2144,7 +2144,10 @@ mod tests {
         assert_eq!(app.key_override_pending_slots.get(&0), Some(&true));
         assert!(app.key_override_dirty);
         assert!(recorder.requests().is_empty());
-        // Returning the same beta.6 owner must recheck write admission.
+        // Recheck the returned owner even if the cached view was writable.
+        let mut changed = crate::ak820_update::Source::current();
+        changed.code = "ee".repeat(32);
+        loan.as_vial().unwrap().test_set_update_source(changed);
         app.ak820_os_indicator_runtime = Default::default();
         app.hid_device = Some(loan);
         app.app_settings.language = crate::i18n::Language::English;

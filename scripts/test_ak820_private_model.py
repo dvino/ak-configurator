@@ -3,7 +3,8 @@
 
 Use trusted, read-only artifacts and a local native reference. Run without device
 nodes or network. Derived binary inputs stay in anonymous memory. This performs
-no device operations, hardware qualification, archive export or release admission.
+no device operations or hardware qualification. Temporary test archives stay
+inside the isolated environment.
 """
 import argparse
 import hashlib
@@ -55,6 +56,12 @@ def model(source, build, native_reference):
     start = pack.NVM_START + 24
     require(rom[start:start + 8] == bytes(8), 'Unexpected initial RGB settings')
     rom[start:start + 8] = bytes([5, 0, 255, 80, 96, 255, 0, 0])
+    # The reference packer above starts from empty_nvm. The installed
+    # keyboard has the two linked layers and its encoder directions as well.
+    from test_ak820_update_model import factory_nvm
+    initialized = factory_nvm(pack, code, symbols, maps)
+    require(len(initialized) == 0x2800, 'Invalid factory settings size')
+    rom[pack.NVM_START:pack.NVM_START + len(initialized)] = initialized
     return payload, rom, ihx, link_map
 
 
@@ -71,8 +78,16 @@ def run_tests(runner, source, build, native_reference):
             env[name] = f'/proc/self/fd/{fd}'
         for test in [
             'hid::hid_ak820::transaction_tests::diagnostic_bootstrap_exact_beta6_private_payload',
-            'ak820_backup_files::private_current_model_decodes_without_granting_archive_authority',
+            'ak820_backup_files::private_current_model_roundtrips_native_and_mcp_archives',
             'ak820_image_pack::private_current_packer_agrees_with_reference',
+            'hid::hid_ak820::factory_tests::private_current_reset_restore_cycle',
+            'hid::hid_ak820::factory_tests::private_current_reset_faults',
+            'hid::hid_ak820::factory_tests::private_current_macro_repair_faults',
+            'mcp::backend::tests::private_current_mcp_maintenance_cycle',
+            'mcp::backend::tests::private_current_mcp_interrupted_macros',
+            'app::ak820_install::page::ui_tests::private_current_ui_interrupted_macros',
+            'mcp::backend::tests::private_current_mcp_typed_settings',
+            'app::ak820_install::page::ui_tests::private_current_ui_reset_cycle',
         ]:
             result = subprocess.run([runner, '--ignored', '--exact', test], env=env,
                                     pass_fds=descriptors, stdout=subprocess.PIPE,

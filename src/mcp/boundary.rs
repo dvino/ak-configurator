@@ -26,11 +26,29 @@ pub(super) fn expire_request_for_test() {
     READ.with(|limit| limit.borrow_mut().as_mut().expect("active request").1 = Instant::now());
 }
 
+/// An operation stopped before submitting the next packet. This distinction
+/// permits a final lock after local cancellation, never after an I/O fault.
+#[derive(Debug)]
+pub(crate) struct RequestStopped(&'static str);
+
+impl std::fmt::Display for RequestStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for RequestStopped {}
+
 pub(crate) fn check() -> anyhow::Result<()> {
     READ.with(|limit| {
         if let Some((cancel, deadline)) = limit.borrow().as_ref() {
-            anyhow::ensure!(!cancel.load(Ordering::Acquire), "Operation cancelled");
-            anyhow::ensure!(Instant::now() < *deadline, "Operation deadline exceeded");
+            anyhow::ensure!(
+                !cancel.load(Ordering::Acquire),
+                RequestStopped("Operation cancelled")
+            );
+            anyhow::ensure!(
+                Instant::now() < *deadline,
+                RequestStopped("Operation deadline exceeded")
+            );
         }
         Ok(())
     })

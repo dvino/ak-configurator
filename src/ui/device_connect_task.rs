@@ -911,6 +911,9 @@ impl EntropyApp {
                         if dev_conn
                             .ak820_update_source()
                             .is_some_and(|s| !s.editor_compatible)
+                            || dev_conn
+                                .ak820_probe_interrupted_macros()
+                                .map_err(|e| format!("Macro status check failed: {e:#}"))?
                         {
                             return Ok(ConnectTaskMessage::UpdateOnly(Box::new(dev_conn)));
                         }

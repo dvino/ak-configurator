@@ -41,9 +41,29 @@ The Combo interval and the tap or hold threshold accept 0–10,000 ms. Zero leav
 
 On Linux, choose **Set up access** if offered on the welcome screen or under **Config → App settings → AK820 USB access**. Approve the one-time setup as an administrator. The app checks its udev rule. If setup fails, follow the message on the welcome screen or hover over the USB access row. The demo needs no USB permissions. For Flatpak, configure USB access on the host. The setup button is unavailable in the sandbox.
 
-Plug the wired AK820 into USB. Select it if the app lists more than one device. **Layout → About the keyboard** shows the checked version. The published 0.1.0-beta.1 expects the [beta.6 release image](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). A model name or version string alone cannot unlock an unknown image. The connected editor shows read-only settings for this build. An unavailable action cannot be enabled by opening a local project.
+Connect the wired AK820 via USB. If several keyboards are listed, select the one you want. **Layout → About the keyboard** shows the verified version. The editor supports the single [beta.6 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). With beta.5 the app offers an update first. Identification uses the keyboard data as well as the version number.
 
-When prompted, hold Esc and left Ctrl together for three seconds. Release either key to restart the countdown. To cancel, click **Stop waiting**. The app allows 15 seconds. When you cancel or time runs out, the app ends the wait it started and checks that the keyboard is locked. If the check fails, the lock state is unknown.
+Click a key or the knob to assign an action. **Advanced** contains macros, Combo, Tap Dance, Key Overrides and key behavior. The editor checks saved changes by reading them back. Let the current change finish before unplugging the keyboard.
+
+When asked to unlock, hold **Esc and left Ctrl** together for three seconds. Releasing either key restarts the countdown. The regular editor prompt allows 15 seconds. **Stop waiting** cancels the prompt and checks that the keyboard has locked. Backup restore, factory reset and keyboard updates each request their own hold.
+
+## Backups and factory reset
+
+Open **Layout → Backups and reset**. Without a keyboard, **Layout → Backups** opens the local files in the main app. The separate demo has no access to this menu.
+
+- **Save backup** reads and verifies the keyboard. Leave the files together. The folder contains private keyboard data and may contain macro text.
+- **Choose backup folder…** changes the location used by the app and MCP. New copies go there. Older folders stay where they were.
+- Select a date or use **Open backup…** to select a copy's `manifest.json`. **Restore backup…** compares it with the keyboard and lists the sections that will change. Only a complete copy from the same supported build can be restored.
+- **Reset keyboard…** restores factory keys, knob, key behavior and lighting. It clears macros, Combo, Tap Dance and Key Overrides. It keeps the installed firmware and the settings on this computer.
+- Before a change, the app saves a verified copy of the current settings. Wait for the prompt, then hold Esc and left Ctrl for three seconds. Keep the keyboard connected through verification. If everything already matches, nothing is written.
+- To undo a reset or restore, select **Restore previous settings…** or choose the dated copy in the list. Review the differences and confirm again. Stopping after a write can leave partial changes. The app does not attempt an automatic rollback.
+- **Delete…** removes the selected settings backup after confirmation. A full memory copy made before an update appears separately and cannot be used to transfer settings.
+
+### If a macro upload was interrupted
+
+Reconnect the keyboard. If the app detects an incomplete upload, it opens **Backups and reset**. The keyboard has disabled all 16 macros. Choose **Clear macros…** to keep the current layout, lighting and other settings. The app saves the full memory copy, then asks for a fresh three-second hold. Once the editor opens, use a previous settings backup to recover saved macros. Check the other differences before restoring that backup.
+
+The memory copy from the interruption contains incomplete data. It cannot restore the old macros. No action runs automatically.
 
 ## Follow the input language
 
@@ -57,11 +77,9 @@ To start without a window, enable **Launch at startup** and **Start in backgroun
 
 ## Lighting
 
-Open **Config → RGB** for [built-in effects, scenes, apps, music and OpenRGB](RGB-PLAN.md). Live lighting is temporary and requires a verified healthy connection. The app stores its own preferences on the computer.
+Open **Config → RGB**. Preview a built-in effect, then choose **Save to keyboard** to keep its parameters. [Scenes, music and OpenRGB](RGB-PLAN.md) run on the computer. Direct colors and streamed frames are temporary.
 
 ## Updating the keyboard
-
-The published **0.1.0-beta.1** does not install keyboard updates. The following steps apply to **desktop-dev**.
 
 1. Connect the keyboard. With beta.5 the update page opens automatically. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
 2. Click **Update** once. The app stops playback, checks the files and saves a private copy. If the copy cannot be verified, the update stops.

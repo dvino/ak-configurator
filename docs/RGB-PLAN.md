@@ -37,7 +37,9 @@ The bridge supports the SDK v0/v1 lighting subset and negotiates up to v1. The c
 
 ## What stays on the keyboard
 
-Built-in controls and Direct frames are temporary on the current image. Scene playback needs the application. **Stop** ends the stream and can leave the last frame visible. **Stop and restore effect** also requests the preceding built-in effect when it can be verified on the same connection. No automatic restore follows a fault or disconnect.
+Built-in effects preview immediately. **Save to keyboard** stores the selected mode and its parameters after unlock and readback. The keyboard can keep Direct mode but loses its per-key palette when power is removed. Save a palette or a scene on the computer to reuse the colors.
+
+Scene playback needs the application. **Stop** ends the stream and can leave the last frame visible. **Stop and restore effect** returns to the preceding built-in effect when it can be verified on the same connection. No automatic restore follows a fault or disconnect.
 
 The OS light can follow input language changes during playback. It updates between complete frames on the same connection. Changing the built-in effect during a language check waits for that check to finish.
 

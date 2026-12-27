@@ -38,6 +38,16 @@ def exercise(binary):
     lighting = "ak820_lighting"
     first = Client(binary, VERSIONS[0], backend="hid", access="control")
     try:
+        local = "ak820_backup"
+        assert call(first, local, "list") == {"backups": [], "update_copies": []}
+        call(first, local, "list", "INVALID_ARGUMENT", device_session_id="incomplete")
+        call(first, local, "list", "INVALID_ARGUMENT", session_generation=1)
+        call(first, local, "list", "INVALID_ARGUMENT", path="/ignored")
+        call(first, local, "list", "SESSION_STALE", device_session_id="expired", session_generation=99)
+        call(first, local, "inspect", "BACKUP_UNAVAILABLE", backup_id="a" * 64)
+        call(first, local, "delete", "INVALID_ARGUMENT", backup_id="a" * 64, confirm_delete=False)
+        call(first, local, "delete", "BACKUP_UNAVAILABLE", backup_id="a" * 64, confirm_delete=True)
+        call(first, local, "create", "INVALID_ARGUMENT")
         initial = call(first, settings, "read")
         loaded = call(first, lighting, "load_desktop", revision=0)
         assert loaded["preferences_revision"] == initial["revision"] and loaded["app_count"] == 0

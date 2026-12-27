@@ -2,9 +2,7 @@
 
 # Keyboard updates
 
-Use a test build of the configurator from `desktop-dev`. The published application **0.1.0-beta.1** cannot install keyboard updates.
-
-GitHub Actions retains the [Windows, Linux and macOS builds](https://github.com/dvino/ak-configurator/actions/runs/52115889628) of `0.1.0-beta.1.dev.1` for a limited time. Extract the GitHub archive and check the package name, size and [SHA-256 digest](https://github.com/dvino/ak-configurator/blob/desktop-dev/docs/session-evidence/KEYBOARD-UPDATE-BUILDS.json). Tests simulated the update over USB. Testing on a physical keyboard is still pending.
+Use [AK Configurator 0.1.0-beta.2](INSTALL.md). Keyboard firmware and the desktop app have separate version numbers. The app checks for keyboard releases on connection and once a day. Installation always needs your confirmation.
 
 1. Connect the wired AK820. The update page opens automatically on beta.5. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
 2. Click **Update**. The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.
@@ -22,7 +20,7 @@ GitHub Actions retains the [Windows, Linux and macOS builds](https://github.com/
 
 A reset applies the new release defaults, including key and knob assignments, macros and lighting. Local projects, app preferences and input language indicator settings stay on the computer.
 
-Before confirmation the app reads back the full backup and verifies its contents. It may contain private data. The file `ak820-install-before-<timestamp>/before-full-rom.bin` stays in the selected backup folder. The default is `ak-configurator/backups` under the user's configuration directory. [MCP](MCP.md) uses the default folder. This copy cannot restore incompatible settings.
+The app reads back the full backup before asking for confirmation. It may contain private data. Keep `ak820-install-before-<timestamp>/before-full-rom.bin` in its folder. By default this is under `ak-configurator/backups` in the user's configuration directory. The desktop and [MCP](MCP.md) share the folder selected in **Layout → Backups and reset**. The dated entry **Before update** identifies a memory copy. It cannot restore incompatible settings.
 
 ## How the app selects a release
 

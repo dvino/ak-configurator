@@ -338,6 +338,21 @@ pub(crate) fn read_release_observation(
 fn read_release_observation_at(
     path: &std::path::Path,
 ) -> Result<Option<crate::ak820_release::ReleaseObservation>, String> {
+    let Some(value) = read_desktop_state_at(path)? else {
+        return Ok(None);
+    };
+    let object = value.as_object().ok_or("Invalid settings observation")?;
+    match object.get("ak820_release_observation") {
+        None => Ok(None),
+        Some(value) => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| "Invalid settings observation".into()),
+    }
+}
+
+// Read only this bounded regular file. In particular, a headless maintenance
+// request must never run the GUI's migrations or create unrelated settings.
+fn read_desktop_state_at(path: &std::path::Path) -> Result<Option<serde_json::Value>, String> {
     use std::io::Read;
     const LIMIT: u64 = 16 * 1024 * 1024;
     let metadata = match std::fs::symlink_metadata(path) {
@@ -385,13 +400,24 @@ fn read_release_observation_at(
     if bytes.len() as u64 > LIMIT {
         return Err("Settings observation exceeds limit".into());
     }
-    let value = crate::ak820_settings_backup::parse_json(&bytes)?;
-    let object = value.as_object().ok_or("Invalid settings observation")?;
-    match object.get("ak820_release_observation") {
-        None => Ok(None),
-        Some(value) => serde_json::from_value(value.clone())
-            .map(Some)
-            .map_err(|_| "Invalid settings observation".into()),
+    crate::ak820_settings_backup::parse_json(&bytes).map(Some)
+}
+
+/// Use the folder chosen in the desktop app. The MCP client cannot supply a
+/// path, silently replace an unavailable folder, or learn its location.
+#[cfg(feature = "mcp")]
+pub(crate) fn ak820_configured_backup_folder() -> Option<std::path::PathBuf> {
+    let default = ak820_default_backup_folder()?;
+    let path = default.parent()?.join("app_settings.json");
+    let Some(settings) = read_desktop_state_at(&path).ok()? else {
+        return Some(default);
+    };
+    match settings.as_object()?.get("ak820_backup_folder") {
+        None | Some(serde_json::Value::Null) => Some(default),
+        Some(value) => {
+            let folder = std::path::PathBuf::from(value.as_str()?);
+            folder.is_absolute().then_some(folder)
+        }
     }
 }
 

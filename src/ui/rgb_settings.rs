@@ -214,6 +214,16 @@ impl EntropyApp {
         ctx: &egui::Context,
         edit: impl FnOnce(&mut RgbSettingsState),
     ) -> bool {
+        self.queue_ak820_builtin(ctx, false, edit)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn queue_ak820_builtin(
+        &mut self,
+        ctx: &egui::Context,
+        save: bool,
+        edit: impl FnOnce(&mut RgbSettingsState),
+    ) -> bool {
         use super::vial_hid_task::{Ak820RgbWrite, VialHidOperation, VialHidTaskStart};
         let active = self.active_rgb_request().cloned();
         let is_ak820 = active.is_some()
@@ -248,7 +258,7 @@ impl EntropyApp {
             return true;
         }
         if self.ak820_os_indicator_owns_hid() {
-            self.defer_builtin(edit);
+            self.defer_builtin(save, edit);
             return true;
         }
         if active.is_none() && !self.validate_selected_hid_owner() {
@@ -291,8 +301,9 @@ impl EntropyApp {
         if request.value.effect != 0 {
             request.value.last_enabled_effect = request.value.effect;
         }
-        request.save = crate::ak820_current::SAVED_WRITES_AUTHORIZED && request.value.effect != 1
-            && !(request.value.effect == 0 && request.value.last_enabled_effect == 1);
+        // A slider can issue many preview frames. Write persistent state
+        // only for a separate, explicit save of the currently shown effect.
+        request.save = save;
         if request.value.kind != RgbSupportKind::VialRgb
             || request.value.brightness > request.value.max_brightness
             || !request

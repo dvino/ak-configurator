@@ -367,6 +367,11 @@ impl EntropyApp {
         if self.ak820_os_indicator_display_connected() {
             return !self.ak820_os_indicator_runtime.loan_saved_writes;
         }
+        if self.hid_device.is_none() && self.hid_write_task_owner_active() {
+            if let Some(view) = self.current_connection_view() {
+                return !view.saved_writes;
+            }
+        }
         self.ak820_persistent_edits_blocked()
     }
 
@@ -1397,7 +1402,7 @@ mod background_tests {
             let (mut app, _jobs, _finished, _requests) = sampled_app();
             app.keycode_picker.ak820_profile = true;
             let hid = app.begin_test_indicator_hid_loan();
-            assert!(app.ak820_read_only_for_display());
+            assert!(!app.ak820_read_only_for_display());
             assert!(app.ak820_persistent_edits_blocked());
             app.keycode_picker.result = Some(6u16.into());
             assert!(app.defer_picker_during_indicator());

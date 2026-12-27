@@ -52,6 +52,10 @@ pub(crate) enum Edit {
         hue: u8,
         saturation: u8,
         brightness: u8,
+        /// Save the mode and its parameters in the keyboard. Direct
+        /// palette colors and host animation frames remain temporary.
+        #[serde(default)]
+        save: bool,
     },
 }
 #[derive(Deserialize, JsonSchema)]
@@ -242,7 +246,7 @@ impl Edit {
         }
     }
     pub(crate) fn volatile(&self) -> bool {
-        matches!(self, Self::Rgb { .. })
+        matches!(self, Self::Rgb { save: false, .. })
     }
     pub(crate) fn execute(
         &self,
@@ -256,6 +260,7 @@ impl Edit {
             hue,
             saturation,
             brightness,
+            save: false,
         } = self
         {
             if hid.ak820_image() != Some(ImageContract::Beta6) || !hid.ak820_editing_ready() {
@@ -340,7 +345,22 @@ impl Edit {
                     .ok_or("invalid_qsid")?;
                 hid.usb_send(&packet).map(|_| ())
             }
-            Self::Rgb { .. } => unreachable!("RGB changes use the volatile path"),
+            Self::Rgb {
+                effect,
+                speed,
+                hue,
+                saturation,
+                brightness,
+                save,
+            } => hid.ak820_set_rgb_guarded(
+                *effect,
+                *speed,
+                *hue,
+                *saturation,
+                *brightness,
+                *save,
+                cancel,
+            ),
         };
         result.map_err(|_| "saved_write_failed".into())
     }
@@ -440,6 +460,7 @@ impl Edit {
                 hue,
                 saturation,
                 brightness,
+                ..
             } => {
                 let rgb = snapshot.section_mut("rgb").ok_or_else(invalid)?;
                 rgb["effect"] = json!(effect);

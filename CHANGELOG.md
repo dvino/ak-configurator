@@ -3,11 +3,13 @@
 AK Configurator changes are recorded here. The inherited Entropy release history
 is retained below. [Изменения на русском языке](docs/ru/CHANGELOG.md).
 
-## In development · keyboard updates
+## In development · desktop beta.2
 
-- The app finds [keyboard updates](docs/KEYBOARD-UPDATE.md) automatically. All ten beta.5 variants can move to the single beta.6 build. The editor stays closed until a supported version is installed.
-- The update page shows the new version and whether settings will be kept. Beta.5 to beta.6 resets keyboard settings because the releases lack backward compatibility. A local copy is verified before confirmation.
-- MCP uses the same checks and the same three-second hold of Esc and left Ctrl. The app never installs an update automatically.
+- Connect a wired [AK820 with beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) to edit the keyboard settings. All ten key behavior fields are editable. Built-in lighting has a separate **Save to keyboard** action.
+- The app finds [keyboard updates](docs/KEYBOARD-UPDATE.md) automatically. All ten beta.5 variants can move to the single beta.6 build. The **Update** action shows the version and warns that settings will reset because beta.6 has no backward compatibility.
+- **Layout → Backups and reset** saves and restores settings and resets the keyboard to factory settings. The app saves a verified safety copy before changes. A separate command clears only the disabled macros after an interrupted upload.
+- [MCP](docs/MCP.md) uses the same controls. An update, reset, restore or interrupted macro clear needs a fresh three-second Esc and left Ctrl hold.
+- Planned for the beta channel on Windows, Linux and macOS. Physical keyboard testing is pending.
 
 ## 0.1.0-beta.1 · first desktop beta
 

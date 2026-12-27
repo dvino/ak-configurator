@@ -76,13 +76,27 @@ def exercise_keyboard(client, control):
     submit("raw", error="INVALID_ARGUMENT", data=[1, 2, 3])
     submit("lock", error="INVALID_ARGUMENT", bypass=True)
     assert read("capabilities")["control"] is control
-    for tool in ("ak820_update", "ak820_backup", "ak820_restore"):
+    for tool in ("ak820_update", "ak820_backup", "ak820_restore", "ak820_reset"):
         client.tool(tool, {**stale, "action": "check"}, "SESSION_STALE")
         status = client.tool(tool, {**session, "action": "check"})
         assert status["data"]["available"] is False
         assert status["data"]["reason"] == "no_approved_operation"
         assert status["session_generation"] == session["session_generation"]
         assert status["data"]["synthetic"] is True
+        if tool in ("ak820_restore", "ak820_reset"):
+            assert status["data"]["safety_backup"] is True
+            assert status["data"]["physical_confirmation"] == {
+                "keys": ["Esc", "Left Ctrl"], "seconds": 3, "release_first": True}
+        if tool == "ak820_reset":
+            assert status["data"]["changes_firmware"] is False
+            assert "macros" in status["data"]["resets"]
+            client.tool(tool, {**session, "action": "start", "skip_backup": True}, "INVALID_ARGUMENT")
+            repair = {**session, "action": "clear_interrupted_macros"}
+            client.tool(tool, {**repair, "skip_unlock": True}, "INVALID_ARGUMENT")
+            if control:
+                _wait(client, client.tool(tool, repair), "NO_INTERRUPTED_MACROS")
+            else:
+                client.tool(tool, repair, "authorization_denied")
         if tool == "ak820_update":
             assert status["data"]["target"] is None
             assert status["data"]["physical_confirmation"] == {
@@ -90,9 +104,26 @@ def exercise_keyboard(client, control):
         client.tool(tool, {**session, "action": "check", "path": "/ignored"}, "INVALID_ARGUMENT")
         if tool == "ak820_backup":
             client.tool(tool, {**session, "action": "list"}, "IMAGE_POLICY")
-            _wait(client, client.tool(tool, {**session, "action": "create"}), "IMAGE_POLICY")
+            delete = {**session, "action": "delete", "backup_id": "f" * 64}
+            client.tool(tool, delete, "INVALID_ARGUMENT")
+            client.tool(tool, {**delete, "confirm_delete": "true"}, "INVALID_ARGUMENT")
+            client.tool(tool, {**delete, "confirm_delete": True, "path": "/ignored"}, "INVALID_ARGUMENT")
+            client.tool(tool, {**delete, "confirm_delete": True}, "IMAGE_POLICY")
+            client.tool(tool, {**session, "action": "inspect", "backup_id": "f" * 64}, "IMAGE_POLICY")
+            if control:
+                _wait(client, client.tool(tool, {**session, "action": "create"}), "IMAGE_POLICY")
+            else:
+                client.tool(tool, {**session, "action": "create"}, "authorization_denied")
             continue
         extra = {"backup_id": "f" * 64} if tool == "ak820_restore" else {}
+        if tool == "ak820_restore":
+            client.tool(tool, {**session, "action": "compare"}, "INVALID_ARGUMENT")
+            comparison = {**session, "action": "compare", **extra}
+            client.tool(tool, {**comparison, "path": "/ignored"}, "INVALID_ARGUMENT")
+            if control:
+                _wait(client, client.tool(tool, comparison), "IMAGE_POLICY")
+            else:
+                client.tool(tool, comparison, "authorization_denied")
         if tool == "ak820_update":
             client.tool(tool, {**session, "action": "start"}, "INVALID_ARGUMENT")
             extra = {"offer_id": "f" * 64, "reset_settings": True}
@@ -171,7 +202,8 @@ def exercise_keyboard(client, control):
         dict(kind="key_override", index=6, trigger=4, replacement=7, layers=63,
              trigger_mods=1, negative_mod_mask=0, suppressed_mods=0, options=7),
         dict(kind="qsid", id=2, value=42),
-        dict(kind="rgb", effect=2, speed=90, hue=35, saturation=154, brightness=128),
+        dict(kind="rgb", effect=6, speed=45, hue=12, saturation=146, brightness=60),
+        dict(kind="rgb", effect=2, speed=90, hue=35, saturation=154, brightness=128, save=True),
     ]
     for edit in edits:
         assert perform("apply", edit=edit)["scope"] == "simulation"
@@ -202,6 +234,8 @@ def exercise_keyboard(client, control):
     assert read("rgb")["brightness"] == 128
     assert not perform("lock")["unlocked"]
     perform("apply", "DEVICE_LOCKED", edit=key)
+    perform("apply", "DEVICE_LOCKED", edit=edits[-1])
+    submit("apply", error="INVALID_ARGUMENT", edit={**edits[-1], "save": "true"})
 
     def lighting(action, **kwargs):
         return _call(client, "ak820_lighting", {"action": action, **kwargs})

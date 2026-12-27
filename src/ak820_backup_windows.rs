@@ -412,7 +412,6 @@ pub(super) fn history(root: &Path) -> BackupResult<BackupHistory> {
     let root_dir = directory(root)?;
     let mut entries = Vec::new();
     let mut invalid_skipped = 0;
-    let mut seen = 0;
     for name in names(&root_dir, HISTORY_ENTRY_LIMIT)? {
         let child = match open(&root_dir, &name, true, false, null_mut(), false) {
             Ok(child) => child,
@@ -421,21 +420,8 @@ pub(super) fn history(root: &Path) -> BackupResult<BackupHistory> {
                 continue;
             }
         };
-        seen += 1;
-        if seen > HISTORY_LIMIT {
-            return Err("Backup history exceeds the 128 backup limit".into());
-        }
-        match read(&child).and_then(|(raw, files)| validate_loaded_bytes(raw, files, None)) {
-            Ok(loaded) => entries.push(BackupHistoryEntry {
-                name: name.to_string_lossy().into(),
-                path: root.join(name),
-                created_utc: loaded.archive().manifest["created_utc"]
-                    .as_str()
-                    .unwrap_or("")
-                    .into(),
-                source_profile: loaded.source_profile(),
-                manifest_sha256: loaded.archive().manifest_sha256.clone(),
-            }),
+        match history_entry(&child, root, &name) {
+            Ok(entry) => entries.push(entry),
             Err(_) => invalid_skipped += 1,
         }
     }
