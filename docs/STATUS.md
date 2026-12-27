@@ -4,7 +4,13 @@
 
 [**0.1.0-beta.1**](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) integrates [Entropy 0.10.0](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). Use the [desktop guide](DESKTOP.md) for the editor, [lighting guide](RGB-PLAN.md) for effects and [MCP guide](MCP.md) for local automation. [Earlier publication and checks](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/STATUS.md) describe different software.
 
-## Supported keyboard
+## Development build · keyboard updates
+
+The `desktop-dev` source identifies the ten exact beta.5 images for updating only. It can install the bundled beta.6 or discover later approved releases. A reset warning is shown before the single **Update** action and again at the physical hold. The desktop and MCP share this decision. [Update guide](KEYBOARD-UPDATE.md) · [Verification and limits](session-evidence/KEYBOARD-UPDATE.md).
+
+No new desktop release has been published for this change. The results below describe **0.1.0-beta.1**.
+
+## Supported keyboard in beta.1
 
 The wired AK820 has one [beta.6 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) with 17 modules. The editor uses six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs, 16 macro slots and eight slots each for Combo, Tap Dance and Key Overrides. Version 3 projects require the current identity. Older images and files have no migration path.
 
@@ -14,7 +20,7 @@ The wired AK820 has one [beta.6 build](https://github.com/dvino/ak820/releases/t
 | Packed CODE region | `2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00` |
 | Public editor metadata | `2906dee1f52483f582df8f81be064b7e05a559d710164f9f615aabbee303ea49` |
 
-The linked file, packed program and editor metadata serve different purposes. A full editing session requires an exact program match. A complete read and healthy storage are required for temporary lighting and the language indicator. The [editor metadata](../assets/ak820/beta6-main.json) allows inspection. **Saved settings, device backup, restore, reset and installation remain blocked.** There is no approved update pair. A project, mock device, name, release tag or MCP flag cannot change this.
+The linked file, packed program and editor metadata serve different purposes. A full editing session requires an exact program match. A complete read and healthy storage are required for temporary lighting and the language indicator. The [editor metadata](../assets/ak820/beta6-main.json) allows inspection. **Beta.1 blocks saved settings, device backup, restore, reset and installation.** A project, mock device, name, release tag or MCP flag cannot change this.
 
 ## Reports from the Windows alpha
 
@@ -33,7 +39,7 @@ The table distinguishes checks on a computer from observations that require a ke
 
 On 27 December 2026 the [beta.6 tag](https://github.com/dvino/ak820/commit/fbcf381a96d0a611764f66a7d476fbf7837ed77a) matched the source used in the model. All 16 downloads matched the [published sizes and checksums](session-evidence/BETA1-KEYBOARD.json). The IHX and MEM files were byte-identical to the local build. The MAP matched after replacing the two build paths. All 518 input hashes and all 81 symbol listings matched the published report. The editor uses the published MAP, report and source manifest hashes.
 
-The keyboard project's catalog allows its own installer to use this image. It lists no compatible transition and disables settings writes. The app ships read-only metadata and no keyboard image. The C52 checks below ran again with the released files.
+The keyboard release authorizes installation of the exact approved image. The only settings transition is beta.6 to itself. Standalone settings writes are disabled. The published desktop beta.1 ships editor metadata only. The C52 checks below ran again with the released files.
 
 ## Published desktop beta
 

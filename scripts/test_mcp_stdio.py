@@ -211,7 +211,10 @@ def assert_denials(client):
 
 def assert_catalog(catalog):
     assert catalog["release"] == "v0.6.0-beta.6", catalog
-    assert catalog["status"] == "candidate" and catalog["profile"] == "main", catalog
+    assert catalog["status"] == "beta" and catalog["profile"] == "main", catalog
+    assert catalog["release_approved"] and catalog["flashing_authorized"]
+    assert catalog["authorization_scope"] == "published_target"
+    assert catalog["update_requires_check"] and catalog["update_requires_physical_confirmation"]
     settings = {s["qsid"]: s for s in catalog["settings"]}
     assert catalog["runtime_qmk_settings_ids"] == [1, 2, 3, 4, 6, 7, 18, 19]
     assert catalog["runtime_ak820_settings_ids"] == [22, 23]
@@ -233,7 +236,7 @@ def assert_catalog(catalog):
     assert len(modules) == 17 and len(set(modules)) == 17
     assert all(isinstance(module, str) and module for module in modules)
     for field in ("hardware_validated", "settings_writes_authorized",
-                  "backup_authorized", "flashing_authorized"):
+                  "backup_authorized", "restore_authorized"):
         assert catalog[field] is False, catalog
 
 

@@ -298,7 +298,8 @@ impl EntropyApp {
     }
 
     fn ak820_rgb_other_work_pending(&self) -> bool {
-        self.layer_write_task.is_some()
+        self.ak820_install_runtime.waiting_for_owner()
+            || self.layer_write_task.is_some()
             || self.combo_write_task.is_some()
             || self.settings_write_task.is_some()
             || self.vial_hid_task_active()

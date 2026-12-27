@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One attempt on the loaded keyboard, always with a fresh physical hold.
-//! The application supplies no manual target, raw image, defaults or rollback.
-use crate::ak820::ImageContract;
-use crate::ak820_backup_capture::CapturedBackup;
-use crate::ak820_installer::{CheckedLocalPackage, PreparedImageBytes, SnapshotKind};
+//! No target path, raw image or settings policy can be supplied by a client.
+use crate::ak820_installer::PreparedImageBytes;
 use crate::ak820_loader::{self as loader, Command, PayloadReports};
-use crate::ak820_release::ReleaseAdmission;
 use crate::ak820_settings_backup::{sha256, BackupResult};
-use crate::ak820_update::HoldExit;
-use crate::app::ak820_profile::ProfileId;
+use crate::ak820_update::{HoldExit, Inputs, Offer, Source};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Retained for validating personal archive manifests. Never an install input.
@@ -25,12 +21,11 @@ pub(crate) struct PreparedInstallation {
     confirmation: String,
 }
 
-fn confirmation(images: &PreparedImageBytes, release: &ReleaseAdmission) -> String {
+fn confirmation(images: &PreparedImageBytes, release: &Offer) -> String {
     sha256(
         format!(
-            "ak820-update-2|{}|{}|{}|{}|{}|preserve|fresh-hold",
-            release.version(),
-            release.metadata_sha256(),
+            "ak820-update-3|{}|{}|{}|{}|fresh-hold",
+            release.id(),
             sha256(images.source()),
             sha256(images.payload()),
             sha256(images.expected())
@@ -40,64 +35,32 @@ fn confirmation(images: &PreparedImageBytes, release: &ReleaseAdmission) -> Stri
 }
 
 impl PreparedInstallation {
-    /// This path supports only a reviewed, byte-preserving update from the
-    /// active build. Any migration or fallback would need a separate policy.
-    pub(crate) fn prepare(
-        capture: &CapturedBackup,
-        release: &ReleaseAdmission,
-    ) -> BackupResult<Self> {
-        if !crate::ak820_release::transition_allowed(capture.image(), release.image())
-            || capture.profile() != ProfileId::Main
-        {
-            return Err("No approved transition from the captured image".into());
-        }
-        let source = capture
-            .files()
-            .get("before-full-rom.bin")
-            .ok_or("Missing source snapshot")?;
-        if crate::ak820_installer::classify_snapshot(source)?
-            != SnapshotKind::Project(capture.image())
-        {
-            return Err("Captured image differs from the verified source".into());
-        }
-        crate::ak820_backup_files::validate_captured(capture)?;
-        let nvm = capture.nvm();
-        if source.get(0xc700..0xef00) != Some(nvm) {
-            return Err("Captured settings differ from the source snapshot".into());
-        }
-        crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])?;
-        let payload =
-            crate::ak820_release::bundled_payload_from_project(release, source, Some(nvm))?;
-        let package = CheckedLocalPackage::prepare_with_optional_recovery(
-            ProfileId::Main,
-            &payload,
-            source,
-            None,
-            release.image(),
-        )?;
-        let images = PreparedImageBytes::Firmware(Box::new(package));
-        let target = CapturedBackup::from_rom(ProfileId::Main, images.expected().to_vec(), false)?;
-        if target.image() != release.image() || target.nvm() != nvm {
-            return Err("The prepared image does not preserve the checked settings".into());
-        }
+    pub(crate) fn prepare(source: Vec<u8>, inputs: &Inputs, release: &Offer) -> BackupResult<Self> {
+        let images = release.prepare_bytes(source, inputs)?;
+        release.validate_images(&images)?;
+        PayloadReports::new(images.payload())?;
         Ok(Self {
             confirmation: confirmation(&images, release),
             images,
         })
     }
-    pub(crate) fn validate(
-        &self,
-        source: ImageContract,
-        release: &ReleaseAdmission,
-    ) -> BackupResult<()> {
-        if !crate::ak820_release::transition_allowed(source, release.image())
-            || crate::ak820_installer::classify_snapshot(self.images.source())?
-                != SnapshotKind::Project(source)
-            || self.confirmation != confirmation(&self.images, release)
-        {
+    pub(crate) fn validate(&self, source: &Source, release: &Offer) -> BackupResult<()> {
+        if source != &release.source || self.confirmation != confirmation(&self.images, release) {
             return Err("Update inputs or release changed".into());
         }
-        release.validate_payload(ProfileId::Main, self.images.payload())
+        release.validate_images(&self.images)
+    }
+    pub(crate) fn confirmation(&self) -> &str {
+        &self.confirmation
+    }
+    pub(crate) fn payload(&self) -> &[u8] {
+        self.images.payload()
+    }
+    pub(crate) fn verify_readback(&self, bytes: &[u8]) -> BackupResult<()> {
+        self.images.verify_full_readback(bytes)
+    }
+    pub(crate) fn source_matches(&self, source: &[u8]) -> bool {
+        self.images.source() == source
     }
 }
 
@@ -123,7 +86,11 @@ pub(crate) fn cancelling(progress: u32) -> bool {
 
 /// IO is deliberately unavailable to simulation events and generic HID requests.
 pub(super) trait InstallTransport {
-    fn read_rom(&mut self) -> BackupResult<Vec<u8>>;
+    /// None means the owner stopped between successful reads, before handoff.
+    /// A transport error never permits an extra command, even when cancelled.
+    fn read_rom(&mut self) -> BackupResult<Option<Vec<u8>>>;
+    fn end_confirmation(&mut self) -> BackupResult<()>;
+    fn bind(&mut self, plan: &PreparedInstallation) -> BackupResult<()>;
     fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<HoldExit>;
     fn transition(&mut self) -> BackupResult<()>;
     fn loader_command(&mut self, command: Command, checksum: u32) -> BackupResult<()>;
@@ -140,14 +107,16 @@ pub(crate) enum InstallFirmwareOutcome {
 pub(crate) struct InstallationResult {
     pub(crate) firmware: InstallFirmwareOutcome,
     pub(crate) hold_failed: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) expired: bool,
     pub(crate) error: Option<String>,
 }
 
 pub(super) fn execute(
     io: &mut impl InstallTransport,
     plan: &PreparedInstallation,
-    source: ImageContract,
-    release: &ReleaseAdmission,
+    source: &Source,
+    release: &Offer,
     cancel: &AtomicBool,
     progress: &AtomicU32,
     save_safety: impl FnOnce(&[u8]) -> BackupResult<()>,
@@ -156,10 +125,30 @@ pub(super) fn execute(
         return InstallationResult {
             firmware: InstallFirmwareOutcome::NotAttempted,
             hold_failed: false,
+            cancelled: false,
+            expired: false,
             error: Some(error),
         };
     }
     transfer(io, plan, cancel, progress, save_safety)
+}
+
+pub(super) fn expired() -> bool {
+    #[cfg(feature = "mcp")]
+    return crate::mcp::boundary::request_expired();
+    #[cfg(not(feature = "mcp"))]
+    false
+}
+
+enum Stop {
+    Cancelled,
+    Expired,
+    Failed(String),
+}
+impl From<String> for Stop {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
 }
 
 fn transfer(
@@ -171,40 +160,63 @@ fn transfer(
 ) -> InstallationResult {
     let mut outcome = InstallFirmwareOutcome::NotAttempted;
     let mut hold_failed = false;
-    let stage = |from, to| -> BackupResult<()> {
+    let mut confirmed = false;
+    let stage = |from, to| -> Result<(), Stop> {
+        if expired() {
+            return Err(Stop::Expired);
+        }
         if cancel.load(Ordering::Acquire)
             || progress
                 .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
         {
-            return Err("Update cancelled before the loader transition".into());
+            return Err(Stop::Cancelled);
         }
         Ok(())
     };
-    let result = (|| -> BackupResult<()> {
+    let mut result = (|| -> Result<(), Stop> {
         stage(0, 1)?;
-        if io.read_rom()? != plan.images.source() {
-            return Err("The keyboard changed before confirmation".into());
+        // A cooperative stop is distinct from any failed exchange.
+        if io.read_rom()?.ok_or_else(|| {
+            if expired() {
+                Stop::Expired
+            } else {
+                Stop::Cancelled
+            }
+        })? != plan.images.source()
+        {
+            return Err(Stop::Failed(
+                "The keyboard changed before confirmation".into(),
+            ));
         }
+        io.bind(plan)?;
         stage(1, 5)?;
         save_safety(plan.images.source())?;
         stage(5, 10)?;
         match io.fresh_hold(cancel) {
-            Ok(HoldExit::Confirmed) => {}
-            Ok(HoldExit::Cancelled) => {
-                return Err("Installation cancelled during confirmation".into())
-            }
-            Ok(HoldExit::Expired) => return Err("Fresh physical hold timed out".into()),
+            Ok(HoldExit::Confirmed) => confirmed = true,
+            Ok(HoldExit::Cancelled) => return Err(Stop::Cancelled),
+            Ok(HoldExit::Expired) => return Err(Stop::Expired),
             Err(error) => {
                 hold_failed = true;
-                return Err(error);
+                return Err(Stop::Failed(error));
             }
         }
         stage(10, 15)?;
-        if io.read_rom()? != plan.images.source() {
-            return Err("The keyboard changed during confirmation".into());
+        if io.read_rom()?.ok_or_else(|| {
+            if expired() {
+                Stop::Expired
+            } else {
+                Stop::Cancelled
+            }
+        })? != plan.images.source()
+        {
+            return Err(Stop::Failed(
+                "The keyboard changed during confirmation".into(),
+            ));
         }
         stage(15, HANDOFF)?;
+        confirmed = false;
         io.transition()?;
         io.loader_command(Command::Identity, 0)?;
         outcome = InstallFirmwareOutcome::Unknown;
@@ -212,22 +224,40 @@ fn transfer(
         io.loader_command(Command::Begin, 0)?;
         for (index, block) in PayloadReports::new(plan.images.payload())?.enumerate() {
             io.loader_block(&block)?;
-            progress.store(25 + ((index + 1) * 60 / 799) as u32, Ordering::Release);
+            progress.store(
+                25 + ((index + 1) * 60 / loader::BLOCK_COUNT) as u32,
+                Ordering::Release,
+            );
         }
         io.loader_command(Command::Checksum, loader::checksum(plan.images.payload()))?;
         io.loader_command(Command::Restart, 0)?;
         io.reconnect()?;
         progress.store(90, Ordering::Release);
-        plan.images.verify_full_readback(&io.read_rom()?)?;
+        let readback = io
+            .read_rom()?
+            .ok_or_else(|| Stop::Failed("Missing final readback".into()))?;
+        plan.verify_readback(&readback)?;
         outcome = InstallFirmwareOutcome::Verified;
         progress.store(100, Ordering::Release);
         Ok(())
     })();
 
+    if confirmed && matches!(result, Err(Stop::Cancelled | Stop::Expired)) {
+        if let Err(error) = io.end_confirmation() {
+            hold_failed = true;
+            result = Err(Stop::Failed(error));
+        }
+    }
     InstallationResult {
         firmware: outcome,
         hold_failed,
-        error: result.err(),
+        cancelled: matches!(result, Err(Stop::Cancelled)),
+        expired: matches!(result, Err(Stop::Expired)),
+        error: result.err().map(|reason| match reason {
+            Stop::Cancelled => "Update cancelled before the loader transition".into(),
+            Stop::Expired => "Update timed out before the loader transition".into(),
+            Stop::Failed(error) => error,
+        }),
     }
 }
 
@@ -239,6 +269,8 @@ mod tests {
         calls: Vec<String>,
         fail: Option<usize>,
         cancel_in_hold: bool,
+        cancel_after_hold: bool,
+        cancel_in_read: bool,
         rom: Vec<u8>,
         after: Vec<u8>,
     }
@@ -253,13 +285,22 @@ mod tests {
         }
     }
     impl InstallTransport for Fake {
-        fn read_rom(&mut self) -> BackupResult<Vec<u8>> {
+        fn bind(&mut self, _: &PreparedInstallation) -> BackupResult<()> {
+            Ok(())
+        }
+        fn end_confirmation(&mut self) -> BackupResult<()> {
+            self.hit("end-hold")
+        }
+        fn read_rom(&mut self) -> BackupResult<Option<Vec<u8>>> {
             self.hit("read-rom")?;
-            Ok(if self.calls.iter().any(|s| s == "reconnect") {
+            if self.cancel_in_read && self.calls.len() == 3 {
+                return Ok(None);
+            }
+            Ok(Some(if self.calls.iter().any(|s| s == "reconnect") {
                 self.after.clone()
             } else {
                 self.rom.clone()
-            })
+            }))
         }
         fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<HoldExit> {
             self.hit("fresh-hold")?;
@@ -270,6 +311,9 @@ mod tests {
                     || panic!("polled after cancellation"),
                     || self.hit("end-hold"),
                 );
+            }
+            if self.cancel_after_hold {
+                cancel.store(true, Ordering::Release);
             }
             Ok(HoldExit::Confirmed)
         }
@@ -306,50 +350,33 @@ mod tests {
             calls: vec![],
             fail: None,
             cancel_in_hold: false,
+            cancel_after_hold: false,
+            cancel_in_read: false,
             rom: p.images.source().to_vec(),
             after: p.images.expected().to_vec(),
         }
     }
     #[test]
-    fn only_a_reviewed_transition_can_prepare_an_update() {
-        use ImageContract::*;
-        for source in crate::app::ak820_profile::profiles() {
-            let from = source.profile;
-            for source in [
-                Alpha3,
-                Beta2(from),
-                Beta3(from),
-                Beta4(from),
-                Beta5(from),
-                Beta6,
-            ] {
-                assert!(ReleaseAdmission::update(source).is_err());
-                for target in crate::app::ak820_profile::profiles() {
-                    let to = target.profile;
-                    for target in [Alpha3, Beta2(to), Beta3(to), Beta4(to), Beta5(to), Beta6] {
-                        assert!(!crate::ak820_release::transition_allowed(source, target));
-                    }
-                }
-            }
+    fn unbound_inputs_cannot_reach_the_transport() {
+        let p = fixture();
+        let mut io = fake(&p);
+        let source =
+            Source::pinned("cd11665942abb5dc01b3bdce0c73b1520c6e106a9cb8d754b891b12171e4f784")
+                .unwrap();
+        let offer = crate::ak820_update::test_bundled(&source);
+        for from in [&source, &Source::current()] {
+            let result = execute(
+                &mut io,
+                &p,
+                from,
+                &offer,
+                &AtomicBool::new(false),
+                &AtomicU32::new(0),
+                |_| panic!("safety"),
+            );
+            assert_eq!(result.firmware, InstallFirmwareOutcome::NotAttempted);
+            assert!(io.calls.is_empty());
         }
-        let historic = ReleaseAdmission::beta4_1(ProfileId::Main, true).unwrap();
-        assert!(
-            PreparedInstallation::prepare(&CapturedBackup::untrusted_ui_fixture(), &historic)
-                .is_err()
-        );
-        let plan = fixture();
-        let mut io = fake(&plan);
-        let result = execute(
-            &mut io,
-            &plan,
-            Beta6,
-            &historic,
-            &AtomicBool::new(false),
-            &AtomicU32::new(0),
-            |_| panic!("safety"),
-        );
-        assert_eq!(result.firmware, InstallFirmwareOutcome::NotAttempted);
-        assert!(io.calls.is_empty());
     }
     #[test]
     fn fresh_hold_is_mandatory_even_after_a_successful_safety_copy() {
@@ -387,6 +414,44 @@ mod tests {
             assert_eq!(result.firmware, InstallFirmwareOutcome::NotAttempted);
             assert_eq!(io.calls, ["read-rom", "fresh-hold", "end-hold"]);
         }
+    }
+
+    #[test]
+    fn cancel_after_confirmation_ends_the_hold_once_but_a_fault_is_terminal() {
+        let p = fixture();
+        for in_read in [false, true] {
+            for fail_lock in [false, true] {
+                let mut io = fake(&p);
+                io.cancel_after_hold = !in_read;
+                io.cancel_in_read = in_read;
+                io.fail = fail_lock.then_some(if in_read { 4 } else { 3 });
+                let result = transfer(
+                    &mut io,
+                    &p,
+                    &AtomicBool::new(false),
+                    &AtomicU32::new(0),
+                    |_| Ok(()),
+                );
+                assert_eq!(result.hold_failed, fail_lock);
+                assert_eq!(result.cancelled, !fail_lock);
+                assert_eq!(result.firmware, InstallFirmwareOutcome::NotAttempted);
+                assert_eq!(io.calls.last().unwrap(), "end-hold");
+                assert_eq!(io.calls.len(), if in_read { 4 } else { 3 });
+            }
+        }
+        let mut io = fake(&p);
+        io.fail = Some(3);
+        io.cancel_in_read = true;
+        let result = transfer(
+            &mut io,
+            &p,
+            &AtomicBool::new(false),
+            &AtomicU32::new(0),
+            |_| Ok(()),
+        );
+        assert!(!result.cancelled);
+        assert!(result.error.is_some());
+        assert_eq!(io.calls, ["read-rom", "fresh-hold", "read-rom"]);
     }
 
     #[test]

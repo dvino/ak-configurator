@@ -406,7 +406,9 @@ impl EntropyApp {
         keyboard_input_wanted_at_frame_start: bool,
     ) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.service_navigation_busy(ctx) {
+        if self.service_navigation_busy(ctx)
+            || (self.ak820_update_only() && self.settings_tab == SettingsTab::AboutDevice)
+        {
             return false;
         }
         matches!(

@@ -179,10 +179,23 @@ impl Engine {
             "direct_v1":full,"volatile_lighting":control,"indicator":control,"follow_layout":control,
             "backup":full && !s.mock && crate::ak820_current::BACKUP_AUTHORIZED,
             "restore":saved && crate::ak820_current::RESTORE_AUTHORIZED && crate::ak820_current::BACKUP_AUTHORIZED,
-            "update":control && !s.mock && crate::ak820_release::ReleaseAdmission::update(ImageContract::Beta6).is_ok(),"physical_behavior_validated":false})
+            "update":s.control && !s.mock && !self.stopped && self.update.is_some(),
+            "update_check":!s.mock && !self.stopped && self.hid.as_ref().is_some_and(|h| h.ak820_update_source().is_some()),
+            "physical_behavior_validated":false})
     }
 
     pub(super) fn require_session(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> std::result::Result<(), (&'static str, &'static str)> {
+        self.require_live_session(id, generation)?;
+        if self.snapshot.is_none() {
+            return Err(("FULL_READ_REQUIRED", "Open a session with load=full first"));
+        }
+        Ok(())
+    }
+    pub(super) fn require_live_session(
         &self,
         id: &str,
         generation: u64,
@@ -199,13 +212,11 @@ impl Engine {
                 "Close this session before reading the keyboard again",
             ));
         }
-        if self.snapshot.is_none() {
-            return Err(("FULL_READ_REQUIRED", "Open a session with load=full first"));
-        }
         Ok(())
     }
     pub(super) fn stop_session(&mut self, s: &Shared) {
         self.stopped = true;
+        self.update = None;
         self.keyboard.stream = None;
         self.snapshot = None;
         if let Some(session) = s.cached.lock().unwrap().session.as_mut() {

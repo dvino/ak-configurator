@@ -1,6 +1,64 @@
 //! Offline transaction checks; scripted saved bytes do not prove physical durability.
 use super::*;
 
+fn install_bootstrap_reader(recorder: &crate::hid::TestHidRecorder, rom: Vec<u8>) {
+    recorder.respond_by(move |p| {
+        let mut reply = [0u8; 32];
+        match (p[0], p[1]) {
+            (0xfd, 0) => {
+                let address = usize::from(u16::from_be_bytes([p[2], p[3]]));
+                let count = usize::from(p[4]);
+                reply[..5].copy_from_slice(&p[..5]);
+                reply[5..5 + count].copy_from_slice(&rom[address..address + count]);
+            }
+            (0xfd, 1) => reply[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]),
+            (1, 0) => {
+                reply[0] = 1;
+                reply[2] = 9;
+            }
+            (0xfe, 0) => {
+                reply[..4].copy_from_slice(&6u32.to_le_bytes());
+                reply[4..12].copy_from_slice(&crate::ak820::VIAL_UID.to_le_bytes());
+            }
+            _ => panic!("unexpected bootstrap packet"),
+        }
+        Some(Ok(reply))
+    });
+}
+
+/// Feed complete programs through both production readers. This is separate
+/// from the eligibility and packing tests, which start with an identified CODE.
+pub(crate) fn exercise_update_connection(rom: &[u8], expected: &crate::ak820_update::Source) {
+    for diagnostic in [false, true] {
+        let (hid, recorder) = HidDevice::test_ak820_device(false);
+        install_bootstrap_reader(&recorder, rom.to_vec());
+        if diagnostic {
+            let (source, status) = hid
+                .ak820_diagnostic_bootstrap(&AtomicBool::new(false))
+                .unwrap();
+            assert!(status.ensure_ready().is_ok());
+            assert!(source == *expected);
+        } else {
+            hid.verify_ak820_firmware(|_| Ok(())).unwrap();
+        }
+        let requests = recorder.requests();
+        let at = requests.iter().position(|p| p[..2] == [0xfd, 1]).unwrap();
+        assert!(requests[..at].iter().all(|p| p[..2] == [0xfd, 0]));
+        let measured: usize = requests[..at].iter().map(|p| usize::from(p[4])).sum();
+        assert_eq!(measured, 64 + 0x9f00);
+        assert!(hid.ak820_update_source().as_ref() == Some(expected));
+        assert!(hid.ak820_update_control());
+        assert_eq!(hid.ak820_image().is_some(), expected.editor_compatible);
+        assert!(!hid.ak820_editing_ready() && !hid.ak820_saved_writes_allowed());
+        if !expected.editor_compatible {
+            assert!(hid.ak820_enable_settings().is_err());
+            assert!(hid.unlock_start().is_err());
+            assert!(!hid.ak820_os_indicator_available());
+            assert_eq!(recorder.requests().len(), requests.len());
+        }
+    }
+}
+
 // Explicitly run with AK820_BETA6_PERMANENT_PATH pointing to the privately
 // reconstructed 51136-byte beta.6 permanent payload. Never commit it.
 #[test]
@@ -30,28 +88,7 @@ fn diagnostic_bootstrap_exact_beta6_private_payload() {
             );
         }
         let (hid, recorder) = HidDevice::test_ak820_device(false);
-        recorder.respond_by(move |p| {
-            let mut reply = [0u8; 32];
-            match (p[0], p[1]) {
-                (0xfd, 0) => {
-                    let address = usize::from(u16::from_be_bytes([p[2], p[3]]));
-                    let count = usize::from(p[4]);
-                    reply[..5].copy_from_slice(&p[..5]);
-                    reply[5..5 + count].copy_from_slice(&rom[address..address + count]);
-                }
-                (0xfd, 1) => reply[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]),
-                (1, 0) => {
-                    reply[0] = 1;
-                    reply[2] = 9;
-                }
-                (0xfe, 0) => {
-                    reply[..4].copy_from_slice(&6u32.to_le_bytes());
-                    reply[4..12].copy_from_slice(&crate::ak820::VIAL_UID.to_le_bytes());
-                }
-                _ => panic!("unexpected bootstrap packet"),
-            }
-            Some(Ok(reply))
-        });
+        install_bootstrap_reader(&recorder, rom);
         let result = hid.ak820_diagnostic_bootstrap(&AtomicBool::new(false));
         let requests = recorder.requests();
         let first_status = requests.iter().position(|p| p[..2] == [0xfd, 1]);
@@ -62,7 +99,7 @@ fn diagnostic_bootstrap_exact_beta6_private_payload() {
             assert!(hid.ak820_diagnostic_status().is_err());
             assert_eq!(recorder.requests().len(), count);
         } else {
-            assert_eq!(result.unwrap().0, ImageContract::Beta6);
+            assert_eq!(result.unwrap().0, crate::ak820_update::Source::current());
             let at = first_status.expect("FD01 after complete CODE");
             assert!(requests[..at].iter().all(|p| p[..2] == [0xfd, 0]));
             assert_eq!(

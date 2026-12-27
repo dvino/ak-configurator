@@ -862,13 +862,18 @@ impl EntropyApp {
                 let _ = tx.send(ConnectTaskMessage::Progress(message.to_owned()));
                 Ok(())
             };
+            let editor = |result: ConnectResult| {
+                result
+                    .require_live_transport()
+                    .map(|ready| ConnectTaskMessage::Done(Box::new(Ok(ready))))
+            };
             let result = connect_with_optional_rgb_retry(
                 may_reopen,
                 |skip_rgb, retired_during_rgb| {
                     #[cfg(not(test))]
                     use crate::hid::HidDevice;
                     if dev.firmware == FirmwareProtocol::Rynk {
-                        return Self::connect_rynk(&dev, language, &progress);
+                        return Self::connect_rynk(&dev, language, &progress).and_then(editor);
                     }
 
                     if skip_rgb {
@@ -897,7 +902,22 @@ impl EntropyApp {
                         text
                     })?;
                     if dev.is_ak820() {
-                        return super::ak820_connection::load_ak820(&dev, dev_conn, progress);
+                        progress("Verifying AK820 firmware identity…")?;
+                        dev_conn
+                            .verify_ak820_firmware(|message| progress(message))
+                            .map_err(|error| {
+                                format!("AK820 firmware verification failed: {error:#}")
+                            })?;
+                        if dev_conn
+                            .ak820_update_source()
+                            .is_some_and(|s| !s.editor_compatible)
+                        {
+                            return Ok(ConnectTaskMessage::UpdateOnly(Box::new(dev_conn)));
+                        }
+                        return super::ak820_connection::load_verified_ak820(
+                            &dev, dev_conn, progress,
+                        )
+                        .and_then(editor);
                     }
                     let standby_animation_load =
                         Self::device_uses_automatic_display_host_data(&dev)
@@ -1782,7 +1802,7 @@ impl EntropyApp {
 
                     progress("Applying keyboard layout…")?;
                     drop(standby_animation_load);
-                    Ok(ConnectResult {
+                    editor(ConnectResult {
                         ak820_key_behavior: None,
                         device_name: dev.name.clone(),
                         keyboard_id,
@@ -1831,11 +1851,9 @@ impl EntropyApp {
                 },
             );
 
-            let result = result.and_then(ConnectResult::require_live_transport);
-            let message = match open_failure {
-                Some(message) if result.is_err() => message,
-                _ => ConnectTaskMessage::Done(Box::new(result)),
-            };
+            let message = result.unwrap_or_else(|error| {
+                open_failure.unwrap_or_else(|| ConnectTaskMessage::Done(Box::new(Err(error))))
+            });
             let _ = tx.send(message);
         });
     }

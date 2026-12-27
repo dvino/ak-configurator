@@ -93,6 +93,13 @@ def exercise_keyboard(client, control):
             _wait(client, client.tool(tool, {**session, "action": "create"}), "IMAGE_POLICY")
             continue
         extra = {"backup_id": "f" * 64} if tool == "ak820_restore" else {}
+        if tool == "ak820_update":
+            client.tool(tool, {**session, "action": "start"}, "INVALID_ARGUMENT")
+            extra = {"offer_id": "f" * 64, "reset_settings": True}
+            for field, value in extra.items():
+                client.tool(tool, {**session, "action": "check", field: value}, "INVALID_ARGUMENT")
+                client.tool(tool, {**session, "action": "start", field: value}, "INVALID_ARGUMENT")
+            client.tool(tool, {**session, "action": "start", **extra, "reset_settings": "true"}, "INVALID_ARGUMENT")
         args = {**session, "action": "start", **extra}
         if control:
             _wait(client, client.tool(tool, args), "IMAGE_POLICY")

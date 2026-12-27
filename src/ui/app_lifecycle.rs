@@ -2864,8 +2864,13 @@ impl eframe::App for EntropyApp {
             let reconnecting_with_layout = false;
 
             #[cfg(not(target_arch = "wasm32"))]
-            if self.main_menu_tab == MainMenuTab::Settings && self.layout.is_none()
-                && matches!(self.settings_tab, SettingsTab::Backups | SettingsTab::AboutDevice)
+            if self.layout.is_none()
+                && (self.ak820_update_only()
+                    || (self.main_menu_tab == MainMenuTab::Settings
+                        && matches!(
+                            self.settings_tab,
+                            SettingsTab::Backups | SettingsTab::AboutDevice
+                        )))
                 && self.draw_disconnected_navigation(ui, ctx, ui.max_rect())
             {
                 return;

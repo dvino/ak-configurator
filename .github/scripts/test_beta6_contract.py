@@ -23,11 +23,23 @@ class CandidateTest(unittest.TestCase):
         self.assertFalse(row['installable'])
         self.assertFalse(row['release_approved'])
         self.assertEqual(row['settings_status'], 'candidate-only')
-        self.assertEqual(package.provenance()['installable'], False)
+        evidence = package.provenance()
+        self.assertFalse(evidence["editor_grants_installation"])
+        embedded = evidence["embedded_update"]
+        self.assertTrue(embedded["published_target"])
+        self.assertTrue(embedded["requires_device_check"])
+        self.assertTrue(embedded["requires_physical_hold"])
+        self.assertFalse(embedded["hardware_validated"])
+        self.assertEqual(set(embedded["assets"]), {"release-catalog.json", "capability-catalog.json",
+                                                   "firmware-matrix.json", "firmware-bundle.zip"})
         implementation = (ROOT / 'src/ak820_current.rs').read_text(encoding='utf-8')
-        for pin in package.runtime_identity().values():
+        catalog = (ROOT / 'src/ak820_update/catalog.rs').read_text(encoding='utf-8')
+        for key, pin in package.runtime_identity().items():
+            if key.startswith("embedded_"):
+                self.assertIn('"' + pin + '"', catalog)
+                continue
             self.assertIn('"' + pin + '"', implementation)
-        for flag in ['SAVED_WRITES', 'BACKUP', 'RESTORE', 'FLASHING']:
+        for flag in ['SAVED_WRITES', 'BACKUP', 'RESTORE']:
             self.assertIn(f'const {flag}_AUTHORIZED: bool = false;', implementation)
 
     def test_editor_matches_the_published_keyboard_receipt(self):

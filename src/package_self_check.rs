@@ -36,8 +36,9 @@ fn candidate_definition_sha256(bytes: &[u8]) -> Result<String, String> {
 fn report() -> Result<serde_json::Value, String> {
     let definition_sha256 =
         candidate_definition_sha256(include_bytes!("../assets/ak820/beta6-main.json"))?;
-    // Validate the pinned candidate's internal identity and limits using the same
-    // contract as the editor. This does not inspect or package firmware bytes.
+    // The editor definition and the separate update archive have different
+    // scopes. Neither check reads a keyboard or authorizes an installation.
+    let (release_catalog, bundle) = crate::ak820_update::bundled_identity()?;
     let _ = (
         crate::ak820_current::matrix(),
         crate::ak820_current::limits(),
@@ -62,6 +63,8 @@ fn report() -> Result<serde_json::Value, String> {
         "candidate_profile": "main",
         "candidate_modules": crate::ak820_current::MODULES,
         "candidate_definition_sha256": definition_sha256,
+        "embedded_release_catalog_sha256": release_catalog,
+        "embedded_bundle_sha256": bundle,
         "candidate_ihx_sha256": crate::ak820_current::IHX_SHA256,
         "candidate_packed_code_sha256": crate::ak820_current::PACKED_CODE_SHA256,
         "hardware_access": false,
@@ -148,6 +151,14 @@ mod tests {
     fn self_check_validates_the_pinned_candidate_without_hardware() {
         let result = report().unwrap();
         assert_eq!(result["format"], "ak-configurator-self-check-2");
+        assert_eq!(
+            result["embedded_release_catalog_sha256"],
+            sha256(include_bytes!("../assets/ak820/beta6-release-catalog.json"))
+        );
+        assert_eq!(
+            result["embedded_bundle_sha256"],
+            sha256(include_bytes!("../assets/ak820/beta6-firmware-bundle.zip"))
+        );
         assert_eq!(result["candidate_release"], crate::ak820_current::RELEASE);
         assert_eq!(result["candidate_profile"], "main");
         assert_eq!(

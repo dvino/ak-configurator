@@ -515,6 +515,7 @@ impl EntropyApp {
         let continuous = self.ak820_rgb_continuous();
         let frame_in_progress = continuous && self.ak820_rgb_scene_owns_hid();
         let busy = background_fault
+            || self.ak820_install_runtime.waiting_for_owner()
             || (self.hid_write_task_owner_active() && !frame_in_progress)
             || self
                 .connection_failure

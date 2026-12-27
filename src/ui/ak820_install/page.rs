@@ -1,26 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Device details and one in-place action when an approved update exists.
 use super::*;
+#[cfg(test)]
 use crate::ak820::ImageContract;
 use crate::ak820_install_executor::{cancelling, HANDOFF};
-use crate::ak820_update::Availability;
+use crate::ak820_update::{Issue, SettingsEffect, Source};
 use crate::ui_style::{
     allocate_ui_at_rect, modern_button, modern_primary_button_with_font,
     paint_floating_scrollbar_handle, settings_list_row, settings_value_label, ResponsiveMetrics,
 };
 
-fn available_for(app: &EntropyApp) -> Availability {
-    if app.ak820_demo {
-        return Availability::Connect;
-    }
-    let image = app.ak820_display_image();
-    ak820_update::availability(image, &app.app_settings.ak820_release_observation)
+fn available_for(app: &EntropyApp) -> Option<Arc<Offer>> {
+    let offer = app
+        .keyboard_update_check()?
+        .result
+        .as_ref()?
+        .as_ref()
+        .ok()?;
+    Some(Arc::clone(offer))
 }
 pub(crate) fn update_available(app: &EntropyApp) -> bool {
-    matches!(available_for(app), Availability::Available(_))
+    available_for(app).is_some()
 }
 
-fn selected_verified(app: &EntropyApp) -> Option<(crate::device::Device, ImageContract)> {
+pub(super) fn selected_verified(app: &EntropyApp) -> Option<(crate::device::Device, Source)> {
     if app.ak820_demo || app.headless || !matches!(app.connect_state, ConnectState::Idle) {
         return None;
     }
@@ -29,26 +32,22 @@ fn selected_verified(app: &EntropyApp) -> Option<(crate::device::Device, ImageCo
         return None;
     }
     let hid = app.hid_device.as_ref()?.as_vial()?;
-    if !hid.is_bound_to(device) || !hid.ak820_editing_ready() {
+    if !hid.is_transport_available() || !hid.is_bound_to(device) || !hid.ak820_update_control() {
         return None;
     }
-    let image = hid.ak820_image()?;
-    if image != ImageContract::Beta6 || !hid.ak820_control_session() {
-        return None;
-    }
-    Some((device.clone(), image))
+    Some((device.clone(), hid.ak820_update_source()?))
 }
 
-fn idle_owner(app: &EntropyApp) -> bool {
+fn user_can_request(app: &EntropyApp) -> bool {
     let runtime = &app.ak820_install_runtime;
     !app.ak820_demo
         && !app.headless
         && matches!(app.connect_state, ConnectState::Idle)
         && !runtime.owns_hid()
-        && !app.ak820_rgb_scene_running()
         && app.pending_layer_name_writes.is_empty()
         && app.pending_universal_geometry.is_none()
-        && !app.hid_write_lifecycle_busy()
+        && !app.hid_user_action_busy()
+        && !app.vial_hid_task_active()
         && !app.unlock_open
         && !app.vial_unlock_polling
         && app.pending_device_connect.is_none()
@@ -62,14 +61,51 @@ fn idle_owner(app: &EntropyApp) -> bool {
         && !app.exit_after_hid_write
 }
 
-fn begin(app: &mut EntropyApp) {
-    let Availability::Available(version) = available_for(app) else {
+fn idle_owner(app: &EntropyApp) -> bool {
+    user_can_request(app) && !app.ak820_rgb_scene_running() && !app.hid_write_lifecycle_busy()
+}
+
+fn borrowing(app: &EntropyApp) -> bool {
+    app.ak820_os_indicator_owns_hid() || app.ak820_rgb_scene_owns_hid()
+}
+
+fn ready_for_click(app: &EntropyApp) -> bool {
+    user_can_request(app)
+        && (selected_verified(app).is_some()
+            || app.ak820_os_indicator_owns_hid()
+            || (app.ak820_rgb_scene_owns_hid() && app.ak820_rgb_continuous()))
+}
+
+fn request_update(app: &mut EntropyApp) {
+    let Some(offer) = available_for(app) else {
         return;
     };
-    if crate::isolated_runtime() || !idle_owner(app) || selected_verified(app).is_none() {
+    if !ready_for_click(app) {
         return;
     }
-    if let Err(failure) = launch(app, version) {
+    // Stop producing new frames. No RGB restore command is sent here.
+    app.ak820_rgb_scene_stop();
+    if borrowing(app) {
+        app.ak820_install_runtime.waiting = Some(Waiting {
+            offer,
+            since: std::time::Instant::now(),
+        });
+    } else {
+        begin(app);
+    }
+}
+
+fn begin(app: &mut EntropyApp) {
+    let Some(offer) = available_for(app) else {
+        return;
+    };
+    if crate::isolated_runtime()
+        || !idle_owner(app)
+        || !selected_verified(app).is_some_and(|(_, source)| offer.source == source)
+    {
+        return;
+    }
+    if let Err(failure) = launch(app, offer) {
         app.ak820_install_runtime.result = Some(Err(failure));
     }
 }
@@ -77,7 +113,8 @@ fn begin(app: &mut EntropyApp) {
 pub(super) fn update_stage(progress: u32, ru: bool) -> &'static str {
     match progress {
         p if cancelling(p) => tr(ru, "Cancelling…", "Отменяем обновление…"),
-        0..=4 => tr(ru, "Checking the keyboard…", "Проверяем клавиатуру…"),
+        0 => tr(ru, "Verifying update files…", "Проверяем файлы обновления…"),
+        1..=4 => tr(ru, "Checking the keyboard…", "Проверяем клавиатуру…"),
         5..=9 => tr(ru, "Saving the backup…", "Сохраняем резервную копию…"),
         10 => tr(
             ru,
@@ -100,7 +137,14 @@ pub(super) fn labeled_value(ui: &mut egui::Ui, caption: &str, value: &str) {
     });
 }
 
-fn device_rows(ui: &mut egui::Ui, rows: &[(&str, &str)], reserve: f32) -> egui::Rect {
+fn device_rows(
+    ui: &mut egui::Ui,
+    rows: &[(&str, &str)],
+    reserve: f32,
+    notes: Option<&str>,
+    ru: bool,
+    status: &mut String,
+) -> egui::Rect {
     let m = ResponsiveMetrics::from_ctx(ui.ctx());
     let row_height = ((ui.available_height() - reserve) / rows.len().max(1) as f32)
         .floor()
@@ -127,7 +171,33 @@ fn device_rows(ui: &mut egui::Ui, rows: &[(&str, &str)], reserve: f32) -> egui::
                 name,
                 true,
                 (list.row_content_width * 0.62).min(m.value(390.0)),
-                |ui| labeled_value(ui, name, value),
+                |ui| {
+                    let Some(url) = notes.filter(|_| name == tr(ru, "New version", "Новая версия"))
+                    else {
+                        return labeled_value(ui, name, value);
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let description = tr(ru, "Release notes", "Что нового");
+                        let link = ui
+                            .link(egui::RichText::new(value).size(m.settings_control_font_size()))
+                            .on_hover_text(description);
+                        link.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Link,
+                                true,
+                                format!("{description} · {value}"),
+                            )
+                        });
+                        if link.clicked() && !crate::app::open_url_in_browser(url) {
+                            *status = tr(
+                                ru,
+                                "Cannot open the browser.",
+                                "Не удалось открыть браузер.",
+                            )
+                            .into();
+                        }
+                    });
+                },
             );
         }
     });
@@ -153,11 +223,24 @@ fn result_page(
     let (title, details) = match result {
         Ok(()) => (
             tr(ru, "Keyboard updated", "Клавиатура обновлена"),
-            tr(
-                ru,
-                "The firmware and your settings were verified.",
-                "Прошивка и настройки проверены.",
-            ),
+            if app
+                .ak820_install_runtime
+                .active
+                .as_ref()
+                .is_some_and(|o| o.effect.reset())
+            {
+                tr(
+                    ru,
+                    "The update was verified. Keyboard settings were reset.",
+                    "Обновление проверено. Настройки клавиатуры сброшены.",
+                )
+            } else {
+                tr(
+                    ru,
+                    "The update was verified. Your settings were kept.",
+                    "Обновление проверено. Настройки сохранены.",
+                )
+            },
         ),
         Err(Failure::Cancelled) => (
             tr(ru, "Update cancelled", "Обновление отменено"),
@@ -175,25 +258,47 @@ fn result_page(
     settings_page(ui, rect, title, details, |ui| {
         let m = ResponsiveMetrics::from_ctx(ui.ctx());
         let size = egui::vec2(m.value(152.), m.settings_control_height());
-        if modern_button(ui, tr(ru, "Close", "Закрыть"), size, true).clicked() {
+        let escape = !egui::Popup::is_any_open(ui.ctx())
+            && !app.modal_or_popup_open(ui.ctx())
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let needs_app = result == Err(Failure::Release(Issue::NewApp));
+        let action = if needs_app {
+            tr(ru, "About the app", "О приложении")
+        } else {
+            tr(ru, "Close", "Закрыть")
+        };
+        if modern_button(ui, action, size, true).clicked() || escape {
             app.ak820_install_runtime.show_overview();
+            if needs_app && !escape {
+                app.open_about_entropy_page();
+                return;
+            }
             app.main_menu_tab = MainMenuTab::Keyboard;
+            // A new connection can be offered after a deliberate cancellation
+            // or a preflight failure. Never retry a failed USB exchange here.
+            if matches!(
+                result,
+                Ok(()) | Err(Failure::Cancelled | Failure::Release(_) | Failure::Folder)
+            ) && !crate::isolated_runtime()
+                && app.hid_device.is_none()
+            {
+                app.connection_failure = None;
+                app.start_device_scan();
+            }
         }
     });
 }
 
 pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rect) {
     let ru = app.app_settings.language == crate::i18n::Language::Russian;
-    if let Some(token) = app.ak820_install_runtime.waiting_for_indicator.take() {
-        if app.ak820_os_indicator_owns_hid() && token.same_selection(app) {
-            app.ak820_install_runtime.waiting_for_indicator = Some(token);
+    if let Some(token) = app.ak820_install_runtime.waiting.take() {
+        let same = token.since.elapsed() < std::time::Duration::from_secs(5)
+            && available_for(app).is_some_and(|offer| Arc::ptr_eq(&offer, &token.offer));
+        if same && borrowing(app) {
+            app.ak820_install_runtime.waiting = Some(token);
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(20));
-        } else if token.returned(app)
-            && idle_owner(app)
-            && selected_verified(app).is_some()
-            && update_available(app)
-        {
+        } else if same && idle_owner(app) && selected_verified(app).is_some() {
             begin(app);
         } else {
             app.ak820_install_runtime.result = Some(Err(Failure::Connection));
@@ -203,19 +308,30 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
         return result_page(app, ui, rect, ru, result);
     }
     let progress = app.ak820_install_runtime.progress();
-    let waiting = app.ak820_install_runtime.waiting_for_indicator.is_some();
-    let state = available_for(app);
-    let offer = match state {
-        Availability::Available(version) => Some(version),
-        _ => app.ak820_install_runtime.target,
-    };
+    let waiting = app.ak820_install_runtime.waiting_for_owner();
+    let lookup = app.keyboard_update_check();
+    let issue = lookup
+        .and_then(|d| d.result.as_ref()?.as_ref().err())
+        .copied();
+    let shown = available_for(app).or_else(|| app.ak820_install_runtime.active.clone());
+    let source = shown
+        .as_ref()
+        .map(|offer| offer.source.clone())
+        .or_else(|| lookup.map(|d| d.source.clone()))
+        .or_else(|| selected_verified(app).map(|(_, source)| source));
+    let needs_editor =
+        issue == Some(Issue::Current) && source.as_ref().is_some_and(|s| !s.editor_compatible);
+    let offer = shown.as_ref().map(|o| o.target());
+    let effect = shown
+        .as_ref()
+        .map_or(SettingsEffect::Preserve, |o| o.effect);
     // These are display fixtures only. begin() independently requires a live
     // approved release and a currently verified, bound control handle.
     #[cfg(test)]
     let offer = if app.ak820_install_runtime.simulated_offer {
         Some(tr(ru, "Test build", "Тестовая версия"))
     } else {
-        offer
+        offer.or(app.ak820_install_runtime.target)
     };
     let countdown;
     let (title, subtitle) = match progress {
@@ -258,7 +374,8 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
             "AJAZZ AK820",
             tr(ru, "Offline demo", "Демонстрационный режим"),
         ),
-        None if state == Availability::Connect => (
+        None if offer.is_some() => ("AJAZZ AK820", effect.message(ru)),
+        None if source.is_none() => (
             "AJAZZ AK820",
             tr(
                 ru,
@@ -266,12 +383,20 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 "Подключите клавиатуру по USB, чтобы проверить версию",
             ),
         ),
-        None if state == Availability::Unsupported => (
+        None if needs_editor => (
             "AJAZZ AK820",
             tr(
                 ru,
-                "This build only supports beta.6",
-                "Эта сборка поддерживает только beta.6",
+                "Update AK Configurator to edit this keyboard",
+                "Для редактирования нужна новая версия AK Configurator",
+            ),
+        ),
+        None if source.as_ref().is_some_and(|s| !s.editor_compatible) => (
+            "AJAZZ AK820",
+            tr(
+                ru,
+                "This version supports updates only",
+                "Для этой версии доступно только обновление",
             ),
         ),
         _ => ("AJAZZ AK820", ""),
@@ -279,12 +404,12 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
 
     settings_page(ui, rect, title, subtitle, |ui| {
         let m = ResponsiveMetrics::from_ctx(ui.ctx());
-        let current = crate::ak820_current::RELEASE.trim_start_matches('v');
+        let current = source
+            .as_ref()
+            .map_or(crate::ak820_current::RELEASE, |s| s.tag.as_str())
+            .trim_start_matches('v');
         let mut rows = Vec::new();
-        if !app.ak820_demo
-            && (offer.is_some()
-                || !matches!(state, Availability::Connect | Availability::Unsupported))
-        {
+        if !app.ak820_demo && (offer.is_some() || source.is_some()) {
             rows.push((tr(ru, "Firmware", "Прошивка"), current));
         }
         let limits = crate::ak820_current::limits();
@@ -296,10 +421,47 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 tr(ru, "New version", "Новая версия"),
                 version.trim_start_matches('v'),
             ));
-            rows.push((
-                tr(ru, "Settings", "Настройки"),
-                tr(ru, "Kept after update", "Сохранятся"),
-            ));
+            if progress.is_some() {
+                rows.push((
+                    tr(ru, "Settings", "Настройки"),
+                    match effect {
+                        SettingsEffect::Reset => tr(
+                            ru,
+                            "Reset · no backward compatibility",
+                            "Сброс · нет обратной совместимости",
+                        ),
+                        SettingsEffect::Unknown => tr(
+                            ru,
+                            "Reset · compatibility unknown",
+                            "Сброс · совместимость неизвестна",
+                        ),
+                        SettingsEffect::UnsupportedTransfer => tr(
+                            ru,
+                            "Reset · transfer unavailable",
+                            "Сброс · перенос недоступен",
+                        ),
+                        SettingsEffect::Preserve => tr(ru, "Kept after update", "Сохранятся"),
+                    },
+                ));
+            }
+            if shown.as_ref().is_some_and(|o| o.offline) && progress.is_none() {
+                rows.push((
+                    tr(ru, "Source", "Источник"),
+                    tr(ru, "Bundled · offline", "Встроенная версия · без сети"),
+                ));
+            }
+            if shown.as_ref().is_some_and(|o| !o.target_editable()) {
+                rows.push((
+                    tr(ru, "Editor", "Редактор"),
+                    tr(ru, "Newer app required", "Нужна новая версия приложения"),
+                ));
+            }
+            if app.ak820_rgb_scene_running() {
+                rows.push((
+                    tr(ru, "Lighting", "Подсветка"),
+                    tr(ru, "Playback will stop", "Сцена остановится"),
+                ));
+            }
             rows.push((
                 tr(ru, "Backup", "Резервная копия"),
                 if progress.is_some_and(|p| p >= 10 && !cancelling(p)) {
@@ -308,33 +470,59 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                     tr(ru, "Automatic", "Создаётся автоматически")
                 },
             ));
-        } else if !matches!(state, Availability::Unsupported) {
-            rows.push((tr(ru, "Layers", "Слои"), &layers));
-            rows.push((tr(ru, "Macros", "Макросы"), &macros));
-            rows.push((tr(ru, "RGB LEDs", "Светодиоды RGB"), &leds));
-            match state {
-                Availability::NoUpdate => rows.push((
-                    tr(ru, "Updates", "Обновления"),
-                    tr(ru, "No updates available", "Нет доступных обновлений"),
-                )),
-                Availability::Withdrawn => rows.push((
-                    tr(ru, "Updates", "Обновления"),
-                    tr(ru, "Release withdrawn", "Версия отозвана"),
-                )),
-                _ => {}
+        } else if let Some(source) = &source {
+            if source.editor_compatible {
+                rows.push((tr(ru, "Layers", "Слои"), &layers));
+                rows.push((tr(ru, "Macros", "Макросы"), &macros));
+                rows.push((tr(ru, "RGB LEDs", "Светодиоды RGB"), &leds));
             }
+            rows.push((
+                tr(ru, "Updates", "Обновления"),
+                issue
+                    .map(|e| e.message(ru))
+                    .unwrap_or_else(|| tr(ru, "Checking…", "Проверяем…")),
+            ));
         }
         if rows.is_empty() {
             return;
         }
-        let viewport = device_rows(ui, &rows, m.value(if offer.is_some() { 72. } else { 18. }));
-        if offer.is_none() {
+        let retry = offer.is_none() && issue.is_some();
+        let notes = shown
+            .as_ref()
+            .filter(|o| progress.is_none() && !waiting && !o.offline)
+            .and_then(|o| ak820_update::release_notes_url(o.target()));
+        let viewport = device_rows(
+            ui,
+            &rows,
+            m.value(if offer.is_some() || retry { 72. } else { 18. }),
+            notes.as_deref(),
+            ru,
+            &mut app.status_msg,
+        );
+        if offer.is_none() && !retry {
             return;
         }
         let size = egui::vec2(m.value(150.), m.settings_control_height());
         let action = fixed_settings_action_bar_rect(viewport, m, size, 1, 0.);
         allocate_ui_at_rect(ui, action, |ui| {
-            if let Some(p) = progress.filter(|&p| p >= HANDOFF) {
+            if retry {
+                let needs_app = needs_editor || issue == Some(Issue::NewApp);
+                let title = if needs_app {
+                    tr(ru, "About the app", "О приложении")
+                } else if issue == Some(Issue::Current) {
+                    tr(ru, "Check again", "Проверить ещё раз")
+                } else {
+                    tr(ru, "Retry", "Повторить")
+                };
+                if modern_button(ui, title, size, true).clicked() {
+                    if needs_app {
+                        app.open_about_entropy_page();
+                    } else if !crate::isolated_runtime() {
+                        app.ak820_install_runtime.discovery = None;
+                        app.poll_keyboard_updates(ui.ctx());
+                    }
+                }
+            } else if let Some(p) = progress.filter(|&p| p >= HANDOFF) {
                 if !cancelling(p) {
                     ui.add_sized(
                         size,
@@ -346,8 +534,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                     app.ak820_install_runtime.cancel();
                 }
             } else {
-                let loan = app.wait_for_indicator().filter(|_| !app.key_override_dirty);
-                let ready = loan.is_some() || (idle_owner(app) && selected_verified(app).is_some());
+                let ready = ready_for_click(app);
                 if modern_primary_button_with_font(
                     ui,
                     tr(ru, "Update", "Обновить"),
@@ -358,11 +545,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 )
                 .clicked()
                 {
-                    if let Some(token) = loan {
-                        app.ak820_install_runtime.waiting_for_indicator = Some(token);
-                    } else {
-                        begin(app);
-                    }
+                    request_update(app);
                 }
             }
         });

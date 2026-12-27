@@ -73,7 +73,7 @@ pub(super) fn load_ak820(
     load_verified_ak820(dev, dev_conn, progress)
 }
 
-fn load_verified_ak820(
+pub(super) fn load_verified_ak820(
     dev: &crate::device::Device,
     dev_conn: crate::hid::HidDevice,
     progress: impl Fn(&str) -> Result<(), String>,
@@ -498,7 +498,12 @@ fn load_verified_ak820(
         vendor_id: dev.vendor_id,
         product_id: dev.product_id,
         path: dev.path.clone(),
-        firmware_version: Some(image.label()),
+        firmware_version: Some(
+            dev_conn
+                .ak820_update_source()
+                .map(|source| source.tag)
+                .unwrap_or_else(|| image.label()),
+        ),
         supports_application_layouts: false,
         application_layout_geometry: None,
         application_layout_probe_failed: false,

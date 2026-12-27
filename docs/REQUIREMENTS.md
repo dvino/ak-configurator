@@ -4,15 +4,15 @@
 
 **Status:** agreed requirements for future work
 
-**Version** 1.0
+**Version** 1.1
 
-**Date** 2026-12-26
+**Date** 2026-12-27
 
 This document sets requirements for AK Configurator, maintained in the separate `dvino/ak-configurator` repository. It reuses Entropy, whose pinned upstream source is [48c109128f7111664247f1164543fd379718fee3](https://github.com/ergohaven/entropy/tree/48c109128f7111664247f1164543fd379718fee3). AK820 firmware remains in `dvino/ak820`. It does not confirm that these features have been implemented or authorize operations on a physical keyboard. Current source files, built artifacts, and installed firmware are checked separately.
 
 The native desktop configurator is the first milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
 
-The active scope is the single [beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) image. Website, first OEM installation and recovery requirements describe separate work. The previous Windows preview remains historical. Current evidence belongs in [status](STATUS.md).
+The reference editor targets the single [beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) image. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
 
 ## 1. Goal and scope
 
@@ -24,7 +24,7 @@ The active scope is the single [beta.6 release](https://github.com/dvino/ak820/r
 
 **Acceptance:** flashing is available only for the listed model and a confirmed revision. An unknown device or protected area blocks the write and explains why.
 
-**AKW-003 · Web/Desktop.** Support one exact wired AK820 beta.6 build, `main` with all 17 modules. There is no profile selector, compilation on demand or compatibility with earlier images, projects or backups. Catalog membership and a matching version string do not grant any device permissions.
+**AKW-003 · Web/Desktop.** Use the wired AK820 `main` build with all 17 modules. Do not offer profile selection, custom builds, import of old projects or restoration of incompatible backups. Recognize the ten exact beta.5 images for updating only. Allow later approved `main` builds in the editor only with a matching contract. A name or version string alone grants no permissions.
 
 **Acceptance** Check public defaults, limits and modules against the exact compiled source. Track identity, release status, runtime commands, saved writes, backup, restore, installation and physical tests separately. Unknown identity or a missing permission blocks the corresponding operation.
 
@@ -90,17 +90,17 @@ The active scope is the single [beta.6 release](https://github.com/dvino/ak820/r
 
 ## 4. Releases and image compatibility
 
-**AKW-030 · Web/Desktop.** Use verified project metadata for the supported release, changes, help and features. Show the beta label. Checking for an update must never begin installation.
+**AKW-030 · Web/Desktop.** Look for newer official keyboard releases in the background. Include published prereleases and show their full versions. Use the newest version by semantic version order. Never install during a check.
 
 **Acceptance:** user-visible changes and their effect on settings are shown separately before installation. Installation starts only after a user action.
 
-**AKW-031 · Web/Desktop.** Reject older, unknown and revoked versions. Remember the most recent known revocation state locally. A missing or stale observation cannot establish new permissions.
+**AKW-031 · Web/Desktop.** Reject downgrades, same-image rewrites, unrecognized sources, explicit conflicts and withdrawn targets. Remember known withdrawals and replacement of published files. Do not infer incompatibility from the absence of a settings transfer rule.
 
 **Acceptance:** a revoked file cannot be installed. Offline status is not presented as a current revocation check.
 
 **AKW-032 · Web/Desktop.** Choose the single approved target internally. Do not accept custom images, paths or unchecked packages from the user or a client. Verify format, model, addresses, hashes and protected areas.
 
-**Acceptance** Reject changed bytes and missing compatibility before any destructive step.
+**Acceptance** Verify the measured source, approved target and exact package before any destructive step. An explicit device conflict stops installation. A settings incompatibility requires a visible reset warning.
 
 **AKW-033 · Web/Desktop.** All files needed for flashing are fully downloaded and checked before erase. No internet connection is needed to finish afterward. IHX, CODE, full ROM, and package hashes remain separate values; IHX is not presented as a ready ROM.
 
@@ -120,9 +120,9 @@ The active scope is the single [beta.6 release](https://github.com/dvino/ak820/r
 
 **Acceptance** Stop on backup or read failure. Never discard or silently truncate incompatible data. Preserve private files from previous versions without accepting them.
 
-**AKW-042 · Web/Desktop.** An eligible update automatically backs up, transfers and verifies compatible settings. Refuse an unavailable transfer before erase. There is no manual plan or fallback to factory defaults on failure.
+**AKW-042 · Web/Desktop.** Back up and verify the keyboard before an update. Keep settings only for a supported, explicit source-to-target pair. Otherwise use the new release defaults and show the reason before the user clicks Update and again at confirmation. A failed transfer must stop the update.
 
-**Acceptance:** a restoration failure is shown separately from the firmware result; the original backup remains available.
+**Acceptance** Distinguish no backward compatibility, unknown compatibility and unsupported transfer. Never switch from promised retention to reset on error. Keep the private copy and verify the resulting image including settings.
 
 **AKW-043 · Web.** Before the first installation from OEM firmware, the site attempts to read, check, and save the factory image locally in the browser and as a separate file. Saving this backup is optional for installation. If it is missing, a warning that return to stock firmware will not be possible is shown before selection and again at confirmation. Updates do not overwrite this backup, and deleting it requires separate confirmation and an offer to download the file.
 
@@ -164,7 +164,7 @@ Development trials may cover a subset of platforms. Record each tested OS, archi
 
 **Acceptance:** record minimum supported OS versions, Linux package/runtime dependencies and X11/Wayland limits before release. Build, USB connection, memory use, startup speed, and required features are confirmed separately for each OS/CPU pair; a build on one target does not confirm another. A CI runner label alone does not define OS compatibility.
 
-**AKW-061 · Desktop.** Application updates are offered separately and started only by the user; they do not start firmware flashing and preserve helper settings. If new firmware needs a newer configurator, offer the application update first. A compatible bundled firmware remains available offline.
+**AKW-061 · Desktop.** Offer application updates separately. Only the user starts them. They preserve helper settings and never start a keyboard update. Offer to update the application first when required. An eligible bundled keyboard update remains available offline unless a withdrawal or replacement is known.
 
 **Acceptance:** an application update sends no commands to the keyboard.
 

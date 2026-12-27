@@ -50,6 +50,7 @@ pub(crate) fn read_symbols(text: &str) -> BackupResult<Symbols> {
             name,
             "_keymaps"
                 | "_encoder_map"
+                | "_ak820_leader_default_marker"
                 | "_ak820_default_classes"
                 | "_ak820_default_offsets"
                 | "_ak820_default_payload"
@@ -463,6 +464,101 @@ pub(crate) fn pack_candidate_from_project_for_image(
         nvm,
         mode,
         image,
+    )
+}
+
+/// The current wired protocol supports permanent AKV1 packages and schema 03.
+/// Reading the source header is separate from interpreting its user settings.
+/// An incompatible source is never decoded as the new editor profile.
+pub(crate) fn verify_update_source(rom: &[u8], code: &str) -> BackupResult<()> {
+    need(rom.len() == 65536, "Incomplete keyboard snapshot")?;
+    let mut protected = Sha256::new();
+    protected.update(&rom[..0x27c0]);
+    protected.update(&rom[APP_END..]);
+    need(
+        format!("{:x}", protected.finalize()) == PROTECTED_SHA
+            && rom[0x27c0..0x27c4] == [0xaa, 0x55, 0x33, 0xcc],
+        "Different USB hardware or permanent boot marker",
+    )?;
+    let manifest = crate::ak820::parse_manifest(&rom[MANIFEST..APP_END])
+        .map_err(|_| "Invalid permanent application manifest")?;
+    let measured = Sha256::digest(&rom[APP_START..CODE_END]);
+    need(
+        manifest.schema == crate::ak820_typed_storage::SCHEMA
+            && manifest.code_sha256[..] == measured[..]
+            && format!("{measured:x}") == code,
+        "Installed image differs from the release",
+    )?;
+    need(
+        rom[0xef40..MANIFEST].iter().all(|&b| b == 0),
+        "Pending storage journal",
+    )?;
+    let nvm = &rom[CODE_END..NVM_END];
+    crate::ak820_settings_model::validate_nvm_structure(nvm, manifest.schema)?
+        .validate_macros(nvm)?;
+    Ok(())
+}
+
+/// Materialize the linked keymap and encoders. A blank keymap is not a usable
+/// factory layout. The v3 Leader delay must agree with the linked marker.
+pub(crate) fn update_defaults(
+    ihx: &str,
+    symbols: &Symbols,
+    leader_ms: u16,
+) -> BackupResult<Vec<u8>> {
+    let code = read_ihex(ihx)?;
+    let marker = symbol(symbols, "_ak820_leader_default_marker")?;
+    let data = bytes(&code, marker, 6)?;
+    need(
+        &data[..4] == b"AKL\x01"
+            && data[4..] == leader_ms.to_le_bytes()
+            && symbols.iter().all(|(name, addr)| {
+                name == "_ak820_leader_default_marker" || !(marker..marker + 6).contains(addr)
+            }),
+        "Leader default differs from the linked image",
+    )?;
+    let mut nvm = default_nvm(ihx, symbols)?;
+    let mut settings = crate::ak820_current::decode_settings(&[0; 24])?;
+    settings.set(23, leader_ms)?;
+    nvm[0x6a8..0x6c0].copy_from_slice(&settings.encode());
+    validate_nvm_for_image(&nvm, crate::ak820::ImageContract::Beta6)?;
+    Ok(nvm)
+}
+
+pub(crate) fn pack_update(
+    source: &[u8],
+    from_code: &str,
+    ihx: &str,
+    symbols: &Symbols,
+    nvm: &[u8],
+    target_code: &str,
+) -> BackupResult<Vec<u8>> {
+    verify_update_source(source, from_code)?;
+    let data = read_ihex(ihx)?;
+    let payload = pack_core(
+        &data,
+        symbols,
+        source,
+        &source[0x2830..0x2887],
+        nvm,
+        EntryMode::Permanent,
+        crate::ak820_typed_storage::SCHEMA,
+    )?;
+    verify_update_payload(&payload, target_code)?;
+    Ok(payload)
+}
+
+pub(crate) fn verify_update_payload(payload: &[u8], code: &str) -> BackupResult<()> {
+    let mode = verify_payload_for_image(
+        payload,
+        crate::ak820_typed_storage::SCHEMA,
+        Some(crate::ak820::ImageContract::Beta6),
+    )?;
+    need(
+        mode == EntryMode::Permanent
+            && payload[MANIFEST - APP_START + 10..MANIFEST - APP_START + 12] == [0, 0]
+            && sha256(&payload[..CODE_END - APP_START]) == code,
+        "Permanent packed CODE differs from the exact published image",
     )
 }
 

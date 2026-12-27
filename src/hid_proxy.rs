@@ -465,15 +465,27 @@ impl HidProxy {
     ) -> Result<[u8; 32]> {
         let line = self.request(
             format!("{INSTALL_PREFIX}{}", serde_json::to_string(command)?),
-            Duration::from_secs(30),
+            if matches!(command, super::hid_ak820::WireCommand::Bind { .. }) {
+                // Initial independent package verification may include bounded
+                // network reads. No network is used after physical confirmation.
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(30)
+            },
         )?;
         let response: ProxyResponse = serde_json::from_str(&line)?;
+        if !response.ok {
+            bail!(response
+                .error
+                .unwrap_or_else(|| "Installer command failed".into()));
+        }
         let bytes = hex_to_bytes(
             response
                 .data
                 .as_deref()
                 .context("Missing installer reply")?,
         )?;
+        anyhow::ensure!(bytes.len() == 32, "Invalid installer reply length");
         let mut out = [0; 32];
         out.copy_from_slice(&bytes);
         Ok(out)
@@ -956,7 +968,7 @@ fn run_hid_proxy(device: Device, install_only: bool) -> Result<()> {
     } else {
         None
     };
-    let hid=Some(HidDevice::open_in_helper(&device)?);
+    let mut hid = Some(HidDevice::open_in_helper(&device)?);
     emit_response(&ProxyResponse {
         startup_failure: None,
         ok: true,
@@ -971,7 +983,7 @@ fn run_hid_proxy(device: Device, install_only: bool) -> Result<()> {
         // Keep the IOHIDManager guard INSIDE this helper for the entire local
         // operation. Parent Proxy calls explicitly do not acquire that lock.
         #[cfg(target_os = "macos")]
-        let _hid_lock = hid.as_ref().map(|h| h.macos_hid_operation_lock());
+        let _hid_lock = super::macos_hid_operation_lock();
         let result = if let Some(encoded) = line.strip_prefix(INSTALL_PREFIX) {
             (|| -> Result<Option<String>> {
                 #[cfg(test)]
@@ -982,7 +994,8 @@ fn run_hid_proxy(device: Device, install_only: bool) -> Result<()> {
                 #[cfg(not(test))]
                 {
                     if install.is_none() {
-                        install = Some(super::hid_ak820::InstallUsb::open(&device)?);
+                        let owner = hid.take().context("No active application owner")?;
+                        install = Some(super::hid_ak820::InstallUsb::open(&device, owner)?);
                     }
                     let command = serde_json::from_str(encoded)?;
                     let reply = install

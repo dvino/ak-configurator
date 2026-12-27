@@ -181,19 +181,19 @@ fn tools() -> Vec<Tool> {
             "Use the session ID and generation from a full read. Read unlock state or Direct palette. With control access, request physical unlock, lock, set the OS indicator, apply one typed edit or play lighting. Track with ak820_operation. Never retries or automatically restores. Use follow_layout for the enabled layout indicator alone or pass follow_layout=true to play.",
             false,
         ),
-        definition::<backend::maintenance::Request<backend::maintenance::Update>>(
+        definition::<backend::maintenance::UpdateRequest>(
             "ak820_update",
-            "Check or start the single approved keyboard update for a full session. Starting requires control access, local backup and a fresh physical hold. Poll ak820_operation. No raw image or version selection. The beta.6 candidate has no approved update.",
+            "Check the newest official release for this verified keyboard. Show the version, settings effect and reason before starting. Start requires control access, the returned offer_id and exact reset_settings value, a verified local copy and a fresh physical hold. Poll ak820_operation. No image, URL or target selection.",
             false,
         ),
         definition::<backend::maintenance::Request<backend::maintenance::Backup>>(
             "ak820_backup",
-            "Check, list or create private backups of the current keyboard. No paths or backup bytes. Creation requires approval for the exact build and is disabled on this candidate.",
+            "Check, list or create private backups of the current keyboard. No paths or backup bytes. Separate backup creation is disabled for beta.6.",
             false,
         ),
         definition::<backend::maintenance::Restore>(
             "ak820_restore",
-            "Check or restore a validated private backup by ID in a full control session. Only the exact same image is eligible. A fresh physical hold is required. Disabled on this candidate.",
+            "Check or restore a validated private backup by ID in a full control session. Only the exact same image is eligible. A fresh physical hold is required. Disabled for beta.6.",
             false,
         ),
         definition::<backend::maintenance::Help>(

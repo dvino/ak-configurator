@@ -28,6 +28,7 @@ impl EntropyApp {
     pub(super) fn service_navigation_busy(&self, ctx: &egui::Context) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let native_busy = self.ak820_install_runtime.owns_hid()
+            || self.ak820_install_runtime.has_result()
             || self.hid_user_action_busy()
             || !self.pending_layer_name_writes.is_empty()
             || self.pending_universal_geometry.is_some()
@@ -206,7 +207,13 @@ impl EntropyApp {
             tabs.settings_tab_hovered,
         );
         if self.main_menu_tab == MainMenuTab::Keyboard {
-            return false;
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.ak820_update_only() {
+                self.open_about_device_page();
+            }
+            if self.main_menu_tab == MainMenuTab::Keyboard {
+                return false;
+            }
         }
         let content = egui::Rect::from_min_max(
             viewport.min + egui::vec2(20.0, 52.0),
@@ -242,7 +249,10 @@ impl EntropyApp {
                 return false;
             }
         }
-        self.draw_settings_navigation_hint(ui, viewport.center().x, viewport.bottom(), false);
+        // An update-only connection has no layout to go back to.
+        if self.settings_tab != SettingsTab::AboutDevice {
+            self.draw_settings_navigation_hint(ui, viewport.center().x, viewport.bottom(), false);
+        }
         true
     }
 }

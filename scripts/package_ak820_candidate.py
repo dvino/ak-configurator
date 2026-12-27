@@ -35,6 +35,8 @@ DOCUMENTS = {
     "INSTALL.ru.md": "docs/ru/INSTALL.md",
     "DESKTOP.en.md": "docs/DESKTOP.md",
     "DESKTOP.ru.md": "docs/ru/DESKTOP.md",
+    "KEYBOARD-UPDATE.en.md": "docs/KEYBOARD-UPDATE.md",
+    "KEYBOARD-UPDATE.ru.md": "docs/ru/KEYBOARD-UPDATE.md",
     "CHANGELOG.en.md": "CHANGELOG.md",
     "CHANGELOG.ru.md": "docs/ru/CHANGELOG.md",
     "RGB-PLAN.en.md": "docs/RGB-PLAN.md",

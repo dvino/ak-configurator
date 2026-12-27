@@ -3,6 +3,12 @@
 AK Configurator changes are recorded here. The inherited Entropy release history
 is retained below. [Изменения на русском языке](docs/ru/CHANGELOG.md).
 
+## In development · keyboard updates
+
+- The app finds [keyboard updates](docs/KEYBOARD-UPDATE.md) automatically. All ten beta.5 variants can move to the single beta.6 build. The editor stays closed until a supported version is installed.
+- The update page shows the new version and whether settings will be kept. Beta.5 to beta.6 resets keyboard settings because the releases lack backward compatibility. A local copy is verified before confirmation.
+- MCP uses the same checks and the same three-second hold of Esc and left Ctrl. The app never installs an update automatically.
+
 ## 0.1.0-beta.1 · first desktop beta
 
 [Download](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) for Windows, Linux or macOS on x86_64 or ARM64. Windows includes a per-user installer and a portable ZIP. [Installation](docs/INSTALL.md) covers checksums and signing limits.

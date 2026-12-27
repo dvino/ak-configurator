@@ -187,13 +187,32 @@ mod tests {
 
 // A trace is local to the worker thread. Data bytes are classified and then
 // discarded, including for commands that can contain private macro material.
-thread_local! {
-    static ACTIVITY: RefCell<Option<(crate::hid::ReadOnlyHidSession,u64)>> = const {RefCell::new(None)};
+#[derive(Clone, Copy, Default)]
+pub(super) struct InstallActivity {
+    pub control_requests: u64,
+    pub handoff_requested: bool,
+    pub erase_requested: bool,
+    pub accepted_blocks: u32,
 }
-pub(super) struct ControlTrace(Option<(crate::hid::ReadOnlyHidSession, u64)>);
+
+struct Activity {
+    trace: crate::hid::ReadOnlyHidSession,
+    setters: u64,
+    install: InstallActivity,
+}
+thread_local! {
+    static ACTIVITY: RefCell<Option<Activity>> = const {RefCell::new(None)};
+}
+pub(super) struct ControlTrace(Option<Activity>);
 impl ControlTrace {
     pub(super) fn new(recorder: crate::hid::ReadOnlyHidSession) -> Self {
-        Self(ACTIVITY.with(|c| c.replace(Some((recorder, 0)))))
+        Self(ACTIVITY.with(|c| {
+            c.replace(Some(Activity {
+                trace: recorder,
+                setters: 0,
+                install: InstallActivity::default(),
+            }))
+        }))
     }
 }
 impl Drop for ControlTrace {
@@ -206,14 +225,46 @@ pub(crate) fn tracing() -> bool {
 }
 pub(crate) fn record(data: &[u8], elapsed: Duration, ok: bool, write: bool) {
     ACTIVITY.with(|c| {
-        if let Some((trace, attempts)) = c.borrow_mut().as_mut() {
+        if let Some(activity) = c.borrow_mut().as_mut() {
             if write {
-                *attempts += 1;
+                activity.setters += 1;
             }
-            trace.trace_control_packet(data, elapsed, ok);
+            activity.trace.trace_control_packet(data, elapsed, ok);
         }
     })
 }
+// Count requests submitted to the exclusive helper, including failed
+// requests. Do not copy any block, ROM content, user binding or confirmation.
+// A request is not proof of a USB exchange or a successful write.
+pub(crate) fn record_install(command: &crate::hid::hid_ak820::WireCommand, ok: bool) {
+    use crate::hid::hid_ak820::WireCommand::*;
+    ACTIVITY.with(|c| {
+        let mut slot = c.borrow_mut();
+        let Some(activity) = slot.as_mut() else {
+            return;
+        };
+        let install = &mut activity.install;
+        match command {
+            Read { .. } | Bind { .. } | Reconnect => return,
+            Transition => install.handoff_requested = true,
+            Loader { command, .. } if *command == crate::ak820_loader::Command::Erase as u8 => {
+                install.erase_requested = true
+            }
+            Block { .. } if ok => install.accepted_blocks += 1,
+            _ => {}
+        }
+        install.control_requests += 1;
+    })
+}
+
+pub(super) fn install_activity() -> InstallActivity {
+    ACTIVITY.with(|c| c.borrow().as_ref().map(|t| t.install).unwrap_or_default())
+}
+
 pub(super) fn attempts() -> u64 {
-    ACTIVITY.with(|c| c.borrow().as_ref().map_or(0, |t| t.1))
+    ACTIVITY.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map_or(0, |t| t.setters + t.install.control_requests)
+    })
 }

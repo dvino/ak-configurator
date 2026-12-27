@@ -1,4 +1,4 @@
-//! The native editor and MCP share one read-only candidate contract.
+//! The native editor and MCP share one read-only settings contract.
 //! An exact CODE match never authorizes backup, installation or saved changes.
 use crate::app::ak820_profile::{self as profiles, FixedLimits, KeycodeSource, MatrixProfile};
 use sha2::{Digest, Sha256};
@@ -33,7 +33,6 @@ pub(crate) const DEFINITION_SHA256: &str =
 pub(crate) const SAVED_WRITES_AUTHORIZED: bool = false;
 pub(crate) const BACKUP_AUTHORIZED: bool = false;
 pub(crate) const RESTORE_AUTHORIZED: bool = false;
-pub(crate) const FLASHING_AUTHORIZED: bool = false;
 pub(crate) const LEADER_TIMEOUT_MS: u16 = 300;
 /// Editor order. Classic Vial only discovers the first eight settings.
 pub(crate) const SETTING_IDS: &[u16] = &[1, 2, 3, 4, 6, 7, 18, 19, 22, 23];
@@ -161,11 +160,14 @@ fn setting_descriptions() -> Vec<serde_json::Value> {
 #[cfg(feature = "mcp")]
 pub(crate) fn catalog_resource() -> serde_json::Value {
     let limits = limits();
+    let approved = crate::ak820_update::bundled_identity().is_ok();
     serde_json::json!({
-        "release": RELEASE, "status": "candidate", "profile": "main", "modules": MODULES,
+        "release": RELEASE, "status": "beta", "profile": "main", "modules": MODULES,
         "hardware_validated": false, "settings_writes_authorized": SAVED_WRITES_AUTHORIZED,
-        "backup_authorized": BACKUP_AUTHORIZED, "flashing_authorized": FLASHING_AUTHORIZED,
-        "restore_authorized": RESTORE_AUTHORIZED, "release_approved": false,
+        "backup_authorized": BACKUP_AUTHORIZED, "flashing_authorized": approved,
+        "restore_authorized": RESTORE_AUTHORIZED, "release_approved": approved,
+        "authorization_scope": "published_target", "update_requires_check": true,
+        "update_requires_physical_confirmation": true,
         "ihx_sha256": IHX_SHA256, "packed_code_sha256": PACKED_CODE_SHA256,
         "settings_record_version": 3,
         "settings": setting_descriptions(),

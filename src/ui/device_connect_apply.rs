@@ -49,6 +49,7 @@ fn is_hid_open_failure(error: &str) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum ConnectTaskChannelState {
+    UpdateOnly(Box<crate::hid::HidDevice>),
     Empty,
     Progress(String),
     Done(Box<Result<ConnectResult, String>>),
@@ -65,6 +66,9 @@ fn drain_connect_task_messages(rx: &mpsc::Receiver<ConnectTaskMessage>) -> Conne
             Ok(ConnectTaskMessage::Progress(message)) => latest_progress = Some(message),
             Ok(ConnectTaskMessage::Done(result)) => {
                 return ConnectTaskChannelState::Done(result);
+            }
+            Ok(ConnectTaskMessage::UpdateOnly(hid)) => {
+                return ConnectTaskChannelState::UpdateOnly(hid)
             }
             Ok(ConnectTaskMessage::LeaseBusy) => return ConnectTaskChannelState::LeaseBusy,
             Ok(ConnectTaskMessage::OpenFailed(error)) => {
@@ -1486,7 +1490,9 @@ impl EntropyApp {
                     drop(result);
                     false
                 }
-                ConnectTaskChannelState::Disconnected => false,
+                ConnectTaskChannelState::Disconnected | ConnectTaskChannelState::UpdateOnly(_) => {
+                    false
+                }
                 ConnectTaskChannelState::LeaseBusy => false,
                 ConnectTaskChannelState::OpenFailed(_) => false,
                 ConnectTaskChannelState::Progress(_) | ConnectTaskChannelState::Empty => true,
@@ -1540,6 +1546,10 @@ impl EntropyApp {
             }
         }
 
+        enum Connected {
+            Editor(ConnectResult),
+            UpdateOnly(Box<crate::hid::HidDevice>),
+        }
         let (result, startup_failure, reconnect, obsolete, request) = match &mut self.connect_state {
             ConnectState::Loading {
                 device,
@@ -1571,7 +1581,8 @@ impl EntropyApp {
                         ctx.request_repaint_after(CONNECT_POLL_INTERVAL);
                         return;
                     }
-                    ConnectTaskChannelState::Done(result) => *result,
+                    ConnectTaskChannelState::Done(result) => (*result).map(Connected::Editor),
+                    ConnectTaskChannelState::UpdateOnly(hid) => Ok(Connected::UpdateOnly(hid)),
                     ConnectTaskChannelState::LeaseBusy => {
                         startup_failure = Some(ConnectionFailure::LeaseBusy);
                         Err(
@@ -1621,7 +1632,35 @@ impl EntropyApp {
             return;
         }
 
-        match result.and_then(ConnectResult::require_live_transport) {
+        let result = match result {
+            Ok(Connected::UpdateOnly(hid)) => {
+                let bound = self
+                    .selected_device
+                    .and_then(|i| self.device_manager.devices().get(i));
+                if !hid.is_transport_available()
+                    || !hid
+                        .ak820_update_source()
+                        .is_some_and(|s| !s.editor_compatible)
+                    || !bound.is_some_and(|dev| dev.is_ak820() && hid.is_bound_to(dev))
+                {
+                    self.show_connection_failure("Keyboard changed during verification".into());
+                    return;
+                }
+                self.connection_generation = self.connection_generation.wrapping_add(1);
+                self.connection_failure = None;
+                self.layout = None;
+                self.shared_hid_output = None;
+                self.ak820_connected_image = None;
+                self.keycode_picker.ak820_profile = false;
+                self.hid_device = Some((*hid).into());
+                self.status_msg.clear();
+                self.open_about_device_page();
+                return;
+            }
+            Ok(Connected::Editor(result)) => result.require_live_transport(),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(mut r) => {
                 self.complete_indicator_reread(&request, r.hid_device.as_ref());
                 if let Some(reconnect) = reconnect.as_ref().filter(|_| self.layout.is_some()) {

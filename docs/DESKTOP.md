@@ -41,7 +41,7 @@ The Combo interval and the tap or hold threshold accept 0–10,000 ms. Zero leav
 
 On Linux, choose **Set up access** if offered on the welcome screen or under **Config → App settings → AK820 USB access**. Approve the one-time setup as an administrator. The app checks its udev rule. If setup fails, follow the message on the welcome screen or hover over the USB access row. The demo needs no USB permissions. For Flatpak, configure USB access on the host. The setup button is unavailable in the sandbox.
 
-Plug the wired AK820 into USB. Select it if the app lists more than one device. **Layout → About the keyboard** shows the checked version. The app expects the [beta.6 release image](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). A model name or version string alone cannot unlock an unknown image. The connected editor shows read-only settings for this build. An unavailable action cannot be enabled by opening a local project.
+Plug the wired AK820 into USB. Select it if the app lists more than one device. **Layout → About the keyboard** shows the checked version. The published 0.1.0-beta.1 expects the [beta.6 release image](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). A model name or version string alone cannot unlock an unknown image. The connected editor shows read-only settings for this build. An unavailable action cannot be enabled by opening a local project.
 
 When prompted, hold Esc and left Ctrl together for three seconds. Release either key to restart the countdown. To cancel, click **Stop waiting**. The app allows 15 seconds. When you cancel or time runs out, the app ends the wait it started and checks that the keyboard is locked. If the check fails, the lock state is unknown.
 
@@ -61,9 +61,15 @@ Open **Config → RGB** for [built-in effects, scenes, apps, music and OpenRGB](
 
 ## Updating the keyboard
 
-An eligible release adds **Update** to **About the keyboard**. Click once. Wait for the prompt, then hold Esc and left Ctrl together for three seconds. The countdown comes from the keyboard. Release either key early and the countdown starts over. Keep the keyboard connected through verification. An earlier unlock does not confirm the update. Cancellation ends when the app hands control to the loader.
+The published **0.1.0-beta.1** does not install keyboard updates. The following steps apply to **desktop-dev**.
 
-There is currently no approved transition. Device backup, restore, reset, installation and persistent settings writes are unavailable. If a read times out, storage fails or readback differs, stop and check the reported cause. Do not retry blindly or reset the keyboard. [Verification status](STATUS.md) distinguishes offline checks from physical behavior.
+1. Connect the keyboard. With beta.5 the update page opens automatically. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
+2. Click **Update** once. The app stops playback, checks the files and saves a private copy. If the copy cannot be verified, the update stops.
+3. Wait for the prompt. Hold Esc and left Ctrl together for three seconds. The keyboard reports the countdown. Releasing either key early restarts it. Keep the keyboard connected through verification.
+
+**Beta.5 → beta.6 resets keyboard settings because there is no backward compatibility.** Computer preferences, the input language indicator settings and local projects stay in place. See [keyboard updates](KEYBOARD-UPDATE.md) for future versions, offline use and cancellation.
+
+If a read times out, storage fails or readback differs, check the reported cause. Avoid a blind retry or reset. [Verification status](STATUS.md) distinguishes offline checks from physical behavior.
 
 ## Update the app
 

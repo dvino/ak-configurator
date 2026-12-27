@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Device maintenance has no file-path, image, target, or raw command inputs.
-//! The existing owner and the compiled release policy are the only authorities.
+//! Check returns one exact offer. Start echoes its effect and cannot select files.
 use super::{envelope, Backend, Engine, Shared};
 use crate::ak820::ImageContract;
 use crate::ak820_backup_files as files;
 use crate::ak820_current as current;
 use crate::ak820_install_executor::{self as executor, HANDOFF};
-use crate::ak820_update::{self, Availability, Failure};
+use crate::ak820_update::{self, Failure};
 use crate::app::ak820_profile::ProfileId;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Deserialize, JsonSchema)]
@@ -22,11 +23,26 @@ pub(crate) struct Request<A> {
     action: A,
 }
 
-#[derive(Clone, Copy, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Update {
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum UpdateRequest {
+    Check {
+        device_session_id: String,
+        session_generation: u64,
+    },
+    Start {
+        device_session_id: String,
+        session_generation: u64,
+        offer_id: String,
+        reset_settings: bool,
+    },
+}
+pub(super) enum Update {
     Check,
-    Start,
+    Start {
+        offer_id: String,
+        reset_settings: bool,
+    },
 }
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -69,12 +85,30 @@ pub(super) enum Action {
     Backup(Backup),
     Restore(Option<String>),
 }
-impl From<Request<Update>> for Request<Action> {
-    fn from(r: Request<Update>) -> Self {
-        Self {
-            device_session_id: r.device_session_id,
-            session_generation: r.session_generation,
-            action: Action::Update(r.action),
+impl From<UpdateRequest> for Request<Action> {
+    fn from(r: UpdateRequest) -> Self {
+        match r {
+            UpdateRequest::Check {
+                device_session_id,
+                session_generation,
+            } => Self {
+                device_session_id,
+                session_generation,
+                action: Action::Update(Update::Check),
+            },
+            UpdateRequest::Start {
+                device_session_id,
+                session_generation,
+                offer_id,
+                reset_settings,
+            } => Self {
+                device_session_id,
+                session_generation,
+                action: Action::Update(Update::Start {
+                    offer_id,
+                    reset_settings,
+                }),
+            },
         }
     }
 }
@@ -135,7 +169,7 @@ impl Backend {
 
     pub(super) async fn maintenance(&self, request: Request<Action>) -> Value {
         let stage = match &request.action {
-            Action::Update(Update::Start) => "updating",
+            Action::Update(Update::Start { .. }) => "updating",
             Action::Backup(Backup::Create) => "backing_up",
             Action::Restore(Some(_)) => "restoring",
             _ => return self.work(move |e, s| e.maintenance(s, request)).await,
@@ -228,11 +262,88 @@ fn check_cancel(s: &Shared) -> Result<(), Error> {
     }
 }
 
+/// This is the only bridge from a read-only check to a start. A new
+/// negative answer always clears the old offer, including on network errors.
+pub(super) fn publish_update(
+    slot: &mut Option<Arc<ak820_update::Offer>>,
+    source: &ak820_update::Source,
+    response: Result<Arc<ak820_update::Offer>, ak820_update::Issue>,
+) -> Value {
+    *slot = None;
+    let mut answer = json!({"available":response.is_ok(),"release":source.tag,"target":null,
+        "synthetic":false,"requires_control":true,"physical_confirmation":hold_instructions()});
+    match response {
+        Ok(offer) => {
+            answer["target"] = json!(offer.target());
+            answer["release_notes_url"] = json!(ak820_update::release_notes_url(offer.target()));
+            answer["offer_id"] = json!(offer.id());
+            answer["reset_settings"] = json!(offer.effect.reset());
+            answer["settings_reason"] = json!(offer.effect.code());
+            answer["message"] = json!(offer.effect.message(false));
+            answer["message_ru"] = json!(offer.effect.message(true));
+            answer["offline"] = json!(offer.offline);
+            answer["target_editor_supported"] = json!(offer.target_editable());
+            *slot = Some(offer);
+        }
+        Err(issue) => {
+            answer["reason"] = json!(issue.code());
+            answer["message"] = json!(issue.message(false));
+            answer["message_ru"] = json!(issue.message(true));
+        }
+    }
+    answer
+}
+
+pub(super) fn accept_update(
+    slot: &mut Option<Arc<ak820_update::Offer>>,
+    source: &ak820_update::Source,
+    offer_id: &str,
+    reset: bool,
+) -> Result<Arc<ak820_update::Offer>, Error> {
+    let offer = slot
+        .take()
+        .ok_or(("CHECK_REQUIRED", "Check the keyboard update first"))?;
+    if &offer.source != source || offer_id != offer.id() || reset != offer.effect.reset() {
+        return Err((
+            "OFFER_CHANGED",
+            "Check again and confirm the exact effect on settings",
+        ));
+    }
+    Ok(offer)
+}
+
+fn update_evidence(reply: &mut Value, activity: super::super::boundary::InstallActivity) {
+    let verified = reply["status"] == "ok" && activity.erase_requested;
+    let readback = if verified {
+        "verified"
+    } else if activity.erase_requested {
+        "unverified"
+    } else {
+        "not_requested"
+    };
+    reply["verification"]["full_rom_readback"] = json!(readback);
+    reply["verification"]["nvm_readback"] = json!(readback);
+    reply["verification"]["installer"] = json!({
+        "control_requests": activity.control_requests,
+        "handoff_requested": activity.handoff_requested,
+        "erase_requested": activity.erase_requested,
+        "accepted_blocks": activity.accepted_blocks,
+    });
+    if reply["error"].is_object() {
+        // Closing the old session is required even on an ordinary preflight
+        // cancellation. Only a failed handoff or later stage needs inspection.
+        reply["error"]["recovery_required"] = json!(activity.handoff_requested);
+    }
+}
+
 impl Engine {
-    fn maintenance(&mut self, s: &Shared, request: Request<Action>) -> Value {
-        let result = self
-            .require_session(&request.device_session_id, request.session_generation)
-            .and_then(|_| self.run_maintenance(s, &request.action));
+    pub(super) fn maintenance(&mut self, s: &Shared, request: Request<Action>) -> Value {
+        let ready = if matches!(request.action, Action::Update(_)) && !s.mock {
+            self.require_live_session(&request.device_session_id, request.session_generation)
+        } else {
+            self.require_session(&request.device_session_id, request.session_generation)
+        };
+        let result = ready.and_then(|_| self.run_maintenance(s, &request.action));
         let mut reply = match result {
             Ok(data) => envelope(s, "ok", data, None),
             Err(e) => envelope(
@@ -259,18 +370,87 @@ impl Engine {
         }
         if !s.mock {
             reply["verification"]["setters_sent"] = json!(super::super::boundary::attempts());
-            if matches!(request.action, Action::Update(Update::Start)) && self.stopped {
-                reply["verification"]["full_rom_readback"] = json!(if reply["status"] == "ok" {
-                    "verified"
-                } else {
-                    "unverified"
-                });
+            if matches!(request.action, Action::Update(Update::Start { .. })) {
+                update_evidence(&mut reply, super::super::boundary::install_activity());
             }
         }
         reply
     }
 
+    fn run_update(&mut self, s: &Shared, action: &Update) -> Result<Value, Error> {
+        if s.mock {
+            return match action {
+                Update::Check => Ok(
+                    json!({"available":false,"synthetic":true,"release":current::RELEASE,
+                    "target":null,"reason":"no_approved_operation","requires_control":true,
+                    "physical_confirmation":hold_instructions()}),
+                ),
+                _ => Err(NOT_AUTHORIZED),
+            };
+        }
+        let hid = self.hid.as_ref().ok_or(STOPPED)?;
+        let Some(source) = hid.ak820_update_source().filter(|_| {
+            hid.is_transport_available()
+                && self
+                    .keyboard
+                    .device
+                    .as_ref()
+                    .is_some_and(|dev| hid.is_bound_to(dev))
+        }) else {
+            self.stop_session(s);
+            return Err(STOPPED);
+        };
+        let Update::Start {
+            offer_id,
+            reset_settings,
+        } = action
+        else {
+            let response = ak820_update::check(&source, &s.cancel);
+            return Ok(publish_update(&mut self.update, &source, response));
+        };
+        if !s.control || !hid.ak820_update_control() {
+            return Err(("authorization_denied", "Control access is required"));
+        }
+        let offer = accept_update(&mut self.update, &source, offer_id, *reset_settings)?;
+        let root = crate::app::ak820_default_backup_folder().ok_or(UNAVAILABLE)?;
+        let observation = crate::app::read_release_observation()
+            .map_err(|_| {
+                (
+                    "RELEASE_UNAVAILABLE",
+                    "Could not check the local release status",
+                )
+            })?
+            .unwrap_or_default();
+        check_cancel(s)?;
+        // Playback cannot run alongside this worker. Retire its last
+        // restore token without sending another lighting command.
+        self.keyboard.stream = None;
+        let result = ak820_update::run(
+            hid,
+            &offer,
+            &root,
+            &observation,
+            &s.cancel,
+            &s.progress,
+            &s.hold,
+        );
+        self.stop_session(s);
+        match result {
+            Ok(()) => Ok(
+                json!({"version":offer.target(),"settings":if offer.effect.reset(){"reset"}else{"preserved"},
+                "reset_settings":offer.effect.reset(),"settings_reason":offer.effect.code(),"session":"stopped"}),
+            ),
+            Err(Failure::Cancelled) => Err(CANCELLED),
+            Err(Failure::Timeout) => Err(("TIMEOUT", Failure::Timeout.message(false))),
+            Err(Failure::Release(issue)) => Err(("OFFER_CHANGED", issue.message(false))),
+            Err(failure) => Err(("UPDATE_STOPPED", failure.message(false))),
+        }
+    }
+
     fn run_maintenance(&mut self, s: &Shared, action: &Action) -> Result<Value, Error> {
+        if let Action::Update(action) = action {
+            return self.run_update(s, action);
+        }
         let image = ImageContract::Beta6;
         if !s.mock
             && !self.hid.as_ref().is_some_and(|hid| {
@@ -288,37 +468,18 @@ impl Engine {
         }
         let backup = image.backup_authorized() && !s.mock;
         let restore = backup && current::RESTORE_AUTHORIZED && current::SAVED_WRITES_AUTHORIZED;
-        let mut observation = crate::ak820_release::ReleaseObservation::default();
-        if matches!(action, Action::Update(_)) && !s.mock {
-            observation = crate::app::read_release_observation()
-                .map_err(|_| {
-                    (
-                        "RELEASE_UNAVAILABLE",
-                        "Could not check the local release status",
-                    )
-                })?
-                .unwrap_or_default();
-        }
-        let availability = ak820_update::availability(Some(image), &observation);
-        let target = match availability {
-            Availability::Available(version) if !s.mock => Some(version),
-            _ => None,
-        };
         let available = match action {
-            Action::Update(_) => target.is_some(),
+            Action::Update(_) => unreachable!(),
             Action::Backup(_) => backup,
             Action::Restore(_) => restore,
         };
         if matches!(
             action,
-            Action::Update(Update::Check) | Action::Backup(Backup::Check) | Action::Restore(None)
+            Action::Backup(Backup::Check) | Action::Restore(None)
         ) {
             let mut state = json!({"available":available,"release":current::RELEASE,"synthetic":s.mock,
                 "requires_control":!matches!(action,Action::Backup(_)),
-                "reason":if available {None}else if availability==Availability::Withdrawn && matches!(action,Action::Update(_)){Some("withdrawn")}else{Some("no_approved_operation")}});
-            if matches!(action, Action::Update(_)) {
-                state["target"] = json!(target)
-            }
+                "reason":if available {None}else{Some("no_approved_operation")}});
             if !matches!(action, Action::Backup(_)) {
                 state["physical_confirmation"] = hold_instructions()
             }
@@ -346,16 +507,6 @@ impl Engine {
         }
         check_cancel(s)?;
         let hid = self.hid.as_ref().ok_or(STOPPED)?;
-        if let Action::Update(Update::Start) = action {
-            let result =
-                ak820_update::run(hid, &root, &observation, &s.cancel, &s.progress, &s.hold);
-            self.stop_session(s);
-            return match result {
-                Ok(()) => Ok(json!({"version":target,"settings":"verified","session":"stopped"})),
-                Err(Failure::Cancelled) => Err(CANCELLED),
-                Err(failure) => Err(("UPDATE_STOPPED", failure.message(false))),
-            };
-        }
         let source = if let Action::Restore(Some(id)) = action {
             if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return Err(("INVALID_ARGUMENT", "Use the exact backup ID"));
@@ -427,5 +578,83 @@ impl Engine {
         )
         .map_err(|_| UNAVAILABLE)?;
         Ok(json!({"backup_id":archive.manifest_sha256}))
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::super::super::boundary;
+    use super::*;
+    use crate::hid::hid_ak820::WireCommand;
+
+    #[test]
+    fn closing_a_session_is_not_itself_a_recovery_event_and_blocks_stay_private() {
+        let _scope = boundary::ControlTrace::new(crate::hid::ReadOnlyHidSession::default());
+        let reply = |ok: bool| {
+            let mut r = if ok {
+                json!({"status":"ok","error":null})
+            } else {
+                json!({"status":"failed","error":{"recovery_required":true}})
+            };
+            update_evidence(&mut r, boundary::install_activity());
+            r
+        };
+        boundary::record_install(
+            &WireCommand::Read {
+                address: 0,
+                count: 24,
+            },
+            true,
+        );
+        boundary::record_install(
+            &WireCommand::Bind {
+                id: "hidden".into(),
+                confirmation: "hidden".into(),
+            },
+            true,
+        );
+        assert_eq!(boundary::attempts(), 0);
+        for command in [
+            WireCommand::Lock,
+            WireCommand::StartHold,
+            WireCommand::PollHold,
+            WireCommand::CancelHold,
+        ] {
+            boundary::record_install(&command, true);
+        }
+        let cancelled = reply(false);
+        assert_eq!(cancelled["error"]["recovery_required"], false);
+        assert_eq!(
+            cancelled["verification"]["full_rom_readback"],
+            "not_requested"
+        );
+        assert_eq!(boundary::attempts(), 4);
+        boundary::record_install(&WireCommand::Transition, true);
+        assert_eq!(reply(false)["error"]["recovery_required"], true);
+        boundary::record_install(
+            &WireCommand::Loader {
+                command: 2,
+                checksum: 0,
+            },
+            true,
+        );
+        let block = WireCommand::Block {
+            bytes: vec![0xa5; 64],
+        };
+        boundary::record_install(&block, true);
+        boundary::record_install(&block, false);
+        let failed = reply(false);
+        assert_eq!(failed["verification"]["full_rom_readback"], "unverified");
+        assert_eq!(failed["verification"]["installer"]["accepted_blocks"], 1);
+        assert_eq!(failed["verification"]["installer"]["control_requests"], 8);
+        assert!(!failed.to_string().contains("hidden"));
+        assert!(!failed.to_string().contains("165,165"));
+        assert_eq!(reply(true)["verification"]["nvm_readback"], "verified");
+        {
+            let _other = boundary::ControlTrace::new(crate::hid::ReadOnlyHidSession::default());
+            assert_eq!(boundary::attempts(), 0);
+            assert!(!boundary::install_activity().handoff_requested);
+        }
+        assert_eq!(boundary::attempts(), 8);
     }
 }

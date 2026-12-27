@@ -665,6 +665,9 @@ fn is_trusted_release_url(url: &str) -> bool {
         return false;
     };
     match segments.collect::<Vec<_>>().as_slice() {
+        ["dvino", "ak820", "releases", "tag", tag] => {
+            crate::ak820_update::release_notes_url(tag).as_deref() == Some(url.as_str())
+        }
         ["dvino", "ak-configurator", "releases", "tag", tag]
         | ["ergohaven", "rmk", "releases", "tag", tag] => !tag.is_empty(),
         ["dvino", "ak-configurator", "releases", "download", tag, asset]
@@ -1233,8 +1236,9 @@ mod tests {
     }
 
     #[test]
-    fn trusts_ak_configurator_and_rmk_release_urls() {
+    fn trusts_ak_configurator_and_rmk_releases_and_keyboard_notes() {
         for url in [
+            "https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6",
             "https://github.com/dvino/ak-configurator/releases/tag/v0.3.0",
             "https://github.com/dvino/ak-configurator/releases/download/v0.3.0/ak-configurator-0.3.0-windows-x86_64.zip",
             "https://github.com/ergohaven/rmk/releases/tag/v0.1.6",
@@ -1304,6 +1308,9 @@ mod tests {
     #[test]
     fn rejects_untrusted_update_urls() {
         for url in [
+            "https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6?ref=test",
+            "https://github.com/dvino/ak820/releases/tag/draft",
+            "https://github.com/dvino/ak820/releases/download/v0.6.0-beta.6/update.exe",
             "http://github.com/ergohaven/entropy/releases/tag/v0.3.0",
             "https://github.com.evil.invalid/ergohaven/entropy/releases/tag/v0.3.0",
             "https://github.com/ergohaven/another-repo/releases/tag/v0.3.0",

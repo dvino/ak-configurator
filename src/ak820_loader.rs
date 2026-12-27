@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! OEM loader wire codec, ported from dvino/ak820 util/ak820_tool.py at
-//! bef20f89d3da01d770767919bc7c8fc3c3a1a808. No USB adapter is implemented.
+//! bef20f89d3da01d770767919bc7c8fc3c3a1a808. USB lives in the HID helper.
 //! The fixed application window is the only representable write request.
 use crate::ak820_image_pack::{APP_END, APP_START};
 use crate::ak820_settings_backup::BackupResult;
 use std::time::Duration;
 
 pub(crate) const BLOCK_SIZE: usize = 64;
+pub(crate) const BLOCK_COUNT: usize = (APP_END - APP_START) / BLOCK_SIZE;
+const _: () = assert!(APP_END - APP_START == BLOCK_SIZE * BLOCK_COUNT && BLOCK_COUNT == 799);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
     Identity = 1,
@@ -23,8 +25,7 @@ pub(crate) fn command_report(command: Command, checksum: u32) -> [u8; 65] {
     match command {
         Command::Begin => {
             report[5..9].copy_from_slice(&(APP_START as u32).to_le_bytes());
-            report[9..13]
-                .copy_from_slice(&(((APP_END - APP_START) / BLOCK_SIZE) as u32).to_le_bytes());
+            report[9..13].copy_from_slice(&(BLOCK_COUNT as u32).to_le_bytes());
         }
         Command::Checksum => report[9..13].copy_from_slice(&checksum.to_le_bytes()),
         _ => {}

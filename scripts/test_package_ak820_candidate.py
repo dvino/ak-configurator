@@ -156,6 +156,11 @@ class CandidateTests(unittest.TestCase):
                     self.assertIn(f"(BUILD.{language}.md)".encode(), contents[f"MCP.{language}.md"])
                     self.assertIn(f"(MCP.{language}.md)".encode(), contents[f"BUILD.{language}.md"])
                 self.assertIn(b"(INSTALL.en.md)", contents["DESKTOP.en.md"])
+                for language in ("en", "ru"):
+                    guide = f"KEYBOARD-UPDATE.{language}.md"
+                    self.assertIn(guide, contents)
+                    self.assertIn(f"({guide})".encode(), contents[f"DESKTOP.{language}.md"])
+                    self.assertIn(f"(MCP.{language}.md)".encode(), contents[guide])
                 self.assertIn(b"(INSTALL.ru.md)", contents["DESKTOP.ru.md"])
                 self.assertIn(b"(audio-sources/REBUILD.md)", contents["THIRD-PARTY-AUDIO.en.md"])
                 manifest = json.loads(contents["manifest.json"])
@@ -163,7 +168,12 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(manifest["audio_helper"]["path"], "audio/cava")
                 self.assertEqual(manifest["firmware_release"], "v0.6.0-beta.6")
                 provenance = json.loads(contents["firmware-provenance.json"])
-                self.assertFalse(provenance["installable"])
+                self.assertEqual(provenance["format"], "ak-configurator-firmware-provenance-2")
+                self.assertFalse(provenance["editor_grants_installation"])
+                update = provenance["embedded_update"]
+                self.assertTrue(update["requires_physical_hold"] and update["requires_device_check"])
+                self.assertEqual(update["assets"]["firmware-bundle.zip"]["sha256"],
+                                 runtime_identity()["embedded_bundle_sha256"])
                 self.assertEqual(provenance["metadata_sha256"], hashlib.sha256(contents["offline/beta6-main.json"]).hexdigest())
                 self.assertFalse(any(name.startswith("offline/firmware-") for name in contents))
                 self.assertEqual(manifest["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())

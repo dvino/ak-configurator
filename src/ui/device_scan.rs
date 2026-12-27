@@ -625,7 +625,7 @@ impl EntropyApp {
                 if endpoint_was_reenumerated {
                     log::info!("USB HID endpoint was re-enumerated; reopening the device");
                     self.start_connect(idx);
-                } else if (self.layout.is_none()
+                } else if ((self.layout.is_none() && !self.ak820_update_only())
                     || (self.hid_device.is_none() && !self.hid_write_task_owner_active())
                     || self
                         .hid_device

@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pinned public release inputs and admission. No device authorization is
-//! implied: fresh per-operation confirmation belongs to the installer.
-use crate::ak820_image_pack::{default_nvm, read_symbols, EntryMode};
-use crate::ak820_settings_backup::{sha256, BackupResult};
+//! Persistent restrictions and archived release fixtures. Live keyboard
+//! discovery and installation are owned by ak820_update.
+#[cfg(test)]
+use crate::ak820_image_pack::EntryMode;
+use crate::ak820_image_pack::{default_nvm, read_symbols};
+#[cfg(test)]
+use crate::ak820_settings_backup::sha256;
+use crate::ak820_settings_backup::BackupResult;
 #[cfg(test)]
 use crate::app::ak820_profile as beta;
+#[cfg(test)]
 use crate::app::ak820_profile::ProfileId;
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +108,7 @@ impl ReleaseObservation {
         Some(at.with_timezone(&chrono::Utc).date_naive())
     }
 
-    fn blocks(&self, release: &str, catalog: &str) -> bool {
+    pub(crate) fn blocks(&self, release: &str, catalog: &str) -> bool {
         (self.release == release
             && self.catalog_sha256 == catalog
             && self.published
@@ -144,6 +149,7 @@ impl ReleaseObservation {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct ReleaseAdmission {
     profile: ProfileId,
@@ -152,76 +158,6 @@ pub(crate) struct ReleaseAdmission {
     metadata_sha256: &'static str,
     ihx_sha256: String,
     packed_code_sha256: String,
-}
-
-/// Every live update requires a reviewed, directed pair. Entries are compiled
-/// from the approved release, never from USB, user files or network metadata.
-/// The single beta.6 candidate has no approved successor or transfer path.
-struct ApprovedUpdate {
-    source: crate::ak820::ImageContract,
-    target: crate::ak820::ImageContract,
-    version: &'static str,
-    catalog_sha256: &'static str,
-    ihx: &'static str,
-    symbols: &'static str,
-}
-const APPROVED_UPDATES: &[ApprovedUpdate] = &[];
-
-pub(crate) fn transition_allowed(
-    from: crate::ak820::ImageContract,
-    to: crate::ak820::ImageContract,
-) -> bool {
-    from != to && ReleaseAdmission::update(from).is_ok_and(|entry| entry.image() == to)
-}
-
-impl ReleaseAdmission {
-    pub(crate) fn update(source: crate::ak820::ImageContract) -> BackupResult<Self> {
-        use crate::ak820::ImageContract;
-        if source != ImageContract::Beta6
-            || !source.backup_authorized()
-            || !crate::ak820_current::FLASHING_AUTHORIZED
-        {
-            return Err("No approved update for this keyboard".into());
-        }
-        let mut matches = APPROVED_UPDATES
-            .iter()
-            .filter(|entry| entry.source == source);
-        let entry = matches
-            .next()
-            .ok_or("No approved update for this keyboard")?;
-        if matches.next().is_some()
-            || entry.target == source
-            || entry.target.profile() != Some(ProfileId::Main)
-        {
-            return Err("No unique approved update".into());
-        }
-        let row = entry
-            .target
-            .matrix_profile()
-            .ok_or("Missing exact target")?;
-        let identity = row
-            .settings_identity
-            .as_ref()
-            .ok_or("Missing exact target settings")?;
-        if !row.release_approved
-            || !row.installable
-            || identity.ihx_sha256 != row.identity.ihx_sha256
-            || sha256(entry.ihx.as_bytes()) != identity.ihx_sha256
-            || sha256(entry.symbols.as_bytes()) != row.identity.map_sha256
-            || entry.catalog_sha256.len() != 64
-            || !entry.catalog_sha256.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return Err("Unapproved or inconsistent update metadata".into());
-        }
-        Ok(Self {
-            profile: ProfileId::Main,
-            image: entry.target,
-            version: entry.version,
-            metadata_sha256: entry.catalog_sha256,
-            ihx_sha256: identity.ihx_sha256.clone(),
-            packed_code_sha256: identity.code_sha256.clone(),
-        })
-    }
 }
 
 /// Historical, offline catalog fixtures are kept out of the shipped application.
@@ -464,6 +400,7 @@ impl ReleaseAdmission {
         })
     }
 }
+#[cfg(test)]
 impl ReleaseAdmission {
     pub(crate) fn image(&self) -> crate::ak820::ImageContract {
         self.image
@@ -513,19 +450,13 @@ impl ReleaseAdmission {
 }
 
 pub(crate) fn sources_for_image(
-    image: crate::ak820::ImageContract,
+    _image: crate::ak820::ImageContract,
 ) -> BackupResult<(&'static str, &'static str)> {
-    if let Some(release) = APPROVED_UPDATES
-        .iter()
-        .find(|r| r.target == image && transition_allowed(r.source, image))
-    {
-        return Ok((release.ihx, release.symbols));
-    }
     #[cfg(test)]
-    if image != crate::ak820::ImageContract::Beta6 {
-        return archived_sources(image);
+    if _image != crate::ak820::ImageContract::Beta6 {
+        return archived_sources(_image);
     }
-    Err("No approved public source for this image".into())
+    Err("This image is unavailable to the legacy restore path".into())
 }
 
 /// Only these immutable public linked sources are bundled. OEM reference bytes
@@ -671,6 +602,7 @@ pub(crate) fn bundled_payload(
 ) -> BackupResult<Vec<u8>> {
     bundled_payload_for_image(crate::ak820::ImageContract::Beta3(profile), recovery, nvm)
 }
+#[cfg(test)]
 pub(crate) fn bundled_payload_for_image(
     image: crate::ak820::ImageContract,
     recovery: &[u8],
@@ -701,6 +633,7 @@ pub(crate) fn bundled_payload_for_image(
 
 /// Prepare from an exact project capture; this neither creates an OEM backup
 /// nor replaces fresh-device and transaction checks by the installer.
+#[cfg(test)]
 pub(crate) fn bundled_payload_from_project(
     admission: &ReleaseAdmission,
     source: &[u8],

@@ -1,45 +1,71 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shared native and MCP entry point. Querying availability is pure and offline.
-use crate::ak820::ImageContract;
+//! Shared native and MCP entry point. Discovery is read-only. Installation
+//! requires the same measured source, exact offer and a new physical hold.
+mod cache;
+mod catalog;
+mod discovery;
+#[cfg(test)]
+#[path = "ak820_update/tests.rs"]
+mod discovery_tests;
+mod github;
+mod history;
+mod package;
+mod protocol;
 use crate::ak820_install_executor::{
     self as executor, InstallFirmwareOutcome, PreparedInstallation,
 };
-use crate::ak820_release::{ReleaseAdmission, ReleaseObservation};
+use crate::ak820_release::ReleaseObservation;
 use crate::hid::HidDevice;
+pub(crate) use catalog::Source;
+pub(crate) use discovery::{check, resolve_source, Issue, Offer, SettingsEffect};
+#[cfg(test)]
+pub(crate) use discovery_tests::test_successor;
+pub(crate) use package::Inputs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Availability {
-    Connect,
-    Unsupported,
-    NoUpdate,
-    Withdrawn,
-    Available(&'static str),
+/// Construct release notes locally. No URL from downloaded text or an MCP
+/// caller is forwarded to the browser.
+pub(crate) fn release_notes_url(tag: &str) -> Option<String> {
+    catalog::version(tag)?;
+    Some(format!("https://github.com/dvino/ak820/releases/tag/{tag}"))
 }
 
-pub(crate) fn availability(
-    image: Option<ImageContract>,
-    observation: &ReleaseObservation,
-) -> Availability {
-    match image {
-        None => Availability::Connect,
-        Some(ImageContract::Beta6) => {
-            let Ok(release) = ReleaseAdmission::update(ImageContract::Beta6) else {
-                return Availability::NoUpdate;
-            };
-            match release.with_observation(observation) {
-                Ok(release) => Availability::Available(release.version()),
-                Err(_) => Availability::Withdrawn,
-            }
-        }
-        #[cfg(test)]
-        Some(_) => Availability::Unsupported,
-    }
+/// Exercise the embedded package without any host setting, network, or HID.
+/// This reports public assets only. A matching source, its protected bytes
+/// and a physical hold still have to be checked at installation time.
+pub(crate) fn bundled_identity() -> Result<(&'static str, &'static str), String> {
+    use std::sync::OnceLock;
+    static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
+    CHECKED
+        .get_or_init(|| {
+            let source = catalog::first_previous();
+            let offer = discovery::bundled(&source, true).map_err(|_| "Invalid update metadata")?;
+            let inputs = Inputs::read(
+                &offer,
+                include_bytes!("../assets/ak820/beta6-firmware-bundle.zip"),
+            )
+            .map_err(|_| "Invalid bundled release")?;
+            let symbols = crate::ak820_image_pack::read_symbols(&inputs.map)?;
+            crate::ak820_image_pack::update_defaults(
+                &inputs.ihx,
+                &symbols,
+                offer.release.leader_ms,
+            )?;
+            Ok(())
+        })
+        .clone()?;
+    Ok((catalog::BASE_CATALOG, catalog::BASE_BUNDLE))
+}
+
+#[cfg(test)]
+pub(crate) fn test_bundled(source: &Source) -> Offer {
+    discovery::bundled(source, false).unwrap()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
+    Release(Issue),
     Unavailable,
     Connection,
     Folder,
@@ -48,13 +74,16 @@ pub(crate) enum Failure {
     Safety,
     Hold,
     Stopped,
+    Handoff,
     Unverified,
+    Timeout,
     Cancelled,
 }
 
 impl Failure {
     pub(crate) fn message(self, ru: bool) -> &'static str {
         let (en, russian) = match self {
+            Self::Release(issue) => return issue.message(ru),
             Self::Unavailable => (
                 "No approved update for this keyboard.",
                 "Для этой клавиатуры нет доступного обновления.",
@@ -72,8 +101,8 @@ impl Failure {
                 "Не удалось проверить настройки. Обновление остановлено.",
             ),
             Self::Preparation => (
-                "Could not preserve all settings. The update stopped.",
-                "Не удалось сохранить все настройки. Обновление остановлено.",
+                "Could not prepare and verify the update. Nothing was written.",
+                "Не удалось проверить обновление. В память клавиатуры ничего не записано.",
             ),
             Self::Safety => (
                 "Could not save and verify the backup. Check disk space.",
@@ -87,9 +116,17 @@ impl Failure {
                 "The update stopped before writing. Check the keyboard connection.",
                 "Обновление остановлено до записи. Проверьте подключение клавиатуры.",
             ),
+            Self::Handoff => (
+                "Bootloader connection failed before writing. Keep the backup and check the keyboard.",
+                "Связь с загрузчиком не установлена. Запись не началась. Сохраните копию и проверьте клавиатуру.",
+            ),
             Self::Unverified => (
                 "Could not verify the update. Keep the backup and check the keyboard.",
                 "Обновление не подтверждено. Сохраните копию и проверьте клавиатуру.",
+            ),
+            Self::Timeout => (
+                "Time ran out before installation. Release both keys.",
+                "Время ожидания истекло. Отпустите обе клавиши. Установка не началась.",
             ),
             Self::Cancelled => (
                 "Update cancelled before writing.",
@@ -104,19 +141,56 @@ impl Failure {
     }
 }
 
-fn admitted(
-    image: ImageContract,
+/// The helper owns the physical device. Rebuild the proposed bytes from its
+/// own snapshot before accepting any hold. The parent cannot upload a custom
+/// payload, choose an old tag or reuse an unlocked handle.
+#[cfg(not(test))]
+pub(crate) fn bind_helper(
+    rom: &[u8],
+    id: &str,
+    confirmation: &str,
+) -> Result<(Offer, PreparedInstallation), String> {
+    let cancel = AtomicBool::new(false);
+    let fetch = github::Client::new(&cancel);
+    let history = history::History::local().map_err(|_| "Cannot read release history")?;
+    let observation = crate::app::read_release_observation()?.unwrap_or_default();
+    let (offer, plan) = bind_snapshot(rom, id, confirmation, &fetch, &history, &observation)?;
+    offer.recheck().map_err(|_| "Update withdrawn")?;
+    Ok((offer, plan))
+}
+
+fn bind_snapshot(
+    rom: &[u8],
+    id: &str,
+    confirmation: &str,
+    fetch: &impl github::Fetch,
+    history: &history::History,
     observation: &ReleaseObservation,
-) -> Result<ReleaseAdmission, Failure> {
-    let release = ReleaseAdmission::update(image)
-        .and_then(|r| r.with_observation(observation))
-        .map_err(|_| Failure::Unavailable)?;
-    let persisted = crate::app::read_release_observation()
-        .map_err(|_| Failure::Unavailable)?
-        .unwrap_or_default();
-    release
-        .with_observation(&persisted)
-        .map_err(|_| Failure::Unavailable)
+) -> Result<(Offer, PreparedInstallation), String> {
+    if rom.len() != 65536 || !catalog::digest(id) || !catalog::digest(confirmation) {
+        return Err("Missing exact installation inputs".into());
+    }
+    let code = crate::ak820_settings_backup::sha256(&rom[0x2800..0xc700]);
+    crate::ak820_image_pack::verify_update_source(rom, &code)?;
+    let source = match Source::pinned(&code) {
+        Some(known) => known,
+        None => github::resolve(fetch, history, &code)
+            .map_err(|_| "Unrecognized installation source")?,
+    };
+    let offer = discovery::discover(&source, observation, fetch, history)
+        .map_err(|_| "Cannot verify published update")?;
+    if offer.id() != id {
+        return Err("Published update changed".into());
+    }
+    let inputs = offer.inputs(fetch).map_err(|_| "Invalid update files")?;
+    offer
+        .check(observation, history)
+        .map_err(|_| "Update withdrawn")?;
+    let plan = PreparedInstallation::prepare(rom.to_vec(), &inputs, &offer)?;
+    if plan.confirmation() != confirmation {
+        return Err("Confirmation differs".into());
+    }
+    Ok(((*offer).clone(), plan))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -256,6 +330,7 @@ fn countdown_only_reports_confirmed_device_samples_including_early_release() {
 
 pub(crate) fn run(
     hid: &HidDevice,
+    offer: &Offer,
     folder: &Path,
     observation: &ReleaseObservation,
     cancel: &AtomicBool,
@@ -267,59 +342,47 @@ pub(crate) fn run(
     let check = || {
         if cancelled() {
             Err(Failure::Cancelled)
+        } else if executor::expired() {
+            Err(Failure::Timeout)
         } else {
             Ok(())
         }
     };
     check()?;
-    let image = hid
-        .ak820_image()
-        .filter(|_| hid.ak820_editing_ready())
-        .ok_or(Failure::Connection)?;
-    let release = admitted(image, observation)?;
     if crate::isolated_runtime()
-        || !hid.ak820_control_session()
+        || !hid.ak820_update_control()
         || progress.load(Ordering::Acquire) != 0
     {
         return Err(Failure::Unavailable);
     }
-    crate::app::ensure_ak820_backup_folder(folder).map_err(|_| Failure::Folder)?;
-    check()?;
-    let capture = hid
-        .ak820_capture_backup(cancel, &AtomicU32::new(0))
-        .map_err(|error| {
-            if HidDevice::ak820_cancelled(&error) {
-                Failure::Cancelled
-            } else {
-                Failure::Capture
-            }
-        })?;
-    if capture.image() != image {
+    if hid.ak820_update_source().as_ref() != Some(&offer.source) {
         return Err(Failure::Connection);
     }
+    crate::app::ensure_ak820_backup_folder(folder).map_err(|_| Failure::Folder)?;
+    let inputs = offer.preflight(cancel, observation).map_err(|issue| {
+        if cancelled() {
+            Failure::Cancelled
+        } else {
+            Failure::Release(issue)
+        }
+    })?;
+    check()?;
+    let source = hid.ak820_install_snapshot(cancel).map_err(|error| {
+        if HidDevice::ak820_cancelled(&error) {
+            Failure::Cancelled
+        } else {
+            Failure::Capture
+        }
+    })?;
     check()?;
     let plan =
-        PreparedInstallation::prepare(&capture, &release).map_err(|_| Failure::Preparation)?;
-    let release = admitted(image, observation)?;
+        PreparedInstallation::prepare(source, &inputs, offer).map_err(|_| Failure::Preparation)?;
+    offer.recheck().map_err(Failure::Release)?;
     check()?;
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
-    let archive = folder.join(format!("ak820-settings-before-install-{stamp}"));
     let snapshot = folder.join(format!("ak820-install-before-{stamp}"));
     let result = hid
-        .ak820_execute_install(&plan, &release, cancel, progress, hold, |rom| {
-            if capture
-                .files()
-                .get("before-full-rom.bin")
-                .map(Vec::as_slice)
-                != Some(rom)
-            {
-                return Err("Settings snapshot changed".into());
-            }
-            crate::ak820_backup_files::publish_validated_archive(
-                &archive,
-                capture.profile(),
-                capture.files(),
-            )?;
+        .ak820_execute_install(&plan, offer, cancel, progress, hold, |rom| {
             crate::ak820_backup_files::publish_install_snapshot(&snapshot, rom, None)?;
             Ok(())
         })
@@ -331,12 +394,17 @@ pub(crate) fn run(
             }
         })?;
     match result.firmware {
-        InstallFirmwareOutcome::Verified if result.error.is_none() => Ok(()),
+        InstallFirmwareOutcome::Verified if result.error.is_none() => {
+            discovery::remember_verified(offer);
+            Ok(())
+        }
         InstallFirmwareOutcome::NotAttempted if result.hold_failed => Err(Failure::Hold),
-        InstallFirmwareOutcome::NotAttempted if cancelled() => Err(Failure::Cancelled),
+        InstallFirmwareOutcome::NotAttempted if result.cancelled => Err(Failure::Cancelled),
+        InstallFirmwareOutcome::NotAttempted if result.expired => Err(Failure::Timeout),
         InstallFirmwareOutcome::NotAttempted => Err(match progress.load(Ordering::Acquire) {
             5 => Failure::Safety,
             10 => Failure::Hold,
+            executor::HANDOFF => Failure::Handoff,
             _ => Failure::Stopped,
         }),
         _ => Err(Failure::Unverified),
@@ -346,7 +414,6 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::ak820_profile::ProfileId;
 
     #[test]
     fn stop_waits_for_a_valid_reply_and_beats_a_simultaneous_confirmation() {
@@ -432,44 +499,34 @@ mod tests {
     }
 
     #[test]
-    fn only_a_current_exact_image_can_be_queried_and_a_candidate_never_starts() {
+    fn an_offline_offer_alone_never_starts_or_grants_an_editor_session() {
         let observation = ReleaseObservation::default();
-        assert_eq!(availability(None, &observation), Availability::Connect);
-        for image in [
-            ImageContract::Beta6,
-            ImageContract::Beta5(ProfileId::Main),
-            ImageContract::Alpha3,
-        ] {
-            let (hid, log) = HidDevice::test_loaded_ak820_image(image);
+        let source =
+            Source::pinned("cd11665942abb5dc01b3bdce0c73b1520c6e106a9cb8d754b891b12171e4f784")
+                .unwrap();
+        let offer = test_bundled(&source);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        for cancelled in [true, false] {
+            let progress = AtomicU32::new(0);
             assert_eq!(
-                availability(Some(image), &observation),
-                if image == ImageContract::Beta6 {
-                    Availability::NoUpdate
+                run(
+                    &hid,
+                    &offer,
+                    Path::new("not-created"),
+                    &observation,
+                    &AtomicBool::new(cancelled),
+                    &progress,
+                    &HoldProgress::default()
+                ),
+                Err(if cancelled {
+                    Failure::Cancelled
                 } else {
-                    Availability::Unsupported
-                }
+                    Failure::Unavailable
+                })
             );
-            for cancelled in [true, false] {
-                let progress = AtomicU32::new(0);
-                assert_eq!(
-                    run(
-                        &hid,
-                        Path::new("not-created"),
-                        &observation,
-                        &AtomicBool::new(cancelled),
-                        &progress,
-                        &HoldProgress::default(),
-                    ),
-                    Err(if cancelled {
-                        Failure::Cancelled
-                    } else {
-                        Failure::Unavailable
-                    })
-                );
-                assert_eq!(progress.load(Ordering::Acquire), 0);
-                assert!(hid.ak820_editing_ready());
-                assert!(log.requests().is_empty());
-            }
+            assert_eq!(progress.load(Ordering::Acquire), 0);
+            assert!(hid.ak820_editing_ready());
+            assert!(log.requests().is_empty());
         }
     }
 }

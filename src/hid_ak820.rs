@@ -46,6 +46,9 @@ pub(crate) enum Ak820RgbStreamResult {
 
 #[derive(Default)]
 pub(super) struct Ak820Session {
+    // Measured release identity and editor ABI are distinct. A recognized
+    // update-only keyboard deliberately has no editor image or loaded state.
+    source: Option<crate::ak820_update::Source>,
     image: Option<ImageContract>,
     loaded: bool,
     failure: Option<String>,
@@ -54,6 +57,14 @@ pub(super) struct Ak820Session {
     scripted_setters: bool,
 }
 impl Ak820Session {
+    // When playback is stopped between frames, only this weakly scoped
+    // ownership marker is left. A live frame or restore still has a clone.
+    fn rgb_released(&self) -> bool {
+        self.rgb_owner
+            .as_ref()
+            .is_none_or(|owner| std::sync::Arc::strong_count(owner) == 1)
+    }
+
     fn permits_settings(&self) -> bool {
         // Only the in-memory recorder constructor can exercise the dormant
         // setter/readback machinery. Production has no fixture capability.
@@ -111,7 +122,10 @@ fn storage_ready(response: &[u8; MSG_LEN]) -> Result<()> {
         "AK820 storage failed or is busy; stop and read the device again"
     );
     ensure!(
-        response[5] <= 1 && response[17] <= 1 && response[22..].iter().all(|&b| b == 0),
+        response[5] <= 1
+            && response[11] <= 1
+            && response[17] <= 1
+            && response[22..].iter().all(|&b| b == 0),
         "AK820 storage status is malformed"
     );
     Ok(())
@@ -1148,6 +1162,36 @@ impl HidDevice {
             .and_then(|state| state.lock().unwrap_or_else(|e| e.into_inner()).image)
     }
 
+    pub(crate) fn ak820_update_source(&self) -> Option<crate::ak820_update::Source> {
+        let session = self
+            .ak820
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if session.failure.is_some() {
+            return None;
+        }
+        session.source.clone()
+    }
+
+    pub(crate) fn ak820_update_control(&self) -> bool {
+        self.read_only.is_none() && self.ak820_update_source().is_some()
+    }
+
+    pub(crate) fn ak820_install_snapshot(&self, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        ensure!(
+            self.ak820_update_control() && !crate::isolated_runtime(),
+            "Verified control session required"
+        );
+        let boundary = || capture_check_cancel(cancel);
+        boundary()?;
+        self.ak820_storage_check()?;
+        let rom = self.ak820_read_rom_checked(0, 65536, boundary)?;
+        boundary()?;
+        self.ak820_storage_check()?;
+        Ok(rom)
+    }
+
     pub(crate) fn ak820_control_session(&self) -> bool {
         self.read_only.is_none() && self.ak820_editing_ready()
     }
@@ -1270,7 +1314,7 @@ impl HidDevice {
         progress: impl Fn(&str) -> Result<(), String>,
     ) -> Result<()> {
         ensure!(self.ak820.is_some(), "Not an AK820 connection");
-        let image = self.ak820_identify_code(progress)?;
+        let source = self.ak820_identify_code(progress)?;
         // FD00 recognition precedes FD01; normal getters may flush an already
         // dirty firmware cache and are admitted only after a clean snapshot.
         self.ak820_storage_check()?;
@@ -1283,13 +1327,22 @@ impl HidDevice {
             "Unknown AK820 Vial identity"
         );
         self.ak820_storage_check()?;
-        self.ak820
+        self.ak820_set_source(source);
+        Ok(())
+    }
+
+    fn ak820_set_source(&self, source: crate::ak820_update::Source) {
+        let mut state = self
+            .ak820
             .as_ref()
             .unwrap()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .image = Some(image);
-        Ok(())
+            .unwrap_or_else(|e| e.into_inner());
+        if !source.editor_compatible {
+            state.loaded = false;
+        }
+        state.image = source.editor_compatible.then_some(ImageContract::Beta6);
+        state.source = Some(source);
     }
 
     /// Shared exact CODE recognition for GUI loading and headless diagnostics.
@@ -1297,7 +1350,7 @@ impl HidDevice {
     fn ak820_identify_code(
         &self,
         progress: impl Fn(&str) -> Result<(), String>,
-    ) -> Result<ImageContract> {
+    ) -> Result<crate::ak820_update::Source> {
         let manifest = self.ak820_read_rom_checked(0xEF80, 64, || {
             progress("Reading AK820 manifest").map_err(anyhow::Error::msg)
         })?;
@@ -1310,9 +1363,12 @@ impl HidDevice {
             .map(|b| format!("{b:02x}"))
             .collect();
         ensure!(
-            crate::ak820::contract_for_hash(parsed.schema, &expected).is_some(),
-            "Unsupported AK820 build. Connect the matching beta.6 keyboard."
+            parsed.schema == crate::ak820_typed_storage::SCHEMA,
+            "Unsupported AK820 update format"
         );
+        let source = crate::ak820_update::resolve_source(&expected).map_err(|issue| {
+            anyhow::anyhow!("AK820 release check failed. {}", issue.message(false))
+        })?;
         let mut hash = Sha256::new();
         for start in (0x2800..0xC700).step_by(27 * 32) {
             let message = format!(
@@ -1326,10 +1382,11 @@ impl HidDevice {
             )?);
         }
         let digest: [u8; 32] = hash.finalize().into();
-        let image = crate::ak820::identify_image(&manifest, &digest).context(
-            "AK820 CODE differs from the catalog or manifest; settings remain read-only",
-        )?;
-        Ok(image)
+        ensure!(
+            parsed.code_sha256 == digest && expected == source.code,
+            "AK820 CODE differs from the catalog or manifest; settings remain read-only"
+        );
+        Ok(source)
     }
 
     /// Read-only bootstrap. An unhealthy snapshot is returned for diagnosis,
@@ -1338,7 +1395,10 @@ impl HidDevice {
     pub(crate) fn ak820_diagnostic_bootstrap(
         &self,
         cancel: &AtomicBool,
-    ) -> Result<(ImageContract, crate::ak820_diagnostics::Status)> {
+    ) -> Result<(
+        crate::ak820_update::Source,
+        crate::ak820_diagnostics::Status,
+    )> {
         ensure!(self.ak820.is_some(), "Not an AK820 connection");
         ensure!(
             self.ak820_failure().is_none(),
@@ -1356,16 +1416,7 @@ impl HidDevice {
         };
         let result = (|| {
             let image = self.ak820_identify_code(|_| boundary())?;
-            ensure!(
-                matches!(image, ImageContract::Beta6),
-                "Diagnostic bootstrap requires an exact image with a reviewed FD01 contract"
-            );
-            self.ak820
-                .as_ref()
-                .unwrap()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .image = Some(image);
+            self.ak820_set_source(image.clone());
             boundary().map_err(anyhow::Error::msg)?;
             let status = self.ak820_diagnostic_status()?;
             if status.ensure_ready().is_err() {
@@ -1399,7 +1450,8 @@ impl HidDevice {
     #[cfg(any(feature = "mcp", test))]
     pub(crate) fn ak820_diagnostic_status(&self) -> Result<crate::ak820_diagnostics::Status> {
         ensure!(
-            matches!(self.ak820_image(), Some(ImageContract::Beta6)),
+            self.ak820_update_source().is_some()
+                || matches!(self.ak820_image(), Some(ImageContract::Beta6)),
             "FD01 diagnostics require an exact image with a reviewed contract"
         );
         ensure!(
@@ -1731,6 +1783,7 @@ impl HidDevice {
     pub(crate) fn test_ak820_device(ready: bool) -> (Self, super::TestHidRecorder) {
         let (mut hid, recorder) = Self::test_device();
         hid.ak820 = Some(Box::new(std::sync::Mutex::new(Ak820Session {
+            source: None,
             image: ready.then_some(ImageContract::Alpha3),
             loaded: ready,
             failure: None,
@@ -1781,9 +1834,17 @@ impl HidDevice {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_set_update_source(&self, source: crate::ak820_update::Source) {
+        self.ak820_set_source(source);
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_loaded_ak820_image(image: ImageContract) -> (Self, super::TestHidRecorder) {
         let (hid, recorder) = Self::test_ak820_device(true);
         hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(image);
+        if image == ImageContract::Beta6 {
+            hid.ak820_set_source(crate::ak820_update::Source::current());
+        }
         (hid, recorder)
     }
 
@@ -1801,10 +1862,25 @@ impl HidDevice {
 #[cfg(test)]
 #[path = "hid_ak820_tests.rs"]
 mod transaction_tests;
+#[cfg(test)]
+pub(crate) use transaction_tests::exercise_update_connection;
 
 #[cfg(test)]
 mod settings_write_policy_tests {
     use super::*;
+
+    #[test]
+    fn update_waits_for_rgb_token_but_a_stopped_scene_cannot_permanently_block_it() {
+        let (hid, log) = HidDevice::test_ak820_device(true);
+        let mut state = hid.ak820.as_ref().unwrap().lock().unwrap();
+        assert!(state.rgb_released());
+        let owner = std::sync::Arc::new(());
+        state.rgb_owner = Some(owner.clone());
+        assert!(!state.rgb_released());
+        drop(owner);
+        assert!(state.rgb_released());
+        assert!(log.requests().is_empty());
+    }
 
     #[test]
     fn beta5_stale_rgb_restore_never_sends_packets() {
@@ -2184,9 +2260,11 @@ mod restore_executor;
 
 #[path = "hid_ak820_install.rs"]
 mod install;
+#[cfg(test)]
+pub(crate) use install::exercise_install_wire;
 #[cfg(any(not(test), unix))]
 pub(crate) use install::usb_port;
 #[cfg(not(test))]
 pub(crate) use install::InstallUsb;
-#[cfg(not(test))]
+#[cfg(any(not(test), feature = "mcp"))]
 pub(crate) use install::WireCommand;

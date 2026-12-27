@@ -151,6 +151,17 @@ mod scoped_config_tests {
     }
 
     #[test]
+    fn first_headless_update_can_create_the_private_default_without_gui_settings() {
+        let _scope = ScopedTempConfig::new();
+        let dir = ak820_default_backup_folder().unwrap();
+        let parent = dir.parent().unwrap();
+        assert!(!parent.exists());
+        ensure_ak820_backup_folder(&dir).unwrap();
+        assert!(dir.is_dir());
+        assert!(!parent.join("app_settings.json").exists());
+    }
+
+    #[test]
     fn default_backup_directory_is_lazy_and_private_and_missing_custom_paths_stay_missing() {
         let _scope = ScopedTempConfig::new();
         let base = app_settings_path();
@@ -466,9 +477,16 @@ pub(crate) fn ensure_ak820_backup_folder(root: &std::path::Path) -> std::io::Res
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        // The application directory was created on startup. A missing parent
-        // is an error, as is a symlink posing as the backup directory.
-        if let Err(error) = builder.create(root) {
+        // A first headless update can precede GUI startup. Only the resolved
+        // default has application-owned parents that we may create here.
+        let parent = root
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing application directory"))?;
+        builder.recursive(true).create(parent)?;
+        if !fs::symlink_metadata(parent)?.is_dir() {
+            return Err(io::Error::other("Invalid application directory"));
+        }
+        if let Err(error) = builder.recursive(false).create(root) {
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(error);
             }

@@ -135,7 +135,10 @@ impl EntropyApp {
         let active_tab = match self.settings_tab {
             #[cfg(not(target_arch = "wasm32"))]
             SettingsTab::Backups | SettingsTab::OfflineProject | SettingsTab::AboutDevice
-                if self.main_menu_tab == MainMenuTab::Settings => MainMenuTab::Keyboard,
+                if self.main_menu_tab == MainMenuTab::Settings =>
+            {
+                MainMenuTab::Keyboard
+            }
             _ => self.main_menu_tab,
         };
         let mut tab_x = start_x;
@@ -146,17 +149,36 @@ impl EntropyApp {
             );
             tab_x += tab_widths[idx] + tab_gap;
             let resp = ui.allocate_rect(slot_rect, Sense::CLICK);
+            // Keep the Layout entry and its keyboard shortcut unchanged.
+            // Use the same accent dot as the About device menu item.
+            #[cfg(not(target_arch = "wasm32"))]
+            let show_update = *tab == MainMenuTab::Keyboard
+                && !(self.main_menu_tab == MainMenuTab::Settings
+                    && self.settings_tab == SettingsTab::AboutDevice)
+                && super::ak820_install::update_available(self);
+            #[cfg(target_arch = "wasm32")]
+            let show_update = false;
+            let hint = if show_update {
+                "notifications.firmware_title"
+            } else {
+                tooltip
+            };
             resp.widget_info(|| {
+                let name = if show_update {
+                    format!("{label} · {}", crate::i18n::tr_catalog(lang, hint))
+                } else {
+                    (*label).to_owned()
+                };
                 egui::WidgetInfo::selected(
                     egui::Role::Button,
                     ui.is_enabled(),
                     active_tab == *tab,
-                    *label,
+                    name,
                 )
             });
             if !suppress_tooltips && !self.top_dropdown_open(ctx) {
                 resp.clone()
-                    .on_hover_text(crate::i18n::tr_catalog(lang, tooltip));
+                    .on_hover_text(crate::i18n::tr_catalog(lang, hint));
             }
             if matches!(tab, MainMenuTab::Keyboard) {
                 device_tab_rect = Some(slot_rect);
@@ -202,13 +224,18 @@ impl EntropyApp {
                 Color32::from_gray(150)
             };
 
-            ui.painter().text(
+            let label_rect = ui.painter().text(
                 slot_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 *label,
                 FontId::proportional(tab_font_size),
                 text_color,
             );
+            if show_update {
+                let x = (label_rect.right() + 8.0).min(slot_rect.right() + tab_gap * 0.5 - 5.0);
+                ui.painter()
+                    .circle_filled(egui::pos2(x, slot_rect.center().y), 2.5, app_accent());
+            }
         }
 
         if let Some(device_rect) = device_tab_rect {

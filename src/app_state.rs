@@ -1486,6 +1486,7 @@ impl ConnectResult {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum ConnectTaskMessage {
     Progress(String),
+    UpdateOnly(Box<crate::hid::HidDevice>),
     Done(Box<Result<ConnectResult, String>>),
     LeaseBusy,
     OpenFailed(String),

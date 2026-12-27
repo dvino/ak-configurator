@@ -21,9 +21,13 @@ AK Configurator is a desktop editor for the wired AK820 built on [Entropy](https
 
 ## First desktop beta
 
-This version works with one exact [AK820 beta.6 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) containing all 17 modules. Earlier images, projects and backups are unsupported. Use a project file to save edits on the computer.
+The published app **0.1.0-beta.1** reads the wired [AK820 beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6), with all 17 modules in one build. It can show the input language and run temporary lighting. Edits are saved in a project on this computer. The published app cannot update the keyboard.
 
-The app can recognize the keyboard, read its state and request temporary lighting, including the input language indicator. Saving settings to the keyboard, creating or restoring device backups, reset and installation remain unavailable. A future eligible update uses a single **Update** action and a fresh three-second hold of Esc and left Ctrl. Physical operation is unverified.
+## Keyboard updates in desktop-dev
+
+The [development build](docs/KEYBOARD-UPDATE.md) automatically checks for newer keyboard releases. Connect a keyboard running beta.5 to see the update page. Moving to beta.6 resets keyboard settings because that release has no backward compatibility. Check the message, click **Update** and wait for the three-second Esc and left Ctrl prompt. No manual file or profile selection is needed.
+
+Saving settings to the keyboard, separate device backups, restore and manual reset remain unavailable. Physical installation has yet to be verified.
 
 The optional [MCP interface](docs/MCP.md) shares the editor and device policies. It starts read-only. Control requires a separate launch option.
 

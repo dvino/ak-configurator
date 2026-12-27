@@ -2,7 +2,6 @@
 //! Installation IO remains in the existing helper and its cooperative lease.
 use super::*;
 use crate::ak820_install_executor::{self as engine, InstallationResult, PreparedInstallation};
-#[cfg(not(test))]
 use crate::ak820_loader as loader;
 use crate::ak820_loader::Command;
 use crate::ak820_settings_backup::BackupResult;
@@ -12,7 +11,7 @@ impl HidDevice {
     pub(crate) fn ak820_execute_install(
         &self,
         plan: &PreparedInstallation,
-        admission: &crate::ak820_release::ReleaseAdmission,
+        admission: &crate::ak820_update::Offer,
         cancel: &AtomicBool,
         progress: &AtomicU32,
         hold: &crate::ak820_update::HoldProgress,
@@ -29,15 +28,16 @@ impl HidDevice {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         ensure!(
-            state.loaded && state.failure.is_none(),
+            state.source.is_some() && state.failure.is_none() && state.rgb_released(),
             "Read and verify the keyboard before updating"
         );
-        let source = state.image.context("No verified keyboard")?;
-        plan.validate(source, admission)
+        let source = state.source.clone().context("No verified keyboard")?;
+        plan.validate(&source, admission)
             .map_err(anyhow::Error::msg)?;
         capture_check_cancel(cancel)?;
         // Retire this exact owner for every terminal outcome. Only the helper
         // holding the existing lease may enter the loader.
+        state.rgb_owner = None;
         state.loaded = false;
         state.failure = Some("Reconnect and verify the keyboard after the update".into());
         Ok(engine::execute(
@@ -45,16 +45,24 @@ impl HidDevice {
                 hid: self,
                 cancel,
                 erased: false,
+                offer: admission,
                 hold,
             },
             plan,
-            source,
+            &source,
             admission,
             cancel,
             progress,
             save_safety,
         ))
     }
+}
+
+trait InstallChannel {
+    fn install_io(&self, command: &WireCommand) -> BackupResult<[u8; 32]>;
+}
+
+impl InstallChannel for HidDevice {
     fn install_io(&self, command: &WireCommand) -> BackupResult<[u8; 32]> {
         #[cfg(test)]
         {
@@ -64,7 +72,10 @@ impl HidDevice {
         #[cfg(not(test))]
         match &self.backend {
             super::super::HidBackend::Proxy(proxy) => {
-                proxy.install_command(command).map_err(|e| format!("{e:#}"))
+                let result = proxy.install_command(command).map_err(|e| format!("{e:#}"));
+                #[cfg(feature = "mcp")]
+                crate::mcp::boundary::record_install(command, result.is_ok());
+                result
             }
             _ => Err("Installation requires the exclusive native HID helper".into()),
         }
@@ -72,17 +83,25 @@ impl HidDevice {
 }
 
 struct ParentTransport<'a> {
-    hid: &'a HidDevice,
+    hid: &'a dyn InstallChannel,
+    offer: &'a crate::ak820_update::Offer,
     cancel: &'a AtomicBool,
     erased: bool,
     hold: &'a crate::ak820_update::HoldProgress,
 }
 impl engine::InstallTransport for ParentTransport<'_> {
-    fn read_rom(&mut self) -> BackupResult<Vec<u8>> {
+    fn end_confirmation(&mut self) -> BackupResult<()> {
+        let lock = || self.hid.install_io(&WireCommand::CancelHold).map(|_| ());
+        #[cfg(feature = "mcp")]
+        return crate::mcp::boundary::end_hold(lock);
+        #[cfg(not(feature = "mcp"))]
+        lock()
+    }
+    fn read_rom(&mut self) -> BackupResult<Option<Vec<u8>>> {
         let mut out = Vec::with_capacity(65536);
         while out.len() < 65536 {
-            if !self.erased && self.cancel.load(Ordering::Acquire) {
-                return Err("Installation cancelled before erase".into());
+            if !self.erased && (self.cancel.load(Ordering::Acquire) || engine::expired()) {
+                return Ok(None);
             }
             let count = (65536 - out.len()).min(24);
             let reply = self.hid.install_io(&WireCommand::Read {
@@ -91,13 +110,24 @@ impl engine::InstallTransport for ParentTransport<'_> {
             })?;
             out.extend_from_slice(&reply[..count]);
         }
-        Ok(out)
+        Ok(Some(out))
+    }
+    fn bind(&mut self, plan: &PreparedInstallation) -> BackupResult<()> {
+        self.hid
+            .install_io(&WireCommand::Bind {
+                id: self.offer.id(),
+                confirmation: plan.confirmation().to_owned(),
+            })
+            .map(|_| ())
     }
     fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<crate::ak820_update::HoldExit> {
         use crate::ak820_update::{wait_for_hold, HoldExit};
         if cancel.load(Ordering::Acquire) {
             return Ok(HoldExit::Cancelled);
         }
+        self.offer
+            .recheck()
+            .map_err(|_| "Release changed before confirmation")?;
         self.hid.install_io(&WireCommand::Lock)?;
         if cancel.load(Ordering::Acquire) {
             return Ok(HoldExit::Cancelled);
@@ -142,6 +172,7 @@ impl engine::InstallTransport for ParentTransport<'_> {
 #[serde(deny_unknown_fields)]
 pub(crate) enum WireCommand {
     Read { address: u16, count: u8 },
+    Bind { id: String, confirmation: String },
     Lock,
     StartHold,
     PollHold,
@@ -258,27 +289,75 @@ fn cancelling_a_hold_requires_both_replies_and_never_retries() {
     }
 }
 
-/// Helper-only state. An error ends the helper; no failed command is replayed.
-#[cfg(not(test))]
+/// Helper state is also exercised by the device-free model. The real USB
+/// connection and its time delays are absent from a test build.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Application,
+    Identity,
+    Erase,
+    Begin,
+    Blocks,
+    Restart,
+    Reconnect,
+    Readback,
+    Complete,
+    Failed,
+}
+
 pub(crate) struct InstallUsb {
+    io: InstallConnection,
+    hold: Hold,
+    requested_at: Option<std::time::Instant>,
+    observed_wait: bool,
+    phase: Phase,
+    blocks: usize,
+    readback: Vec<u8>,
+    sealed: Option<(crate::ak820_update::Offer, PreparedInstallation)>,
+}
+
+#[cfg(test)]
+#[path = "hid_ak820_install_model.rs"]
+mod model;
+#[cfg(test)]
+pub(crate) use model::exercise_install_wire;
+#[cfg(test)]
+use model::InstallConnection;
+
+#[cfg(not(test))]
+struct InstallConnection {
     port: std::path::PathBuf,
     binding: [u8; 32],
     application: Option<hidapi::HidDevice>,
     loader: Option<hidapi::HidDevice>,
-    hold: Hold,
-    phase: u8,
-    blocks: usize,
 }
 #[cfg(not(test))]
-impl InstallUsb {
-    pub(crate) fn open(device: &crate::device::Device) -> Result<Self> {
+impl InstallConnection {
+    pub(crate) fn open(device: &crate::device::Device, owner: HidDevice) -> Result<Self> {
         ensure!(
             !crate::isolated_runtime(),
             "Installation is disabled in isolated application modes"
         );
-        ensure!(device.is_ak820(), "Not an AK820 USB device");
-        crate::ak820_release::ReleaseAdmission::update(ImageContract::Beta6)
-            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            device.is_ak820() && owner.read_only.is_none(),
+            "Not an AK820 USB control owner"
+        );
+        // Move the existing local handle. Reopening its path here would allow
+        // a newly enumerated device to replace the one selected by the user.
+        let super::super::HidBackend::Local {
+            device: application,
+            transport: super::super::HidTransport::Ak820Usb,
+            write_framing: super::super::HidWriteFraming::ReportIdPrefixed(0),
+            path: Some(path),
+            ..
+        } = owner.backend
+        else {
+            bail!("Wrong USB installation endpoint");
+        };
+        ensure!(
+            path == std::path::Path::new(&device.path),
+            "Selected HID path changed"
+        );
         let api = hidapi::HidApi::new()?;
         let mut matches = api
             .device_list()
@@ -313,11 +392,8 @@ impl InstallUsb {
         Ok(Self {
             binding,
             port,
-            application: Some(info.open_device(&api)?),
+            application: Some(application),
             loader: None,
-            hold: Hold::New,
-            phase: 0,
-            blocks: 0,
         })
     }
     fn raw(&self, request: &[u8]) -> Result<[u8; 32]> {
@@ -357,10 +433,12 @@ impl InstallUsb {
                         matches!(info.bus_type(), hidapi::BusType::Usb),
                         "Non-USB installation endpoint"
                     );
-                    ensure!(
-                        usb_port(info.path())? == self.port,
-                        "An installation endpoint appeared on a different USB port"
-                    );
+                    // Other already-connected keyboards survive the update.
+                    // A second loader, however, was absent at preflight.
+                    if usb_port(info.path())? != self.port {
+                        ensure!(!loader, "An unexpected loader appeared on another USB port");
+                        continue;
+                    }
                     if !loader && self.binding != [0; 32] {
                         use sha2::Digest;
                         let serial = info
@@ -390,7 +468,94 @@ impl InstallUsb {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
+    fn bind(
+        &mut self,
+        rom: &[u8],
+        id: &str,
+        confirmation: &str,
+    ) -> Result<(crate::ak820_update::Offer, PreparedInstallation)> {
+        crate::ak820_update::bind_helper(rom, id, confirmation).map_err(anyhow::Error::msg)
+    }
+
+    fn enter_loader(&mut self) -> Result<()> {
+        self.application.take();
+        self.loader = Some(self.find(true)?);
+        Ok(())
+    }
+
+    fn send(&mut self, report: &[u8; 65]) -> Result<()> {
+        // hidapi reports incomplete feature transfers as errors.
+        self.loader
+            .as_ref()
+            .context("No loader")?
+            .send_feature_report(report)?;
+        Ok(())
+    }
+
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now()
+    }
+
+    fn delay(&self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
+
+    fn receive(&mut self) -> Result<[u8; 65]> {
+        let mut reply = [0; 65];
+        ensure!(
+            self.loader
+                .as_ref()
+                .context("No loader")?
+                .get_feature_report(&mut reply)?
+                == 65,
+            "Incomplete loader reply"
+        );
+        Ok(reply)
+    }
+
+    fn reconnect(&mut self) -> Result<()> {
+        ensure!(
+            self.loader.is_some() && self.application.is_none(),
+            "No active loader"
+        );
+        self.loader.take();
+        self.application = Some(self.find(false)?);
+        Ok(())
+    }
+}
+
+impl InstallUsb {
+    #[cfg(not(test))]
+    pub(crate) fn open(device: &crate::device::Device, owner: HidDevice) -> Result<Self> {
+        Ok(Self::new(InstallConnection::open(device, owner)?))
+    }
+
+    fn new(io: InstallConnection) -> Self {
+        Self {
+            io,
+            hold: Hold::New,
+            requested_at: None,
+            observed_wait: false,
+            phase: Phase::Application,
+            blocks: 0,
+            readback: Vec::with_capacity(65536),
+            sealed: None,
+        }
+    }
+
     pub(crate) fn command(&mut self, command: WireCommand) -> Result<[u8; 32]> {
+        ensure!(
+            !matches!(self.phase, Phase::Complete | Phase::Failed),
+            "Installation ended"
+        );
+        let response = self.process(command);
+        if response.is_err() {
+            self.phase = Phase::Failed;
+        }
+        response
+    }
+
+    fn process(&mut self, command: WireCommand) -> Result<[u8; 32]> {
         ensure!(self.hold != Hold::Ended, "Physical confirmation ended");
         let mut out = [0; 32];
         match command {
@@ -399,18 +564,60 @@ impl InstallUsb {
                     (1..=24).contains(&count) && address as usize + count as usize <= 65536,
                     "Invalid ROM read"
                 );
-                ensure!(self.phase == 0 || self.phase == 6, "ROM read during flash");
+                ensure!(
+                    self.phase == Phase::Application || self.phase == Phase::Readback,
+                    "ROM read during flash"
+                );
+                ensure!(
+                    self.readback.len() == usize::from(address),
+                    "Unordered ROM read"
+                );
+                ensure!(
+                    self.sealed.is_none() || self.hold == Hold::Confirmed,
+                    "Unexpected ROM read before confirmation"
+                );
                 {
                     let p = [0xfd, 0, (address >> 8) as u8, address as u8, count];
-                    let reply = self.raw(&p)?;
+                    let reply = self.io.raw(&p)?;
                     ensure!(reply[..5] == p, "ROM address differs");
                     out[..count as usize].copy_from_slice(&reply[5..5 + count as usize]);
+                    self.readback.extend_from_slice(&out[..count as usize]);
+                    if self.readback.len() == 65536 {
+                        if let Some((_, plan)) = &self.sealed {
+                            let status = self.io.raw(&[0xfd, 1])?;
+                            storage_ready(&status)?;
+                            // A fresh hold must still be active before the
+                            // handoff. The restarted application must be locked.
+                            ensure!(
+                                status[17] == u8::from(self.phase == Phase::Application),
+                                "Unexpected lock status after full read"
+                            );
+                            if self.phase == Phase::Readback {
+                                plan.verify_readback(&self.readback)
+                                    .map_err(anyhow::Error::msg)?;
+                                self.phase = Phase::Complete;
+                            }
+                        }
+                    }
                 }
+            }
+            WireCommand::Bind { id, confirmation } => {
+                ensure!(
+                    self.phase == Phase::Application
+                        && self.hold == Hold::New
+                        && self.sealed.is_none(),
+                    "Update already bound"
+                );
+                ensure!(self.readback.len() == 65536, "Missing full source read");
+                let sealed = self.io.bind(&self.readback, &id, &confirmation)?;
+                storage_ready(&self.io.raw(&[0xfd, 1])?)?;
+                self.sealed = Some(sealed);
+                self.readback.clear();
             }
             WireCommand::Lock | WireCommand::StartHold | WireCommand::PollHold => {
                 ensure!(
-                    self.phase == 0,
-                    "Physical hold requires project application"
+                    self.phase == Phase::Application && self.sealed.is_some(),
+                    "Physical hold requires a verified update"
                 );
                 let op = match command {
                     WireCommand::Lock => 8,
@@ -419,34 +626,67 @@ impl InstallUsb {
                 };
                 self.hold.require(op)?;
                 if op == 8 {
-                    verify_lock_exchange(|p| self.raw(p))?;
+                    verify_lock_exchange(|p| self.io.raw(p))?;
                 } else {
-                    let reply = self.raw(&[0xfe, op])?;
+                    if op == 6 {
+                        self.requested_at = Some(self.io.now());
+                    }
+                    let reply = self.io.raw(&[0xfe, op])?;
                     validate_unlock_reply(op, &reply)?;
                     if op == 7 {
+                        // Only the device can confirm the hold. A local timer
+                        // can veto an impossible early success, never grant it.
+                        if reply[0] == 0 {
+                            self.observed_wait = true;
+                        } else {
+                            let started = self.requested_at.context("Missing hold request")?;
+                            if !self.observed_wait
+                                || self.io.now().saturating_duration_since(started)
+                                    < std::time::Duration::from_secs(3)
+                            {
+                                self.hold.end()?;
+                                verify_lock_exchange(|p| self.io.raw(p))?;
+                                bail!("Physical confirmation arrived too early");
+                            }
+                        }
                         out = reply;
                     }
                 }
                 self.hold.advance(op, out[0] == 1);
             }
             WireCommand::CancelHold => {
-                ensure!(self.phase == 0, "Physical confirmation already ended");
+                ensure!(
+                    self.phase == Phase::Application,
+                    "Physical confirmation already ended"
+                );
                 self.hold.end()?;
-                verify_lock_exchange(|p| self.raw(p))?;
+                verify_lock_exchange(|p| self.io.raw(p))?;
             }
             WireCommand::Transition => {
-                ensure!(self.phase == 0, "Transition already attempted");
+                ensure!(
+                    self.phase == Phase::Application,
+                    "Transition already attempted"
+                );
                 ensure!(self.hold == Hold::Confirmed, "Fresh physical hold required");
-                self.phase = 1;
+                let (release, plan) = self.sealed.as_ref().context("Missing approved update")?;
+                ensure!(
+                    plan.source_matches(&self.readback),
+                    "Keyboard changed during hold"
+                );
+                if release.recheck().is_err() {
+                    self.hold.end()?;
+                    verify_lock_exchange(|p| self.io.raw(p))?;
+                    bail!("Release changed during hold");
+                }
+                self.readback.clear();
+                self.phase = Phase::Identity;
                 {
-                    let reply = self.raw(&[0x0b])?;
+                    let reply = self.io.raw(&[0x0b])?;
                     let mut expected = [0; 32];
                     expected[0] = 0x0b;
                     ensure!(reply == expected, "Project loader transition rejected");
                 }
-                self.application.take();
-                let dev = self.find(true)?;
-                self.loader = Some(dev);
+                self.io.enter_loader()?;
             }
             WireCommand::Loader { command, checksum } => {
                 let cmd = match command {
@@ -457,54 +697,61 @@ impl InstallUsb {
                     5 => Command::Restart,
                     _ => bail!("Unknown loader command"),
                 };
-                let required = match cmd {
-                    Command::Identity => 1,
-                    Command::Erase => 2,
-                    Command::Begin => 3,
-                    Command::Checksum => 4,
-                    Command::Restart => 5,
+                let next = match (self.phase, cmd) {
+                    (Phase::Identity, Command::Identity) => Phase::Erase,
+                    (Phase::Erase, Command::Erase) => Phase::Begin,
+                    (Phase::Begin, Command::Begin) => Phase::Blocks,
+                    (Phase::Blocks, Command::Checksum) => Phase::Restart,
+                    (Phase::Restart, Command::Restart) => Phase::Reconnect,
+                    _ => bail!("Invalid loader command order"),
                 };
-                ensure!(self.phase == required, "Invalid loader command order");
                 if cmd == Command::Checksum {
-                    ensure!(self.blocks == 799, "Incomplete application payload");
-                }
-                self.phase += 1;
-                let dev = self.loader.as_ref().context("No loader")?;
-                // hidapi 2.6.6 checks the returned byte count internally and
-                // returns IncompleteSendError on a short feature transfer.
-                dev.send_feature_report(&loader::command_report(cmd, checksum))?;
-                if cmd != Command::Restart {
-                    std::thread::sleep(loader::response_delay(cmd));
-                    let mut reply = [0; 65];
                     ensure!(
-                        dev.get_feature_report(&mut reply)? == 65,
-                        "Incomplete loader reply"
+                        self.blocks == loader::BLOCK_COUNT,
+                        "Incomplete application payload"
                     );
+                    let (_, plan) = self.sealed.as_ref().context("Missing update")?;
+                    ensure!(
+                        checksum == loader::checksum(plan.payload()),
+                        "Update checksum changed"
+                    );
+                } else {
+                    ensure!(checksum == 0, "Unexpected checksum parameter");
+                }
+                self.io.send(&loader::command_report(cmd, checksum))?;
+                if cmd != Command::Restart {
+                    self.io.delay(loader::response_delay(cmd));
+                    let reply = self.io.receive()?;
                     loader::validate_reply(&reply, cmd).map_err(anyhow::Error::msg)?;
                 }
+                self.phase = next;
             }
             WireCommand::Block { bytes } => {
                 ensure!(
-                    self.phase == 4 && self.blocks < 799 && bytes.len() == 64,
+                    self.phase == Phase::Blocks
+                        && self.blocks < loader::BLOCK_COUNT
+                        && bytes.len() == loader::BLOCK_SIZE,
                     "Invalid loader data block"
+                );
+                let (_, plan) = self.sealed.as_ref().context("Missing update")?;
+                let start = self.blocks * loader::BLOCK_SIZE;
+                ensure!(
+                    plan.payload().get(start..start + loader::BLOCK_SIZE) == Some(bytes.as_slice()),
+                    "Block differs from the prepared update"
                 );
                 self.blocks += 1;
                 let mut report = [0; 65];
                 report[1..].copy_from_slice(&bytes);
-                self.loader
-                    .as_ref()
-                    .context("No loader")?
-                    .send_feature_report(&report)?;
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                self.io.send(&report)?;
+                self.io.delay(std::time::Duration::from_millis(10));
             }
             WireCommand::Reconnect => {
                 ensure!(
-                    self.phase == 6,
+                    self.phase == Phase::Reconnect,
                     "Reconnect before successful flash sequence"
                 );
-                self.loader.take();
-                let dev = self.find(false)?;
-                self.application = Some(dev);
+                self.io.reconnect()?;
+                self.phase = Phase::Readback;
             }
         }
         Ok(out)

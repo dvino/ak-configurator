@@ -206,7 +206,7 @@ fn release_version(r: &Release) -> Option<semver::Version> {
     }
     Some(v)
 }
-fn has_next_page(link: Option<&str>) -> bool {
+pub(crate) fn has_next_page(link: Option<&str>) -> bool {
     link.is_some_and(|links| {
         links.split(',').any(|entry| {
             entry.split(';').skip(1).any(|p| {
@@ -382,8 +382,35 @@ fn cancelled(flag: &AtomicBool) -> Result<(), String> {
         Ok(())
     }
 }
+pub(crate) enum RequestError {
+    Transport,
+    Status(u16),
+    Invalid(String),
+}
+
+impl From<&str> for RequestError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_owned())
+    }
+}
+
 fn request(url: &str, flag: &AtomicBool) -> Result<ureq::Response, String> {
-    cancelled(flag)?;
+    request_until(url, flag, Instant::now() + Duration::from_secs(150)).map_err(|error| match error
+    {
+        RequestError::Transport => "Application update request failed".into(),
+        RequestError::Status(code) => format!("Application update request failed (HTTP {code})"),
+        RequestError::Invalid(reason) => reason,
+    })
+}
+
+/// Share the allowlist and redirect policy. A missing file, an untrusted
+/// redirect and an unavailable network have different update semantics.
+pub(crate) fn request_until(
+    url: &str,
+    flag: &AtomicBool,
+    deadline: Instant,
+) -> Result<ureq::Response, RequestError> {
+    cancelled(flag).map_err(RequestError::Invalid)?;
     // Disable automatic redirects so every hop is checked before its request.
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
@@ -391,7 +418,11 @@ fn request(url: &str, flag: &AtomicBool) -> Result<ureq::Response, String> {
         .build();
     let mut location = url.to_owned();
     for _ in 0..5 {
-        cancelled(flag)?;
+        cancelled(flag).map_err(RequestError::Invalid)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(RequestError::Transport);
+        }
         let parsed = url::Url::parse(&location).map_err(|_| "Invalid update URL")?;
         if parsed.scheme() != "https"
             || !parsed.username().is_empty()
@@ -412,13 +443,17 @@ fn request(url: &str, flag: &AtomicBool) -> Result<ureq::Response, String> {
         }
         let response = agent
             .get(&location)
+            .timeout(left.min(Duration::from_secs(30)))
             .set(
                 "User-Agent",
                 concat!("AK-Configurator/", env!("CARGO_PKG_VERSION")),
             )
             .set("Accept", "application/vnd.github+json")
             .call()
-            .map_err(|e| format!("Application update request failed: {e}"))?;
+            .map_err(|error| match error {
+                ureq::Error::Status(code, _) => RequestError::Status(code),
+                ureq::Error::Transport(_) => RequestError::Transport,
+            })?;
         if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
             location = parsed
                 .join(
@@ -437,7 +472,11 @@ fn request(url: &str, flag: &AtomicBool) -> Result<ureq::Response, String> {
     }
     Err("Too many application update redirects".into())
 }
-fn bounded(mut reader: impl Read, limit: u64, flag: &AtomicBool) -> Result<Vec<u8>, String> {
+pub(crate) fn bounded(
+    mut reader: impl Read,
+    limit: u64,
+    flag: &AtomicBool,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut buffer = [0; 16384];
     let start = Instant::now();

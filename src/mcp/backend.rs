@@ -48,6 +48,7 @@ struct Engine {
     keyboard: keyboard::State,
     preferences: crate::app::ak820_preferences_api::Editor,
     snapshot: Option<crate::app::ak820_snapshot::Snapshot>,
+    update: Option<Arc<crate::ak820_update::Offer>>,
     lighting: super::lighting::Editor,
     project: crate::ak820_offline_project::mcp::Editor,
     devices: Vec<(String, Device)>,
@@ -108,6 +109,7 @@ impl Backend {
                 keyboard: Default::default(),
                 preferences: Default::default(),
                 snapshot: None,
+                update: None,
                 lighting: Default::default(),
                 project: Default::default(),
                 devices: vec![],
@@ -193,7 +195,7 @@ impl Backend {
                 .await
             }
             "ak820_update" => {
-                self.maintenance(parse!(maintenance::Request<maintenance::Update>).into())
+                self.maintenance(parse!(maintenance::UpdateRequest).into())
                     .await
             }
             "ak820_backup" => {
@@ -497,14 +499,19 @@ impl Backend {
             s.busy.store(false, Ordering::Release);
             let _ = tx.send(result);
         });
-        if self
+        // A completed operation can leave its cancellation flag set. Only
+        // clear it under the submission lock, before shutdown can signal EOF.
+        let submitted = self
             .inner
             .sender
             .lock()
             .unwrap()
             .as_ref()
-            .is_none_or(|s| s.try_send(job).is_err())
-        {
+            .is_some_and(|sender| {
+                self.inner.cancel.store(false, Ordering::Release);
+                sender.try_send(job).is_ok()
+            });
+        if !submitted {
             self.inner.busy.store(false, Ordering::Release);
             return self.error("SESSION_STOPPED", "Worker stopped");
         }
@@ -798,17 +805,9 @@ impl Engine {
                     );
                 }
             };
-            if image != crate::ak820::ImageContract::Beta6 {
-                return envelope(
-                    s,
-                    "failed",
-                    Value::Null,
-                    Some(("UNKNOWN_IMAGE", "Only the exact beta.6 image is supported")),
-                );
-            }
-            self.image = image_json(image);
+            self.image = image_json(&image);
             self.stopped = status.ensure_ready().is_err();
-            let hid = if full && !self.stopped {
+            let hid = if full && !self.stopped && image.editor_compatible {
                 if let Some((_, operation)) = s.cached.lock().unwrap().operations.last_mut() {
                     operation["stage"] = json!("reading_settings");
                 }
@@ -855,7 +854,7 @@ impl Engine {
                 s.sequence.fetch_add(1, Ordering::Relaxed)
             );
             self.session = Some(session.clone());
-            let data = json!({"device_session_id":session,"session_generation":self.generation,"state":if self.stopped{"stopped"}else if full {"ready"}else{"diagnostic"},"image":self.image,"storage":status,"settings_ready":self.snapshot.is_some(),"allowed_operations":self.read_sections()});
+            let data = json!({"device_session_id":session,"session_generation":self.generation,"state":if self.stopped{"stopped"}else if !image.editor_compatible {"update_only"}else if full {"ready"}else{"diagnostic"},"image":self.image,"storage":status,"settings_ready":self.snapshot.is_some(),"allowed_operations":self.read_sections()});
             s.cached.lock().unwrap().session = Some(data.clone());
             return envelope(
                 s,
@@ -896,6 +895,7 @@ impl Engine {
         #[cfg(test)]
         self.test_owner.take();
         self.snapshot.take();
+        self.update.take();
         self.session.take();
         self.stopped = false;
         self.image = Value::Null;
@@ -1108,8 +1108,12 @@ impl Engine {
         result
     }
 }
-fn image_json(_image: crate::ak820::ImageContract) -> Value {
-    json!({"status":"verified","release":crate::ak820_current::RELEASE,"profile":"main","modules":crate::ak820_current::MODULES,"packed_code_sha256":crate::ak820_current::PACKED_CODE_SHA256,"provenance":"FD00 and complete packed CODE matched the reviewed identity"})
+fn image_json(source: &crate::ak820_update::Source) -> Value {
+    json!({"status":"verified","release":source.tag,
+        "profile":source.editor_compatible.then_some("main"),
+        "modules":source.editor_compatible.then_some(crate::ak820_current::MODULES),
+        "packed_code_sha256":source.code,"update_only":!source.editor_compatible,
+        "provenance":"FD00 and complete packed CODE matched the published identity"})
 }
 
 // Only classify local errors. Their potentially private text never leaves the process.
@@ -1204,6 +1208,7 @@ mod tests {
             keyboard: Default::default(),
             preferences: Default::default(),
             snapshot: None,
+            update: None,
             lighting: Default::default(),
             project: Default::default(),
             devices: vec![],
@@ -1216,6 +1221,98 @@ mod tests {
             test_owner: None,
         }
     }
+    #[test]
+    fn update_only_mcp_session_binds_the_exact_offer_reset_and_generation() {
+        use crate::ak820_update::{self, Issue, Source};
+        let mut s = fixture_shared();
+        let mut e = fixture_engine(TestIo {
+            candidates: vec![],
+            open: Box::new(|_| panic!("unexpected open")),
+        });
+        let source =
+            Source::pinned("cd11665942abb5dc01b3bdce0c73b1520c6e106a9cb8d754b891b12171e4f784")
+                .unwrap();
+        let offer = Arc::new(ak820_update::test_bundled(&source));
+        let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        hid.test_set_update_source(source.clone());
+        log.bind_device(device.clone());
+        e.hid = Some(hid);
+        e.keyboard.device = Some(device);
+        e.session = Some("session".into());
+        e.generation = 12;
+        e.image = image_json(&source);
+        assert!(e.image["profile"].is_null());
+        assert_eq!(e.image["update_only"], true);
+        let capabilities = e.capabilities(&s);
+        assert_eq!(capabilities["update_check"], true);
+        for key in ["update", "writes", "unlock", "settings_ready", "restore"] {
+            assert_eq!(capabilities[key], false);
+        }
+        let start = |generation: u64, id: &str, reset: bool| {
+            let input: maintenance::UpdateRequest = serde_json::from_value(json!({
+                "device_session_id":"session", "session_generation":generation,
+                "action":"start", "offer_id":id, "reset_settings":reset
+            }))
+            .unwrap();
+            input.into()
+        };
+        let answer = maintenance::publish_update(&mut e.update, &source, Ok(Arc::clone(&offer)));
+        assert_eq!(answer["release"], "v0.6.0-beta.5");
+        assert_eq!(answer["target"], "v0.6.0-beta.6");
+        assert_eq!(answer["offer_id"], offer.id());
+        assert_eq!(
+            answer["release_notes_url"],
+            "https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6"
+        );
+        assert_eq!(answer["reset_settings"], true);
+        assert_eq!(answer["message_ru"], offer.effect.message(true));
+        assert_eq!(answer["settings_reason"], "no_backward_compatibility");
+        assert_eq!(answer["physical_confirmation"]["seconds"], 3);
+        assert_eq!(
+            e.maintenance(&s, start(12, &offer.id(), true))["error"]["code"],
+            "authorization_denied"
+        );
+        Arc::get_mut(&mut s).unwrap().control = true;
+        assert_eq!(e.capabilities(&s)["update"], true);
+        assert_eq!(
+            e.maintenance(&s, start(11, &offer.id(), true))["error"]["code"],
+            "SESSION_STALE"
+        );
+        for (id, reset) in [(offer.id(), false), ("0".repeat(64), true)] {
+            e.update = Some(Arc::clone(&offer));
+            assert_eq!(
+                e.maintenance(&s, start(12, &id, reset))["error"]["code"],
+                "OFFER_CHANGED"
+            );
+            assert_eq!(
+                e.maintenance(&s, start(12, &offer.id(), true))["error"]["code"],
+                "CHECK_REQUIRED"
+            );
+        }
+        e.update = Some(Arc::clone(&offer));
+        assert!(
+            maintenance::accept_update(&mut e.update, &Source::current(), &offer.id(), true)
+                .is_err()
+        );
+        e.update = Some(Arc::clone(&offer));
+        let accepted =
+            maintenance::accept_update(&mut e.update, &source, &offer.id(), true).unwrap();
+        assert_eq!(accepted.id(), offer.id());
+        assert!(e.update.is_none());
+        e.update = Some(Arc::clone(&offer));
+        let unavailable =
+            maintenance::publish_update(&mut e.update, &source, Err(Issue::Withdrawn));
+        assert_eq!(unavailable["reason"], "withdrawn");
+        assert!(unavailable.get("offer_id").is_none());
+        assert!(e.update.is_none());
+        e.update = Some(offer);
+        e.stop_session(&s);
+        assert!(e.update.is_none());
+        assert_eq!(e.capabilities(&s)["update_check"], false);
+        assert!(log.requests().is_empty());
+    }
+
     #[test]
     fn beta6_mcp_cancelled_hold_finishes_locked_and_faults_stop_at_the_first_packet() {
         use crate::mcp::boundary::{ControlTrace, ReadScope};
