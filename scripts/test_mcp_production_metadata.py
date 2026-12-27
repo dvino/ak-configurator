@@ -14,7 +14,7 @@ def main():
     for version in VERSIONS:
         exercise_hid_metadata(binary, version)
     rejected = subprocess.run([str(binary), '--mcp-stdio', '--mcp-backend=mock'],
-                              input='', capture_output=True, text=True, timeout=5)
+                              input='', capture_output=True, text=True, encoding='utf-8', timeout=5)
     if rejected.returncode == 0 or rejected.stdout.strip():
         raise ValueError('Production binary accepted the mock backend or contaminated stdout')
     print('Production MCP metadata and mock rejection passed; no hardware calls requested')

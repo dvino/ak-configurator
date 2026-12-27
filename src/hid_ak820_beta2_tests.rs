@@ -1,5 +1,5 @@
-//! Synthetic beta.2 typed-setting transaction tests. These exercise the
-//! parent-side contract only; they are not device or durability evidence.
+//! In-memory settings transactions for beta.6 and historical rejection tests.
+//! No physical device or persistence across power loss is exercised.
 use super::*;
 
 fn status() -> [u8; 32] {
@@ -18,6 +18,10 @@ fn qsid_transaction(
         let mut r = [0; 32];
         match (p[0], p[1]) {
             (0xFD, 1) => r = status(),
+            (0xFE, 5) => {
+                r.fill(0xff);
+                r[..6].copy_from_slice(&[1, 0, 0, 0, 0, 5]);
+            }
             (0xFD, 0) => {
                 let at = u16::from_be_bytes([p[2], p[3]]) as usize;
                 let n = p[4] as usize;
@@ -141,6 +145,56 @@ fn beta6_defaults_match_getters_before_first_edit() {
         hid.usb_send(&[prefix, 11, id, 0, value]).unwrap();
         assert!(!log.requests().iter().any(|p| p[1] == 11));
         assert!(hid.ak820_editing_ready());
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_setting_edits_use_the_exact_namespace_only_after_authorization() {
+    use crate::ak820_edit::Edit;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for (id, value, prefix) in [
+        (22, 0, 0xfd),
+        (23, 1000, 0xfd),
+        (3, 127, 0xfe),
+        (2, 10_000, 0xfe),
+    ] {
+        let edit = Edit::Qsid { id, value };
+        let (locked, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+        assert_eq!(
+            edit.execute(&locked, &cancel).unwrap_err(),
+            "saved_writes_unavailable"
+        );
+        assert!(log.requests().is_empty());
+
+        let (hid, log) = qsid_transaction(blank_nvm(), |p, reply| {
+            if p[..2] == [0xfe, 5] {
+                reply[0] = 0;
+            }
+            Ok(())
+        });
+        assert_eq!(edit.execute(&hid, &cancel).unwrap_err(), "device_locked");
+        assert_eq!(log.requests().len(), 2);
+
+        // Only this in-memory transport grants simulated write permission.
+        let (hid, log) = qsid_transaction(blank_nvm(), |_, _| Ok(()));
+        edit.execute(&hid, &cancel).unwrap();
+        let requests = log.requests();
+        let [lo, hi] = value.to_le_bytes();
+        let packets: Vec<_> = requests
+            .iter()
+            .filter(|p| matches!(p[1], 10 | 11))
+            .map(|p| p[..6].to_vec())
+            .collect();
+        assert_eq!(
+            packets,
+            [
+                vec![prefix, 11, id as u8, 0, lo, hi],
+                vec![prefix, 10, id as u8, 0, 0, 0],
+            ]
+        );
+        assert_eq!(requests[0][..2], [0xfd, 1]);
+        assert_eq!(requests[1][..2], [0xfe, 5]);
     }
 }
 

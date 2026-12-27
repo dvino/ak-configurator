@@ -60,6 +60,8 @@ def exercise_editors(client):
         else:
             assert slots[position["led"]] == row * 8 + col
     assert [p["legend"] for p in positions if p["factory_keycode"] == 0x5221] == ["Fn"]
+    # Windows ANSI text pipes either reject this UTF-8 glyph or corrupt it.
+    assert [p["legend"] for p in positions if p["encoder_press"]] == ["⏯ Play"]
     project("read", "INVALID_PROJECT", section="layers", offset=0, limit=0)
     project("set_key", "INVALID_PROJECT", revision=1, layer=layers["total"], index=0, keycode=4)
     project("set_encoder", "INVALID_PROJECT", revision=1, layer=0, index=len(identity["encoderDirections"]), keycode=4)

@@ -335,11 +335,10 @@ impl Edit {
                 },
             ),
             Self::Qsid { id, value } => {
-                if matches!(id, 1 | 3 | 22) {
-                    hid.set_qmk_setting_u8(*id, *value as u8)
-                } else {
-                    hid.set_qmk_setting_u16(*id, *value)
-                }
+                let packet = ImageContract::Beta6
+                    .setting_set(*id, *value)
+                    .ok_or("invalid_qsid")?;
+                hid.usb_send(&packet).map(|_| ())
             }
             Self::Rgb { .. } => unreachable!("RGB changes use the volatile path"),
         };

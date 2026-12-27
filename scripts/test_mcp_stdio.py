@@ -23,10 +23,11 @@ class Client:
         if expose:
             flags.append("--mcp-expose-bindings")
         self.expose = expose
+        # MCP stdio always uses UTF-8, including on Windows with a legacy code page.
         self.process = subprocess.Popen(
             [str(binary), *flags],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1)
+            text=True, encoding="utf-8", bufsize=1)
         self.lines = queue.Queue()
         self.stderr = deque(maxlen=64)
         self.closed = False
@@ -385,14 +386,15 @@ def main():
                   ("--mcp-stdio", "--mcp-stdio"),
                   ("--mcp-stdio", "--mcp-expose-bindings", "--mcp-expose-bindings"),
                   ("--mcp-stdio", "--mcp-arbitrary=1")]:
-        invalid = subprocess.run([str(binary), *flags], input="", capture_output=True, text=True, timeout=5)
+        invalid = subprocess.run([str(binary), *flags], input="", capture_output=True,
+                                 text=True, encoding="utf-8", timeout=5)
         assert invalid.returncode != 0 and not invalid.stdout.strip(), f"Invalid startup accepted or contaminated stdout: {flags}"
     if args.production_binary:
         production = args.production_binary.resolve(strict=True)
         for version in VERSIONS:
             exercise_hid_metadata(production, version)
         rejected = subprocess.run([str(production), "--mcp-stdio", "--mcp-backend=mock"],
-                                  input="", capture_output=True, text=True, timeout=5)
+                                  input="", capture_output=True, text=True, encoding="utf-8", timeout=5)
         assert rejected.returncode != 0 and not rejected.stdout.strip(), "Production build accepted mock backend or contaminated stdout"
         print("Production MCP metadata launch and mock-backend rejection passed; no hardware calls requested")
     print("MCP stdio synthetic contract and HID metadata-only checks passed for " + ", ".join(VERSIONS))

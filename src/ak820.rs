@@ -252,6 +252,20 @@ impl ImageContract {
         Some([self.setting_prefix(id)?, 10, lo, hi])
     }
 
+    /// Format only. The session separately checks image policy, write
+    /// permission, storage and readback before reporting a successful edit.
+    pub(crate) fn setting_set(self, id: u16, value: u16) -> Option<[u8; 6]> {
+        if self == Self::Beta6 {
+            let (lo, hi) = crate::ak820_qs_versioned_offline::SettingsRecord::bounds(id)?;
+            if !(lo..=hi).contains(&value) {
+                return None;
+            }
+        }
+        let [lo, hi] = id.to_le_bytes();
+        let [a, b] = value.to_le_bytes();
+        Some([self.setting_prefix(id)?, 11, lo, hi, a, b])
+    }
+
     /// The raw handler overwrites the status and the value in place. A byte
     /// value leaves the request ID in byte 2. Equal settings can otherwise
     /// make a stale reply from a different one-byte getter appear valid.

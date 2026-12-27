@@ -72,13 +72,10 @@ fn compile(step: &RestoreStep, image: ImageContract) -> Result<[u8; MSG_LEN]> {
             r.extend(bytes);
             r
         }
-        "set_setting" => {
-            let id = number(a, 0)?;
-            let prefix = image.setting_prefix(id).context("Unknown setting")?;
-            let [lo, hi] = id.to_le_bytes();
-            let value = number(a, 1)?.to_le_bytes();
-            vec![prefix, 11, lo, hi, value[0], value[1]]
-        }
+        "set_setting" => image
+            .setting_set(number(a, 0)?, number(a, 1)?)
+            .context("Invalid AK820 setting")?
+            .to_vec(),
         _ => bail!("Restore command has no reviewed executor"),
     };
     ensure!(request.len() <= MSG_LEN, "Restore packet too long");
