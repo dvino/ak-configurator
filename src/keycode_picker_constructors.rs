@@ -82,6 +82,16 @@ pub(super) fn modifier_aliases(bits: u16, gui: &str) -> String {
             .collect::<Vec<_>>()
             .join("+"),
     ];
+    if bits & 0x08 != 0 {
+        // Keep the native caption, but accept labels from other keyboards too.
+        for label in ["Win", "Cmd", "Super", "GUI"] {
+            if label != gui {
+                let names = modifier_names(bits, label);
+                aliases.push(names.replace('+', " "));
+                aliases.push(names);
+            }
+        }
+    }
     for (side, prefix) in [("Left", "L"), ("Right", "R")] {
         aliases.push(
             components

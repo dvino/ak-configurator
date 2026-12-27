@@ -165,3 +165,20 @@ fn generated_layer_mod_selector_click_commits_exact_protocol_bits() {
     assert_eq!(picker.result, Some(KeyBinding::Vial(0x505D)));
     assert!(!picker.is_open());
 }
+
+#[test]
+fn modifier_search_understands_keyboard_labels_from_other_desktops() {
+    let mut picker = catalog_picker();
+    for gui in ["Win", "Cmd", "Super", "GUI"] {
+        for separator in [" ", "+"] {
+            picker.search.query = ["Ctrl", "Alt", gui].join(separator);
+            picker.refresh_vial_search_results();
+            let rows = picker.search.results();
+            assert!(
+                rows.iter().any(|row| row.action == PickerAction::PickModKey(0x0D00)),
+                "missing Ctrl+Alt+GUI for {gui} separated by {separator:?}",
+            );
+            assert!(!rows.iter().any(|row| row.action == PickerAction::PickModKey(0x0500)));
+        }
+    }
+}

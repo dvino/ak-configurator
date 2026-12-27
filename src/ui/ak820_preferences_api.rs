@@ -301,7 +301,7 @@ fn write_file(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
     temp.write_all(data)
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|_| "Cannot save local preferences")?;
-    temp.persist(path)
+    super::app_storage::replace_local_file(temp, path)
         .map_err(|_| "Cannot save local preferences")?;
     #[cfg(unix)]
     std::fs::File::open(parent)

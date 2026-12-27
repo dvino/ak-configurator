@@ -180,7 +180,8 @@ impl Engine {
                     "OFFER_STALE",
                     "Application update offer is stale or unknown",
                 ))?;
-                verified::download_sync(offer, &s.cancel).map_err(|_| {
+                let release_url = offer.release_url.clone();
+                let download = verified::download_sync(offer, &s.cancel).map_err(|_| {
                     if cancelled() {
                         ("CANCELLED", "Operation cancelled")
                     } else {
@@ -190,17 +191,41 @@ impl Engine {
                         )
                     }
                 })?;
-                Ok(
-                    json!({"downloaded":true,"integrity":"sha256_matches_release_metadata","cache_hint":"Find the archive in the platform application cache under ak-configurator/app-updates", "install_hint":"Quit the application, extract the archive and follow its installation instructions"}),
-                )
+                Ok(download_receipt(&download, &release_url))
             }
         }
     }
 }
 
+fn download_receipt(download: &verified::VerifiedDownload, release_url: &str) -> Value {
+    json!({
+        "downloaded": true,
+        "integrity": "sha256_matches_release_metadata",
+        "release_url": release_url,
+        "cache_hint": "Find the archive in the platform application cache under ak-configurator/app-updates",
+        "install_hint": download.installer_instructions(crate::i18n::Language::English),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_receipt_shares_the_guide_without_exposing_the_cache_path() {
+        let file = verified::VerifiedDownload {
+            path: "private-profile-folder/inert-archive".into(),
+        };
+        let page = "https://github.com/dvino/ak-configurator/releases/tag/v99.0.0";
+        let result = download_receipt(&file, page);
+        assert_eq!(result["release_url"], page);
+        assert_eq!(
+            result["install_hint"],
+            file.installer_instructions(crate::i18n::Language::English)
+        );
+        assert!(!result.to_string().contains("private-profile-folder"));
+    }
+
     #[test]
     fn strict_requests_and_prerelease_default() {
         assert!(matches!(

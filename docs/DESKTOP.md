@@ -8,7 +8,7 @@
 
 Select **Open AK820 demo** on the connection screen, or launch `ak-configurator --demo-ak820`. The example runs separately. It uses the public beta.6 layout and has no access to USB, system audio or a listening OpenRGB port.
 
-1. Click a key. Search by action or key name and choose the result. **Undo** reverses the last assignment. The editor filters actions for each destination.
+1. Click a key. Search by action or key name and choose the result. Try `Ctrl Alt Win` or `Ctrl+Alt+Super`. Search accepts `Win`, `Cmd`, `Super` and `GUI` on every platform. **Undo** reverses the last assignment. The editor filters actions for each destination.
 2. Select layer **1** to see Fn. The standard Fn key holds this layer while pressed. Layer **0** is the base. A transparent key inherits from below. An empty key sends nothing.
 3. Select the knob press or either turn direction. The standard turns change volume. With Fn they rewind and fast-forward.
 4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. You can undo that load. Closing the demo discards unsaved work.
@@ -50,6 +50,10 @@ Open **Config → RGB** for [built-in effects, scenes, apps, music and OpenRGB](
 An eligible release adds **Update** to **About the keyboard**. Click once. Wait for the prompt, then hold Esc and left Ctrl together for three seconds. The countdown comes from the keyboard. Release either key early and the countdown starts over. Keep the keyboard connected through verification. An earlier unlock does not confirm the update. Cancellation ends when the app hands control to the loader.
 
 There is currently no approved transition. Device backup, restore, reset, installation and persistent settings writes are unavailable. If a read times out, storage fails or readback differs, stop and check the reported cause. Do not retry blindly or reset the keyboard. [Verification status](STATUS.md) distinguishes offline checks from physical behavior.
+
+## Update the app
+
+Open **Config → About the app**. To include beta versions, turn on **Include prereleases**. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
 
 ## Closing the app
 

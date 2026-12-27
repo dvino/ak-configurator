@@ -43,9 +43,11 @@ pub(crate) struct VerifiedDownload {
 }
 impl VerifiedDownload {
     pub(crate) fn installer_instructions(&self, lang: crate::i18n::Language) -> &'static str {
-        match lang {
-            crate::i18n::Language::Russian => "Полностью завершите AK Configurator, включая помощник, через «Выход». Распакуйте архив и выполните инструкцию INSTALL.ru.md: установщик для текущего пользователя обновит приложение и сохранит его настройки.",
-            crate::i18n::Language::English => "Quit AK Configurator completely, including the helper, using Quit. Extract the archive and follow INSTALL.en.md: the per-user installer updates the application and preserves its settings.",
+        match (lang, cfg!(windows)) {
+            (crate::i18n::Language::Russian, true) => "Для переносной копии распакуйте архив в новую папку. Если вы использовали установщик, откройте «О версии» → «Что нового». Скачайте новый установщик (-setup.exe) и его .sha256. Сверьте SHA256 по инструкции INSTALL.ru.md. Перед заменой нажмите Ctrl+Q.",
+            (crate::i18n::Language::English, true) => "For a portable copy, extract the archive to a new folder. If you used Windows setup, open Release details → Release notes. Download the new installer (-setup.exe) and its .sha256 file. Check SHA256 as described in INSTALL.en.md. Press Ctrl+Q to quit before replacing the app.",
+            (crate::i18n::Language::Russian, false) => "Нажмите Ctrl+Q (⌘Q в macOS), чтобы закрыть редактор и помощник. Распакуйте архив в новую папку и следуйте инструкции в INSTALL.ru.md.",
+            (crate::i18n::Language::English, false) => "Press Ctrl+Q (⌘Q on macOS) to quit the editor and helper. Extract the archive to a new folder and follow INSTALL.en.md.",
         }
     }
 }
@@ -537,8 +539,14 @@ mod tests {
         let download = VerifiedDownload {
             path: PathBuf::from("inert-archive"),
         };
-        assert_eq!(download.installer_instructions(crate::i18n::Language::Russian), "Полностью завершите AK Configurator, включая помощник, через «Выход». Распакуйте архив и выполните инструкцию INSTALL.ru.md: установщик для текущего пользователя обновит приложение и сохранит его настройки.");
-        assert_eq!(download.installer_instructions(crate::i18n::Language::English), "Quit AK Configurator completely, including the helper, using Quit. Extract the archive and follow INSTALL.en.md: the per-user installer updates the application and preserves its settings.");
+        let ru = download.installer_instructions(crate::i18n::Language::Russian);
+        let en = download.installer_instructions(crate::i18n::Language::English);
+        assert!(ru.contains("Ctrl+Q") && ru.contains("INSTALL.ru.md") && ru.contains("новую папку"));
+        assert!(en.contains("Ctrl+Q") && en.contains("INSTALL.en.md") && en.contains("new folder"));
+        for text in [ru, en] {
+            assert_eq!(text.contains("-setup.exe"), cfg!(windows));
+            assert_eq!(text.contains(".sha256"), cfg!(windows));
+        }
     }
 
     fn fixture() -> (Release, Vec<u8>) {

@@ -2,7 +2,7 @@
 
 # Download and run AK Configurator
 
-This guide covers the portable **0.1.0-alpha.2-dev** trial. The local packages are unsigned. They have no public release URL. The [published Windows alpha.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-alpha.1) is an earlier application. Check the [status](STATUS.md) for builds actually available and tested.
+The **0.1.0-alpha.2-dev** trial has no public release URL. Local portable builds are unsigned. GitHub Actions also prepares Windows installers for distribution. The [published Windows alpha.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-alpha.1) is an earlier application. Check the [status](STATUS.md) for builds actually available and tested.
 
 Download the archive and its matching `.sha256` file from the same trusted delivery. Put them in a new empty directory. Keep the original names. Checksums detect damaged files. They do not authenticate the publisher. If either check fails, stop. Do not mix extracted files from different builds.
 
@@ -14,7 +14,32 @@ Download the archive and its matching `.sha256` file from the same trusted deliv
 
 Use the architecture of the downloaded archive in the examples. The commands verify the archive, extract it, verify the internal `SHA256SUMS` and open the demo without connecting to USB. Use the complete directory. In particular, keep `audio` next to the executable. Running the app does not require Python or a separate CAVA installation.
 
+Before replacing an installed copy, quit the application and its background helper. Use **Ctrl+Q** in the editor (**⌘Q** on macOS) or **Quit AK Configurator** in the tray. Keep your projects outside the application directory.
+
 ## Windows
+
+### Installer
+
+The update steps below apply to releases with an installer. Example names use the version in the source tree. Substitute the version and architecture you downloaded.
+
+For a release with Windows setup, download the installer ending in `-setup.exe` for your architecture and its matching `.sha256` file from the same release. Verification of the portable archive does not cover the separate installer. For ARM64, replace `x86_64` with `arm64` in the example.
+
+Use the installer for a Start menu shortcut and a per-user installation. Windows ARM64 setup requires Windows 11. The installer and application use the project’s local development certificate. Windows may show a trust warning. Follow your computer’s software policy. Do not change trust settings to silence a warning.
+
+Open PowerShell in the download directory and run the following commands.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$file = 'ak-configurator-0.1.0-alpha.2-dev-windows-x86_64-setup.exe'
+$expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
+if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
+if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Installer mismatch' }
+Start-Process -FilePath ".\$file" -Wait
+```
+
+The default location is `%LOCALAPPDATA%\Programs\AK Configurator`. An earlier installation made with this installer can be updated in place. If setup reports a conflict, choose an empty directory. Start **AK Configurator** from the Start menu and choose **Open AK820 demo** for a first look. To remove an installer-based copy, use Windows **Installed apps**.
+
+### Portable ZIP
 
 Open PowerShell in the download directory. Use a fresh directory, separate from any installed copy. If Windows blocks this unsigned trial, follow the computer's software policy.
 

@@ -147,7 +147,7 @@ impl UpdateNotifications {
                     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
                     std::io::Write::write_all(&mut temporary, &data)?;
                     temporary.as_file().sync_all()?;
-                    temporary.persist(path).map_err(|error| error.error)?;
+                    super::app_storage::replace_local_file(temporary, path)?;
                     #[cfg(unix)]
                     std::fs::File::open(parent)?.sync_all()?;
                     Ok(())

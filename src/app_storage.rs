@@ -5,6 +5,68 @@ use crate::app::typing_trainer_symbols::TypingTrainerCharacterStatsMap;
 const TYPING_TRAINER_SYMBOL_STATS_VERSION: u8 = 1;
 pub(super) static APP_SETTINGS_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Replace a mutable application file with a synced sibling in one rename.
+/// Backups and exports have their own no-clobber policy.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn replace_local_file(
+    temporary: tempfile::NamedTempFile,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // Unlike tempfile's MoveFileExW, std also tries FileRenameInfoEx
+        // when a reader still holds the old file open on modern Windows.
+        let source = temporary.into_temp_path().keep().map_err(|e| e.error)?;
+        if let Err(error) = std::fs::rename(&source, path) {
+            let _ = std::fs::remove_file(source);
+            return Err(error);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    temporary.persist(path).map(|_| ()).map_err(|e| e.error)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod local_file_tests {
+    use super::replace_local_file;
+    use std::fs;
+    use std::io::{Read, Write};
+
+    fn new_file(parent: &std::path::Path) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new_in(parent).unwrap();
+        file.write_all(b"new").unwrap();
+        file.as_file().sync_all().unwrap();
+        file
+    }
+
+    #[test]
+    fn replacement_keeps_the_open_reader_on_its_previous_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        fs::write(&path, b"old").unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        replace_local_file(new_file(dir.path()), &path).unwrap();
+        let mut snapshot = Vec::new();
+        reader.read_to_end(&mut snapshot).unwrap();
+        assert_eq!(snapshot, b"old");
+        assert_eq!(fs::read(path).unwrap(), b"new");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejected_replacement_preserves_the_destination_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        fs::create_dir(&path).unwrap();
+        let keep = path.join("keep");
+        fs::write(&keep, b"old").unwrap();
+        replace_local_file(new_file(dir.path()), &path).unwrap_err();
+        assert_eq!(fs::read(keep).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
+
 #[cfg(all(test,not(target_arch="wasm32")))]
 mod resident_save_regression {
     use super::*;
@@ -813,7 +875,7 @@ pub(super) fn write_pictogram_file(
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::Write::write_all(&mut temp, &data)?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
+    replace_local_file(temp, path)?;
     Ok(())
 }
 
@@ -942,7 +1004,8 @@ pub(super) fn try_save_app_settings(settings: &AppSettings)->anyhow::Result<()> 
         }
     }
     let mut tmp=tempfile::NamedTempFile::new_in(parent)?;std::io::Write::write_all(&mut tmp,&bytes)?;tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e|e.error)?;sync_settings_parent(parent)?;
+    replace_local_file(tmp, &path)?;
+    sync_settings_parent(parent)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         let path = pictogram_library_path();
@@ -1062,7 +1125,7 @@ fn save_app_settings_durable(
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     std::io::Write::write_all(&mut temp, &data)?;
     temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
+    replace_local_file(temp, path)?;
     #[cfg(unix)]
     std::fs::File::open(parent)?.sync_all()?;
     Ok(())
