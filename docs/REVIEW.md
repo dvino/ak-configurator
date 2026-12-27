@@ -2,7 +2,7 @@
 
 # Desktop review · beta.6
 
-Scope covers the single wired AK820 candidate, the Entropy 0.10.0 merge, desktop controls, MCP, packaging, bilingual guides and [verification limits](STATUS.md). The [earlier reviews](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/REVIEW.md) apply to their original versions.
+Scope covers the single wired AK820 beta.6 build, the Entropy 0.10.0 merge, desktop controls, MCP, packaging, bilingual guides and [verification limits](STATUS.md). The [earlier reviews](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/REVIEW.md) apply to their original versions.
 
 ## Findings and follow-up checks
 

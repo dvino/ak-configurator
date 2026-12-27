@@ -37,7 +37,9 @@ For the helper, initialize the pinned vcpkg checkout, set `VCPKG_ROOT` and follo
 
 ## Reproduce the settings replies
 
-The Rust suite reads the included fixture. To reproduce it on Linux, set the following paths.
+The Rust suite reads the included fixture. `python3 .github/scripts/test_beta6_contract.py` compares the editor with the [record of the beta.6 release](docs/session-evidence/BETA1-KEYBOARD.json) offline.
+
+To reproduce the replies on Linux, use the [tagged source](https://github.com/dvino/ak820/tree/v0.6.0-beta.6). The [public catalog](https://github.com/dvino/ak820/releases/download/v0.6.0-beta.6/AK820-Beta6-Catalog.zip) contains the three linked files in `profiles/main/firmware` and the report in `profiles/main/reports`. In `PROFILE` the files must be named `ajazz_ak820_vial.ihx`, `ajazz_ak820_vial.map`, `ajazz_ak820_vial.mem` and `build-report.json`. The 81 matching `.rst` files must come from a build. Place them in the paths under `dce` listed in the published report. The catalog alone is insufficient.
 
 | Variable | Required input |
 | --- | --- |

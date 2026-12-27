@@ -1,0 +1,106 @@
+{
+  "ak820": [
+    22,
+    23
+  ],
+  "assets": {
+    "AK820-Beta6-Catalog.zip": {
+      "sha256": "f83987b05fd1502fe072b1bca22b52e1e5f2a1e32bc10b717611d9e1ccc91366",
+      "size": 934658
+    },
+    "AK820-Beta6-Catalog.zip.sha256": {
+      "sha256": "29bd14c40759f5c9cfe66f733afe0f4f002c460708b7beb7b40b680036eabbcf",
+      "size": 90
+    },
+    "AK820-Linux-x86_64.tar.gz": {
+      "sha256": "f05127353f21fa492014ef59f9de0687230492bdcdee046bd2e727a28e927ab1",
+      "size": 941908
+    },
+    "AK820-Linux-x86_64.tar.gz.sha256": {
+      "sha256": "bdcae9a9ed42580a9284fa76789e49e0863a6997a1ebf729036585421744e37b",
+      "size": 92
+    },
+    "AK820-Windows.zip": {
+      "sha256": "03eda2725c994851a0d58d5f92fc0657bdb761098e46c4c5478d8a92c945ec52",
+      "size": 991566
+    },
+    "AK820-Windows.zip.sha256": {
+      "sha256": "7f9929f69f102965b467c2d58da9ae7c969203a18a828ae0b0e16dc69df76df2",
+      "size": 84
+    },
+    "INSTALL-en.md": {
+      "sha256": "378a0fe1b3bbe4bff8d3123baf1a80f205ef7ddfe898431cfce247d6247a007a",
+      "size": 6337
+    },
+    "INSTALL-ru.md": {
+      "sha256": "41ab93061d668217f1040f93e30bf3ab89319c461b6964999273713351e2a7bc",
+      "size": 10185
+    },
+    "SHA256SUMS": {
+      "sha256": "5f7b216f89d90cef6eb09a99c5e1f3d94555c4643646e2ba193bedcae5468e1d",
+      "size": 1335
+    },
+    "capability-catalog.json": {
+      "sha256": "4e57c1b1b8ab7d305f1466fe8766903b6489e8cec029164d3d9b633a8b661e0e",
+      "size": 8363
+    },
+    "firmware-bundle.zip": {
+      "sha256": "8b5dac4fca3b94c680a011cc39ce51f112f2a124290c190323df114dd9888193",
+      "size": 310654
+    },
+    "firmware-bundle.zip.sha256": {
+      "sha256": "51ee9dd3cfec292b851985677abaa98bb26b98d724f097bc436cd88655c6e7cb",
+      "size": 86
+    },
+    "firmware-matrix.json": {
+      "sha256": "e345072be66a7e2a976132540e67522f97ee0fced1071197cefbc4686fd7ccf1",
+      "size": 107424
+    },
+    "module-descriptions.json": {
+      "sha256": "092b332d0709afaf6ca431eb39ccff2b63686498d633782df95947a99b79101a",
+      "size": 30897
+    },
+    "release-catalog.json": {
+      "sha256": "0e37842b92d6b09868824395505d824d652899e622e0acda6d604ae2477e9eef",
+      "size": 9511
+    },
+    "release-manifest.json": {
+      "sha256": "190c280d5d2b84ef1616281020d27986ecc37f32c856530036b7cc41358a2bf3",
+      "size": 9199
+    }
+  },
+  "catalog_member_count": 78,
+  "identity": {
+    "build_report_sha256": "ef00330809180002a3573a12c7733018808bb4ce049752620dea294774af860c",
+    "compiler_sha256": "3387975f6c295af8913065804c2f7f8d54a668849237ba98b119ad9b38d27891",
+    "configuration_sha256": "36bfd1fd93b5dcc581b871b41fae393110f1fbbab6b2b6e8e218b86226c3980d",
+    "ihx_sha256": "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a",
+    "map_sha256": "e047550cc5c31646cbbaa13bce51eb68d4c75dc060eaa42de6a4985061ac0250",
+    "mem_sha256": "8ce3a2ada5ebcdb5dcb994974afeab989e1d38766f8e36226a20f526a864a5cd",
+    "nvm_schema": 532483,
+    "profile": "main",
+    "source_manifest_sha256": "d3c8a2700026d18273b14ec8801ebeba1605f81ccbcf48d2de536cf9a66fc30c"
+  },
+  "ihx_bytes": 97048,
+  "installable_by_configurator": false,
+  "metadata_sha256": "2906dee1f52483f582df8f81be064b7e05a559d710164f9f615aabbee303ea49",
+  "modules": 17,
+  "packed_code_sha256": "2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00",
+  "physical_check": false,
+  "profile": "main",
+  "published_at": "2026-12-27T04:45:42Z",
+  "settings_record_version": 3,
+  "settings_writes_authorized": false,
+  "tag": "v0.6.0-beta.6",
+  "url": "https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6",
+  "vial": [
+    1,
+    2,
+    3,
+    4,
+    6,
+    7,
+    18,
+    19
+  ]
+}

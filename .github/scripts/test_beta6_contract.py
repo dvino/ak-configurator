@@ -30,6 +30,25 @@ class CandidateTest(unittest.TestCase):
         for flag in ['SAVED_WRITES', 'BACKUP', 'RESTORE', 'FLASHING']:
             self.assertIn(f'const {flag}_AUTHORIZED: bool = false;', implementation)
 
+    def test_editor_matches_the_published_keyboard_receipt(self):
+        receipt = json.loads((ROOT / 'docs/session-evidence/BETA1-KEYBOARD.json').read_bytes())
+        raw = package.public_inputs()['offline/beta6-main.json']
+        row = json.loads(raw)
+        settings = row['settings_identity']
+        self.assertEqual(receipt['tag'], package.RELEASE)
+        self.assertEqual(receipt['url'], 'https://github.com/dvino/ak820/releases/tag/' + package.RELEASE)
+        self.assertEqual(receipt['metadata_sha256'], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(receipt['profile'], row['profile'])
+        self.assertEqual(receipt['identity'], row['identity'])
+        self.assertEqual(receipt['packed_code_sha256'], settings['code_sha256'])
+        self.assertEqual(receipt['settings_record_version'], settings['settings_record_version'])
+        self.assertEqual(receipt['modules'], len(row['optional_features']))
+        self.assertEqual(receipt['vial'], row['configuration']['runtime_qmk_settings'])
+        self.assertEqual(receipt['ak820'], row['configuration']['runtime_ak820_settings'])
+        self.assertIs(receipt['settings_writes_authorized'], False)
+        self.assertIs(receipt['installable_by_configurator'], False)
+        self.assertIs(receipt['physical_check'], False)
+
     def test_one_complete_editor(self):
         row = json.loads(package.public_inputs()['offline/beta6-main.json'])
         modules = row['capabilities']['optional_modules']

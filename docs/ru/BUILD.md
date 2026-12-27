@@ -37,7 +37,9 @@ python scripts/test_mcp_production_metadata.py --binary .\target\release\ak-conf
 
 ## Воспроизвести ответы по настройкам
 
-Штатные тесты на Rust читают готовые ответы из репозитория. Чтобы получить их заново в Linux, укажите пути в переменных окружения.
+Штатные тесты на Rust читают готовые ответы из репозитория. Команда `python3 .github/scripts/test_beta6_contract.py` без сети сверяет данные редактора с [результатами проверки выпуска beta.6](../session-evidence/BETA1-KEYBOARD.json).
+
+Для повторения проверки в Linux нужны [исходники по тегу](https://github.com/dvino/ak820/tree/v0.6.0-beta.6). В [каталоге выпуска](https://github.com/dvino/ak820/releases/download/v0.6.0-beta.6/AK820-Beta6-Catalog.zip) три файла сборки лежат в `profiles/main/firmware`, отчёт в `profiles/main/reports`. В каталоге `PROFILE` им нужны имена `ajazz_ak820_vial.ihx`, `ajazz_ak820_vial.map`, `ajazz_ak820_vial.mem` и `build-report.json`. Ещё 81 файл `.rst` нужно взять из сборки и поместить в `dce` по путям из опубликованного отчёта. В архиве выпуска этих листингов нет.
 
 | Переменная | Что указать |
 | --- | --- |

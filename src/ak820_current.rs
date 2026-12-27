@@ -29,7 +29,7 @@ pub(crate) const PACKED_CODE_SHA256: Option<&str> =
 pub(crate) const IHX_SHA256: &str =
     "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a";
 pub(crate) const DEFINITION_SHA256: &str =
-    "814b23facb3acb8878a8a280a273546007b4a9bf94384d89bc0a72c8087a6b6d";
+    "2906dee1f52483f582df8f81be064b7e05a559d710164f9f615aabbee303ea49";
 pub(crate) const SAVED_WRITES_AUTHORIZED: bool = false;
 pub(crate) const BACKUP_AUTHORIZED: bool = false;
 pub(crate) const RESTORE_AUTHORIZED: bool = false;

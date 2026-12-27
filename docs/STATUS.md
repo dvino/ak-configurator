@@ -2,19 +2,19 @@
 
 # AK Configurator · desktop status
 
-**0.1.0-alpha.2-dev** on `desktop-dev` integrates [Entropy 0.10.0](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). Use the [desktop guide](DESKTOP.md) for the editor, [lighting guide](RGB-PLAN.md) for effects and [MCP guide](MCP.md) for local automation. This is a development build. [Earlier publication and checks](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/STATUS.md) describe different software.
+[**0.1.0-beta.1**](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) integrates [Entropy 0.10.0](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). Use the [desktop guide](DESKTOP.md) for the editor, [lighting guide](RGB-PLAN.md) for effects and [MCP guide](MCP.md) for local automation. [Earlier publication and checks](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/STATUS.md) describe different software.
 
 ## Supported keyboard
 
-The wired AK820 has one [local beta.6 build](../assets/ak820/beta6-main.json) with 17 modules. The editor uses six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs, 16 macro slots and eight slots each for Combo, Tap Dance and Key Overrides. Version 3 projects require the current identity. Older images and files have no migration path.
+The wired AK820 has one [beta.6 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) with 17 modules. The editor uses six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs, 16 macro slots and eight slots each for Combo, Tap Dance and Key Overrides. Version 3 projects require the current identity. Older images and files have no migration path.
 
 | Input | SHA256 |
 | --- | --- |
 | Linked application, 97,048 bytes | `6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a` |
 | Packed CODE region | `2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00` |
-| Public editor metadata | `814b23facb3acb8878a8a280a273546007b4a9bf94384d89bc0a72c8087a6b6d` |
+| Public editor metadata | `2906dee1f52483f582df8f81be064b7e05a559d710164f9f615aabbee303ea49` |
 
-The linked file, packed program and editor metadata serve different purposes. A full editing session requires an exact program match. A complete read and healthy storage are required for temporary lighting and the language indicator. The candidate permits inspection. **Saved settings, device backup, restore, reset and installation remain blocked.** There is no approved update pair. A project, mock device, name, release tag or MCP flag cannot change this.
+The linked file, packed program and editor metadata serve different purposes. A full editing session requires an exact program match. A complete read and healthy storage are required for temporary lighting and the language indicator. The [editor metadata](../assets/ak820/beta6-main.json) allows inspection. **Saved settings, device backup, restore, reset and installation remain blocked.** There is no approved update pair. A project, mock device, name, release tag or MCP flag cannot change this.
 
 ## Reports from the Windows alpha
 
@@ -27,9 +27,21 @@ The table distinguishes checks on a computer from observations that require a ke
 | [#4](https://github.com/dvino/ak-configurator/issues/4) and [#8](https://github.com/dvino/ak-configurator/issues/8) | Lock checks the returned state. Unlock keeps a single device owner and reports confirmation, cancellation or failure. | Tests include invalid key pairs, a restarted countdown, cancellation in the app and MCP, shutdown, stale results and failed lock checks. Physical keys were not pressed. |
 | [#5](https://github.com/dvino/ak-configurator/issues/5) | The indicator shares the session with lighting and keeps the editor visible during refresh. | Repeated frame tests and ordered exchanges with injected failures. Native Windows flicker still needs observation. |
 | [#6](https://github.com/dvino/ak-configurator/issues/6) | The keyboard page uses the existing menus. A single Update action appears for an eligible release. | English and Russian views with a simulated offer and hold prompt. No device update was offered or run. |
-| [#7](https://github.com/dvino/ak-configurator/issues/7) and [#9](https://github.com/dvino/ak-configurator/issues/9) | The current input language and the saved light modes have separate rows. Unsupported sources leave control with the keyboard after the lease expires. | X11, virtual KWin and a private IBus daemon passed. Windows x86_64 passed all six checks across two windows. The first Windows ARM64 run with the switch test could not focus a test window. |
+| [#7](https://github.com/dvino/ak-configurator/issues/7) and [#9](https://github.com/dvino/ak-configurator/issues/9) | The current input language and the saved light modes have separate rows. Unsupported sources leave control with the keyboard after the lease expires. | X11, virtual KWin and a private IBus daemon passed. Windows x86_64 passed all six checks across two windows. Windows ARM64 matched the initial language but withheld focus from the test window. |
 
-## Local verification
+## Keyboard release check
+
+On 27 December 2026 the [beta.6 tag](https://github.com/dvino/ak820/commit/fbcf381a96d0a611764f66a7d476fbf7837ed77a) matched the source used in the model. All 16 downloads matched the [published sizes and checksums](session-evidence/BETA1-KEYBOARD.json). The IHX and MEM files were byte-identical to the local build. The MAP matched after replacing the two build paths. All 518 input hashes and all 81 symbol listings matched the published report. The editor uses the published MAP, report and source manifest hashes.
+
+The keyboard project's catalog allows its own installer to use this image. It lists no compatible transition and disables settings writes. The app ships read-only metadata and no keyboard image. The C52 checks below ran again with the released files.
+
+## Desktop checks
+
+- Local beta.1 build on Linux · Rust 1.97.0 passed 3,318 tests with 38 skipped. With `mcp-mock`, 3,376 passed and 39 were skipped. All 81 Python packaging and contract tests passed. The UI check covered 11 screens at 800 × 500 in both languages and both themes.
+- App updates · 21 targeted tests passed. With only preview releases on GitHub, the app and both MCP versions reported no stable release. Enabling previews checked the preview channel. A separate offline run reported a connection failure.
+- [Six-platform check after the X11 fix](https://github.com/dvino/ak-configurator/actions/runs/52058323133) · all nine jobs passed. Both Linux builds passed the XKB, window focus, D-Bus and PulseAudio checks. Both macOS builds matched the English input source. Windows x86_64 passed all six language checks. Windows ARM64 matched the initial language only. The test window could not take focus.
+
+### Earlier checks
 
 - First package run · [GitHub Actions](https://github.com/dvino/ak-configurator/actions/runs/52034560764) passed all four Linux and macOS jobs. Both Windows jobs stopped on search and open history replacement. Each passed 3,020 tests, failed two and skipped 26. The combined six-package check did not run.
 - [Second package run](https://github.com/dvino/ak-configurator/actions/runs/52040030619) · all four Linux and macOS jobs passed. Both Windows jobs passed 3,026 tests with 26 skipped, then 32 MCP tests. The Python client stopped on the Play symbol in a UTF-8 reply. It had opened a Windows-1252 pipe. The foreground-language check and package verification did not run.
@@ -41,7 +53,7 @@ The table distinguishes checks on a computer from observations that require a ke
 - [Vial integration](https://github.com/dvino/ak-configurator/commit/8cd25248d0622fe63250d9220e405a2f8659d089) · the Linux suite with `mcp-mock` passed 3,353 tests with 39 skipped. The packaging subset passed 76. In a separate X11 test the Combo editor and Key behavior page both showed 10,000 ms after keyboard entry.
 - Linux input language · tested real XKB group changes and reordering. In separate sessions, virtual KWin 6.3.6 and IBus 1.5.32 each reported six switches to the desktop MCP server. Russian selected breathing, English selected off and German cleared the mapping. GNOME Shell was not run. A separate X11 test opened the editor 12 times in the same process. On all 11 returns to the helper the system theme listener stopped. The final Quit ended the process. No Entropy export socket was created.
 - Linux desktop · an isolated X11 session used a test StatusNotifier host. The menu switched from Russian to English and back while the app was open. Show restored the editor and Quit ended it with exit code 0. Simulated USB setup refusal changed the welcome screen in both languages. The test did not install a system rule.
-- Candidate · regenerated the editor metadata from the local Vial-compatible build. The release files still need comparison. Three private offline tests checked program identity, settings decoding and byte-for-byte agreement with the reference packer. No recovery data is distributed.
+- Beta.6 · the editor metadata matches the [verified release files](session-evidence/BETA1-KEYBOARD.json). Three private offline tests checked program identity, settings decoding and byte-for-byte agreement with the reference packer. No recovery data is distributed.
 - Vial · two independent runs of the C52 simulator returned the same [63 replies](../tests/fixtures/ak820-beta6-vial-settings.json). The connection loader checked the eight standard settings and two AK820 values at defaults and at both limits. Each incorrect namespace failed in the model and was refused before I/O by the app. A separate fault injection showed that two equal values could mask a stale byte ID. The loader now checks this ID and the unused bytes.
 - [CPU model inputs](../BUILD.md#reproduce-the-settings-replies) · a separate directory with the matching build report, three linked files and 81 verified listings reproduced the settings fixture byte for byte and passed both session checks. The input tests reject missing, extra, renamed, duplicate and modified listings.
 - [Desktop session on C52](../tests/fixtures/ak820-beta6-session.json) · both runs matched all 967 exchanges after image verification. Six indicator changes, two RGB frames and a restore matched 127 replies from a built-in effect and 124 from Direct. The original mode and all 82 colors were restored. Each run also matched 21 lock replies. With simulated key states, Esc alone never confirmed the hold. Releasing left Ctrl reset it. Confirmation arrived at 3,000 ms and was still absent at 2,999 ms. With no keys pressed, the second hold was still pending after 65 seconds. A lock followed by a status read confirmed the wait had ended.

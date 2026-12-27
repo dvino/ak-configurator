@@ -1,20 +1,20 @@
 # Changelog
 
 AK Configurator changes are recorded here. The inherited Entropy release history
-is retained below. Russian candidate notes: [Изменения](docs/ru/CHANGELOG.md).
+is retained below. [Изменения на русском языке](docs/ru/CHANGELOG.md).
 
-## 0.1.0-alpha.2-dev · desktop trial
+## 0.1.0-beta.1 · first desktop beta
 
-- MCP can also manage desktop appearance, launch preferences and keyboard selection. App updates use a separate tool with explicit checks and downloads.
-- Follow the system theme or select Light or Dark. The editor uses Entropy 0.10.0.
-- Open the wired AK820 example without USB. Edit the base layer, Fn, four additional layers, the knob and advanced actions in Entropy's menus. Search for actions in English or Russian.
-- Save and reopen a version 3 offline project. Change timing, Auto Shift, Caps Word and Grave Escape together. The Combo interval stays in sync across editors.
-- See the active input language and set the OS light independently for English and Russian. Language checks no longer refresh the entire editor.
-- Try built-in effects on the keyboard diagram, paint keys or groups, edit scenes, follow the active application, use the WASD preset, visualize playback audio or receive local OpenRGB colors.
-- A supported update has one **Update** action and a fresh three-second Esc and left Ctrl hold. There is no profile picker or preparation screen.
-- [MCP](docs/MCP.md) adds local editing, previews, preferences, help and typed device operations with the same permissions as the app.
+[Download](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) for Windows, Linux or macOS on x86_64 or ARM64. Windows includes a per-user installer and a portable ZIP. [Installation](docs/INSTALL.md) covers checksums and signing limits.
 
-This unsigned trial targets a single exact **beta.6** build. Earlier versions, projects and backups are unsupported. Device saves, backups, restore and update are unavailable. Physical behavior is unverified. See [installation](docs/INSTALL.md) and [status](docs/STATUS.md).
+- The keyboard, advanced settings and help use the existing Entropy 0.10 menus. Choose an automatic, light or dark theme. The demo opens without USB.
+- Edit all six layers, including Fn, both encoder directions, macros, Combo, Tap Dance and Key Overrides. Search in English or Russian. Save changes to a version 3 project and reopen it locally.
+- Set an OS light for each supported input language. Language checks keep the editor visible. The tray follows the app language. Linux now explains a denied USB setup request.
+- Preview effects on all 82 LEDs, paint a group or a key, build scenes, follow the foreground application, try the WASD preset, visualize playback audio or accept local OpenRGB colors.
+- [MCP](docs/MCP.md) adds local editing, help, previews, preferences, lighting and device commands. It starts read-only. Control mode uses the same device checks as the app.
+- A supported update needs one **Update** action and a fresh three-second hold of Esc and left Ctrl. The profile picker and manual preparation screen are gone.
+
+Only the single [AK820 beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) is supported. Older images, projects and backups are incompatible. Save projects on the computer. Persistent keyboard writes, device backup, restore, reset and update are unavailable. Physical behavior remains unverified. See [status](docs/STATUS.md).
 
 ## Earlier releases
 
@@ -29,7 +29,7 @@ The first public preview targets Windows x86_64 and ARM64. Non-Windows packages,
 
 ## v0.1.0-beta.2 — Historical unpublished desktop development baseline (2026-10-26)
 
-Historical note for the 2026-10-26 development checkpoint: this local candidate was prepared for AK Configurator's AK820 companion work and was not a published public release. This entry does not describe the current alpha.
+This unpublished build dates from 26 October 2026. Its version number predates the public release sequence.
 
 ### Main Features
 

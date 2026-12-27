@@ -12,7 +12,7 @@ This document sets requirements for AK Configurator, maintained in the separate 
 
 The native desktop configurator is the first milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
 
-The active scope is one exact beta.6 candidate. Website, first OEM installation and recovery requirements describe separate work. The previous Windows preview remains historical. Current evidence belongs in [status](STATUS.md).
+The active scope is the single [beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) image. Website, first OEM installation and recovery requirements describe separate work. The previous Windows preview remains historical. Current evidence belongs in [status](STATUS.md).
 
 ## 1. Goal and scope
 

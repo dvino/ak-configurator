@@ -41,7 +41,7 @@ The Combo interval and the tap or hold threshold accept 0–10,000 ms. Zero leav
 
 On Linux, choose **Set up access** if offered on the welcome screen or under **Config → App settings → AK820 USB access**. Approve the one-time setup as an administrator. The app checks its udev rule. If setup fails, follow the message on the welcome screen or hover over the USB access row. The demo needs no USB permissions. For Flatpak, configure USB access on the host. The setup button is unavailable in the sandbox.
 
-Plug the wired AK820 into USB. Select it if the app lists more than one device. **Layout → About the keyboard** shows the checked version. The app expects one exact beta.6 image. A model name or version string alone cannot unlock an unknown image. The connected editor shows read-only settings for this candidate. An unavailable action cannot be enabled by opening a local project.
+Plug the wired AK820 into USB. Select it if the app lists more than one device. **Layout → About the keyboard** shows the checked version. The app expects the [beta.6 release image](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). A model name or version string alone cannot unlock an unknown image. The connected editor shows read-only settings for this build. An unavailable action cannot be enabled by opening a local project.
 
 When prompted, hold Esc and left Ctrl together for three seconds. Release either key to restart the countdown. To cancel, click **Stop waiting**. The app allows 15 seconds. When you cancel or time runs out, the app ends the wait it started and checks that the keyboard is locked. If the check fails, the lock state is unknown.
 

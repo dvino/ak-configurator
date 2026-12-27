@@ -2,25 +2,21 @@
 
 # Download and run AK Configurator
 
-The **0.1.0-alpha.2-dev** trial has no public release URL. Local portable builds are unsigned. GitHub Actions also prepares Windows installers for distribution. The [published Windows alpha.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-alpha.1) is an earlier application. Check the [status](STATUS.md) for builds actually available and tested.
+Open the [0.1.0-beta.1 release](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1). Pick your operating system and processor. A typical Intel or AMD PC uses `x86_64`. Choose `arm64` for Apple silicon or a Windows or Linux PC with an ARM64 processor.
 
-Download the archive and its matching `.sha256` file from the same trusted delivery. Put them in a new empty directory. Keep the original names. Checksums detect damaged files. They do not authenticate the publisher. If either check fails, stop. Do not mix extracted files from different builds.
-
-| Platform | Archive ending |
+| System | Files to choose from |
 | --- | --- |
-| Windows | `windows-x86_64.zip` or `windows-arm64.zip` |
+| Windows | `windows-x86_64-setup.exe` or `windows-arm64-setup.exe`. Portable copies end in `windows-x86_64.zip` or `windows-arm64.zip`. |
 | Linux | `linux-x86_64.tar.gz` or `linux-arm64.tar.gz` |
 | macOS | `macos-arm64.app.zip` or `macos-x86_64.app.zip` |
 
-Use the architecture of the downloaded archive in the examples. The commands verify the archive, extract it, verify the internal `SHA256SUMS` and open the demo without connecting to USB. Use the complete directory. In particular, keep `audio` next to the executable. Running the app does not require Python or a separate CAVA installation.
+Each filename starts with `ak-configurator-0.1.0-beta.1-`. Download **one package and its matching `.sha256` file** from the release. Save both in a new empty directory. Keep their original names. Run the commands for your system there, changing the architecture if needed. Stop on any error. A matching checksum detects corruption but cannot establish publisher identity.
 
 Before replacing an installed copy, quit the application and its background helper. Use **Ctrl+Q** in the editor (**⌘Q** on macOS) or **Quit AK Configurator** in the tray. Keep your projects outside the application directory.
 
 ## Windows
 
 ### Installer
-
-The update steps below apply to releases with an installer. Example names use the version in the source tree. Substitute the version and architecture you downloaded.
 
 For a release with Windows setup, download the installer ending in `-setup.exe` for your architecture and its matching `.sha256` file from the same release. Verification of the portable archive does not cover the separate installer. For ARM64, replace `x86_64` with `arm64` in the example.
 
@@ -30,7 +26,7 @@ Open PowerShell in the download directory and run the following commands.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$file = 'ak-configurator-0.1.0-alpha.2-dev-windows-x86_64-setup.exe'
+$file = 'ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
 if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Installer mismatch' }
@@ -41,11 +37,9 @@ The default location is `%LOCALAPPDATA%\Programs\AK Configurator`. An earlier in
 
 ### Portable ZIP
 
-Open PowerShell in the download directory. Use a fresh directory, separate from any installed copy. If Windows blocks this unsigned trial, follow the computer's software policy.
-
 ```powershell
 $ErrorActionPreference = 'Stop'
-$name = 'ak-configurator-0.1.0-alpha.2-dev-windows-x86_64'
+$name = 'ak-configurator-0.1.0-beta.1-windows-x86_64'
 $archive = "$name.zip"
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw) -split '\s+')[0]
 if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
@@ -60,14 +54,14 @@ Get-Content -LiteralPath SHA256SUMS | ForEach-Object {
 Start-Process -FilePath .\ak-configurator.exe -ArgumentList '--demo-ak820'
 ```
 
-To start normally, quit the demo and open `ak-configurator.exe`. No administrator account is required for the portable application.
+Start `ak-configurator.exe` without arguments for normal use. To keep it portable, keep the full directory, including `audio`. If a previous copy was installed using `install-user.ps1`, run `.\install-user.ps1` from the verified, extracted ZIP after quitting the demo. This script only upgrades copies it manages. Remove such a copy with `.\uninstall-user.ps1`. For a graphical installation, keep using the setup executable.
 
 ## Linux
 
-Run from a graphical desktop with the required system libraries. Music uses the default PulseAudio output or the PipeWire PulseAudio service. The layout detector needs a supported session. See [desktop help](DESKTOP.md).
+Use a graphical desktop with GTK 3, OpenGL, D-Bus and udev. Music uses the default PulseAudio output or the PipeWire PulseAudio service. For a trial without USB, verify the archive and its contents, then start the demo.
 
 ```sh
-name=ak-configurator-0.1.0-alpha.2-dev-linux-x86_64
+name=ak-configurator-0.1.0-beta.1-linux-x86_64
 sha256sum -c "$name.tar.gz.sha256" &&
 test ! -e "$name" &&
 tar -xzf "$name.tar.gz" &&
@@ -76,14 +70,16 @@ sha256sum -c SHA256SUMS &&
 ./ak-configurator --demo-ak820
 ```
 
-To start normally, run `./ak-configurator` from the extracted directory.
+After quitting, run `./ak-configurator` normally or use `sh ./install-user.sh` for a per-user launcher. For a managed installation, use `sh ./uninstall-user.sh` to remove it. Music needs the bundled `audio` directory. Keep it with the app.
+
+To connect the wired AK820, click **Set up access** if prompted. Installing the udev rule needs administrator approval. Run the app as a regular user. See [desktop help](DESKTOP.md) for access and input language support.
 
 ## macOS
 
-Use these commands when a matching package is available. The trial has no notarization claim. Respect macOS security prompts. Music needs macOS 14.2 or newer and permission to record system audio.
+Use Terminal in the download directory. The app is not notarized. Respect the system’s security prompts. Music requires macOS 14.2 or newer and permission to capture system audio.
 
 ```sh
-name=ak-configurator-0.1.0-alpha.2-dev-macos-arm64
+name=ak-configurator-0.1.0-beta.1-macos-arm64
 shasum -a 256 -c "$name.app.zip.sha256" &&
 test ! -e "$name" &&
 ditto -x -k "$name.app.zip" . &&
@@ -92,10 +88,12 @@ shasum -a 256 -c SHA256SUMS &&
 open -n AK-Configurator.app --args --demo-ak820
 ```
 
-To start normally, open `AK-Configurator.app`.
+For normal use, open `AK-Configurator.app`. For a per-user installation, quit and run `sh ./install-user.sh` from the extracted directory. The script manages `~/Applications/AK-Configurator.app`. Use `sh ./uninstall-user.sh` to remove that copy.
 
-## First use
+## First use and updates
 
-Try the standard and Fn layers, [lighting](RGB-PLAN.md) and **F1**. The [MCP server](MCP.md) starts only with explicit arguments. This package targets one exact beta.6 build. It contains no installable keyboard image. Older projects and backups cannot be opened. No device write, unlock or reset is part of installation.
+Try the standard and Fn layers, [lighting](RGB-PLAN.md) and **F1**. Python and a separate CAVA installation are unnecessary. [MCP](MCP.md) starts only with explicit launch arguments.
 
-**Quit** ends the program even if closing its window normally leaves it in the tray. To remove the portable copy, quit and remove its extracted directory. Keep personal projects and settings. For a source build see [build instructions](../BUILD.md).
+App update checks are optional. Open **Config → About the app** in the regular application, enable **Include prereleases** for betas and click **Check for updates**. A downloaded archive is verified before use. Quit and follow the instructions for your installation type. For portable copies, extract into a fresh directory. Do not mix builds. Remove a portable copy by deleting only its extracted directory after quitting.
+
+This version targets the single wired AK820 [beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). Older projects and backups cannot be opened. Installing the app does not change the keyboard. The packages contain no installable keyboard image. See [verified behavior and limits](STATUS.md) or [build from source](../BUILD.md).
