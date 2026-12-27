@@ -36,8 +36,9 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(row['default_layers'][1][114], 0x7820)
         self.assertEqual(row['default_layers'][1][88], 0xa9)
         self.assertEqual(modules, dict.fromkeys(row['optional_features'], True))
-        self.assertEqual(row['capabilities']['runtime_qmk_settings_ids'],
-                         [1, 2, 3, 4, 6, 7, 18, 19, 22, 23])
+        for family, ids in [('qmk', [1, 2, 3, 4, 6, 7, 18, 19]), ('ak820', [22, 23])]:
+            self.assertEqual(row['capabilities'][f'runtime_{family}_settings_ids'], ids)
+            self.assertEqual(row['configuration'][f'runtime_{family}_settings'], ids)
         self.assertEqual(row['fixed_limits'], {
             'layers': 6, 'encoders': 1, 'macros': 16, 'macro_bytes': 8192, 'combos': 8,
             'tap_dance': 8, 'key_overrides': 8, 'rgb_leds': 82, 'rgb_maximum_brightness': 160,

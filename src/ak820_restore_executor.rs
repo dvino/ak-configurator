@@ -73,9 +73,11 @@ fn compile(step: &RestoreStep, image: ImageContract) -> Result<[u8; MSG_LEN]> {
             r
         }
         "set_setting" => {
-            let id = number(a, 0)?.to_le_bytes();
+            let id = number(a, 0)?;
+            let prefix = image.setting_prefix(id).context("Unknown setting")?;
+            let [lo, hi] = id.to_le_bytes();
             let value = number(a, 1)?.to_le_bytes();
-            vec![0xfe, 11, id[0], id[1], value[0], value[1]]
+            vec![prefix, 11, lo, hi, value[0], value[1]]
         }
         _ => bail!("Restore command has no reviewed executor"),
     };

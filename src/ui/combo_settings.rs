@@ -764,6 +764,7 @@ impl EntropyApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             let edit_id = egui::Id::unique("combo_term");
+                                            let max_digits = if app.ak820_demo { 5 } else { 4 };
                                             let mut combo_term_text = ui.ctx().data_mut(|d| {
                                                 d.get_temp::<String>(edit_id).unwrap_or_else(|| {
                                                     current_combo_term.to_string()
@@ -781,7 +782,7 @@ impl EntropyApp {
                                                 &mut combo_term_text,
                                                 egui::vec2(70.0 * scale, control_height),
                                                 "",
-                                                4,
+                                                max_digits,
                                                 egui::Align::RIGHT,
                                             );
                                             let resp = settings_field_unit_tooltip(
@@ -794,7 +795,7 @@ impl EntropyApp {
                                                 let filtered: String = combo_term_text
                                                     .chars()
                                                     .filter(|c| c.is_ascii_digit())
-                                                    .take(4)
+                                                    .take(max_digits)
                                                     .collect();
                                                 if filtered != combo_term_text {
                                                     combo_term_text = filtered;
@@ -808,7 +809,10 @@ impl EntropyApp {
                                             if commit {
                                                 match combo_term_text.trim().parse::<u16>() {
                                                     Ok(parsed) => {
-                                                        let next_combo_term = if app.ak820_demo {parsed.clamp(1,1000)} else {parsed.max(1)};
+                                                        let next_combo_term = if app.ak820_demo {
+                                                            let (low, high) = crate::ak820_qs_versioned_offline::SettingsRecord::bounds(2).unwrap();
+                                                            parsed.clamp(low, high)
+                                                        } else { parsed.max(1) };
                                                         if next_combo_term != current_combo_term && !app.ak820_persistent_edits_blocked() && app.set_combo_interval(next_combo_term) {
                                                             app.combo_undo_stack
                                                                 .push(combo_undo_snapshot.clone());
@@ -1486,6 +1490,44 @@ mod tests {
     }
 
     #[test]
+    fn ak820_combo_field_accepts_the_full_interval_when_typed_or_pasted() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        app.app_settings.ui_scale = 1.0;
+        ctx.set_zoom_factor(1.0);
+        let size = egui::vec2(1_400.0, 1_040.0);
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let _ = render_combo_page_at_size(&mut app, &ctx, vec![], size);
+        for (input, expected) in [
+            (egui::Event::Text("10000".into()), 10_000),
+            (egui::Event::Paste("0".into()), 0),
+            (egui::Event::Paste("10000".into()), 10_000),
+        ] {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique("combo_term")));
+            let select_all = key(egui::Key::A, egui::Modifiers::COMMAND);
+            let _ = render_combo_page_at_size(&mut app, &ctx, vec![select_all, input], size);
+            let enter = key(egui::Key::Enter, egui::Modifiers::NONE);
+            let _ = render_combo_page_at_size(&mut app, &ctx, vec![enter], size);
+            assert_eq!(app.combo_term, Some(expected));
+            assert_eq!(app.ak820_qmk_combo_term(), Some(expected));
+            assert!(!app.combo_term_dirty);
+        }
+        for previous in [0, 10_000, 40] {
+            app.undo_combo_edit();
+            assert_eq!(app.combo_term, Some(previous));
+            assert_eq!(app.ak820_qmk_combo_term(), Some(previous));
+        }
+        assert!(app.hid_device.is_none());
+    }
+
+    #[test]
     fn large_combo_page_keeps_output_keycap_visible_and_clickable() {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -1734,7 +1776,7 @@ mod ak820_profile_combo_term_tests {
         assert_eq!(app.ak820_qmk_combo_term(), Some(40));
         assert!(app.set_combo_interval(73));
         assert_eq!(app.ak820_qmk_combo_term(), Some(73));
-        assert!(!app.set_combo_interval(1001));
+        assert!(!app.set_combo_interval(10_001));
         assert_eq!(app.combo_term, Some(73));
         assert!(!app.combo_term_dirty);
         assert!(app.hid_device.is_none());

@@ -358,19 +358,27 @@ fn load_verified_ak820(
         let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(&nvm)?;
         let tap_dance_extensions = extensions.tap_dance;
         let key_override_extensions = extensions.key_overrides;
-        supported_qmk_settings = dev_conn
-            .query_qmk_settings()
+        let query = dev_conn
+            .usb_send(&[0xfe, 9, 0, 0])
             .map_err(|e| format!("QMK Settings query failed: {e:#}"))?;
-        if supported_qmk_settings != image.qsid_ids() {
+        if !image.matches_settings_query(&query) {
             return Err("AK820 QMK Settings IDs differ from the image contract".into());
         }
+        // Keep private IDs out of Entropy's generic tap-hold controls.
+        supported_qmk_settings = image
+            .matrix_profile()
+            .unwrap()
+            .capabilities
+            .runtime_qmk_settings_ids
+            .clone();
         for &id in image.qsid_ids() {
-            let actual = if matches!(id, 1 | 3 | 22) {
-                dev_conn.get_qmk_setting_u8(id).map(u16::from)
-            } else {
-                dev_conn.get_qmk_setting_u16(id)
-            }
-            .map_err(|e| format!("QSID {id} read failed: {e:#}"))?;
+            let request = image.setting_get(id).ok_or("Unknown AK820 setting")?;
+            let reply = dev_conn
+                .usb_send(&request)
+                .map_err(|e| format!("QSID {id} read failed: {e:#}"))?;
+            let actual = image
+                .setting_value(id, &reply)
+                .ok_or_else(|| format!("QSID {id} reply does not match the image contract"))?;
             if qs.get(id)? != actual {
                 return Err(format!(
                     "AK820 QSID {id} getter differs from stored settings"

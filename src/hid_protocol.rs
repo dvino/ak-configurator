@@ -88,6 +88,13 @@ pub(crate) fn is_read_request(command: &[u8]) -> bool {
             true
         }
         [0xFD, 1, rest @ ..] if rest.iter().all(|byte| *byte == 0) => true,
+        // The two AK820-only GETs are not advertised by Vial's FE09 page.
+        // No other FD command, payload or ID is admitted by this rule.
+        [0xFD, CMD_VIAL_QMK_SETTINGS_GET, 22 | 23, 0, rest @ ..]
+            if command.len() <= MSG_LEN && rest.iter().all(|byte| *byte == 0) =>
+        {
+            true
+        }
         [CMD_VIA_GET_PROTOCOL_VERSION
         | CMD_VIA_GET_KEYBOARD_VALUE
         | CMD_VIA_GET_KEYCODE

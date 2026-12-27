@@ -70,6 +70,8 @@ impl Recorder {
                 Some(0) => "code_or_nvm_read",
                 Some(1) => "diagnostic_status",
                 Some(2) => "indicator_command",
+                Some(10) => "keyboard_setting_getter",
+                Some(11) => "settings_command",
                 _ => "extension",
             },
             Some(0xfe) => "vial_identity_or_getter",
@@ -121,6 +123,21 @@ mod tests {
         recorder.start("new".into(), 512, 1).unwrap();
         assert_eq!(recorder.status("new", false).unwrap()["state"], "recording");
     }
+    #[test]
+    fn private_settings_trace_does_not_expose_ids_or_values() {
+        let mut r = Recorder::default();
+        r.start("trace-settings".into(), 1024, 60).unwrap();
+        for p in [[0xfd, 10, 22, 0, 0, 0], [0xfd, 11, 23, 0, 0xad, 0x02]] {
+            r.record(&p, std::time::Duration::from_micros(1), true);
+        }
+        let page = r.page("trace-settings", 0).unwrap();
+        let text = page.to_string();
+        assert!(text.contains("keyboard_setting_getter"));
+        assert!(text.contains("settings_command"));
+        assert!(!text.contains("payload"));
+        assert!(!text.contains("qsid"));
+    }
+
     #[test]
     fn capture_is_bounded_metadata_and_never_replayable() {
         let mut r = Recorder::default();

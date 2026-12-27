@@ -115,8 +115,8 @@ const CONTENT: &[(&str, &str, &str, &str, &str)] = &[
      "In Advanced → Key Overrides, choose one of eight rows, a trigger, modifiers, layers and a replacement. The replacement applies only when its conditions match. Available keys are limited; edit locally while device writes are unavailable.",
      "В разделе «Дополнительно → Key Overrides» выберите одну из восьми строк, исходную клавишу, модификаторы, слои и замену. Замена действует только при совпадении условий. Набор клавиш ограничен; пока запись недоступна, редактируйте локально."),
     ("feature-qmk-settings", "Key behavior and timing", "Поведение клавиш и интервалы",
-     "Open Advanced → Key behavior. The default intervals are 40 ms for Combo, 200 ms for tap or hold, 175 ms for Auto Shift and 300 ms for Leader. The Combo editor shares its interval with this page.\n\nUse Esc and Caps Word to choose English or Russian word rules. This does not switch the computer’s input language. Some Vial clients label this option Permissive Hold. Avoid saving or resetting it there.",
-     "Откройте «Дополнительно → Поведение клавиш». Стандартные интервалы для комбо — 40 мс, для нажатия и удержания — 200 мс, для Auto Shift — 175 мс, для Leader — 300 мс. Интервал комбо можно изменить и в самом редакторе комбо.\n\nВ разделе «Esc и Caps Word» выберите русские или английские правила для слов. Язык ввода на компьютере останется прежним. В некоторых версиях Vial эта настройка называется Permissive Hold. Не сохраняйте и не сбрасывайте её там."),
+     "Open Advanced → Key behavior. The default intervals are 40 ms for Combo, 200 ms for tap or hold, 175 ms for Auto Shift and 300 ms for Leader. Both Combo pages use the same interval, from 0 to 10,000 ms. Zero leaves no time for the second key. Set the One Shot timeout to 0 to wait indefinitely.\n\nUse Esc and Caps Word to choose English or Russian word rules. This does not switch the computer’s input language. AK Configurator reads the Caps Word language and Leader timeout separately from the eight settings shown in Vial.",
+     "Откройте «Дополнительно → Поведение клавиш». Стандартные интервалы для комбо — 40 мс, для нажатия и удержания — 200 мс, для Auto Shift — 175 мс, для Leader — 300 мс. В обоих разделах интервал комбо общий, от 0 до 10 000 мс. При нуле для второго нажатия времени нет. У One Shot ноль снимает ограничение по времени.\n\nВ разделе «Esc и Caps Word» выберите русские или английские правила для слов. Язык ввода на компьютере останется прежним. В Vial видны восемь общих настроек. Правила Caps Word и время ожидания Leader конфигуратор читает отдельно."),
     ("feature-mac-pc", "Mac/PC mode", "Режим Mac/PC",
      "Assign the Mac/PC action to a key to swap left and right Alt/GUI mappings for the session. It does not detect the computer, change the function row or reproduce a complete Mac layout.",
      "Назначьте клавише действие Mac/PC для обмена левых и правых Alt/GUI в текущем сеансе. Режим не определяет компьютер, не меняет ряд функциональных клавиш и не воспроизводит полную раскладку Mac."),
@@ -139,8 +139,8 @@ const CONTENT: &[(&str, &str, &str, &str, &str)] = &[
      "Assign mouse movement, wheel or button actions to keys. Hold a movement or button key to use it; release it to stop. Cursor and wheel timing is fixed in this implementation.",
      "Назначьте клавишам движение указателя, прокрутку или кнопки мыши. Удерживайте клавишу движения или кнопки и отпустите её для остановки. Интервалы указателя и прокрутки фиксированы."),
     ("feature-auto-shift", "Auto Shift", "Auto Shift",
-     "Auto Shift starts off. To try it in a local project, open Advanced → Key behavior → Auto Shift. Turn it on and select the groups of keys it should affect. Hold a supported key for 175 ms by default to send its shifted character.\n\nAS_ON, AS_OFF and AS_TOGG change Auto Shift for the current keyboard session.",
-     "По умолчанию Auto Shift выключен. В локальном проекте откройте «Дополнительно → Поведение клавиш → Auto Shift». Включите функцию и выберите группы клавиш. Удержание подходящей клавиши отправляет символ с Shift. Стандартный порог — 175 мс.\n\nДействия AS_ON, AS_OFF и AS_TOGG позволяют управлять Auto Shift до перезапуска клавиатуры."),
+     "Auto Shift starts off. To try it in a local project, open Advanced → Key behavior → Auto Shift. Enable Shift on hold and select letters, the number row or the Tab and symbols group. By default, holding a selected key for 175 ms types its shifted character. With modifiers extends this behavior to shortcuts.\n\nKey repeat lets you hold a key to repeat it. For one character per hold, also enable Single tap on hold. To repeat that character, quickly press the key again and hold.\n\nAS_ON, AS_OFF and AS_TOGG change Auto Shift for the current keyboard session.",
+     "По умолчанию Auto Shift выключен. В локальном проекте откройте «Дополнительно → Поведение клавиш → Auto Shift». Включите «Shift при удержании» и выберите буквы, цифровой ряд или группу «Tab и знаки». Удерживайте клавишу 175 мс, чтобы ввести символ с Shift. Порог можно изменить. Переключатель «С модификаторами» добавит такое же поведение в сочетаниях клавиш.\n\n«Автоповтор» позволяет повторять символ удержанием. Если нужен один символ, дополнительно включите «Один раз при удержании». Для повтора сразу нажмите ту же клавишу ещё раз и удерживайте.\n\nДействия AS_ON, AS_OFF и AS_TOGG позволяют управлять Auto Shift до перезапуска клавиатуры."),
     ("feature-gui-lock", "GUI lock", "Блокировка GUI",
      "Assign GUI lock to a key and use it to suppress or restore GUI modifier output for the session. The W indicator pulses while locked unless a higher layer takes priority. It starts unlocked.",
      "Назначьте клавише блокировку GUI и используйте её для отключения или возврата модификатора GUI на время сеанса. При блокировке индикатор W пульсирует, если его не перекрывает более высокий слой. Изначально блокировка выключена."),
@@ -205,6 +205,16 @@ mod tests {
                 "Поведение клавиш 40",
                 "feature-qmk-settings",
             ),
+            (
+                "Single tap on hold",
+                "Один раз при удержании",
+                "feature-auto-shift",
+            ),
+            (
+                "Vial Leader Caps Word",
+                "Vial Leader Caps Word",
+                "feature-qmk-settings",
+            ),
             ("Update Ctrl", "Обновить Ctrl", "firmware-install-recovery"),
         ] {
             for (lang, words) in [(Language::English, en), (Language::Russian, ru)] {
@@ -229,7 +239,7 @@ mod tests {
             for limit in ["8192", "175", "300", "82"] {
                 assert!(all.contains(limit));
             }
-            assert!(all.contains("Permissive Hold"));
+            assert!(!all.contains("Permissive Hold"));
         }
     }
 }

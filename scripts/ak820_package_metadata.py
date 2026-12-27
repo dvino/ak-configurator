@@ -5,7 +5,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASE = "v0.6.0-beta.6"
-METADATA_SHA256 = "20e40e2aec7e8494efd03366a77e20daca58840bd9b139724823ac2be5d1756c"
+METADATA_SHA256 = "814b23facb3acb8878a8a280a273546007b4a9bf94384d89bc0a72c8087a6b6d"
 
 
 def sha256(data):

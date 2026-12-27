@@ -217,10 +217,13 @@ impl ImageContract {
         }
     }
 
+    /// All editor settings, including those outside the classic Vial form.
     pub(crate) fn qsid_ids(self) -> &'static [u16] {
         match self {
+            Self::Beta6 => crate::ak820_current::SETTING_IDS,
             #[cfg(test)]
             Self::Alpha3 => &[],
+            #[cfg(test)]
             _ => {
                 &self
                     .matrix_profile()
@@ -229,6 +232,68 @@ impl ImageContract {
                     .runtime_qmk_settings_ids
             }
         }
+    }
+
+    /// The same numeric IDs have different meanings in stock Vial. Never try
+    /// the other namespace after a rejected or missing reply.
+    pub(crate) fn setting_prefix(self, id: u16) -> Option<u8> {
+        let capabilities = &self.matrix_profile()?.capabilities;
+        if capabilities.runtime_qmk_settings_ids.contains(&id) {
+            Some(0xfe)
+        } else if self == Self::Beta6 && capabilities.runtime_ak820_settings_ids.contains(&id) {
+            Some(0xfd)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn setting_get(self, id: u16) -> Option<[u8; 4]> {
+        let [lo, hi] = id.to_le_bytes();
+        Some([self.setting_prefix(id)?, 10, lo, hi])
+    }
+
+    /// The raw handler overwrites the status and the value in place. A byte
+    /// value leaves the request ID in byte 2. Equal settings can otherwise
+    /// make a stale reply from a different one-byte getter appear valid.
+    pub(crate) fn setting_value(self, id: u16, reply: &[u8; REPORT_SIZE]) -> Option<u16> {
+        self.setting_prefix(id)?;
+        if reply[0] != 0 {
+            return None;
+        }
+        let byte = matches!(id, 1 | 3 | 22);
+        let value = if byte {
+            u16::from(reply[1])
+        } else {
+            u16::from_le_bytes([reply[1], reply[2]])
+        };
+        if self == Self::Beta6 {
+            let (min, max) = crate::ak820_qs_versioned_offline::SettingsRecord::bounds(id)?;
+            if (byte && u16::from(reply[2]) != id)
+                || reply[3..].iter().any(|&b| b != 0)
+                || !(min..=max).contains(&value)
+            {
+                return None;
+            }
+        }
+        Some(value)
+    }
+
+    /// The wired AK820 returns exactly one page with an FF-filled tail.
+    /// Sorting or deduplicating would hide a stale page or a namespace mix-up.
+    pub(crate) fn matches_settings_query(self, reply: &[u8; 32]) -> bool {
+        let Some(row) = self.matrix_profile() else {
+            return false;
+        };
+        let ids = &row.capabilities.runtime_qmk_settings_ids;
+        ids.len() < 16
+            && reply
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .all(|(i, bytes)| {
+                    u16::from_le_bytes(*bytes) == ids.get(i).copied().unwrap_or(u16::MAX)
+                })
     }
 
     pub(crate) fn saved_rgb_mode(self, saved: u8) -> Option<u8> {

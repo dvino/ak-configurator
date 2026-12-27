@@ -25,16 +25,18 @@ pub(crate) const MODULES: &[&str] = &[
     "dynamic-macros",
 ];
 pub(crate) const PACKED_CODE_SHA256: Option<&str> =
-    Some("8c59611f431d0e96b740de7c54947c2299fde399e51f1894b3beb2e3f40f58bf");
+    Some("2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00");
 pub(crate) const IHX_SHA256: &str =
-    "1c289ce673cd97d89cdb0bc6bf83ada4c0a96edc8c90988f5edf7174e3152f2f";
+    "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a";
 pub(crate) const DEFINITION_SHA256: &str =
-    "20e40e2aec7e8494efd03366a77e20daca58840bd9b139724823ac2be5d1756c";
+    "814b23facb3acb8878a8a280a273546007b4a9bf94384d89bc0a72c8087a6b6d";
 pub(crate) const SAVED_WRITES_AUTHORIZED: bool = false;
 pub(crate) const BACKUP_AUTHORIZED: bool = false;
 pub(crate) const RESTORE_AUTHORIZED: bool = false;
 pub(crate) const FLASHING_AUTHORIZED: bool = false;
 pub(crate) const LEADER_TIMEOUT_MS: u16 = 300;
+/// Editor order. Classic Vial only discovers the first eight settings.
+pub(crate) const SETTING_IDS: &[u16] = &[1, 2, 3, 4, 6, 7, 18, 19, 22, 23];
 pub(crate) const SAVED_RGB_MODES: &[(u8, u16)] =
     &[(1, 2), (2, 6), (3, 13), (4, 14), (5, 1), (6, 31)];
 pub(crate) const RGB_MODES: &[u16] = &[0, 1, 2, 6, 13, 14, 31];
@@ -64,6 +66,11 @@ fn candidate() -> &'static Candidate {
         assert_eq!(row.profile, profiles::ProfileId::Main);
         assert_eq!(identity.profile, row.profile);
         assert_eq!(row.optional_features, MODULES);
+        assert_eq!(row.capabilities.runtime_qmk_settings_ids, SETTING_IDS[..8]);
+        assert_eq!(
+            row.capabilities.runtime_ak820_settings_ids,
+            SETTING_IDS[8..]
+        );
         assert_eq!(row.identity.ihx_sha256, IHX_SHA256);
         assert_eq!(identity.ihx_sha256, IHX_SHA256);
         assert_eq!(Some(identity.code_sha256.as_str()), PACKED_CODE_SHA256);
@@ -127,7 +134,7 @@ fn setting_descriptions() -> Vec<serde_json::Value> {
     [
         (1, "grave_escape", json!({"unit":"flags","bits":{"alt":1,"ctrl":2,"gui":4,"shift":8}})),
         (2, "combo_term", json!({"unit":"ms"})),
-        (3, "auto_shift", json!({"unit":"flags","bits":{"enabled":1,"exclude_punctuation":4,"exclude_numbers":8,"exclude_letters":16}})),
+        (3, "auto_shift", json!({"unit":"flags","bits":{"enabled":1,"allow_modifiers":2,"exclude_special_keys":4,"exclude_numbers":8,"exclude_letters":16,"repeat":32,"no_auto_repeat":64}})),
         (4, "auto_shift_timeout", json!({"unit":"ms"})),
         (6, "one_shot_timeout", json!({"unit":"ms","zero":"unlimited"})),
         (7, "tapping_term", json!({"unit":"ms"})),
@@ -139,6 +146,11 @@ fn setting_descriptions() -> Vec<serde_json::Value> {
         let (min, max) = SettingsRecord::bounds(id).expect("known setting");
         value["qsid"] = json!(id);
         value["name"] = json!(name);
+        value["namespace"] = json!(if matrix().capabilities.runtime_ak820_settings_ids.contains(&id) {
+            "ak820"
+        } else {
+            "vial"
+        });
         value["min"] = json!(min);
         value["max"] = json!(max);
         value["default"] = json!(defaults.get(id).expect("known default"));
@@ -160,6 +172,7 @@ pub(crate) fn catalog_resource() -> serde_json::Value {
         "led_mapping": crate::ak820_rgb::MAPPING_ID,
         "rgb_modes": RGB_MODES,
         "runtime_qmk_settings_ids": matrix().capabilities.runtime_qmk_settings_ids,
+        "runtime_ak820_settings_ids": matrix().capabilities.runtime_ak820_settings_ids,
         "limits": {
             "layers": limits.layers, "macros": limits.macros, "macro_bytes": limits.macro_bytes,
             "combos": limits.combos, "tap_dance": limits.tap_dance,
@@ -173,6 +186,39 @@ pub(crate) fn catalog_resource() -> serde_json::Value {
 mod tests {
     use super::*;
     use crate::ak820::ImageContract;
+
+    #[test]
+    fn current_v3_values_cover_the_vial_form_and_both_keyboard_settings() {
+        let mut settings = decode_settings(&[0; 24]).unwrap();
+        for (id, low, high) in [
+            (1, 0, 15),
+            (2, 0, 10_000),
+            (3, 0, 127),
+            (4, 0, 1000),
+            (6, 0, 60_000),
+            (7, 0, 10_000),
+            (18, 0, 1000),
+            (19, 0, 1000),
+            (22, 0, 1),
+            (23, 1, 1000),
+        ] {
+            for value in [low, high] {
+                settings
+                    .set(id, value)
+                    .unwrap_or_else(|e| panic!("ID {id}, {value}: {e}"));
+                let decoded = decode_settings(&settings.encode()).unwrap();
+                assert_eq!(decoded.get(id), Ok(value));
+            }
+            if low > 0 {
+                assert!(settings.set(id, low - 1).is_err());
+            }
+            assert!(settings.set(id, high + 1).is_err());
+            assert_eq!(settings.get(id), Ok(high));
+        }
+        for flags in 0..=u8::MAX {
+            assert_eq!(settings.set(3, u16::from(flags)).is_ok(), flags < 128);
+        }
+    }
 
     #[test]
     fn one_exact_read_only_target() {

@@ -6,13 +6,13 @@
 
 ## Supported keyboard
 
-The wired AK820 has one [beta.6 candidate](https://github.com/dvino/ak820/tree/f626501909866ff533d6d26db1cf8220444873a9) with 17 modules. The editor uses six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs, 16 macro slots and eight slots each for Combo, Tap Dance and Key Overrides. Version 3 projects require the current identity. Older images and files have no migration path.
+The wired AK820 has one [local beta.6 build](../assets/ak820/beta6-main.json) with 17 modules. The editor uses six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs, 16 macro slots and eight slots each for Combo, Tap Dance and Key Overrides. Version 3 projects require the current identity. Older images and files have no migration path.
 
 | Input | SHA256 |
 | --- | --- |
-| Linked application, 97,084 bytes | `1c289ce673cd97d89cdb0bc6bf83ada4c0a96edc8c90988f5edf7174e3152f2f` |
-| Packed CODE region | `8c59611f431d0e96b740de7c54947c2299fde399e51f1894b3beb2e3f40f58bf` |
-| Public editor metadata | `20e40e2aec7e8494efd03366a77e20daca58840bd9b139724823ac2be5d1756c` |
+| Linked application, 97,048 bytes | `6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a` |
+| Packed CODE region | `2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00` |
+| Public editor metadata | `814b23facb3acb8878a8a280a273546007b4a9bf94384d89bc0a72c8087a6b6d` |
 
 The linked file, packed program and editor metadata serve different purposes. A full editing session requires an exact program match. A complete read and healthy storage are required for temporary lighting and the language indicator. The candidate permits inspection. **Saved settings, device backup, restore, reset and installation remain blocked.** There is no approved update pair. A project, mock device, name, release tag or MCP flag cannot change this.
 
@@ -35,7 +35,8 @@ The table distinguishes checks on a computer from observations that require a ke
 - Linux · At the [integration baseline](https://github.com/dvino/ak-configurator/commit/81c104e48c4edd4d2f345b9007289d42f10e84cf) with the default features on Rust 1.97.0, 3,291 tests passed and 38 were skipped. With `mcp-mock`, 3,339 tests passed across 155 groups and 39 were skipped. Separate runs exercised the native renderer, the private keyboard model, X11 focus, D-Bus language sources and an isolated PulseAudio monitor. The packaging and build subset passed 76 Python tests.
 - Linux input language · tested real XKB group changes and reordering. In separate sessions, virtual KWin 6.3.6 and IBus 1.5.32 each reported six switches to the desktop MCP server. Russian selected breathing, English selected off and German cleared the mapping. GNOME Shell was not run. A separate X11 test opened the editor 12 times in the same process. On all 11 returns to the helper the system theme listener stopped. The final Quit ended the process. No Entropy export socket was created.
 - Linux desktop · an isolated X11 session used a test StatusNotifier host. The menu switched from Russian to English and back while the app was open. Show restored the editor and Quit ended it with exit code 0. Simulated USB setup refusal changed the welcome screen in both languages. The test did not install a system rule.
-- Candidate · public metadata regenerated identically from the qualified beta.6 build. Three private offline tests checked program identity, settings decoding and byte-for-byte agreement with the reference packer. No recovery data is distributed.
+- Candidate · regenerated the editor metadata from the local Vial-compatible build. The release files still need comparison. Three private offline tests checked program identity, settings decoding and byte-for-byte agreement with the reference packer. No recovery data is distributed.
+- Vial · two independent runs of the C52 simulator returned the same [63 replies](../tests/fixtures/ak820-beta6-vial-settings.json). The connection loader checked the eight standard settings and two AK820 values at defaults and at both limits. Each incorrect namespace failed in the model and was refused before I/O by the app. A separate fault injection showed that two equal values could mask a stale byte ID. The loader now checks this ID and the unused bytes.
 - Lighting · a focus change and return matched all 82 colors. A private audio signal produced frames, followed by darkness on silence. An independent OpenRGB client exercised controller, zone and individual LED updates over loopback.
 - MCP · both supported protocol versions, read-only and control access, protected fields, preferences across processes, startup registration in a temporary directory and in a private Wine registry, SDK discovery and Inspector passed. The production executable rejected the mock backend.
 - Platform · Linux x86_64 was exercised with a virtual display. The Windows x86_64 GNU build ran under Wine. In the demo, saving a project, changing the Combo interval from 40 to 83 ms and reopening the file restored 40 ms. The two editor views matched pixel for pixel. Wine returned the observer's input language across processes. This cannot confirm per-window language detection on Windows. The local trials do not cover native Windows, macOS, ARM64 or signed installers.

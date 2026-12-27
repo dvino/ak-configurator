@@ -212,11 +212,19 @@ def assert_catalog(catalog):
     assert catalog["release"] == "v0.6.0-beta.6", catalog
     assert catalog["status"] == "candidate" and catalog["profile"] == "main", catalog
     settings = {s["qsid"]: s for s in catalog["settings"]}
-    assert sorted(settings) == sorted(catalog["runtime_qmk_settings_ids"])
+    assert catalog["runtime_qmk_settings_ids"] == [1, 2, 3, 4, 6, 7, 18, 19]
+    assert catalog["runtime_ak820_settings_ids"] == [22, 23]
+    assert sorted(settings) == catalog["runtime_qmk_settings_ids"] + catalog["runtime_ak820_settings_ids"]
+    assert {i for i, s in settings.items() if s["namespace"] == "ak820"} == {22, 23}
+    assert {i for i, s in settings.items() if s["namespace"] == "vial"} == {1, 2, 3, 4, 6, 7, 18, 19}
+    assert {i: (s["min"], s["max"]) for i, s in settings.items()} == {
+        1: (0, 15), 2: (0, 10000), 3: (0, 127), 4: (0, 1000), 6: (0, 60000),
+        7: (0, 10000), 18: (0, 1000), 19: (0, 1000), 22: (0, 1), 23: (1, 1000)}
     assert {i: s["default"] for i, s in settings.items()} == {
         1: 0, 2: 40, 3: 0, 4: 175, 6: 0, 7: 200, 18: 0, 19: 80, 22: 1, 23: 300}
-    assert settings[3]["bits"] == {"enabled": 1, "exclude_letters": 16,
-                                    "exclude_numbers": 8, "exclude_punctuation": 4}
+    assert settings[3]["bits"] == {"enabled": 1, "allow_modifiers": 2, "exclude_letters": 16,
+                                    "exclude_numbers": 8, "exclude_special_keys": 4, "repeat": 32,
+                                    "no_auto_repeat": 64}
     assert settings[22]["choices"] == {"en": 0, "ru": 1}
     assert settings[23]["min"] == 1 and settings[23]["max"] == 1000 and settings[23]["unit"] == "ms"
     assert catalog["led_mapping"] == "ak820-beta6-slot-map-v1"

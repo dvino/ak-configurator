@@ -35,6 +35,17 @@ python scripts/test_mcp_production_metadata.py --binary .\target\release\ak-conf
 
 For the helper, initialize the pinned vcpkg checkout, set `VCPKG_ROOT` and follow the [audio build instructions](docs/THIRD-PARTY-AUDIO.md). Place `cava.exe` in `target\release\audio` or pass the original helper directory's executable to the packager. Keep its dependency source archive alongside it.
 
+## Reproduce the settings replies
+
+This optional Linux check uses a trusted matching `dvino/ak820` checkout (`SOURCE`), its beta.6 build directory containing the IHX, MAP and MEM files for `main` (`PROFILE`), the uCsim `s51` executable (`S51`) and a new file path (`CAPTURE`). The script imports the keyboard project's test helpers. It verifies all three input hashes against the bundled metadata before and after the run. The ordinary Rust test suite reads the checked-in fixture directly.
+
+```sh
+python3 -B scripts/capture_ak820_settings.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$CAPTURE"
+cmp "$CAPTURE" tests/fixtures/ak820-beta6-vial-settings.json
+```
+
+The simulated C52 executes the linked raw HID handler for three synthetic settings records. Each case covers one query, ten valid reads and ten reads with the wrong command prefix. It uses no physical device, setters or recovery files. The Rust connection test replays the captured replies. Other connection traffic is synthetic.
+
 ## Verification and packages
 
 - `--self-check` checks the compiled public beta.6 metadata without starting the GUI, accessing the network or opening USB. `--demo-ak820` opens an isolated example. `--runtime-smoke` runs a separate window lifecycle check and needs a graphical desktop.

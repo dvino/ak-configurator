@@ -89,7 +89,7 @@ fn scripted_with(
             nvm[0x6a8 + 22] ^= 1;
         }
     }
-    let ids = image.qsid_ids().to_vec();
+    let ids = [1u16, 2, 3, 4, 6, 7, 18, 19];
     let modes: Vec<u8> = image.rgb_modes().to_vec();
     let counts = image.dynamic_counts();
     let mut nvm_passes = 0usize;
@@ -159,8 +159,9 @@ fn scripted_with(
                     r[i * 2..i * 2 + 2].copy_from_slice(&id.to_le_bytes());
                 }
             }
-            (0xFE, 10) => {
+            (0xFE | 0xFD, 10) => {
                 let id = u16::from_le_bytes([p[2], p[3]]);
+                assert_eq!(p[0], if matches!(id, 22 | 23) { 0xFD } else { 0xFE });
                 r[0] = 0;
                 // Independent wire fixture. Never derive the getter responses from
                 // the same decoder that reconciles them against saved storage.
@@ -178,6 +179,9 @@ fn scripted_with(
                     _ => panic!("unexpected QSID {id}"),
                 };
                 r[1..3].copy_from_slice(&v.to_le_bytes());
+                if matches!(id, 1 | 3 | 22) {
+                    r[2] = p[2];
+                }
             }
             (8, 0x40) => r[..5].copy_from_slice(&[8, 0x40, 1, 0, 160]),
             (8, 0x41) => r[..8].copy_from_slice(&[8, 0x41, 2, 0, 42, 80, 200, 100]),
@@ -228,13 +232,20 @@ fn scripted_with(
         if alter == Some("keymap") && p[0] == 0x12 {
             r[4] ^= 1;
         }
-        if (alter == Some("typed") || (alter == Some("leader") && p[2..4] == 23u16.to_le_bytes()))
-            && p[..2] == [0xFE, 10]
+        if (alter == Some("typed") && p[..2] == [0xFE, 10])
+            || (alter == Some("leader") && p[..4] == [0xFD, 10, 23, 0])
+            || (alter == Some("caps") && p[..4] == [0xFD, 10, 22, 0])
         {
             r[1] ^= 1;
         }
         if alter == Some("definition") && p[..2] == [0xFE, 2] {
             r[0] ^= 1;
+        }
+        if alter == Some("mixed") && p[..2] == [0xFE, 9] {
+            r[16..20].copy_from_slice(&[22, 0, 23, 0]);
+        }
+        if alter == Some("duplicate") && p[..2] == [0xFE, 9] {
+            r[16..18].copy_from_slice(&[19, 0]);
         }
         if alter == Some("qsid") && p[..2] == [0xFE, 9] {
             r[..2].copy_from_slice(&0x7777u16.to_le_bytes());
@@ -252,6 +263,7 @@ fn assert_read_only(log: &crate::hid::TestHidRecorder) {
             matches!(p[0], 1 | 0x0C | 0x0D | 0x0E | 0x11 | 0x12)
                 || (p[0] == 8 && matches!(p[1], 0x40..=0x44))
                 || (p[0] == 0xFD && p[1] <= 1)
+                || matches!(&p[..4], [0xFD, 10, 22 | 23, 0])
                 || (p[0] == 0xFE
                     && (matches!(p[1], 0..=3 | 5 | 9 | 10)
                         || (p[1] == 13 && matches!(p[2], 0 | 1 | 3 | 5)))),
@@ -273,10 +285,7 @@ fn preverified_beta6_complete_synthetic_read() {
     let result = load_verified_ak820(&test_device(), hid, |_| Ok(())).unwrap();
     assert_eq!(result.layer_count, 6);
     assert_eq!(result.layout.layers.len(), 6);
-    assert_eq!(
-        result.supported_qmk_settings,
-        crate::ak820::ImageContract::Beta6.qsid_ids()
-    );
+    assert_eq!(result.supported_qmk_settings, [1, 2, 3, 4, 6, 7, 18, 19]);
     let behavior = result.ak820_key_behavior.as_ref().unwrap();
     assert_eq!(behavior.get(2).unwrap(), result.combo_term.unwrap());
     assert_eq!(behavior.get(3).unwrap(), 0);
@@ -289,7 +298,27 @@ fn preverified_beta6_complete_synthetic_read() {
     let behavior = saved.ak820_key_behavior.unwrap();
     assert_eq!(behavior.get(3).unwrap(), 9);
     assert_eq!(behavior.get(23).unwrap(), 456);
-    assert!(log.requests().iter().any(|p| p[..4] == [0xFE, 10, 23, 0]));
+    let ids: Vec<_> = log
+        .requests()
+        .iter()
+        .filter(|p| matches!(p[0], 0xFD | 0xFE) && p[1] == 10)
+        .map(|p| (p[0], p[2]))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            (0xfe, 1),
+            (0xfe, 2),
+            (0xfe, 3),
+            (0xfe, 4),
+            (0xfe, 6),
+            (0xfe, 7),
+            (0xfe, 18),
+            (0xfe, 19),
+            (0xfd, 22),
+            (0xfd, 23)
+        ]
+    );
 }
 
 #[test]
@@ -299,6 +328,9 @@ fn preverified_beta6_rejects_mismatches_and_storage_fault() {
         "keymap",
         "typed",
         "leader",
+        "caps",
+        "mixed",
+        "duplicate",
         "qcount",
         "qsid",
         "nvm",
@@ -440,7 +472,7 @@ fn complete_verified_connection_reads_actual_definition_and_all_settings() {
     );
     assert_eq!(result.about_info.macro_memory_bytes, Some(8192));
     assert!(!result.supports_rmk_native_key_actions);
-    assert_eq!(result.supported_qmk_settings.len(), 10);
+    assert_eq!(result.supported_qmk_settings.len(), 8);
     assert_eq!(result.tap_dance_entries.len(), 8);
     assert_eq!(result.key_override_entries.len(), 8);
     assert!(result.hid_device.as_ref().unwrap().ak820_editing_ready());
@@ -456,6 +488,8 @@ fn required_read_timeouts_never_return_a_partial_success() {
         vec![0xFE, 13, 1],
         vec![0xFE, 13, 5],
         vec![0xFE, 10],
+        vec![0xFD, 10, 22],
+        vec![0xFD, 10, 23],
         vec![0xFD, 0],
         vec![8, 0x44],
         vec![0xFE, 3],
@@ -489,7 +523,7 @@ fn required_read_timeouts_never_return_a_partial_success() {
 fn malformed_required_payloads_and_wrong_capacities_are_rejected() {
     // Encoder replies have no status/length marker in Vial: transport failure
     // is covered above; arbitrary four-byte encoder data cannot signal truncation.
-    for case in 0..10 {
+    for case in 0..15 {
         let (hid, log) = scripted(move |p, r| {
             match case {
                 0 if p[0] == 0x12 => r[3] ^= 1,
@@ -502,6 +536,11 @@ fn malformed_required_payloads_and_wrong_capacities_are_rejected() {
                 7 if p[..3] == [0xFE, 13, 0] => r[1] = 7,
                 8 if p[..2] == [0xFD, 1] => r[4] = 1,
                 9 if p[..2] == [8, 0x40] => r[4] = 159,
+                10 if p[..3] == [0xFE, 10, 1] => r[2] = 3,
+                11 if p[..3] == [0xFE, 10, 3] => r[2] = 1,
+                12 if p[..3] == [0xFE, 10, 2] => r[31] = 1,
+                13 if p[..3] == [0xFD, 10, 22] => r[2] = 1,
+                14 if p[..3] == [0xFD, 10, 23] => r[3] = 1,
                 _ => {}
             }
             Ok(())
@@ -542,5 +581,80 @@ fn current_example_has_both_public_layers_and_vial_encoder_order() {
         for layer in 2..6 {
             assert_eq!(example.encoder_layers[layer][index], 1);
         }
+    }
+}
+
+// The non-settings reads still use the synthetic transport. Every settings
+// packet below was returned by the linked beta.6 code on a simulated C52.
+#[test]
+fn replay_linked_vial_and_private_settings_through_the_connection() {
+    #[derive(serde::Deserialize)]
+    struct Capture {
+        ihx_sha256: String,
+        cases: Vec<Case>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        record: [u8; 24],
+        replies: Vec<(u8, u8, u8, [u8; 32])>,
+    }
+    let fixture: Capture = serde_json::from_str(include_str!(
+        "../../tests/fixtures/ak820-beta6-vial-settings.json"
+    ))
+    .unwrap();
+    assert_eq!(fixture.ihx_sha256, crate::ak820_current::IHX_SHA256);
+    assert_eq!(fixture.cases.len(), 3);
+    for (case, expected) in fixture
+        .cases
+        .into_iter()
+        .zip(["default", "minimum", "maximum"])
+    {
+        assert_eq!(case.name, expected);
+        let record = case.record;
+        let mut replies = case.replies;
+        assert_eq!(replies.len(), 21);
+        let rejected = replies.split_off(11);
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cursor = next.clone();
+        let (hid, log) = scripted(move |p, r| {
+            if p[..2] == [0xfd, 0] {
+                // A 24-byte record can span two 27-byte read windows.
+                let start = usize::from(u16::from_be_bytes([p[2], p[3]]));
+                for (offset, out) in r[5..5 + usize::from(p[4])].iter_mut().enumerate() {
+                    if let Some(byte) = record.get((start + offset).wrapping_sub(0xc700 + 0x6a8)) {
+                        *out = *byte;
+                    }
+                }
+            } else if matches!(p[0], 0xfe | 0xfd) && matches!(p[1], 9 | 10) {
+                let i = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (prefix, op, id, actual) = replies[i];
+                assert_eq!(p[..4], [prefix, op, id, 0]);
+                assert!(p[4..].iter().all(|&b| b == 0));
+                *r = actual;
+            }
+            Ok(())
+        });
+        let result = load_verified_ak820(&test_device(), hid, |_| Ok(())).unwrap();
+        assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed), 11);
+        assert_eq!(result.ak820_key_behavior.unwrap().encode(), record);
+        assert_eq!(result.supported_qmk_settings, [1, 2, 3, 4, 6, 7, 18, 19]);
+        assert_read_only(&log);
+        let image = crate::ak820::ImageContract::Beta6;
+        let mut ids = Vec::new();
+        for (prefix, op, id, reply) in rejected {
+            assert_eq!(op, 10);
+            assert!(matches!(prefix, 0xfd | 0xfe));
+            assert_ne!(image.setting_prefix(u16::from(id)).unwrap(), prefix);
+            assert_eq!(reply[..4], [255, 10, id, 0]);
+            ids.push(u16::from(id));
+            // Each rejected packet gets a fresh session. A previous fault
+            // must not mask a later admission error.
+            let (hid, log) = crate::hid::HidDevice::test_preverified_ak820_image(image);
+            assert!(hid.usb_send(&[prefix, op, id, 0]).is_err());
+            assert!(log.requests().is_empty());
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, image.qsid_ids());
     }
 }

@@ -1,7 +1,6 @@
 //! Same ten settings for a local project and a connected, read-only snapshot.
 use super::{text, Language, SettingsRecord};
 use crate::ui_style::{self as style, ResponsiveMetrics};
-use std::ops::RangeInclusive;
 
 struct Rows<'a> {
     draft: &'a mut SettingsRecord,
@@ -14,14 +13,10 @@ struct Rows<'a> {
 }
 
 impl Rows<'_> {
-    fn time(
-        &mut self,
-        ui: &mut egui::Ui,
-        id: u16,
-        label: &str,
-        tip: &str,
-        range: RangeInclusive<u16>,
-    ) {
+    fn time(&mut self, ui: &mut egui::Ui, id: u16, label: &str, tip: &str) {
+        let Some((lo, hi)) = SettingsRecord::bounds(id) else {
+            return;
+        };
         let Ok(mut value) = self.draft.get(id) else {
             return;
         };
@@ -42,7 +37,7 @@ impl Rows<'_> {
                             ui.add_sized(
                                 size,
                                 egui::DragValue::new(&mut value)
-                                    .range(range)
+                                    .range(lo..=hi)
                                     .speed(1)
                                     .suffix(unit),
                             )
@@ -66,7 +61,7 @@ impl Rows<'_> {
             return;
         };
         // Present positive choices for Auto Shift. Storage uses exclusion bits.
-        let exclusion = id == 3 && bit != 1;
+        let exclusion = id == 3 && matches!(bit, 4 | 8 | 16);
         let mut enabled = (value & bit != 0) != exclusion;
         let size = self.metrics.size(46., 24.);
         style::settings_list_row_with_tooltip(
@@ -106,12 +101,11 @@ impl Rows<'_> {
             2,
             t("Combo interval", "Интервал комбо"),
             t(
-                "Maximum time between the two keys in a combo.",
-                "Сколько времени может пройти между нажатиями двух клавиш комбо.",
+                "Press both keys within this interval. Zero leaves no time for the second key.",
+                "За это время нужно нажать обе клавиши. При нуле для второго нажатия времени нет.",
             ),
-            1..=1000,
         );
-        self.time(ui, 7, t("Tap or hold", "Порог удержания"), t("When a dual-function key counts as held. Another key can trigger the hold sooner.", "Через сколько сработает удержание клавиши с двумя функциями. Другая клавиша может вызвать его раньше."), 1..=1000);
+        self.time(ui, 7, t("Tap or hold", "Порог удержания"), t("Time until a dual-function key counts as held. Zero selects hold on the next check. Also sets the quick repeat interval for Auto Shift.", "Когда срабатывает удержание клавиши с двумя функциями. При нуле оно сработает при следующей проверке. Этот же интервал используется для быстрого повтора Auto Shift."));
         self.time(
             ui,
             6,
@@ -120,7 +114,6 @@ impl Rows<'_> {
                 "Time to press the next key. Set to 0 to wait indefinitely.",
                 "Время до нажатия следующей клавиши. При значении 0 ограничений нет.",
             ),
-            0..=30000,
         );
         self.time(
             ui,
@@ -130,18 +123,24 @@ impl Rows<'_> {
                 "Time to press the next key after Leader.",
                 "Сколько времени есть на выбор команды после Leader.",
             ),
-            1..=1000,
         );
-        self.time(ui, 18, t("Generated tap delay", "Пауза при автовводе"), t("Delay for generated taps, including macro text.", "Задержка при автоматическом нажатии клавиш, в том числе при вводе текста макросом."), 0..=100);
+        self.time(
+            ui,
+            18,
+            t("Macro tap delay", "Нажатие в макросе"),
+            t(
+                "How long a macro holds a key for a tap. This includes extended Caps Lock taps. Separate press and release actions have their own timing.",
+                "Как долго макрос удерживает клавишу при коротком нажатии. Применяется и к расширенной команде Caps Lock. На отдельные команды нажатия и отпускания не влияет.",
+            ),
+        );
         self.time(
             ui,
             19,
-            t("Caps Lock tap delay", "Пауза для Caps Lock"),
+            t("Caps Lock in macros", "Caps Lock в макросе"),
             t(
-                "Delay for generated Caps Lock taps.",
-                "Задержка при автоматическом нажатии Caps Lock.",
+                "How long a basic Caps Lock tap in a macro holds the key.",
+                "Как долго обычная команда Caps Lock в макросе удерживает клавишу.",
             ),
-            0..=100,
         );
     }
 
@@ -163,32 +162,64 @@ impl Rows<'_> {
             4,
             t("Hold time", "Время удержания"),
             t(
-                "How long to hold a key for its shifted form.",
-                "Сколько удерживать клавишу для ввода с Shift.",
+                "Time until the shifted character is sent. Zero applies Shift on the next check.",
+                "Порог ввода с Shift. При нуле Shift сработает при следующей проверке.",
             ),
-            1..=1000,
         );
+        self.flag(
+            ui, 3, 2,
+            t("With modifiers", "С модификаторами"),
+            t("Apply Auto Shift while a modifier is pressed. Otherwise shortcuts respond immediately.",
+              "Учитывать удержание при нажатом модификаторе. Если выключить, сочетания срабатывают сразу."),
+        );
+        self.flag(
+            ui, 3, 32,
+            t("Key repeat", "Автоповтор"),
+            t("Hold to repeat the shifted character. Quickly press the same key a second time and hold to repeat the previous character.",
+              "Удерживайте клавишу для повтора символа с Shift. Для повтора последнего символа быстро нажмите ту же клавишу ещё раз и удерживайте."),
+        );
+        self.flag(
+            ui, 3, 64,
+            t("Single tap on hold", "Один раз при удержании"),
+            t("With repeat enabled, holding sends one shifted character. Press again quickly and hold to repeat it.",
+              "При включённом автоповторе удержание даст один символ с Shift. Для повтора сразу нажмите ту же клавишу и удерживайте."),
+        );
+    }
+
+    fn auto_shift_keys(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        let t = |en, ru| text(lang, en, ru);
         style::settings_list_group_heading(
             ui,
             self.width,
             self.metrics.value(38.).min(self.height),
-            t("Apply to", "Применять к клавишам"),
+            if self.draft.get(3).is_ok_and(|flags| flags & 0x1c == 0x1c) {
+                t("Select key groups", "Выберите группы клавиш")
+            } else {
+                t("Apply to", "Применять к клавишам")
+            },
         );
-        for (bit, en, ru) in [
-            (16, "Letters", "Буквы"),
-            (8, "Numbers", "Цифры"),
-            (4, "Punctuation", "Знаки препинания"),
-        ] {
-            self.flag(
-                ui,
-                3,
-                bit,
-                t(en, ru),
+        for (bit, label, tip) in [
+            (
+                16,
+                t("Letters", "Буквы"),
+                t("The A through Z keys.", "Клавиши от A до Z."),
+            ),
+            (
+                8,
+                t("Numbers", "Цифры"),
+                t("The 1 through 0 keys in the number row.", "Клавиши от 1 до 0 в цифровом ряду."),
+            ),
+            (
+                4,
+                t("Tab and symbols", "Tab и знаки"),
                 t(
-                    "Use Auto Shift for these keys when enabled.",
-                    "Когда Auto Shift включён, он будет работать с этими клавишами.",
+                    "Tab, Minus through Slash, non-US Hash and non-US Backslash.",
+                    "Tab, клавиши от минуса до косой черты, а также Non-US Hash и Non-US Backslash.",
                 ),
-            );
+            ),
+        ] {
+            self.flag(ui, 3, bit, label, tip);
         }
     }
 
@@ -259,7 +290,21 @@ pub(super) fn show(
         ui.data_mut(|d| d.insert_temp(id, group));
     }
     ui.add_space(metrics.value(10.));
-    let height = ((ui.available_height() - metrics.value(20.)) / 6.)
+    let spacing = ui.spacing().item_spacing.y;
+    let available = ui.available_height() - metrics.value(6.);
+    // The full Auto Shift form has eight controls and a group heading. In
+    // short windows the key groups can sit next to the five main controls.
+    let split = group == 1
+        && available < metrics.value(38.) + 8. * metrics.value(32.) + 9. * spacing
+        && width >= metrics.value(500.);
+    let (count, heading) = match group {
+        1 if split => (5., 0.),
+        1 => (8., metrics.value(38.) + spacing),
+        2 => (5., metrics.value(38.) + spacing),
+        _ => (6., 0.),
+    };
+    let height = ((available - heading) / count - spacing)
+        .floor()
         .clamp(metrics.value(32.), metrics.settings_row_height());
     let mut rows = Rows {
         draft,
@@ -278,7 +323,19 @@ pub(super) fn show(
             .show(ui, |ui| {
                 rows.width = width.min(ui.available_width());
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| match group {
-                    1 => rows.auto_shift(ui),
+                    1 if split => {
+                        ui.spacing_mut().item_spacing.x = metrics.value(28.);
+                        ui.columns(2, |columns| {
+                            rows.width = columns[0].available_width();
+                            rows.auto_shift(&mut columns[0]);
+                            rows.width = columns[1].available_width();
+                            rows.auto_shift_keys(&mut columns[1]);
+                        });
+                    }
+                    1 => {
+                        rows.auto_shift(ui);
+                        rows.auto_shift_keys(ui);
+                    }
                     2 => rows.special(ui),
                     _ => rows.timings(ui),
                 });

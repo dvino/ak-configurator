@@ -904,6 +904,12 @@ impl HidDevice {
         (device, recorder)
     }
 
+    #[cfg(all(test, feature = "mcp"))]
+    pub(crate) fn test_guarded(mut self, session: ReadOnlyHidSession) -> Self {
+        self.read_only = Some(session);
+        self
+    }
+
     /// A scripted device inside `session`, as `enforce_read_only_hid` would
     /// open it, without switching the whole test process to read-only.
     #[cfg(test)]
@@ -2218,6 +2224,16 @@ fn response_matches_command(command: &[u8], resp: &[u8; MSG_LEN]) -> bool {
                     0 => command.len() >= 5 && resp[..5] == command[..5],
                     1 => resp[..4] == [0xFD, 1, 1, 0xA8],
                     2 => resp[..2] == [0xFD, 2],
+                    10 if matches!(command.get(2..4), Some([22 | 23, 0])) => {
+                        // The board writes the value in place. A single-byte
+                        // value leaves the low byte of the request ID intact.
+                        resp[0] == 0
+                            && resp[3..].iter().all(|&b| b == 0)
+                            && (command[2] == 23 || resp[2] == 22)
+                    }
+                    11 if matches!(command.get(2..4), Some([22 | 23, 0])) => {
+                        matches!(resp[0], 0 | 255) && response_echoes_vial_command(command, resp)
+                    }
                     _ => false,
                 }
         }

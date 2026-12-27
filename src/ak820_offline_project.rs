@@ -385,7 +385,9 @@ impl Project {
             "Macros exceed profile capacity",
         )?;
         require(
-            self.combo_term.is_some_and(|v| (1..=1000).contains(&v)),
+            self.combo_term.is_some_and(|v| {
+                SettingsRecord::bounds(2).is_some_and(|(lo, hi)| (lo..=hi).contains(&v))
+            }),
             "Invalid Combo term",
         )?;
         for c in &self.combos {

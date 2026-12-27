@@ -27,7 +27,8 @@ fn qsid_transaction(
                 r[..5].copy_from_slice(&p[..5]);
                 r[5..5 + n].copy_from_slice(&nvm[at - 0xC700..at - 0xC700 + n]);
             }
-            (0xFE, 11) => {
+            (0xFD | 0xFE, 11) => {
+                assert_eq!(p[0], if matches!(p[2], 22 | 23) { 0xFD } else { 0xFE });
                 r = *p;
                 r[0] = 0;
                 let id = u16::from_le_bytes([p[2], p[3]]);
@@ -71,7 +72,9 @@ fn qsid_transaction(
                 }
                 rec[22..24].copy_from_slice(&c.to_le_bytes());
             }
-            (0xFE, 10) => {
+            (0xFD | 0xFE, 10) => {
+                assert_eq!(p[0], if matches!(p[2], 22 | 23) { 0xFD } else { 0xFE });
+                r[2] = p[2];
                 let id = u16::from_le_bytes([p[2], p[3]]);
                 r[0] = 0;
                 let at = match id {
@@ -133,11 +136,40 @@ fn beta6_qsid_setter_reads_back_and_preserves_neighboring_nvm_bytes() {
 
 #[test]
 fn beta6_defaults_match_getters_before_first_edit() {
-    for (id, value) in [(3, 0), (22, 1)] {
+    for (prefix, id, value) in [(0xfe, 3, 0), (0xfd, 22, 1)] {
         let (hid, log) = qsid_transaction(blank_nvm(), |_, _| Ok(()));
-        hid.set_qmk_setting_u8(id, value).unwrap();
-        assert!(!log.requests().iter().any(|p| p[..2] == [0xFE, 11]));
+        hid.usb_send(&[prefix, 11, id, 0, value]).unwrap();
+        assert!(!log.requests().iter().any(|p| p[1] == 11));
         assert!(hid.ak820_editing_ready());
+    }
+}
+
+#[test]
+fn beta6_private_settings_never_fall_back_to_classic_vial() {
+    for (id, lo, hi) in [(22, 0, 0), (23, 0xe8, 3)] {
+        for failure in [false, true] {
+            let (hid, log) = qsid_transaction(blank_nvm(), move |p, reply| {
+                if failure && p[..2] == [0xfd, 10] {
+                    reply[1] ^= 1;
+                }
+                Ok(())
+            });
+            assert!(hid.usb_send(&[0xfe, 11, id, 0, lo, hi]).is_err());
+            assert!(log.requests().is_empty());
+            let result = hid.usb_send(&[0xfd, 11, id, 0, lo, hi]);
+            assert_eq!(result.is_err(), failure, "ID {id}: {result:?}");
+            let packets = log.requests();
+            let wire: Vec<_> = packets
+                .iter()
+                .filter(|p| matches!(p[1], 10 | 11))
+                .map(|p| (p[0], p[1], p[2]))
+                .collect();
+            assert_eq!(wire, [(0xfd, 11, id), (0xfd, 10, id)]);
+            if failure {
+                assert_eq!(packets.last().unwrap()[..4], [0xfd, 10, id, 0]);
+                assert!(!hid.ak820_editing_ready());
+            }
+        }
     }
 }
 

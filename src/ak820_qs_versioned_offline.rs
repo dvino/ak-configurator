@@ -86,7 +86,7 @@ impl ImageFormat {
         }
     }
 }
-// QSID, offset, width, minimum, maximum, legacy fixture default.
+// QSID, offset, width and the minimum, maximum and default for legacy test fixtures.
 // The current defaults are part of the checked-in beta.6 build metadata.
 const FIELDS: [(u16, usize, usize, u16, u16, u16); 10] = [
     (1, 5, 1, 0, 15, 0),
@@ -172,9 +172,17 @@ impl SettingsRecord {
         self.version
     }
     /// Bounds for clients of the v3 editor. Defaults come from the exact image.
-    #[cfg(feature = "mcp")]
     pub(crate) fn bounds(id: u16) -> Option<(u16, u16)> {
-        FIELDS.iter().find(|f| f.0 == id).map(|f| (f.3, f.4))
+        Some(match id {
+            1 => (0, 0x0f),
+            2 | 7 => (0, 10_000),
+            3 => (0, 0x7f),
+            4 | 18 | 19 => (0, 1000),
+            6 => (0, 60_000),
+            22 => (0, 1),
+            23 => (1, 1000),
+            _ => return None,
+        })
     }
 
     pub(crate) fn get(&self, id: u16) -> CodecResult<u16> {
@@ -189,7 +197,16 @@ impl SettingsRecord {
             .iter()
             .position(|f| f.0 == id)
             .ok_or("Unknown QSID for record version")?;
-        if !(FIELDS[i].3..=FIELDS[i].4).contains(&value) || (id == 3 && value & !0x1d != 0) {
+        let valid = match self.version {
+            RecordVersion::V3 => {
+                Self::bounds(id).is_some_and(|(lo, hi)| (lo..=hi).contains(&value))
+            }
+            #[cfg(test)]
+            RecordVersion::V1 | RecordVersion::V2 => {
+                (FIELDS[i].3..=FIELDS[i].4).contains(&value) && (id != 3 || value & !0x1d == 0)
+            }
+        };
+        if !valid {
             return Err("QS value out of range".into());
         }
         self.values[i] = value;

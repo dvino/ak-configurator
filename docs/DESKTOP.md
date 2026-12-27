@@ -27,6 +27,16 @@ The file contains local assignments, layer names, macros and advanced settings. 
 
 Layer 1 and layer 2 together activate layer 3. There are six layers. **F1** opens searchable help for the editor and all 17 modules. Caps Word language controls word boundaries. Use **Config → Input language** to follow the computer's layout.
 
+### Auto Shift
+
+In **Advanced → Key behavior → Auto Shift**, enable **Shift on hold** and choose letters, the number row or **Tab and symbols**. A short tap types the usual character. Hold each key for 175 ms by default to type the shifted character. Enable **With modifiers** to apply this to shortcuts too.
+
+**Key repeat** repeats the character on hold. To get just one character when you hold a key, also select **Single tap on hold**. To repeat it, press the key again quickly and hold. The **Tap or hold** interval controls how much time you have for the second press.
+
+The two macro delays control how long a macro holds a key during a tap. Basic Caps Lock taps have their own delay. Extended taps, including Caps Lock, use the general delay. Neither setting slows down physical Auto Shift taps.
+
+The Combo interval and the tap or hold threshold accept 0–10,000 ms. Zero leaves no time for the second Combo key. A zero One Shot timeout waits indefinitely. The Caps Word language and the Leader timeout are specific to AK820. The eight other settings appear in Vial as well.
+
 ## Connect a keyboard
 
 On Linux, choose **Set up access** if offered on the welcome screen or under **Config → App settings → AK820 USB access**. Approve the one-time setup as an administrator. The app checks its udev rule. If setup fails, follow the message on the welcome screen or hover over the USB access row. The demo needs no USB permissions. For Flatpak, configure USB access on the host. The setup button is unavailable in the sandbox.

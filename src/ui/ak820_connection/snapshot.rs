@@ -260,6 +260,44 @@ mod tests {
     }
 
     #[test]
+    fn read_only_session_loads_all_ten_settings_and_blocks_non_getters() {
+        let session = crate::hid::ReadOnlyHidSession::default();
+        let (hid, log) = super::super::protocol_tests::beta6_scripted(None);
+        let (hid, snapshot) = load(&device(), hid.test_guarded(session.clone()), false, || {
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}, refused: {:?}", session.refused_requests()));
+        assert!(session.refused_requests().is_empty());
+        assert!(session.failed_reads().is_empty());
+        let rows = snapshot.section("settings").unwrap();
+        let ids = rows["qsid"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [1, 2, 3, 4, 6, 7, 18, 19, 22, 23]);
+        let before = log.requests().len();
+        let forbidden: &[&[u8]] = &[
+            &[0xfd, 10],
+            &[0xfd, 10, 22],
+            &[0xfd, 10, 22, 1],
+            &[0xfd, 10, 21, 0],
+            &[0xfd, 10, 22, 0, 1],
+            &[0xfd, 10, 24, 0],
+            &[0xfd, 11, 22, 0, 1],
+            &[0xfd, 11, 23, 0, 1, 0],
+            &[0xfd, 12],
+            &[0xfe, 11, 2, 0, 1],
+        ];
+        for packet in forbidden {
+            assert!(hid.usb_send(packet).is_err());
+        }
+        assert_eq!(session.refused_requests().len(), forbidden.len());
+        assert_eq!(log.requests().len(), before);
+    }
+
+    #[test]
     fn synthetic_snapshot_has_all_sections_and_no_macro_payload() {
         let (hid, _) = super::super::protocol_tests::beta6_scripted(None);
         let (_, snapshot) = load(&device(), hid, false, || Ok(())).unwrap();

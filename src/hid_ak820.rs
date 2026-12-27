@@ -241,6 +241,22 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
             (1..=28).contains(&p[3]) && be(1) + p[3] as usize <= 6 * 16 * 8 * 2 && tail(4),
             false,
         ),
+        0xFD | 0xFE if matches!(p[1], 10 | 11) => {
+            let id = u16::from_le_bytes([p[2], p[3]]);
+            let matches = image.and_then(|i| i.setting_prefix(id)) == Some(p[0]);
+            if p[1] == 10 {
+                (matches && tail(4), false)
+            } else {
+                let value = u16::from_le_bytes([p[4], p[5]]);
+                let valid = matches
+                    && image == Some(ImageContract::Beta6)
+                    && tail(if matches!(id, 1 | 3 | 22) { 5 } else { 6 })
+                    && crate::ak820_current::decode_settings(&[0; 24])
+                        .and_then(|mut qs| qs.set(id, value))
+                        .is_ok();
+                (valid, true)
+            }
+        }
         0xFD => (
             match p[1] {
                 0 => (1..=27).contains(&p[4]) && be(2) + p[4] as usize <= 65536 && tail(5),
@@ -252,24 +268,6 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
         0xFE => match p[1] {
             0 | 1 | 5 => (tail(2), false),
             9 => (tail(4), false),
-            10 => {
-                let id = u16::from_le_bytes([p[2], p[3]]);
-                (
-                    tail(4) && image.is_some_and(|i| i.qsid_ids().contains(&id)),
-                    false,
-                )
-            }
-            11 => {
-                let id = u16::from_le_bytes([p[2], p[3]]);
-                let value = u16::from_le_bytes([p[4], p[5]]);
-                let valid = image.is_some_and(|i| i.qsid_ids().contains(&id))
-                    && image == Some(ImageContract::Beta6)
-                    && tail(if matches!(id, 1 | 3 | 22) { 5 } else { 6 })
-                    && crate::ak820_current::decode_settings(&[0; 24])
-                        .and_then(|mut qs| qs.set(id, value))
-                        .is_ok();
-                (valid, true)
-            }
             2 => (p[4] == 0 && p[5] == 0 && tail(6), false),
             3 => (p[2] < 6 && p[3] == 0 && tail(4), false),
             4 => (
@@ -344,7 +342,8 @@ fn saved_writes_authorized(image: ImageContract) -> bool {
 }
 
 fn typed_setter(p: &[u8; MSG_LEN]) -> bool {
-    p[0] == 0xFE && (p[1] == 11 || (p[1] == 13 && matches!(p[2], 2 | 6)))
+    (matches!(p[0], 0xFD | 0xFE) && p[1] == 11)
+        || (p[0] == 0xFE && p[1] == 13 && matches!(p[2], 2 | 6))
 }
 
 fn typed_candidate(p: &[u8; MSG_LEN], image: ImageContract, before: &[u8]) -> Result<Vec<u8>> {
@@ -469,19 +468,8 @@ fn capture_reconcile_getters(
         "Captured dynamic capability counts differ"
     );
     let qsid_reply = send(&[0xfe, 9, 0, 0])?;
-    let ids: Vec<u16> = qsid_reply
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .collect();
-    let end = ids
-        .iter()
-        .position(|&id| id == 0xffff)
-        .context("Captured QSID query lacks terminator")?;
     ensure!(
-        ids[..end] == contract.capabilities.runtime_qmk_settings_ids
-            && ids[end..].iter().all(|&id| id == 0xffff),
+        image.matches_settings_query(&qsid_reply),
         "Captured QSID capabilities differ"
     );
     let macro_count = send(&[0x0c])?;
@@ -524,15 +512,16 @@ fn capture_reconcile_getters(
             .map_err(anyhow::Error::msg)?;
         (values, extensions.tap_dance, extensions.key_overrides)
     };
-    for &id in &contract.capabilities.runtime_qmk_settings_ids {
-        let reply = send(&[0xfe, 10, id as u8, (id >> 8) as u8])?;
-        let actual = if matches!(id, 1 | 3 | 22) {
-            reply[1] as u16
-        } else {
-            u16::from_le_bytes([reply[1], reply[2]])
-        };
+    for &id in image.qsid_ids() {
+        let request = image
+            .setting_get(id)
+            .context("Unknown settings namespace")?;
+        let reply = send(&request)?;
+        let actual = image
+            .setting_value(id, &reply)
+            .context("Invalid settings reply")?;
         ensure!(
-            reply[0] == 0 && qs_values.get(&id) == Some(&actual),
+            qs_values.get(&id) == Some(&actual),
             "Captured QMK getter differs"
         );
     }
@@ -1644,16 +1633,15 @@ impl HidDevice {
                     "AK820 encoder readback differs"
                 );
             }
-            (0xFE, 11) => {
-                ensure!(reply[0] == 0, "AK820 QMK setting was rejected");
-                let actual = self.usb_send_traced(&[0xFE, 10, p[2], p[3]])?;
-                let width = if matches!(u16::from_le_bytes([p[2], p[3]]), 1 | 3 | 22) {
-                    1
-                } else {
-                    2
-                };
+            (0xFD | 0xFE, 11) => {
+                ensure!(reply[0] == 0, "AK820 setting was rejected");
+                let id = u16::from_le_bytes([p[2], p[3]]);
+                let request = image
+                    .setting_get(id)
+                    .context("Unknown settings namespace")?;
+                let actual = send(&request)?;
                 ensure!(
-                    actual[0] == 0 && actual[1..1 + width] == p[4..4 + width],
+                    image.setting_value(id, &actual) == Some(u16::from_le_bytes([p[4], p[5]])),
                     "AK820 QMK setting readback differs"
                 );
             }
@@ -1782,7 +1770,7 @@ impl HidDevice {
 mod transaction_tests;
 
 #[cfg(test)]
-mod beta4_write_policy_tests {
+mod settings_write_policy_tests {
     use super::*;
 
     #[test]
@@ -1809,6 +1797,47 @@ mod beta4_write_policy_tests {
             Ak820RgbRestoreResult::OwnershipLost
         );
         assert!(log.requests().is_empty());
+    }
+
+    #[test]
+    fn current_v3_routes_settings_by_namespace_before_device_io() {
+        let current = Some(ImageContract::Beta6);
+        for id in 0u8..=24 {
+            for prefix in [0xFD, 0xFE] {
+                let valid = matches!(
+                    (prefix, id),
+                    (0xFD, 22 | 23) | (0xFE, 1..=4 | 6 | 7 | 18 | 19)
+                );
+                let read = padded_request(&[prefix, 10, id, 0]);
+                let write = padded_request(&[prefix, 11, id, 0, 1]);
+                assert_eq!(
+                    allowed_request(&read, current).ok(),
+                    valid.then_some(false),
+                    "get {prefix:x} {id}"
+                );
+                assert!(allowed_request(&write, current).is_err());
+                assert_eq!(
+                    validate_request(&write, current, true).ok(),
+                    valid.then_some(true),
+                    "model {prefix:x} {id}"
+                );
+                assert!(allowed_request(&read, None).is_err());
+                for at in [3, 4, 31] {
+                    let mut bad = read;
+                    bad[at] = 1;
+                    assert!(allowed_request(&bad, current).is_err());
+                }
+            }
+        }
+        for raw in [
+            [0xfd, 11, 22, 0, 2, 0],
+            [0xfd, 11, 22, 0, 0, 1],
+            [0xfd, 11, 23, 0, 0, 0],
+            [0xfe, 11, 3, 0, 128, 0],
+            [0xfe, 11, 6, 0, 0x61, 0xea],
+        ] {
+            assert!(validate_request(&padded_request(&raw), current, true).is_err());
+        }
     }
 
     #[test]

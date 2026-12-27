@@ -95,6 +95,8 @@ pub(crate) struct MatrixProfile {
 pub(crate) struct MatrixCapabilities {
     pub(crate) dynamic_entries: DynamicEntries,
     pub(crate) runtime_qmk_settings_ids: Vec<u16>,
+    #[cfg_attr(test, serde(default))]
+    pub(crate) runtime_ak820_settings_ids: Vec<u16>,
     pub(crate) optional_modules: std::collections::BTreeMap<String, bool>,
 }
 

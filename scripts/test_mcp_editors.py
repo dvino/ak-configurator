@@ -100,6 +100,18 @@ def exercise_editors(client):
     assert project("import_finish", revision=9)["revision"] == 10
     assert project("undo", revision=10)["revision"] == 11
 
+    # Exercise every newly valid extreme and reject adjacent out-of-range values
+    # without consuming the project revision.
+    rev = 11
+    for setting, low, high in [(1, 0, 15), (2, 0, 10000), (3, 0, 127), (4, 0, 1000), (6, 0, 60000),
+                               (7, 0, 10000), (18, 0, 1000), (19, 0, 1000), (22, 0, 1), (23, 1, 1000)]:
+        project("set_qsid", "INVALID_PROJECT", revision=rev, qsid=setting, value=high + 1)
+        if low:
+            project("set_qsid", "INVALID_PROJECT", revision=rev, qsid=setting, value=low - 1)
+        for value in (high, low):
+            assert project("set_qsid", revision=rev, qsid=setting, value=value)["revision"] == rev + 1
+            rev += 1
+
     lighting("read", "INVALID_ARGUMENT", extra=True)
     lighting("unknown", "INVALID_ARGUMENT")
     initial = lighting("read")

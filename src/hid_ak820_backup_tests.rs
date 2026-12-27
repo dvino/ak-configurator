@@ -134,8 +134,10 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
             let at = 0x800 + u16::from_be_bytes([p[1], p[2]]) as usize;
             r[4..4 + p[3] as usize].copy_from_slice(&nvm[at..at + p[3] as usize]);
         }
-        (0xfe, 10) => {
+        (0xfe | 0xfd, 10) => {
             let id = u16::from_le_bytes([p[2], p[3]]);
+            let private = image == ImageContract::Beta6 && matches!(id, 22 | 23);
+            assert_eq!(p[0], if private { 0xfd } else { 0xfe });
             let value = if image == ImageContract::Beta6 {
                 use crate::ak820_qs_versioned_offline::SettingsRecord;
                 let format = crate::ak820_settings_model::exact_qs_format(image).unwrap();
@@ -152,7 +154,11 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
             };
             r[1..3].copy_from_slice(&value.to_le_bytes());
             if matches!(id, 1 | 3 | 22) {
-                r[2] = 0xa5;
+                r[2] = if image == ImageContract::Beta6 {
+                    p[2]
+                } else {
+                    0xa5
+                };
             }
         }
         (0xfe, 13) if p[2] == 1 || p[2] == 5 => {
@@ -208,7 +214,7 @@ fn beta6_reconciles_each_v3_qsid_and_rejects_any_mismatch() {
         let mut ids = Vec::new();
         assert!(
             capture_reconcile_getters(profile, image, &nvm, &settings, &mut |p| {
-                if p.starts_with(&[0xfe, 10]) {
+                if matches!(p, [0xfe | 0xfd, 10, ..]) {
                     ids.push(u16::from_le_bytes([p[2], p[3]]));
                 }
                 Ok(modeled_getter_for_image(p, &nvm, image))
@@ -221,7 +227,7 @@ fn beta6_reconciles_each_v3_qsid_and_rejects_any_mismatch() {
             let result = capture_reconcile_getters(profile, image, &nvm, &settings, &mut |p| {
                 assert!(!hit, "continued after failed QSID {id}");
                 let mut reply = modeled_getter_for_image(p, &nvm, image);
-                if p == [0xfe, 10, id as u8, 0] {
+                if p == [if id >= 22 { 0xfd } else { 0xfe }, 10, id as u8, 0] {
                     reply[if id == 23 { 2 } else { 1 }] ^= 1;
                     hit = true;
                 }
@@ -273,7 +279,7 @@ fn beta6_refuses_older_settings_without_sending_a_qsid_request() {
         nvm[0x6a8..0x6c0].copy_from_slice(&SettingsRecord::defaults(version).unwrap().encode());
         let image = ImageContract::Beta6;
         let result = capture_reconcile_getters(ProfileId::Main, image, &nvm, &settings, &mut |p| {
-            assert!(!p.starts_with(&[0xfe, 10]));
+            assert!(!matches!(p, [0xfe | 0xfd, 10, ..]));
             Ok(modeled_getter_for_image(p, &nvm, image))
         });
         assert!(result.unwrap_err().to_string().contains("version 3"));

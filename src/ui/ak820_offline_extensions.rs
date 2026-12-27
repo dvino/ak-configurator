@@ -282,13 +282,13 @@ mod current_tests {
         let draft = app.ak820_offline_extensions.as_mut().unwrap();
         let values = [
             (1, 15),
-            (2, 93),
-            (3, 9),
-            (4, 230),
-            (6, 30000),
-            (7, 199),
-            (18, 30),
-            (19, 53),
+            (2, 10_000),
+            (3, 0x7f),
+            (4, 0),
+            (6, 60_000),
+            (7, 0),
+            (18, 1000),
+            (19, 999),
             (22, 0),
             (23, 410),
         ];
@@ -302,7 +302,7 @@ mod current_tests {
         app.import_ak820_project_bytes(&before).unwrap();
         assert_eq!(app.combo_term, Some(40));
         app.import_ak820_project_bytes(&after).unwrap();
-        assert_eq!(app.combo_term, Some(93));
+        assert_eq!(app.combo_term, Some(10_000));
         let snapshot = app.local_editor_snapshot().unwrap();
         for (id, value) in values {
             assert_eq!(snapshot.draft.settings.get(id).unwrap(), value);
@@ -318,18 +318,22 @@ mod current_tests {
         nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
         let mut state = OfflineExtensions::from_nvm(&nvm).unwrap();
         assert_eq!(state.combo_term(), 40);
-        assert!(state.set_combo_term(1000).unwrap());
-        assert!(state.set_combo_term(0).is_err());
+        assert!(state.set_combo_term(0).unwrap());
+        assert_eq!(state.combo_term(), 0);
+        assert!(state.set_combo_term(10_000).unwrap());
+        assert!(state.set_combo_term(10_001).is_err());
         assert_eq!(
             OfflineExtensions::from_nvm(state.nvm())
                 .unwrap()
                 .combo_term(),
-            1000
+            10_000
         );
         let mut bad = state.nvm().to_vec();
         bad[0x6aa] = 2;
         assert!(OfflineExtensions::from_nvm(&bad).is_err());
-        assert!(state.draft.settings.set(3, 2).is_err());
+        assert!(state.draft.settings.set(3, 2).is_ok());
+        assert!(state.draft.settings.set(3, 127).is_ok());
+        assert!(state.draft.settings.set(3, 128).is_err());
         assert!(state.draft.settings.set(3, 0x1d).is_ok());
         assert!(state.draft.settings.set(23, 1001).is_err());
     }
