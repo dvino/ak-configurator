@@ -3248,8 +3248,15 @@ return mediaArtist & tab & mediaTitle & tab & mediaPosition & tab & mediaDuratio
     macos_automation_stdout(&["-e", script]).and_then(|out| split_media_line(&out))
 }
 
+#[cfg(all(feature = "mcp", any(target_os = "macos", test)))]
+pub(crate) mod mcp_layout;
+
 #[cfg(target_os = "macos")]
 fn macos_layout_code() -> Option<String> {
+    #[cfg(feature = "mcp")]
+    if let Some(requests) = mcp_layout::HEADLESS.get() {
+        return requests.sample();
+    }
     // Carbon's Text Input Source APIs assert that they run on the main queue
     // on current macOS releases. The host bridge itself stays on its worker;
     // only the short system query crosses to the UI-owned queue.

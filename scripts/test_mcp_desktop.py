@@ -25,6 +25,14 @@ def call(client, tool, action, error=None, **values):
     return envelope["data"]
 
 
+def check_indicator_reply(reply, indicator, code):
+    mode = {"en": indicator["english"], "ru": indicator["russian"]}.get(code)
+    expected = {"language": code, "available": code is not None, "synthetic": False,
+                "enabled": indicator["enabled"], "mode": mode if indicator["enabled"] else "normal"}
+    if any(reply[key] != value for key, value in expected.items()):
+        raise AssertionError(f"Expected {expected}, received {reply}")
+
+
 def exercise(binary):
     settings = "ak820_preferences"
     lighting = "ak820_lighting"

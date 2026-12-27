@@ -15,7 +15,7 @@ import queue
 import threading
 import time
 
-from test_mcp_desktop import Client, VERSIONS, call
+from test_mcp_desktop import Client, VERSIONS, call, check_indicator_reply
 
 
 class Unavailable(Exception):
@@ -139,14 +139,6 @@ def editor(api, name, loaded):
             raise RuntimeError("Failed to restore the test window's initial layout")
 
 
-def check_reply(reply, indicator, code):
-    mode = {"en": indicator["english"], "ru": indicator["russian"]}.get(code)
-    expected = {"language": code, "available": code is not None, "synthetic": False,
-                "enabled": indicator["enabled"], "mode": mode if indicator["enabled"] else "normal"}
-    if any(reply[key] != value for key, value in expected.items()):
-        raise AssertionError(f"Expected {expected}, received {reply}")
-
-
 def exercise(binary):
     api = user_api()
     initial = loaded_layouts(api)
@@ -168,7 +160,7 @@ def exercise(binary):
                 verify_focus()
                 reply = call(client, "ak820_preferences", "input_language")
                 verify_focus()
-                check_reply(reply, indicator, code)
+                check_indicator_reply(reply, indicator, code)
                 print(f"Foreground layout {language:04X} matched MCP ({code or 'unsupported'})")
     finally:
         try:

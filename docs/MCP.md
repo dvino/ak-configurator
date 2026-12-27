@@ -32,7 +32,7 @@ Read `data.revision` after each change. An out-of-date revision fails without re
 | `ak820_keycodes` | Search by QMK name, hex, number or English/Russian words. Use `target` for keys, knob, macro events, Combo, Tap Dance or Key Overrides. Up to 48 results per page. |
 | `ak820_project` | Edit layers, keys, encoder, macros, RGB, combos, key behavior, Tap Dance and overrides. Read 1–16 records at a time. `positions` lists all 83 positions with factory legends, current bindings, coordinates and LED indices. The encoder press has no LED. |
 | `ak820_lighting` | Edit a scene or palette, set effects, colors, brightness, quiet hours and app rules, undo or redo, import, export and render previews. |
-| `ak820_preferences` | `read` returns desktop options and the revision. `input_language` samples the supported OS language and mode. `set` needs control and the revision. It can change language, theme, scale, close behavior and indicator choices. Set `theme` to `system`, `light` or `dark`. |
+| `ak820_preferences` | `read` returns desktop options and the revision. `input_language` reads the current input language without opening the editor. It returns `en`, `ru` or `null` and the corresponding indicator mode. A missing sample sets `available` to `false`. `set` needs control and the revision. It can change language, theme, scale, close behavior and indicator choices. Set `theme` to `system`, `light` or `dark`. |
 | `ak820_startup` | Read startup preferences, choose or clear a preferred keyboard and change launch at sign-in. |
 | `ak820_application` | Read the running version, check the app release channel and download a verified desktop package. |
 

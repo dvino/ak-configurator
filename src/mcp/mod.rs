@@ -58,13 +58,16 @@ pub fn run(raw_args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(async move {
+    let server = async move {
         let (input, output) = rmcp::transport::stdio_pipes();
         let transport = strict_input::transport(input, output);
         let server = Adapter { backend }.serve(transport).await?;
         server.waiting().await?;
         Ok::<(), anyhow::Error>(())
-    });
+    };
+    #[cfg(target_os = "macos")]
+    let server = crate::qmk_hid_host::mcp_layout::serve(server);
+    let result = runtime.block_on(server);
     shutdown.shutdown();
     result
 }

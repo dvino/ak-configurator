@@ -247,6 +247,11 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then binary=target/debug/ak-configurator.exe; else binary=target/debug/ak-configurator; fi
           python scripts/test_mcp_stdio.py --binary "$binary" --production-binary "${{ matrix.binary }}"
 
+      - name: Compare the input source with read-only MCP (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        run: python scripts/test_ak820_layout_macos.py --binary "${{ matrix.binary }}"
+
       - name: Compare foreground input languages with read-only MCP (Windows)
         if: runner.os == 'Windows' && runner.environment == 'github-hosted'
         timeout-minutes: 2
