@@ -244,26 +244,23 @@ impl HidDevice {
             capture_check_cancel(cancel)?;
             // A preexisting unlock never authorizes restore. Explicit LOCK then
             // START creates a new firmware-timed physical hold, even if unlocked.
-            send(&[0xfe, 8])?;
-            let locked = send(&[0xfe, 5])?;
-            ensure!(
-                locked[..6] == [0, 0, 0, 0, 0, 5] && locked[6..].iter().all(|&b| b == 0xff),
-                "AK820 physical unlock contract differs"
-            );
+            use crate::ak820_update::{wait_for_hold, HoldExit};
+            verify_lock_exchange(&send)?;
             progress.store(20, Ordering::Release);
-            send(&[0xfe, 6])?;
-            let start = std::time::Instant::now();
-            loop {
-                let status = send(&[0xfe, 5])?;
-                ensure!(status[0] <= 1 && status[1] <= 1, "Malformed unlock status");
-                if status[0] == 1 && status[1] == 0 {
-                    break;
-                }
-                ensure!(
-                    start.elapsed() < std::time::Duration::from_secs(60),
-                    "Fresh physical hold timed out"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
+            validate_unlock_reply(6, &send(&[0xfe, 6])?)?;
+            match wait_for_hold(
+                cancel,
+                || {
+                    let status = self.usb_send_traced(&[0xfe, 5])?;
+                    validate_unlock_reply(5, &status)?;
+                    ensure!(status[0] == 1 || status[1] == 1, "Physical hold rejected");
+                    Ok(status[0] == 1)
+                },
+                || verify_lock_exchange(|p| self.usb_send_traced(p)),
+            )? {
+                HoldExit::Confirmed => {}
+                HoldExit::Cancelled => return Err(CaptureCancelled.into()),
+                HoldExit::Expired => bail!("Fresh physical hold timed out"),
             }
             ensure!(
                 read_nvm(&send)? == plan.before_nvm(),

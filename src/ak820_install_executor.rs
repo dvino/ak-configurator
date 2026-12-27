@@ -7,6 +7,7 @@ use crate::ak820_installer::{CheckedLocalPackage, PreparedImageBytes, SnapshotKi
 use crate::ak820_loader::{self as loader, Command, PayloadReports};
 use crate::ak820_release::ReleaseAdmission;
 use crate::ak820_settings_backup::{sha256, BackupResult};
+use crate::ak820_update::HoldExit;
 use crate::app::ak820_profile::ProfileId;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -123,7 +124,7 @@ pub(crate) fn cancelling(progress: u32) -> bool {
 /// IO is deliberately unavailable to simulation events and generic HID requests.
 pub(super) trait InstallTransport {
     fn read_rom(&mut self) -> BackupResult<Vec<u8>>;
-    fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<()>;
+    fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<HoldExit>;
     fn transition(&mut self) -> BackupResult<()>;
     fn loader_command(&mut self, command: Command, checksum: u32) -> BackupResult<()>;
     fn loader_block(&mut self, report: &[u8; 65]) -> BackupResult<()>;
@@ -138,6 +139,7 @@ pub(crate) enum InstallFirmwareOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct InstallationResult {
     pub(crate) firmware: InstallFirmwareOutcome,
+    pub(crate) hold_failed: bool,
     pub(crate) error: Option<String>,
 }
 
@@ -153,6 +155,7 @@ pub(super) fn execute(
     if let Err(error) = plan.validate(source, release) {
         return InstallationResult {
             firmware: InstallFirmwareOutcome::NotAttempted,
+            hold_failed: false,
             error: Some(error),
         };
     }
@@ -167,6 +170,7 @@ fn transfer(
     save_safety: impl FnOnce(&[u8]) -> BackupResult<()>,
 ) -> InstallationResult {
     let mut outcome = InstallFirmwareOutcome::NotAttempted;
+    let mut hold_failed = false;
     let stage = |from, to| -> BackupResult<()> {
         if cancel.load(Ordering::Acquire)
             || progress
@@ -185,7 +189,17 @@ fn transfer(
         stage(1, 5)?;
         save_safety(plan.images.source())?;
         stage(5, 10)?;
-        io.fresh_hold(cancel)?;
+        match io.fresh_hold(cancel) {
+            Ok(HoldExit::Confirmed) => {}
+            Ok(HoldExit::Cancelled) => {
+                return Err("Installation cancelled during confirmation".into())
+            }
+            Ok(HoldExit::Expired) => return Err("Fresh physical hold timed out".into()),
+            Err(error) => {
+                hold_failed = true;
+                return Err(error);
+            }
+        }
         stage(10, 15)?;
         if io.read_rom()? != plan.images.source() {
             return Err("The keyboard changed during confirmation".into());
@@ -212,6 +226,7 @@ fn transfer(
 
     InstallationResult {
         firmware: outcome,
+        hold_failed,
         error: result.err(),
     }
 }
@@ -223,6 +238,7 @@ mod tests {
     struct Fake {
         calls: Vec<String>,
         fail: Option<usize>,
+        cancel_in_hold: bool,
         rom: Vec<u8>,
         after: Vec<u8>,
     }
@@ -245,8 +261,17 @@ mod tests {
                 self.rom.clone()
             })
         }
-        fn fresh_hold(&mut self, _: &AtomicBool) -> BackupResult<()> {
-            self.hit("fresh-hold")
+        fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<HoldExit> {
+            self.hit("fresh-hold")?;
+            if self.cancel_in_hold {
+                cancel.store(true, Ordering::Release);
+                return crate::ak820_update::wait_for_hold(
+                    cancel,
+                    || panic!("polled after cancellation"),
+                    || self.hit("end-hold"),
+                );
+            }
+            Ok(HoldExit::Confirmed)
         }
         fn transition(&mut self) -> BackupResult<()> {
             self.hit("transition")
@@ -280,6 +305,7 @@ mod tests {
         Fake {
             calls: vec![],
             fail: None,
+            cancel_in_hold: false,
             rom: p.images.source().to_vec(),
             after: p.images.expected().to_vec(),
         }
@@ -345,6 +371,22 @@ mod tests {
         assert!(saved);
         assert_eq!(result.firmware, InstallFirmwareOutcome::NotAttempted);
         assert_eq!(io.calls, ["read-rom", "fresh-hold"]);
+    }
+
+    #[test]
+    fn cancelled_hold_cannot_transition_or_hide_a_failed_lock() {
+        let p = fixture();
+        for failed in [false, true] {
+            let mut io = fake(&p);
+            io.cancel_in_hold = true;
+            io.fail = failed.then_some(3);
+            let cancel = AtomicBool::new(false);
+            let result = transfer(&mut io, &p, &cancel, &AtomicU32::new(0), |_| Ok(()));
+            assert!(cancel.load(Ordering::Acquire));
+            assert_eq!(result.hold_failed, failed);
+            assert_eq!(result.firmware, InstallFirmwareOutcome::NotAttempted);
+            assert_eq!(io.calls, ["read-rom", "fresh-hold", "end-hold"]);
+        }
     }
 
     #[test]

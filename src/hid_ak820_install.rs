@@ -93,24 +93,25 @@ impl engine::InstallTransport for ParentTransport<'_> {
         }
         Ok(out)
     }
-    fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<()> {
-        self.hid.install_io(&WireCommand::Lock)?;
-        self.hid.install_io(&WireCommand::StartHold)?;
-        let start = std::time::Instant::now();
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                return Err("Installation cancelled during confirmation".into());
-            }
-            let status = self.hid.install_io(&WireCommand::PollHold)?;
-            self.hold.record(&status)?;
-            if status[0] == 1 {
-                return Ok(());
-            }
-            if start.elapsed() > std::time::Duration::from_secs(60) {
-                return Err("Fresh physical hold timed out".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    fn fresh_hold(&mut self, cancel: &AtomicBool) -> BackupResult<crate::ak820_update::HoldExit> {
+        use crate::ak820_update::{wait_for_hold, HoldExit};
+        if cancel.load(Ordering::Acquire) {
+            return Ok(HoldExit::Cancelled);
         }
+        self.hid.install_io(&WireCommand::Lock)?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(HoldExit::Cancelled);
+        }
+        self.hid.install_io(&WireCommand::StartHold)?;
+        wait_for_hold(
+            cancel,
+            || {
+                let status = self.hid.install_io(&WireCommand::PollHold)?;
+                self.hold.record(&status)?;
+                Ok(status[0] == 1)
+            },
+            || self.hid.install_io(&WireCommand::CancelHold).map(|_| ()),
+        )
     }
     fn transition(&mut self) -> BackupResult<()> {
         self.hid.install_io(&WireCommand::Transition).map(|_| ())
@@ -144,6 +145,7 @@ pub(crate) enum WireCommand {
     Lock,
     StartHold,
     PollHold,
+    CancelHold,
     Transition,
     Loader { command: u8, checksum: u32 },
     Block { bytes: Vec<u8> },
@@ -157,8 +159,18 @@ enum Hold {
     Locked,
     Waiting,
     Confirmed,
+    Ended,
 }
 impl Hold {
+    fn end(&mut self) -> Result<()> {
+        ensure!(
+            matches!(self, Self::Waiting | Self::Confirmed),
+            "No active physical hold"
+        );
+        *self = Self::Ended;
+        Ok(())
+    }
+
     fn require(&self, op: u8) -> Result<()> {
         ensure!(
             matches!(
@@ -193,6 +205,59 @@ fn no_reused_unlock_or_skipped_lock() {
         assert!(hold.require(op).is_err());
     }
 }
+#[cfg(test)]
+#[test]
+fn only_an_acknowledged_hold_can_end_and_never_grants_a_transition_afterwards() {
+    for mut h in [Hold::New, Hold::Locked] {
+        assert!(h.end().is_err());
+    }
+    for mut h in [Hold::Waiting, Hold::Confirmed] {
+        h.end().unwrap();
+        assert_eq!(h, Hold::Ended);
+        assert!(h.end().is_err());
+        for op in [8, 6, 7] {
+            assert!(h.require(op).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cancelling_a_hold_requires_both_replies_and_never_retries() {
+    for fail_at in 0..=7 {
+        let mut sent = Vec::new();
+        let result = verify_lock_exchange(|p| {
+            assert_eq!(p[0], 0xfe);
+            sent.push(p[1]);
+            if p[1] == 8 {
+                ensure!(fail_at != 1, "transport error");
+                let mut reply = padded_request(p);
+                if fail_at == 2 {
+                    reply[31] = 1;
+                }
+                return Ok(reply);
+            }
+            ensure!(fail_at != 3, "missing status");
+            let mut status = [0xff; 32];
+            status[..6].copy_from_slice(&[0, 0, 0, 0, 0, 5]);
+            match fail_at {
+                4 => status[0] = 1,
+                5 => status[1] = 1,
+                6 => status[5] = 4,
+                7 => status[31] = 0,
+                _ => {}
+            }
+            Ok(status)
+        });
+        assert_eq!(result.is_ok(), fail_at == 0);
+        if matches!(fail_at, 1 | 2) {
+            assert_eq!(sent, [8]);
+        } else {
+            assert_eq!(sent, [8, 5]);
+        }
+    }
+}
+
 /// Helper-only state. An error ends the helper; no failed command is replayed.
 #[cfg(not(test))]
 pub(crate) struct InstallUsb {
@@ -326,6 +391,7 @@ impl InstallUsb {
         }
     }
     pub(crate) fn command(&mut self, command: WireCommand) -> Result<[u8; 32]> {
+        ensure!(self.hold != Hold::Ended, "Physical confirmation ended");
         let mut out = [0; 32];
         match command {
             WireCommand::Read { address, count } => {
@@ -352,16 +418,21 @@ impl InstallUsb {
                     _ => 7,
                 };
                 self.hold.require(op)?;
-                let reply = self.raw(&[0xfe, op])?;
-                validate_unlock_reply(op, &reply)?;
-                if op == 7 {
-                    out = reply;
-                } else if op == 8 {
-                    let locked = self.raw(&[0xfe, 5])?;
-                    validate_unlock_reply(5, &locked)?;
-                    ensure!(locked[..2] == [0, 0], "Fresh lock differs");
+                if op == 8 {
+                    verify_lock_exchange(|p| self.raw(p))?;
+                } else {
+                    let reply = self.raw(&[0xfe, op])?;
+                    validate_unlock_reply(op, &reply)?;
+                    if op == 7 {
+                        out = reply;
+                    }
                 }
-                self.hold.advance(op, reply[0] == 1);
+                self.hold.advance(op, out[0] == 1);
+            }
+            WireCommand::CancelHold => {
+                ensure!(self.phase == 0, "Physical confirmation already ended");
+                self.hold.end()?;
+                verify_lock_exchange(|p| self.raw(p))?;
             }
             WireCommand::Transition => {
                 ensure!(self.phase == 0, "Transition already attempted");

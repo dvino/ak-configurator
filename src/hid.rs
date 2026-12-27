@@ -1308,7 +1308,7 @@ impl HidDevice {
     fn usb_send_untraced(&self, data: &[u8]) -> Result<[u8; MSG_LEN]> {
         #[cfg(feature = "mcp")]
         {
-            crate::mcp::boundary::check()?;
+            crate::mcp::boundary::check_packet(data)?;
             if crate::mcp::boundary::tracing(){
                 let started=std::time::Instant::now();
                 let result=self.usb_send_transport(data);

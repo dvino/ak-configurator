@@ -87,6 +87,16 @@ fn validate_unlock_reply(op: u8, reply: &[u8; MSG_LEN]) -> Result<()> {
     Ok(())
 }
 
+// Restore and install already own the session lock. Use their exact
+// transports without trying to acquire a second lock on the same state.
+fn verify_lock_exchange(mut send: impl FnMut(&[u8]) -> Result<[u8; MSG_LEN]>) -> Result<()> {
+    validate_unlock_reply(8, &send(&[0xfe, 8])?)?;
+    let status = send(&[0xfe, 5])?;
+    validate_unlock_reply(5, &status)?;
+    ensure!(status[..2] == [0, 0], "AK820 lock was not confirmed");
+    Ok(())
+}
+
 fn storage_ready(response: &[u8; MSG_LEN]) -> Result<()> {
     ensure!(
         response[..4] == [0xFD, 1, 1, 0xA8],
@@ -1180,6 +1190,29 @@ impl HidDevice {
         if let Some(state) = &self.ak820 {
             state.lock().unwrap_or_else(|e| e.into_inner()).failure = Some(format!("{error:#}"));
         }
+    }
+
+    /// FE08 is only an acknowledgement. A separate FE05 must confirm that
+    /// the device is locked and no physical confirmation is pending.
+    pub(crate) fn ak820_lock_verified(&self) -> Result<Vec<(u8, u8)>> {
+        ensure!(
+            self.ak820_image() == Some(ImageContract::Beta6) && self.ak820_control_session(),
+            "A verified AK820 control session is required"
+        );
+        let result = (|| {
+            self.lock()?;
+            let (open, waiting, keys) = self.get_unlock_status_with_progress()?;
+            ensure!(!open && !waiting, "AK820 lock was not confirmed");
+            Ok(keys)
+        })();
+        if let Err(error) = &result {
+            self.ak820_fail(error);
+        }
+        result
+    }
+
+    pub(crate) fn ak820_cancelled(error: &anyhow::Error) -> bool {
+        error.is::<CaptureCancelled>()
     }
 
     pub(crate) fn ak820_storage_check(&self) -> Result<()> {

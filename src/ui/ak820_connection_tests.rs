@@ -762,12 +762,12 @@ fn replay_linked_connection_rgb_restore_and_lock() {
         }
         check_status(true, false);
         assert!(!hid.ak820_saved_writes_allowed());
-        hid.lock().unwrap();
-        check_status(false, false);
+        assert_eq!(hid.ak820_lock_verified().unwrap(), [(0, 0), (0, 5)]);
         hid.unlock_start().unwrap();
         assert_eq!(hid.unlock_poll().unwrap(), (false, true, 30));
-        hid.lock().unwrap();
-        check_status(false, false);
+        // Still waiting after 65 seconds in the linked keyboard model.
+        check_status(false, true);
+        assert_eq!(hid.ak820_lock_verified().unwrap(), [(0, 0), (0, 5)]);
         assert_eq!(log.requests().len(), count);
     }
 }

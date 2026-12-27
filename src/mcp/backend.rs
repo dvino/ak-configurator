@@ -1217,6 +1217,183 @@ mod tests {
         }
     }
     #[test]
+    fn beta6_mcp_cancelled_hold_finishes_locked_and_faults_stop_at_the_first_packet() {
+        use crate::mcp::boundary::{ControlTrace, ReadScope};
+        for case in [
+            "start",
+            "deadline_start",
+            "deadline_poll",
+            "deadline_check",
+            "deadline_close",
+            "deadline_fault",
+            "poll",
+            "late",
+            "lock_fault",
+            "unconfirmed",
+            "poll_fault",
+            "start_fault",
+            "already_cancelled",
+            "success",
+            "read_only",
+        ] {
+            let mut s = fixture_shared();
+            Arc::get_mut(&mut s).unwrap().control = case != "read_only";
+            let mut e = fixture_engine(TestIo {
+                candidates: vec![],
+                open: Box::new(|_| panic!("unexpected open")),
+            });
+            let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+            let stop = s.cancel.clone();
+            let mut locked = 0;
+            let mut open = false;
+            log.respond_by(move |p| {
+                let mut reply = [0; 32];
+                match p[..2] {
+                    [253, 1] => reply[..4].copy_from_slice(&[253, 1, 1, 168]),
+                    [254, 8] => {
+                        locked += 1;
+                        if locked == 2 && case == "deadline_close" {
+                            crate::mcp::boundary::expire_request_for_test();
+                        }
+                        if locked == 2 && case == "lock_fault" {
+                            return Some(Err("lock timeout".into()));
+                        }
+                        open = locked == 2 && case == "unconfirmed";
+                        reply = *p;
+                    }
+                    [254, 5] => {
+                        if open && case == "deadline_check" {
+                            crate::mcp::boundary::expire_request_for_test();
+                        }
+                        reply = [255; 32];
+                        reply[..6].copy_from_slice(&[open as u8, 0, 0, 0, 0, 5]);
+                    }
+                    [254, 6] => {
+                        if case == "start_fault" {
+                            return Some(Err("start timeout".into()));
+                        }
+                        if case == "deadline_start" {
+                            crate::mcp::boundary::expire_request_for_test();
+                        }
+                        if matches!(case, "start" | "lock_fault" | "unconfirmed" | "deadline_close") {
+                            stop.store(true, Ordering::Release);
+                        }
+                        reply = *p;
+                    }
+                    [254, 7] => {
+                        if matches!(case, "deadline_poll" | "deadline_fault") {
+                            crate::mcp::boundary::expire_request_for_test();
+                        }
+                        if matches!(case, "poll_fault" | "deadline_fault") {
+                            return Some(Err("poll timeout".into()));
+                        }
+                        if matches!(case, "poll" | "late") {
+                            stop.store(true, Ordering::Release);
+                        }
+                        open = matches!(case, "late" | "success" | "deadline_check");
+                        if open {
+                            reply[0] = 1;
+                        } else {
+                            reply[..3].copy_from_slice(&[0, 1, 23]);
+                        }
+                    }
+                    _ => panic!("Unexpected physical hold packet {p:?}"),
+                }
+                Some(Ok(reply))
+            });
+            e.hid = Some(hid);
+            e.snapshot = Some(crate::app::ak820_snapshot::synthetic(false).unwrap());
+            e.session = Some("test".into());
+            let _trace = ControlTrace::new(s.trace.clone());
+            let _limit = ReadScope::new(s.cancel.clone(), std::time::Duration::from_secs(5));
+            s.cancel
+                .store(case == "already_cancelled", Ordering::Release);
+            let request=serde_json::from_value(json!({"command":{"action":"unlock"},"session_generation":0,"device_session_id":"test"})).unwrap();
+            let result = e.keyboard_request(&s, request);
+            let ops = log.requests().iter().map(|p| p[1]).collect::<Vec<_>>();
+            let expected: &[u8] = match case {
+                "start" | "unconfirmed" | "deadline_start" | "deadline_close" => &[1, 8, 5, 6, 8, 5],
+                "poll" | "late" | "deadline_poll" => &[1, 8, 5, 6, 7, 8, 5],
+                "deadline_check" => &[1, 8, 5, 6, 7, 5, 8, 5],
+                "lock_fault" => &[1, 8, 5, 6, 8],
+                "poll_fault" | "deadline_fault" => &[1, 8, 5, 6, 7],
+                "start_fault" => &[1, 8, 5, 6],
+                "success" => &[1, 8, 5, 6, 7, 5],
+                _ => &[],
+            };
+            assert_eq!(ops, expected, "{case} {result}");
+            let expired = matches!(case, "deadline_start" | "deadline_poll" | "deadline_check");
+            if expired || matches!(case, "start" | "poll" | "late" | "deadline_close") {
+                if expired {
+                    assert_eq!(result["error"]["code"], "TIMEOUT", "{case}");
+                    assert_eq!(result["status"], "failed", "{case}");
+                } else {
+                    assert_eq!(result["status"], "cancelled", "{case}");
+                }
+                // The trace counts FE07 as a control packet, including the last poll.
+                assert_eq!(result["verification"]["setters_sent"], if ops.contains(&7) { 4 } else { 3 });
+                let state = e.snapshot.as_ref().unwrap().section("settings").unwrap();
+                assert_eq!(state["vial_lock"]["unlocked"], false);
+                assert_eq!(state["vial_lock"]["in_progress"], false);
+                assert!(!e.stopped);
+            } else if case == "success" {
+                assert_eq!(result["data"]["unlocked"], true);
+            } else if case == "read_only" {
+                assert_eq!(result["error"]["code"], "authorization_denied");
+            } else if case == "already_cancelled" {
+                assert_eq!(result["status"], "cancelled");
+            } else {
+                assert_eq!(result["status"], "failed", "{case} {result}");
+                assert!(e.stopped && e.snapshot.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn beta6_stdio_eof_ends_a_pending_hold_on_the_worker_before_join() {
+        let backend = Backend::with_access(false, true, false);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        let (signal, started) = std::sync::mpsc::sync_channel(1);
+        log.respond_by(move |p| {
+            let mut r = [0; 32];
+            match p[..2] {
+                [253, 1] => r[..4].copy_from_slice(&[253, 1, 1, 168]),
+                [254, 8] => r = *p,
+                [254, 5] => {
+                    r = [255; 32];
+                    r[..6].copy_from_slice(&[0, 0, 0, 0, 0, 5]);
+                }
+                [254, 6] => {
+                    signal.try_send(()).unwrap();
+                    r = *p;
+                }
+                [254, 7] => r[..3].copy_from_slice(&[0, 1, 30]),
+                _ => panic!("Unexpected packet {p:?}"),
+            }
+            Some(Ok(r))
+        });
+        backend.start_operation("awaiting_physical_hold", std::time::Duration::from_secs(5), move |e,s|{
+            e.hid=Some(hid);
+            e.snapshot=Some(crate::app::ak820_snapshot::synthetic(false).unwrap());
+            e.session=Some("test".into());
+            let request=serde_json::from_value(json!({"command":{"action":"unlock"},"session_generation":0,"device_session_id":"test"})).unwrap();
+            e.keyboard_request(s,request)
+        });
+        started
+            .recv_timeout(std::time::Duration::from_secs(4))
+            .unwrap();
+        backend.shutdown();
+        let requests: Vec<_> = log.requests().into_iter().map(|p| p[1]).collect();
+        assert_eq!(&requests[..4], &[1, 8, 5, 6]);
+        assert!(requests[4..requests.len() - 2].iter().all(|op| *op == 7));
+        assert_eq!(&requests[requests.len() - 2..], &[8, 5]);
+        let cache = backend.inner.cached.lock().unwrap();
+        let op = &cache.operations.last().unwrap().1;
+        assert_eq!(op["state"], "cancelled");
+        assert_eq!(op["result"]["error"]["details"]["session_stopped"], false);
+    }
+
+    #[test]
     fn diagnostic_engine_filters_candidates_and_stops_on_busy_cancel_disconnect() {
         for mode in [
             "busy",

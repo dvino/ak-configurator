@@ -35,11 +35,15 @@ impl EntropyApp {
         if !self.unlock_open || self.vial_unlock_session_started || self.vial_unlock_polling {
             return;
         }
-        self.vial_unlocked = Some(false);
-        self.stop_vial_unlock_with_status(crate::i18n::tr_catalog(
+        self.finish_cancelled_unlock(crate::i18n::tr_catalog(
             self.app_settings.language,
             "status_messages.device_unlock_cancelled",
         ));
+    }
+
+    pub(super) fn finish_cancelled_unlock(&mut self, message: impl Into<String>) {
+        self.vial_unlocked = Some(false);
+        self.stop_vial_unlock_with_status(message);
         // A protected feature selected from the menus must not become visible
         // merely because the preflight overlay was dismissed. Keep its selection
         // for a later explicit click, but return to the keyboard canvas now.

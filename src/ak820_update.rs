@@ -119,6 +119,67 @@ fn admitted(
         .map_err(|_| Failure::Unavailable)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HoldExit {
+    Confirmed,
+    Cancelled,
+    Expired,
+}
+
+/// Run only after a validated start acknowledgement on the same handle.
+/// beta.6 suppresses ordinary input while waiting. A voluntary stop or
+/// expiry of our prompt must end the wait, even if the last poll just
+/// confirmed it. A USB failure is terminal and never calls `stop`.
+pub(crate) fn wait_for_hold<E>(
+    cancel: &AtomicBool,
+    poll: impl FnMut() -> Result<bool, E>,
+    stop: impl FnOnce() -> Result<(), E>,
+) -> Result<HoldExit, E> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    let expired = || started.elapsed() >= Duration::from_secs(60);
+    #[cfg(feature = "mcp")]
+    let (expired, poll, stop) = {
+        use crate::mcp::boundary;
+        let mut poll = poll;
+        (
+            move || expired() || boundary::request_expired(),
+            move || boundary::hold_status(&mut poll),
+            move || boundary::end_hold(stop),
+        )
+    };
+    wait_with_clock(cancel, expired, poll, stop, || {
+        std::thread::sleep(Duration::from_millis(50))
+    })
+}
+
+fn wait_with_clock<E>(
+    cancel: &AtomicBool,
+    mut expired: impl FnMut() -> bool,
+    mut poll: impl FnMut() -> Result<bool, E>,
+    stop: impl FnOnce() -> Result<(), E>,
+    mut pause: impl FnMut(),
+) -> Result<HoldExit, E> {
+    let mut confirmed = false;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            stop()?;
+            return Ok(HoldExit::Cancelled);
+        }
+        if expired() {
+            stop()?;
+            return Ok(HoldExit::Expired);
+        }
+        if confirmed {
+            return Ok(HoldExit::Confirmed);
+        }
+        confirmed = poll()?;
+        if !confirmed {
+            pause();
+        }
+    }
+}
+
 /// A sample comes from FE07 on the same handle. It can go backwards when
 /// either key is released. It is never a host clock or a grant to proceed.
 pub(crate) struct HoldProgress(AtomicU8);
@@ -226,8 +287,8 @@ pub(crate) fn run(
     check()?;
     let capture = hid
         .ak820_capture_backup(cancel, &AtomicU32::new(0))
-        .map_err(|_| {
-            if cancelled() {
+        .map_err(|error| {
+            if HidDevice::ak820_cancelled(&error) {
                 Failure::Cancelled
             } else {
                 Failure::Capture
@@ -262,8 +323,8 @@ pub(crate) fn run(
             crate::ak820_backup_files::publish_install_snapshot(&snapshot, rom, None)?;
             Ok(())
         })
-        .map_err(|_| {
-            if cancelled() {
+        .map_err(|error| {
+            if HidDevice::ak820_cancelled(&error) {
                 Failure::Cancelled
             } else {
                 Failure::Connection
@@ -271,6 +332,7 @@ pub(crate) fn run(
         })?;
     match result.firmware {
         InstallFirmwareOutcome::Verified if result.error.is_none() => Ok(()),
+        InstallFirmwareOutcome::NotAttempted if result.hold_failed => Err(Failure::Hold),
         InstallFirmwareOutcome::NotAttempted if cancelled() => Err(Failure::Cancelled),
         InstallFirmwareOutcome::NotAttempted => Err(match progress.load(Ordering::Acquire) {
             5 => Failure::Safety,
@@ -285,6 +347,89 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     use crate::app::ak820_profile::ProfileId;
+
+    #[test]
+    fn stop_waits_for_a_valid_reply_and_beats_a_simultaneous_confirmation() {
+        for confirmed in [false, true] {
+            for was_cancelled in [false, true] {
+                for close_fails in [false, true] {
+                    let cancel = AtomicBool::new(was_cancelled);
+                    let mut polls = 0;
+                    let mut locks = 0;
+                    let result = wait_with_clock(
+                        &cancel,
+                        || false,
+                        || {
+                            polls += 1;
+                            cancel.store(true, Ordering::Release);
+                            Ok(confirmed)
+                        },
+                        || {
+                            locks += 1;
+                            if close_fails {
+                                Err("lock")
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        || {},
+                    );
+                    assert_eq!(polls, usize::from(!was_cancelled));
+                    assert_eq!(locks, 1);
+                    assert_eq!(
+                        result,
+                        if close_fails {
+                            Err("lock")
+                        } else {
+                            Ok(HoldExit::Cancelled)
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_expired_prompt_locks_once_but_an_io_error_always_stops_without_another_command() {
+        use std::cell::Cell;
+        for reply in [Err("USB timeout"), Err("malformed"), Ok(false), Ok(true)] {
+            let due = Cell::new(false);
+            let mut locks = 0;
+            let cancel = AtomicBool::new(false);
+            let result = wait_with_clock(
+                &cancel,
+                || due.get(),
+                || {
+                    assert!(!due.replace(true));
+                    cancel.store(reply.is_err(), Ordering::Release);
+                    reply
+                },
+                || {
+                    locks += 1;
+                    Ok(())
+                },
+                || {},
+            );
+            assert_eq!(result, reply.map(|_| HoldExit::Expired));
+            assert_eq!(locks, usize::from(reply.is_ok()));
+        }
+    }
+
+    #[test]
+    fn an_on_time_confirmation_is_the_only_successful_exit() {
+        let mut replies = [false, false, true].into_iter();
+        let mut pauses = 0;
+        let result = wait_with_clock(
+            &AtomicBool::new(false),
+            || false,
+            || Ok::<_, ()>(replies.next().unwrap()),
+            || panic!("unexpected lock"),
+            || pauses += 1,
+        );
+        assert_eq!(result, Ok(HoldExit::Confirmed));
+        assert_eq!(pauses, 2);
+        assert!(replies.next().is_none());
+    }
 
     #[test]
     fn only_a_current_exact_image_can_be_queried_and_a_candidate_never_starts() {

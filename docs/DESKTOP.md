@@ -43,6 +43,8 @@ On Linux, choose **Set up access** if offered on the welcome screen or under **C
 
 Plug the wired AK820 into USB. Select it if the app lists more than one device. **Layout → About the keyboard** shows the checked version. The app expects one exact beta.6 image. A model name or version string alone cannot unlock an unknown image. The connected editor shows read-only settings for this candidate. An unavailable action cannot be enabled by opening a local project.
 
+When prompted, hold Esc and left Ctrl together for three seconds. Release either key to restart the countdown. To cancel, click **Stop waiting**. The app allows 15 seconds. When you cancel or time runs out, the app ends the wait it started and checks that the keyboard is locked. If the check fails, the lock state is unknown.
+
 ## Follow the input language
 
 Open **Config → Input language**. Switch between English and Russian. The first row shows what the system reports while the page is open. Enable the OS light and choose each language's behavior. For example, turn it off for English and select breathing for Russian. Normal hands control back to the keyboard.

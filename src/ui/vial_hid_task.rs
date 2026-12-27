@@ -608,6 +608,7 @@ pub(super) struct VialUnlockStatus {
 #[derive(Clone, Copy, Debug)]
 enum UnlockResult {
     Confirmed,
+    StoppedLocked { expired: bool },
     Denied,
     TimedOut,
     Cancelled,
@@ -650,6 +651,9 @@ trait UnlockIo {
     fn is_ak820(&self) -> bool {
         false
     }
+    fn stop_owned_wait(&mut self, reason: UnlockResult) -> anyhow::Result<UnlockResult> {
+        Ok(reason)
+    }
     fn status(&mut self) -> anyhow::Result<UnlockInitialStatus>;
     fn start(&mut self) -> anyhow::Result<()>;
     fn poll(
@@ -662,6 +666,15 @@ trait UnlockIo {
 impl UnlockIo for &crate::hid::HidDevice {
     fn is_ak820(&self) -> bool {
         self.ak820_image() == Some(crate::ak820::ImageContract::Beta6)
+    }
+    fn stop_owned_wait(&mut self, reason: UnlockResult) -> anyhow::Result<UnlockResult> {
+        if !self.is_ak820() {
+            return Ok(reason);
+        }
+        self.ak820_lock_verified()?;
+        Ok(UnlockResult::StoppedLocked {
+            expired: matches!(reason, UnlockResult::TimedOut),
+        })
     }
     fn status(&mut self) -> anyhow::Result<UnlockInitialStatus> {
         self.get_unlock_status_with_progress()
@@ -720,6 +733,24 @@ fn run_unlock_session(
         io.start()
             .map_err(|e| e.context(UnlockFailureKind::Start))?;
     }
+    // Only end the wait started by this operation. A transport fault or
+    // malformed reply is terminal and never reaches the cancellation path.
+    let result = wait_for_unlock(io, clock, cancel, status, keys)?;
+    if !in_progress && matches!(result, UnlockResult::TimedOut | UnlockResult::Cancelled) {
+        return io.stop_owned_wait(result).map_err(|e| e.context(UnlockFailureKind::Poll));
+    }
+    Ok(result)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wait_for_unlock(
+    io: &mut impl UnlockIo,
+    clock: &mut impl UnlockClock,
+    cancel: &std::sync::atomic::AtomicBool,
+    status: &std::sync::Mutex<Option<VialUnlockStatus>>,
+    keys: Vec<(u8, u8)>,
+) -> anyhow::Result<UnlockResult> {
+    let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
     let deadline = clock.now() + std::time::Duration::from_secs(15);
     let mut latest = VialUnlockStatus {
         counter: if io.is_ak820() {
@@ -759,6 +790,11 @@ fn run_unlock_session(
         };
         if cancelled() {
             return Ok(UnlockResult::Cancelled);
+        }
+        // An in-flight poll can finish after the AK820 prompt expires.
+        // Handle a late, valid reply only after ruling out transport errors.
+        if io.is_ak820() && clock.now() >= deadline {
+            return Ok(UnlockResult::TimedOut);
         }
         latest.counter = counter;
         *status.lock().unwrap_or_else(|e| e.into_inner()) = Some(latest.clone());
@@ -1146,7 +1182,11 @@ fn run_vial_hid_operation_with_progress(
             })
         }
         VialHidOperation::Lock => {
-            hid.lock()?;
+            if hid.ak820_image() == Some(crate::ak820::ImageContract::Beta6) {
+                hid.require_vial()?.ak820_lock_verified()?;
+            } else {
+                hid.lock()?;
+            }
             Ok(VialHidOutcome::Locked)
         }
         VialHidOperation::Matrix { rows, cols, .. } => hid
@@ -1809,7 +1849,7 @@ impl EntropyApp {
                 || (matches!(operation, VialHidOperation::UnlockSession(_))
                 && !matches!(
                     &outcome,
-                    Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed))
+                    Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed | UnlockResult::StoppedLocked { .. }))
                 ))
             {
                 if let Some(retirement) = hid_device.retirement_handle() {
@@ -2184,7 +2224,7 @@ impl EntropyApp {
             };
             let confirmed = matches!(
                 &result.outcome,
-                Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed))
+                Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed | UnlockResult::StoppedLocked { .. }))
             );
             let owner_matches = !confirmed
                 || result
@@ -2214,7 +2254,7 @@ impl EntropyApp {
         if matches!(result.operation, VialHidOperation::UnlockSession(_))
             && !matches!(
                 &result.outcome,
-                Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed))
+                Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed | UnlockResult::StoppedLocked { .. }))
             )
         {
             self.retire_unconfirmed_hid_loan(result.hid_device.as_ref());
@@ -2266,7 +2306,19 @@ impl EntropyApp {
         }
         self.hid_device = result.hid_device;
         match result.outcome {
-            Ok(VialHidOutcome::UnlockSession(_)) => self.finish_vial_unlock_poll(true, false, 0),
+            Ok(VialHidOutcome::UnlockSession(UnlockResult::StoppedLocked { expired })) => {
+                let ru = self.app_settings.language == crate::i18n::Language::Russian;
+                self.finish_cancelled_unlock(match (ru, expired) {
+                    (true, false) => "Разблокировка отменена. Клавиатура заблокирована.",
+                    (true, true) => "Время ожидания истекло. Клавиатура заблокирована.",
+                    (false, false) => "Unlock cancelled. Keyboard locked.",
+                    (false, true) => "The hold window expired. Keyboard locked.",
+                });
+            }
+            Ok(VialHidOutcome::UnlockSession(UnlockResult::Confirmed)) => {
+                self.finish_vial_unlock_poll(true, false, 0)
+            }
+            Ok(VialHidOutcome::UnlockSession(_)) => unreachable!("unconfirmed result handled above"),
             Ok(VialHidOutcome::Ak820RgbWritten) => {
                 if let VialHidOperation::Ak820RgbWrite(request) = result.operation {
                     log::debug!("RGB request {} completed", request.request_id);
@@ -4836,6 +4888,197 @@ mod tests {
             assert!(app.main_menu_tab == MainMenuTab::Keyboard);
             assert!(app.settings_tab == tab);
             assert_eq!(&recorder.requests()[0][..2], &[0xFE, 0x08]);
+        }
+    }
+
+    #[test]
+    fn beta6_lock_ack_needs_a_locked_readback_before_the_owner_returns() {
+        for case in ["locked", "unlocked", "waiting", "timeout"] {
+            let ctx = egui::Context::default();
+            let mut app = EntropyApp::new_inert_for_test();
+            let (hid, log) =
+                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+            let d = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
+            log.bind_device(d.clone());
+            app.device_manager.replace_devices(vec![d]);
+            app.selected_device = Some(0);
+            app.firmware = FirmwareProtocol::Vial;
+            app.layout = Some(single_key_layout(4));
+            app.hid_device = Some(hid.into());
+            app.vial_unlocked = Some(true);
+            log.respond_by(move |q| match q[..2] {
+                [254, 8] => Some(Ok(*q)),
+                [254, 5] if case == "timeout" => Some(Err("HID timeout".into())),
+                [254, 5] => {
+                    let mut status = [255; 32];
+                    status[..6].copy_from_slice(&[
+                        (case == "unlocked") as u8,
+                        (case == "waiting") as u8,
+                        0,
+                        0,
+                        0,
+                        5,
+                    ]);
+                    Some(Ok(status))
+                }
+                _ => panic!("Unexpected lock packet {q:?}"),
+            });
+            assert_eq!(app.start_vial_lock(&ctx), VialHidTaskStart::Started);
+            poll_until_vial_hid_idle(&mut app, &ctx);
+            assert_eq!(
+                log.requests().iter().map(|q| q[1]).collect::<Vec<_>>(),
+                [8, 5]
+            );
+            assert_eq!(app.vial_unlocked, (case == "locked").then_some(false));
+            assert_eq!(app.hid_device.is_some(), case == "locked");
+        }
+    }
+
+    #[test]
+    fn beta6_unlock_stops_a_healthy_wait_but_does_not_repeat_a_failed_packet() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Stop<'a>(&'a AtomicBool, &'static str, Duration, std::sync::Arc<AtomicBool>);
+        impl UnlockClock for Stop<'_> {
+            fn now(&self) -> Duration {
+                if self.3.load(Ordering::Acquire) {
+                    Duration::from_secs(15)
+                } else {
+                    self.2
+                }
+            }
+            fn wait(&mut self, step: Duration) {
+                self.2 += step;
+                if self.2 >= step * 2 {
+                    if self.1 == "expiry" {
+                        self.2 = Duration::from_secs(15);
+                    } else {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        for case in [
+            "cancel",
+            "expiry",
+            "fault",
+            "relock-timeout",
+            "bad-readback",
+            "late-confirm",
+            "exit",
+            "existing",
+        ] {
+            let _storage = crate::app::app_storage::ScopedTempConfig::new();
+            let ctx = egui::Context::default();
+            let mut app = EntropyApp::new_inert_for_test();
+            let (hid, log) =
+                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+            let d = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
+            log.bind_device(d.clone());
+            app.device_manager.replace_devices(vec![d]);
+            app.selected_device = Some(0);
+            app.app_settings.language = crate::i18n::Language::English;
+            app.firmware = FirmwareProtocol::Vial;
+            app.layout = Some(single_key_layout(4));
+            app.unlock_open = true;
+            app.hid_device = Some(hid.into());
+            let (entered, entered_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let late = std::sync::Arc::new(AtomicBool::new(false));
+            let during_poll = late.clone();
+            let mut started = case == "existing";
+            log.respond_by(move |q| match q[..2] {
+                [254, 5] => {
+                    let mut status = [255; 32];
+                    status[..6].copy_from_slice(&[0, started as u8, 0, 0, 0, 5]);
+                    Some(Ok(status))
+                }
+                [254, 6] => {
+                    started = true;
+                    Some(Ok(*q))
+                }
+                [254, 7] if case == "fault" => Some(Err("HID timeout".into())),
+                [254, 7] if case == "late-confirm" => {
+                    // FE07 left before the prompt expired. A healthy confirmation
+                    // arrived exactly at the deadline and must not reopen the UI.
+                    during_poll.store(true, Ordering::Release);
+                    let mut status = [0; 32];
+                    status[0] = 1;
+                    Some(Ok(status))
+                }
+                [254, 7] => {
+                    if case == "exit" {
+                        entered.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    let mut status = [0; 32];
+                    status[..3].copy_from_slice(&[0, 1, 30]);
+                    Some(Ok(status))
+                }
+                [254, 8] if case == "relock-timeout" => Some(Err("HID timeout".into())),
+                [254, 8] => {
+                    started = case == "bad-readback";
+                    Some(Ok(*q))
+                }
+                _ => panic!("Unexpected unlock packet {q:?}"),
+            });
+            assert_eq!(
+                app.start_vial_hid_operation_with_runner(
+                    &ctx,
+                    VialHidOperation::UnlockSession(Default::default()),
+                    move |hid, operation, _, cancel| {
+                        let VialHidOperation::UnlockSession(status) = operation else {
+                            unreachable!()
+                        };
+                        run_unlock_session(
+                            &mut hid.require_vial()?,
+                            &mut Stop(cancel, case, Duration::ZERO, late),
+                            cancel,
+                            &status,
+                        )
+                        .map(VialHidOutcome::UnlockSession)
+                    }
+                ),
+                VialHidTaskStart::Started
+            );
+            if case == "exit" {
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(app.defer_exit_until_hid_write_returns(&ctx));
+                release.send(()).unwrap();
+            }
+            poll_until_vial_hid_idle(&mut app, &ctx);
+            let expected: &[u8] = match case {
+                "existing" => &[5, 7],
+                "fault" => &[5, 6, 7],
+                "relock-timeout" => &[5, 6, 7, 8],
+                _ => &[5, 6, 7, 8, 5],
+            };
+            assert_eq!(
+                log.requests().iter().map(|q| q[1]).collect::<Vec<_>>(),
+                expected,
+                "{case}"
+            );
+            if case == "exit" {
+                app.finish_deferred_exit_after_hid_write(&ctx);
+                assert!(app.rgb_exit_ready && app.hid_device.is_none());
+                continue;
+            }
+            let clean = matches!(case, "cancel" | "expiry" | "late-confirm");
+            if case == "late-confirm" {
+                assert!(app.status_msg.contains("expired"));
+            }
+            assert_eq!(app.vial_unlocked, clean.then_some(false), "{case}");
+            assert_eq!(app.hid_device.is_some(), clean, "{case}");
+            assert!(!app.unlock_open);
+            if clean {
+                assert!(app.status_msg.contains("locked"), "{}", app.status_msg);
+                assert!(!app
+                    .hid_device
+                    .as_ref()
+                    .unwrap()
+                    .as_vial()
+                    .unwrap()
+                    .ak820_saved_writes_allowed());
+            }
         }
     }
 

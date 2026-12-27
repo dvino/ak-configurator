@@ -211,6 +211,15 @@ const STOPPED: Error = (
     "Operation stopped. Reconnect and verify the keyboard",
 );
 const CANCELLED: Error = ("CANCELLED", "Operation cancelled");
+// Do not hide a failed status read or lock behind a concurrent cancellation.
+fn maintenance_failure(error: &anyhow::Error) -> Error {
+    if crate::hid::HidDevice::ak820_cancelled(error) {
+        CANCELLED
+    } else {
+        STOPPED
+    }
+}
+
 fn check_cancel(s: &Shared) -> Result<(), Error> {
     if s.cancel.load(Ordering::Acquire) {
         Err(CANCELLED)
@@ -373,10 +382,12 @@ impl Engine {
         } else {
             &s.progress
         };
-        let Ok(capture) = hid.ak820_capture_backup(&s.cancel, progress) else {
-            self.stop_session(s);
-            check_cancel(s)?;
-            return Err(STOPPED);
+        let capture = match hid.ak820_capture_backup(&s.cancel, progress) {
+            Ok(capture) => capture,
+            Err(error) => {
+                self.stop_session(s);
+                return Err(maintenance_failure(&error));
+            }
         };
         check_cancel(s)?;
         if let Some((source, path)) = source {
@@ -403,9 +414,8 @@ impl Engine {
             .map_err(|_| UNAVAILABLE)?;
             let result = operation.run(hid, &s.cancel, &s.progress);
             self.stop_session(s);
-            if result.is_err() {
-                check_cancel(s)?;
-                return Err(STOPPED);
+            if let Err(error) = result {
+                return Err(maintenance_failure(&error));
             }
             return Ok(json!({"changed":true,"settings":"verified","session":"stopped"}));
         }

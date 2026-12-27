@@ -242,6 +242,7 @@ impl Engine {
                 Some(("SESSION_STOPPED", "Verified keyboard state is unavailable")),
             );
         }
+        let physical_hold = matches!(&request.command, Command::Unlock {});
         let persistent = matches!(&request.command, Command::Apply { edit } if !edit.volatile());
         progress(s, stage, json!({}));
         let result = check(s).and_then(|_| self.run_keyboard(s, request.command));
@@ -252,7 +253,7 @@ impl Engine {
                 if error.stop || self.hid.as_ref().is_some_and(|h| !h.ak820_editing_ready()) {
                     self.stop_session(s);
                 }
-                if error.stop && s.cancel.load(Ordering::Acquire) {
+                if error.stop && s.cancel.load(Ordering::Acquire) && !physical_hold {
                     error = cancelled();
                 }
                 let mut value = envelope(
@@ -354,55 +355,61 @@ impl Engine {
     }
 
     fn lock_command(&mut self, s: &Shared, command: Command) -> Result<Value> {
+        let mut stopped = None;
         let (unlocked, in_progress, keys) = if let Some(hid) = &self.hid {
             if matches!(command, Command::Unlock {} | Command::Lock {}) {
                 hid.ak820_storage_check().map_err(|_| failed())?;
-                hid.lock().map_err(|_| failed())?;
-                let (open, active, _) = hid
-                    .get_unlock_status_with_progress()
-                    .map_err(|_| failed())?;
-                if open || active {
-                    return Err(failed());
-                }
+                let locked_keys = hid.ak820_lock_verified().map_err(|_| failed())?;
                 if matches!(command, Command::Unlock {}) {
+                    check(s)?;
                     hid.unlock_start().map_err(|_| failed())?;
-                    let started = Instant::now();
-                    loop {
-                        check(s)?;
-                        if started.elapsed() >= Duration::from_secs(60) {
-                            return Err(Failure {
-                                code: "TIMEOUT",
-                                text: "Physical confirmation timed out",
-                                stop: true,
-                            });
-                        }
-                        let (unlocked, active, count) = hid
-                            .unlock_poll_guarded(boundary::check)
-                            .map_err(|_| failed())?;
-                        if !active {
-                            if unlocked && count == 0 {
-                                break;
+                    use crate::ak820_update::{wait_for_hold, HoldExit};
+                    let outcome = wait_for_hold(
+                        &s.cancel,
+                        || {
+                            let (unlocked, active, count) =
+                                hid.unlock_poll().map_err(|_| failed())?;
+                            if active {
+                                progress(
+                                    s,
+                                    "awaiting_physical_hold",
+                                    json!({"keys":["Escape","Left Control"],"hold_ms":3000,"counter":count,"remaining_ms":u16::from(count)*100}),
+                                );
+                                return Ok(false);
                             }
-                            return Err(failed());
-                        }
-                        progress(
-                            s,
-                            "awaiting_physical_hold",
-                            json!({"keys":["Escape","Left Control"],"hold_ms":3000,"counter":count,"remaining_ms":u16::from(count)*100}),
-                        );
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                            if !unlocked || count != 0 {
+                                return Err(failed());
+                            }
+                            if s.cancel.load(Ordering::Acquire) || boundary::request_expired() {
+                                return Ok(false);
+                            }
+                            let (open, waiting, _) =
+                                hid.get_unlock_status_with_progress().map_err(|_| failed())?;
+                            if !open || waiting {
+                                return Err(failed());
+                            }
+                            Ok(true)
+                        },
+                        || hid.ak820_lock_verified().map(|_| ()).map_err(|_| failed()),
+                    )?;
+                    stopped = match outcome {
+                        HoldExit::Confirmed => None,
+                        HoldExit::Cancelled => Some(deny(
+                            "CANCELLED",
+                            "Physical hold cancelled. Keyboard locked.",
+                        )),
+                        HoldExit::Expired => Some(deny(
+                            "TIMEOUT",
+                            "The hold window expired. Keyboard locked.",
+                        )),
+                    };
+                    (outcome == HoldExit::Confirmed, false, locked_keys)
+                } else {
+                    (false, false, locked_keys)
                 }
+            } else {
+                hid.get_unlock_status_with_progress().map_err(|_| failed())?
             }
-            let status = hid
-                .get_unlock_status_with_progress()
-                .map_err(|_| failed())?;
-            if (matches!(command, Command::Unlock {}) && (!status.0 || status.1))
-                || (matches!(command, Command::Lock {}) && (status.0 || status.1))
-            {
-                return Err(failed());
-            }
-            status
         } else {
             if matches!(command, Command::Unlock {}) {
                 self.keyboard.simulated_unlocked = true;
@@ -424,6 +431,9 @@ impl Engine {
             .and_then(|v| v.section_mut("settings"))
         {
             settings["vial_lock"] = lock.clone();
+        }
+        if let Some(error) = stopped {
+            return Err(error);
         }
         Ok(lock)
     }
