@@ -41,7 +41,15 @@ install -m 0755 "$HERE/ak-configurator" "$STAGE/ak-configurator"
 cp -R "$HERE/audio" "$STAGE/audio"
 chmod 0755 "$STAGE/audio/cava"
 touch "$STAGE/.ak-configurator-owned"
-for f in "$HERE"/audio-sources "$HERE"/CAVA-LICENSE "$HERE"/CAVA-PROVENANCE.json "$HERE"/THIRD-PARTY-AUDIO.en.md "$HERE"/THIRD-PARTY-AUDIO.ru.md "$HERE"/offline "$HERE"/INSTALL.en.md "$HERE"/INSTALL.ru.md "$HERE"/firmware-provenance.json; do [ ! -e "$f" ] || cp -R "$f" "$STAGE/"; done
+for f in audio-sources CAVA-PROVENANCE.json offline firmware-provenance.json; do
+  [ ! -e "$HERE/$f" ] || cp -R "$HERE/$f" "$STAGE/"
+done
+for f in LICENSE CAVA-LICENSE FONT-LICENSES.txt LUCIDE-LICENSE.txt eframe-LICENSE-MIT eframe-LICENSE-APACHE; do
+  install -m 0644 "$HERE/$f" "$STAGE/"
+done
+for guide in BUILD INSTALL DESKTOP KEYBOARD-UPDATE CHANGELOG RGB-PLAN THIRD-PARTY-AUDIO STATUS REVIEW MCP; do
+  install -m 0644 "$HERE/$guide.en.md" "$HERE/$guide.ru.md" "$STAGE/"
+done
 install -m 0755 "$HERE/install-user.sh" "$STAGE/install-user.sh"
 install -m 0755 "$HERE/uninstall-user.sh" "$STAGE/uninstall-user.sh"
 ln -s "$CURRENT/ak-configurator" "$LINK_STAGE"

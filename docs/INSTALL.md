@@ -17,6 +17,8 @@ Each filename starts with `ak-configurator-0.1.0-beta.2-`. Download **one packag
 
 Before replacing an installed copy, quit the application and its background helper. Use **Ctrl+Q** in the editor (**⌘Q** on macOS) or **Quit AK Configurator** in the tray. Keep your projects outside the application directory.
 
+After installation, both English and Russian guides are available offline. Open `DESKTOP.en.md` for the editor or `MCP.en.md` for MCP. On Windows, look next to `ak-configurator.exe`. On Linux, the default directory is `~/.local/share/ak-configurator/current/`. On macOS, choose **Show Package Contents** for `AK-Configurator.app` and open `Contents/Resources/`. Links to GitHub require an internet connection.
+
 ## Windows
 
 ### Installer

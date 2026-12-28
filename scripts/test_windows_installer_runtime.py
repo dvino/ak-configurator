@@ -12,6 +12,7 @@ import tempfile
 import uuid
 
 from ak820_package_metadata import runtime_identity
+from test_ak820_installed_candidate import verify_installed_support
 
 KEY = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\{98D90734-FF33-4BCE-9E69-5434767DD69B}_is1'
 
@@ -139,6 +140,7 @@ def execute(setup, report, signing_thumbprint=None, signtool=None):
                f'/DIR={install}', f'/GROUP={group_name}']
     subprocess.run(command, env=env, check=True, timeout=300)
     guard(root, install, install)
+    verify_installed_support(install, install / 'SHA256SUMS')
     if group_path.is_symlink() or not (group_path / 'AK Configurator.lnk').is_file():
         raise ValueError('Isolated Start Menu shortcut missing')
     executable = install / 'ak-configurator.exe'
@@ -154,6 +156,7 @@ def execute(setup, report, signing_thumbprint=None, signtool=None):
     guard(root, install, install)
     subprocess.run(command, env=env, check=True, timeout=300)
     guard(root, install, install)
+    verify_installed_support(install, install / 'SHA256SUMS')
     if group_path.is_symlink() or not (group_path / 'AK Configurator.lnk').is_file():
         raise ValueError('Isolated Start Menu shortcut missing after reinstall')
     if hashlib.sha256(executable.read_bytes()).hexdigest() != binary_hash:

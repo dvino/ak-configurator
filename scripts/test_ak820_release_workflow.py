@@ -13,9 +13,9 @@ import tomllib
 import unittest
 import zipfile
 
-from package_ak820_candidate import PLATFORMS, build_package
+from package_ak820_candidate import DOCUMENTS, PLATFORMS, build_package
 from verify_ak820_release_candidate import EXPECTED, expected_runtime_identity, verify
-from test_ak820_installed_candidate import extract
+from test_ak820_installed_candidate import extract, verify_installed_support
 from test_ak820_runtime_smoke import STARTUP_PHASES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -284,6 +284,7 @@ class WorkflowDiagnosticsTests(unittest.TestCase):
             self.assertNotIn("mcp-mock", steps[name])
         builder = (ROOT / "scripts/build_windows_ci_candidate.py").read_text(encoding="utf-8")
         self.assertIn("scripts/test_mcp_production_metadata.py", builder)
+        self.assertIn("scripts/test_windows_installer.py", builder)
         self.assertIn("archive.read(base + '/ak-configurator.exe')", builder)
 
 
@@ -396,6 +397,11 @@ class ReleaseVerificationTests(unittest.TestCase):
                     plist = plistlib.loads(plist_bytes)
                     self.assertRegex(plist["CFBundleShortVersionString"], r"^\d+\.\d+\.\d+$")
                     self.assertIn("CFBundleVersion", plist)
+                    prefix = plist_path.split("/", 1)[0] + "/"
+                    for filename in (*DOCUMENTS, "LICENSE", "FONT-LICENSES.txt", "LUCIDE-LICENSE.txt",
+                                     "eframe-LICENSE-APACHE", "eframe-LICENSE-MIT", "audio-sources/REBUILD.md"):
+                        installed = prefix + "AK-Configurator.app/Contents/Resources/" + filename
+                        self.assertEqual(package.read(installed), package.read(prefix + filename), installed)
                     self.assertEqual(plist["LSMinimumSystemVersion"], "11.0" if platform == "macos-arm64" else "10.15")
             ending = ".ps1" if platform.startswith("windows-") else ".sh"
             for action in ("install-user", "uninstall-user"):
@@ -409,6 +415,11 @@ class ReleaseVerificationTests(unittest.TestCase):
         binary.chmod(0o755)
         (root / "audio").mkdir()
         (root / "audio/cava").write_bytes(b"synthetic helper")
+        (root / "audio-sources").mkdir()
+        for filename in (*DOCUMENTS, "LICENSE", "FONT-LICENSES.txt", "LUCIDE-LICENSE.txt",
+                         "eframe-LICENSE-APACHE", "eframe-LICENSE-MIT", "CAVA-LICENSE", "audio-sources/REBUILD.md"):
+            (root / filename).write_bytes(filename.encode())
+        (root / "private.ru.md").write_bytes(b"unrelated file")
         (root / "manifest.json").write_text(json.dumps({
             "format": "ak-configurator-desktop-candidate-1", "application_version": VERSION,
             "platform": "linux-x86_64", "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
@@ -431,6 +442,13 @@ class ReleaseVerificationTests(unittest.TestCase):
         self.assertTrue((home / ".local/bin/ak-configurator").is_symlink())
         self.assertTrue((home / ".local/share/ak-configurator/current/ak-configurator").is_file())
         self.assertTrue((home / ".local/share/ak-configurator/current/uninstall-user.sh").is_file())
+        current = home / ".local/share/ak-configurator/current"
+        self.assertFalse((current / "private.ru.md").exists())
+        verify_installed_support(current, root / "SHA256SUMS")
+        (current / "DESKTOP.ru.md").write_bytes(b"stale")
+        with self.assertRaisesRegex(ValueError, "DESKTOP.ru.md"):
+            verify_installed_support(current, root / "SHA256SUMS")
+        (root / "DESKTOP.ru.md").write_bytes(b"updated guide")
         first_binary = (home / ".local/share/ak-configurator/current/ak-configurator").read_bytes()
         binary.write_text("#!/bin/sh\necho updated\n", encoding="utf-8")
         binary.chmod(0o755)
@@ -442,6 +460,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         (root / "SHA256SUMS").write_text(sums, encoding="ascii")
         subprocess.run(["sh", str(root / "install-user.sh")], env=env, check=True, capture_output=True, text=True)
         self.assertNotEqual((home / ".local/share/ak-configurator/current/ak-configurator").read_bytes(), first_binary)
+        verify_installed_support(current, root / "SHA256SUMS")
         user_data = home / ".local/share/config/ak-configurator/preferences.json"
         user_data.parent.mkdir(parents=True)
         user_data.write_text("{}", encoding="utf-8")

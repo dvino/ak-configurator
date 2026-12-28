@@ -14,6 +14,7 @@ import zipfile
 import uuid
 
 from ak820_package_metadata import runtime_identity
+from package_ak820_candidate import DOCUMENTS
 
 
 def run(command, *, env, input_text=None):
@@ -103,6 +104,16 @@ def guard_windows_smoke_paths(root, local, roaming):
                     raise ValueError("Windows install smoke staging target escapes temporary root")
 
 
+def verify_installed_support(directory, checksums):
+    """Check the installed guides and notices against the package checksums."""
+    entries = set(checksums.read_text(encoding="utf-8").splitlines())
+    for name in (*DOCUMENTS, "audio-sources/REBUILD.md", "LICENSE", "CAVA-LICENSE", "FONT-LICENSES.txt",
+                 "LUCIDE-LICENSE.txt", "eframe-LICENSE-APACHE", "eframe-LICENSE-MIT"):
+        file = directory / name
+        if not file.is_file() or f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {name}" not in entries:
+            raise ValueError(f"Missing or changed installed file: {name}")
+
+
 def exercise(archive, platform, report_path):
     with tempfile.TemporaryDirectory(prefix="ak-configurator-install-smoke-") as temporary:
         root = Path(temporary)
@@ -150,8 +161,9 @@ def exercise(archive, platform, report_path):
         if helper_version != "cava 1.0.0":
             raise ValueError("Installed CAVA helper did not execute its device-free version probe")
         legal_root = installed.parent.parent / "Resources" if platform.startswith("macos-") else installed.parent
-        if not (legal_root / "CAVA-LICENSE").is_file() or not (legal_root / "audio-sources/cava-patched-source.tar.gz").is_file():
-            raise ValueError("Installer did not preserve CAVA license and corresponding source")
+        verify_installed_support(legal_root, bundle / "SHA256SUMS")
+        if not (legal_root / "audio-sources/cava-patched-source.tar.gz").is_file():
+            raise ValueError("Installer did not preserve the CAVA source archive")
         data.parent.mkdir(parents=True, exist_ok=True)
         data.write_text("preserve", encoding="utf-8")
         installer = bundle / ("install-user.ps1" if platform.startswith("windows-") else "install-user.sh")
@@ -162,6 +174,7 @@ def exercise(archive, platform, report_path):
             run(["sh", str(installer)], env=env)
         if not installed.is_file() or hashlib.sha256(installed.read_bytes()).hexdigest() != expected_binary_hash:
             raise ValueError("Updated executable digest differs from the verified archive manifest")
+        verify_installed_support(legal_root, bundle / "SHA256SUMS")
         if data.read_text(encoding="utf-8") != "preserve":
             raise ValueError("Update removed user data outside the application installation")
         run([str(installed), "--self-check", "--output", str(check_path)], env=env)

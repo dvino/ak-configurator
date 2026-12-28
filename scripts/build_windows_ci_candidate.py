@@ -50,6 +50,8 @@ def main():
         subprocess.run(common + ['scripts/test_mcp_production_metadata.py', '--binary', str(binary)], cwd=ROOT, check=True)
         subprocess.run(common + ['scripts/run_windows_ci_runtime_smoke.py', '--binary', str(binary),
             '--report', str(args.output_dir / ('runtime-smoke-' + args.platform + '.json'))], cwd=ROOT, check=True)
+    subprocess.run(common + ['scripts/test_windows_installer.py', str(args.output_dir / (base + '.zip'))],
+                   cwd=ROOT, check=True)
     subprocess.run(installer, cwd=ROOT, check=True)
     subprocess.run(common + ['scripts/test_ak820_installed_candidate.py', '--archive',
         str(args.output_dir / (base + '.zip')), '--platform', args.platform,

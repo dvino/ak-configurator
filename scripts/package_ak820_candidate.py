@@ -131,13 +131,16 @@ def build_package(binary, platform, output, allow_dirty=False, runtime_check=Non
         "CAVA-PROVENANCE.json": (ROOT / "vendor/cava-provenance.json").read_bytes(),
         payload_binary: data,
         "firmware-provenance.json": provenance_data,
+    }
+    support = {
         "LICENSE": (ROOT / "LICENSE").read_bytes(),
         "FONT-LICENSES.txt": (ROOT / "assets/FONT-LICENSES.txt").read_bytes(),
         "LUCIDE-LICENSE.txt": (ROOT / "assets/LUCIDE-LICENSE.txt").read_bytes(),
         "eframe-LICENSE-MIT": (ROOT / "vendor/eframe/LICENSE-MIT").read_bytes(),
         "eframe-LICENSE-APACHE": (ROOT / "vendor/eframe/LICENSE-APACHE").read_bytes(),
     }
-    files.update({name: package_document(source, commit) for name, source in DOCUMENTS.items()})
+    support.update({name: package_document(source, commit) for name, source in DOCUMENTS.items()})
+    files.update(support)
     helper_dir = "windows" if platform.startswith("windows-") else ("macos" if app_bundle else "linux")
     files["install-user.ps1" if helper_dir == "windows" else "install-user.sh"] = (ROOT / "scripts/ak820-release" / helper_dir / ("install-user.ps1" if helper_dir == "windows" else "install-user.sh")).read_bytes()
     files["uninstall-user.ps1" if helper_dir == "windows" else "uninstall-user.sh"] = (ROOT / "scripts/ak820-release" / helper_dir / ("uninstall-user.ps1" if helper_dir == "windows" else "uninstall-user.sh")).read_bytes()
@@ -181,7 +184,7 @@ def build_package(binary, platform, output, allow_dirty=False, runtime_check=Non
     files["audio-sources/cava-patched-source.tar.gz"] = source_buffer.getvalue()
     if app_bundle:
         for filename, value in list(files.items()):
-            if filename.startswith(("audio-sources/", "CAVA-", "THIRD-PARTY-AUDIO")):
+            if filename in support or filename.startswith(("audio-sources/", "CAVA-")):
                 files["AK-Configurator.app/Contents/Resources/" + filename] = value
     if runtime_check is not None:
         check = json.loads(Path(runtime_check).read_text(encoding="utf-8"))

@@ -59,7 +59,7 @@ def expected_static_files(platform, commit):
             files["audio-sources/" + dependency.name] = dependency.read_bytes()
     if os_name == "macos":
         for filename, value in list(files.items()):
-            if filename.startswith(("audio-sources/", "CAVA-", "THIRD-PARTY-AUDIO")):
+            if filename in DOCUMENTS or filename in STATIC_FILES or filename.startswith("audio-sources/"):
                 files["AK-Configurator.app/Contents/Resources/" + filename] = value
     return files
 
