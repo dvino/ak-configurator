@@ -6,7 +6,7 @@
 
 AK Configurator is a desktop editor for the wired AK820, built on [Entropy](https://github.com/ergohaven/entropy). Try a layout without a keyboard, edit keys and the encoder, and configure built-in lighting or scenes that run on the computer.
 
-[Previous app release: 0.1.0-beta.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) · [Install](docs/INSTALL.md) · [Desktop guide](docs/DESKTOP.md) · [Changes](CHANGELOG.md)
+[Download 0.1.0-beta.2](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2) · [Install](docs/INSTALL.md) · [Desktop guide](docs/DESKTOP.md) · [Changes](CHANGELOG.md)
 
 | Base layout | Game lighting |
 | --- | --- |

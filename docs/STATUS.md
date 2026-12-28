@@ -4,7 +4,7 @@
 
 The desktop editor integrates [Entropy 0.10.0](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). [Desktop guide](DESKTOP.md) · [Lighting](RGB-PLAN.md) · [MCP](MCP.md) · [Earlier builds](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/STATUS.md).
 
-## Desktop beta.2 development
+## Desktop 0.1.0-beta.2
 
 The desktop beta.2 editor targets the single Main build of [AK820 beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7). See the [keyboard file checksums and permissions](session-evidence/BETA2-KEYBOARD.json).
 
@@ -45,7 +45,7 @@ With the published beta.7 program, the C52 model returned [174 settings replies]
 
 The [maintenance check](../tests/fixtures/ak820-beta7-maintenance.json) covered five reset commands, 43 restore commands and 818 simulated storage events. All 6144 settings bytes matched after restoration. A separate case checked macro clearing after an interrupted upload. The [keycode checks](../tests/fixtures/ak820-beta7-keycodes.json) cover every 16-bit value in ten contexts, including knob actions, generated outputs and Alternate Repeat. See [reproduction steps](../BUILD.md#reproduce-the-beta7-cpu-checks).
 
-Local Linux x86_64 builds passed 3,454 tests without MCP and 3,534 with `mcp-mock`. The general runs skipped 40 and 49 tests respectively. Separate runs passed 13 local model checks, 84 packaging and contract tests, the Node SDK and Inspector CLI. Linux checks covered launch, navigation, the system tray, installation, upgrade and removal with user data preserved.
+Local Linux x86_64 builds passed 3,459 tests without MCP and 3,540 with `mcp-mock`. The general runs skipped 40 and 49 tests respectively. Separate runs passed 13 local model checks, 84 packaging and contract tests, the Node SDK and Inspector CLI. Linux checks covered launch, navigation, the system tray, installation, upgrade and removal with user data preserved.
 
 Both guides’ examples ran against the MCP build with both protocol versions. The client listed 19 tools and 30 settings, created a project, read 16 positions, changed and undid an assignment and requested help in both languages. A separate run with default access passed 396 local editor requests per protocol version without contacting the keyboard.
 

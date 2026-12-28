@@ -36,6 +36,8 @@ Scope covers one wired AK820 main image with firmware beta.7, the Entropy 0.10.0
 | MCP backup creation | A cancellation could be accepted after the last check before writing the archive. | Serialize cancellation and the start of publication under one lock. Tests cover both orderings. |
 | Built-in help | A version number alone could suggest support for another build. | Both languages specify ten beta.5 builds and one beta.6 build for updates. Only the verified beta.7 Main opens in the editor. |
 | Local preferences | Desktop import lost unknown fields. A failed sync could leave the editor ready to overwrite a new file with old preferences. | Preserve extra local fields when editing a setting in the same section. Tests also cover removed entries and reordered lists. Apply committed settings immediately and warn if verification fails. Tests cover failure before and after replacement and during readback. |
+| Packaged documentation | Links to reports outside the archive were replaced with placeholder text. | Keep links to bundled files local. Point the other links to the build commit and test both languages. |
+| Package version check | The negative test used beta.2 as a mismatched version. It stopped testing the intended failure when the version changed. | Derive a different version from the current one and use a separate output directory for each mismatch. |
 
 After the fixes, independent reviews covered updates and recovery, the editor and storage, MCP and desktop services, packaging and both sets of guides. A comparison of the 19 MCP tools with the editor found no missing operations. See [test results and limits](STATUS.md).
 

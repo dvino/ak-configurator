@@ -2,7 +2,7 @@
 
 # Keyboard updates
 
-This guide covers the upcoming [desktop beta.2](INSTALL.md). The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
+This guide covers [desktop beta.2](INSTALL.md). The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
 
 1. Connect the wired AK820. The update page opens automatically on beta.5 and beta.6. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
 2. Click **Update**. The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.

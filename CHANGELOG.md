@@ -3,7 +3,7 @@
 AK Configurator changes are recorded here. The inherited Entropy release history
 is retained below. [Изменения на русском языке](docs/ru/CHANGELOG.md).
 
-## In development · desktop beta.2
+## 0.1.0-beta.2 · 28 December 2026
 
 - The editor supports the single wired AK820 beta.7 build. It exposes 30 settings, including the saved base layer, and eight Alternate Repeat rules. Built-in lighting has a separate **Save to keyboard** action.
 - Turn the knob one or two steps to trigger Tap Dance. Combo and Tap Dance can send unmodified Mouse Keys actions. The 16 macro slots share 4096 bytes.
@@ -15,7 +15,7 @@ is retained below. [Изменения на русском языке](docs/ru/C
 - The interactive tour now covers AK820. Transfer editor preferences and lighting in an `.entsettings` file. MCP can also show the tour steps and open the file dialog.
 - MCP adds undo and redo, editing of local labels and per-app scenes, live music adjustments and backup folder selection through a local dialog.
 - [MCP](docs/MCP.md) uses the same keyboard controls. An update, reset, restore or interrupted macro clear needs a fresh three-second Esc and left Ctrl hold.
-- Planned for the beta channel on Windows, Linux and macOS. Physical keyboard testing is pending.
+- [Download](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2) for Windows, Linux and macOS on x86_64 and ARM64. See [installation and checksums](docs/INSTALL.md). Physical keyboard testing is pending.
 
 ## 0.1.0-beta.1 · first desktop beta
 

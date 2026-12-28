@@ -61,7 +61,13 @@ class CandidateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Broken documentation link"):
                     candidate.package_document("guide.md", "unused")
                 (root / "missing.md").write_text("Public source", encoding="utf-8")
-                self.assertIn(b"source document not included in this package", candidate.package_document("guide.md", "unused"))
+                with self.assertRaisesRegex(ValueError, "Invalid source commit"):
+                    candidate.package_document("guide.md", "unused")
+                commit = "a" * 40
+                (root / "guide.md").write_text("[report](data%20file.md#record)", encoding="utf-8")
+                (root / "data file.md").write_text("## Record", encoding="utf-8")
+                self.assertEqual(candidate.package_document("guide.md", commit).decode(),
+                                 f"[report](https://github.com/dvino/ak-configurator/blob/{commit}/data%20file.md#record)")
 
     def test_windows_smoke_paths_must_stay_in_fresh_root(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
@@ -137,14 +143,18 @@ class CandidateTests(unittest.TestCase):
                 "application_version": tomllib.loads((candidate.ROOT / "Cargo.toml").read_text())["package"]["version"],
                 **runtime_identity(),
             }
-            for field, wrong in (("application_version", "0.1.0-beta.2"),
+            wrong_version = expected["application_version"] + "-other"
+            for field, wrong in (("application_version", wrong_version),
                                  ("candidate_release", "v0.6.0-beta.2"),
                                  ("candidate_definition_sha256", "0" * 64)):
                 with self.subTest(field=field):
+                    self.assertNotEqual(wrong, expected[field])
                     runtime.write_text(json.dumps({**expected, field: wrong}))
+                    output = root / field
                     with self.assertRaisesRegex(ValueError, "Runtime self-check"):
-                        candidate.build_package(binary, "linux-x86_64", root / "out", allow_dirty=True, runtime_check=runtime, cava_helper=binary)
-                    self.assertFalse((root / "out").exists())
+                        candidate.build_package(binary, "linux-x86_64", output, allow_dirty=True,
+                                                runtime_check=runtime, cava_helper=binary)
+                    self.assertFalse(output.exists())
             runtime.write_text("[]")
             with self.assertRaisesRegex(ValueError, "Runtime self-check"):
                 candidate.build_package(binary, "linux-x86_64", root / "out", allow_dirty=True, runtime_check=runtime, cava_helper=binary)
@@ -182,6 +192,10 @@ class CandidateTests(unittest.TestCase):
                 manifest = json.loads(contents["manifest.json"])
                 self.assertEqual(manifest["audio_helper"]["sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
                 self.assertEqual(manifest["audio_helper"]["path"], "audio/cava")
+                for language in ("en", "ru"):
+                    link = (f"https://github.com/dvino/ak-configurator/blob/{manifest['source_commit']}/"
+                            "docs/session-evidence/BETA2-KEYBOARD.json")
+                    self.assertIn(link.encode(), contents[f"STATUS.{language}.md"])
                 self.assertEqual(manifest["firmware_release"], "v0.6.0-beta.7")
                 provenance = json.loads(contents["firmware-provenance.json"])
                 self.assertEqual(provenance["format"], "ak-configurator-firmware-provenance-2")

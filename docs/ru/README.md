@@ -6,7 +6,7 @@ English version — [AK Configurator](../../README.md).
 
 AK Configurator — настольный редактор проводной AK820 на базе [Entropy](https://github.com/ergohaven/entropy). Раскладку можно попробовать без клавиатуры, назначить действия клавишам и ручке, настроить встроенные эффекты или сцены, которые работают на компьютере.
 
-[Предыдущий выпуск приложения: 0.1.0-beta.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) · [Установка](INSTALL.md) · [Руководство](DESKTOP.md) · [Изменения](CHANGELOG.md)
+[Скачать 0.1.0-beta.2](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2) · [Установка](INSTALL.md) · [Руководство](DESKTOP.md) · [Изменения](CHANGELOG.md)
 
 | Основной слой | Игровая подсветка |
 | --- | --- |

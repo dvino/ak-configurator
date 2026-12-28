@@ -2,18 +2,18 @@
 
 # Как скачать и запустить AK Configurator
 
-**Для [обновления клавиатуры](KEYBOARD-UPDATE.md) нужна тестовая сборка из ветки `desktop-dev`.** В пакетах 0.1.0-beta.1 по ссылкам ниже этой функции нет.
+Установка приложения не меняет клавиатуру. **При [обновлении прошивки](KEYBOARD-UPDATE.md) с beta.5 или beta.6 до beta.7 настройки клавиатуры сбрасываются.** Обратной совместимости нет. Для знакомства с программой можно открыть демо без клавиатуры.
 
-Откройте [страницу версии 0.1.0-beta.1](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1). Выберите систему и процессор. Для большинства компьютеров с Intel или AMD подойдёт `x86_64`. Для Mac с процессором Apple и компьютеров с Windows или Linux на ARM64 выберите `arm64`.
+Откройте [страницу версии 0.1.0-beta.2](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2). Выберите систему и процессор. Для большинства компьютеров с Intel или AMD подойдёт `x86_64`. Для Mac с процессором Apple и компьютеров с Windows или Linux на ARM64 выберите `arm64`.
 
 | Система | Intel / AMD · x86_64 | ARM64 |
 | --- | --- | --- |
-| Windows · установщик | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe.sha256) | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64-setup.exe.sha256) |
-| Windows · переносная | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-x86_64.zip.sha256) | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-windows-arm64.zip.sha256) |
-| Linux | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-x86_64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-x86_64.tar.gz.sha256) | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-arm64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-linux-arm64.tar.gz.sha256) |
-| macOS | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-x86_64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-x86_64.app.zip.sha256) | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-arm64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.1/ak-configurator-0.1.0-beta.1-macos-arm64.app.zip.sha256) |
+| Windows · установщик | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64-setup.exe.sha256) | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64-setup.exe.sha256) |
+| Windows · переносная | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64.zip.sha256) | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64.zip.sha256) |
+| Linux | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-x86_64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-x86_64.tar.gz.sha256) | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-arm64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-arm64.tar.gz.sha256) |
+| macOS | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-x86_64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-x86_64.app.zip.sha256) | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-arm64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-arm64.app.zip.sha256) |
 
-Имена начинаются с `ak-configurator-0.1.0-beta.1-`. Скачайте **один пакет и его файл `.sha256`** в новую пустую папку. Сохраните исходные имена. Выполняйте команды из этой папки. При необходимости подставьте в пример свою архитектуру. При любой ошибке остановитесь. Контрольная сумма позволяет обнаружить повреждение файла. Подлинность издателя она не подтверждает.
+Имена начинаются с `ak-configurator-0.1.0-beta.2-`. Скачайте **один пакет и его файл `.sha256`** в новую пустую папку. Сохраните исходные имена. Выполняйте команды из этой папки. При необходимости подставьте в пример свою архитектуру. При любой ошибке остановитесь. Контрольная сумма позволяет обнаружить повреждение файла. Подлинность издателя она не подтверждает.
 
 Перед заменой установленной версии завершите приложение и фоновый помощник. Для этого нажмите **Ctrl+Q** в редакторе (**⌘Q** в macOS) или выберите **Выйти из AK Configurator** в трее. Храните проекты отдельно от программы.
 
@@ -29,7 +29,7 @@
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$file = 'ak-configurator-0.1.0-beta.1-windows-x86_64-setup.exe'
+$file = 'ak-configurator-0.1.0-beta.2-windows-x86_64-setup.exe'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
 if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Installer mismatch' }
@@ -42,7 +42,7 @@ Start-Process -FilePath ".\$file" -Wait
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$name = 'ak-configurator-0.1.0-beta.1-windows-x86_64'
+$name = 'ak-configurator-0.1.0-beta.2-windows-x86_64'
 $archive = "$name.zip"
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw) -split '\s+')[0]
 if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
@@ -64,7 +64,7 @@ Start-Process -FilePath .\ak-configurator.exe -ArgumentList '--demo-ak820'
 Нужно графическое окружение с GTK 3, OpenGL, D-Bus и udev. Светомузыка использует выход по умолчанию в PulseAudio или службу PulseAudio в PipeWire. Команды проверят архив и его содержимое, затем запустят демо без доступа к USB.
 
 ```sh
-name=ak-configurator-0.1.0-beta.1-linux-x86_64
+name=ak-configurator-0.1.0-beta.2-linux-x86_64
 sha256sum -c "$name.tar.gz.sha256" &&
 test ! -e "$name" &&
 tar -xzf "$name.tar.gz" &&
@@ -82,7 +82,7 @@ sha256sum -c SHA256SUMS &&
 Откройте Терминал в папке с загрузками. Приложение не проходило нотариальную проверку Apple. Учитывайте предупреждения системы. Для светомузыки нужны macOS 14.2 или новее и разрешение на захват системного звука.
 
 ```sh
-name=ak-configurator-0.1.0-beta.1-macos-arm64
+name=ak-configurator-0.1.0-beta.2-macos-arm64
 shasum -a 256 -c "$name.app.zip.sha256" &&
 test ! -e "$name" &&
 ditto -x -k "$name.app.zip" . &&
@@ -101,4 +101,4 @@ open -n AK-Configurator.app --args --demo-ak820
 
 Проверка обновлений приложения выполняется по желанию. В обычном режиме откройте **Настройки → О приложении**, включите **Показывать бета-версии** и нажмите **Проверить обновления**. Программа проверит загруженный архив. Завершите её работу и следуйте инструкции для своего способа установки. Переносную версию распакуйте в новую папку. Избегайте смешивания файлов разных версий. Для удаления переносной копии закройте приложение и удалите только распакованную папку.
 
-Опубликованная версия 0.1.0-beta.1 поддерживает одну [сборку beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) для проводной AK820. Старые проекты и резервные копии открыть нельзя. Установка приложения не меняет клавиатуру. См. [результаты проверок и ограничения](STATUS.md) и [сборку из исходников](BUILD.md).
+Редактор 0.1.0-beta.2 поддерживает единственную [сборку beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7) для проводной AK820. Старые проекты и резервные копии открыть нельзя. См. [результаты проверок и ограничения](STATUS.md) и [сборку из исходников](BUILD.md).

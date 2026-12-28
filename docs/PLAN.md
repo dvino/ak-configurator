@@ -14,7 +14,7 @@ Desktop beta.2 targets the one wired AK820 `main` build in [firmware beta.7](htt
 - Native Wayland windows ran in GNOME, KWin, Sway, Hyprland and Weston. Layout detection and app scene selection passed in Sway and Hyprland. Ambiguous replies leave the indicator mode unset.
 - The desktop and MCP transfer editor preferences and lighting through a local file dialog. Checks covered cancellation, retention of local permissions, reimporting safety copies and the bilingual walkthrough.
 - MCP now supports undo and redo, local labels, app and scene selection, music adjustments during playback, choosing the backup folder, Linux USB rule installation, technical reports and the key tester. Physical and OS confirmations remain in place. Retest both protocols on the packaged application.
-- Finish independent review. Build packages for all six platforms and check Windows signatures, checksums, installation and app updates. Compare the prerelease files with the verified packages.
+- Prepare 0.1.0-beta.2 on `desktop`. Check all six platforms, Windows signatures, file digests, installation and app updates. Compare the prerelease files with the verified packages.
 
 | Area | Implemented | Acceptance check |
 | --- | --- | --- |

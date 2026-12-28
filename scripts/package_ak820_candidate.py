@@ -53,7 +53,7 @@ DOCUMENTS = {
 
 
 def package_document(source, commit):
-    """Keep delivered guide links local and mark omitted source documents."""
+    """Keep links to bundled guides local. Pin other sources to the packaged revision."""
     source = ROOT / source
     destinations = {(ROOT / path).resolve(): name for name, path in DOCUMENTS.items()}
     destinations[(ROOT / "vendor/cava-dependencies/REBUILD.md").resolve()] = "audio-sources/REBUILD.md"
@@ -68,7 +68,9 @@ def package_document(source, commit):
             raise ValueError(f"Broken documentation link in {source.name}: {match[2]}")
         link = destinations.get(path)
         if link is None:
-            return match[1][:-1] + " (source document not included in this package)"
+            if not re.fullmatch(r"[0-9a-f]{40}", commit):
+                raise ValueError("Invalid source commit for documentation link")
+            link = f"https://github.com/dvino/ak-configurator/blob/{commit}/{quote(relative.as_posix())}"
         if target.query:
             link += "?" + target.query
         if target.fragment:
