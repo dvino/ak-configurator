@@ -13,8 +13,8 @@ Desktop beta.2 targets the one wired AK820 `main` build in [firmware beta.7](htt
 - GNOME Wayland scene switching can use an optional extension installed through the app or MCP after consent to share window details. Tests ran in a separate GNOME Shell session.
 - Native Wayland windows ran in GNOME, KWin, Sway, Hyprland and Weston. Layout detection and app scene selection passed in Sway and Hyprland. Ambiguous replies leave the indicator mode unset.
 - The desktop and MCP transfer editor preferences and lighting through a local file dialog. Checks covered cancellation, retention of local permissions, reimporting safety copies and the bilingual walkthrough.
-- MCP now supports undo and redo, local labels, app and scene selection, music adjustments during playback, choosing the backup folder, Linux USB rule installation, technical reports and the key tester. Physical and OS confirmations remain in place. Retest both protocols on the packaged application.
-- Prepare 0.1.0-beta.2 on `desktop`. Check all six platforms, Windows signatures, file digests, installation and app updates. Compare the prerelease files with the verified packages.
+- MCP now supports undo and redo, local labels, app and scene selection, music adjustments during playback, choosing the backup folder, Linux USB rule installation, technical reports and the key tester. Physical and OS confirmations remain in place. Both protocols were tested with the Linux x86_64 package and the Windows x86_64 package under Wine.
+- [Version 0.1.0-beta.2](session-evidence/BETA2-PUBLICATION.md) was published as a prerelease. Checks covered all six platforms, Windows signatures, installation and application updates. All 37 downloads without authentication matched the verified files.
 
 | Area | Implemented | Acceptance check |
 | --- | --- | --- |
@@ -30,7 +30,7 @@ Desktop beta.2 targets the one wired AK820 `main` build in [firmware beta.7](htt
 
 ## Release checks
 
-[Desktop beta.1](session-evidence/BETA1-PUBLICATION.md) is published. Repeat the checks below for each release. The remaining device checks require access to a wired AK820 with beta.7. Windows ARM64 still needs a foreground language switch and macOS needs a non-English source.
+Repeat the checks below for each release. The remaining device checks require access to a wired AK820 with beta.7. Windows ARM64 still needs a foreground language switch and macOS needs a non-English source.
 
 1. Reconcile the final beta.7 identity, capabilities, public defaults and permissions with the keyboard project. Regenerate the public metadata and repeat the independent byte comparison if any input changes.
 2. Run the offline suites and review the integrated code, guides and evidence independently. Resolve findings and repeat affected checks. Record results in [status](STATUS.md) and [review](REVIEW.md).

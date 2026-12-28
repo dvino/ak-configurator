@@ -6,6 +6,8 @@ The desktop editor integrates [Entropy 0.10.0](https://github.com/ergohaven/entr
 
 ## Desktop 0.1.0-beta.2
 
+The [prerelease](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2) was published on 28 December 2026. The [publication report](session-evidence/BETA2-PUBLICATION.md) covers all six platforms, Windows signatures, all 37 files and the upgrade from beta.1.
+
 The desktop beta.2 editor targets the single Main build of [AK820 beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7). See the [keyboard file checksums and permissions](session-evidence/BETA2-KEYBOARD.json).
 
 Ten beta.5 images and the single beta.6 build are recognized for updates only. Before choosing **Update**, you can see what will happen to the settings and whether you’ll need a newer app. The transfer decision is independent of editor access. See the [transfer rules](KEYBOARD-UPDATE.md) and [update checks](session-evidence/KEYBOARD-UPDATE.md).

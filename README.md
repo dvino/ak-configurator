@@ -17,7 +17,7 @@ AK Configurator is a desktop editor for the wired AK820, built on [Entropy](http
 1. Open the example from the welcome screen or launch `ak-configurator --demo-ak820`.
 2. Click a key and choose its action. Use **Layout → Offline project** to save or reopen a local project.
 3. Open **Config → RGB** to preview built-in effects or edit a scene. The demo does not access USB, capture audio, or open an OpenRGB listener.
-4. Press **F1** for built-in help. To check **Config → Input language**, launch the app normally without `--demo-ak820`. The current language appears even without a keyboard. The demo displays **Demo**.
+4. Press **F1** for built-in help. To [show the input language on the keyboard](docs/DESKTOP.md#follow-the-input-language), launch the app without `--demo-ak820`. Open **Config → Input language** and enable **OS indicator on the keyboard**. The current language appears even without a keyboard. The demo displays **Demo**.
 
 ## Desktop beta.2
 

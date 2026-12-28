@@ -45,6 +45,8 @@ Scope covers one wired AK820 main image with firmware beta.7, the Entropy 0.10.0
 
 After the fixes, independent reviews covered updates and recovery, the editor and storage, MCP and desktop services, packaging and both sets of guides. A comparison of the 19 MCP tools with the editor found no missing operations. See [test results and limits](STATUS.md).
 
+Independent review of the beta.2 draft covered the files, signatures, update index, links and both versions of the release notes. No blocking findings remained. [Checks after publication](session-evidence/BETA2-PUBLICATION.md) confirmed that all 37 files matched.
+
 ## Earlier development with firmware beta.6
 
 | Area | Finding | Correction and check |

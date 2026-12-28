@@ -88,13 +88,13 @@ The memory copy from the interruption contains incomplete data. It cannot restor
 
 ## Follow the input language
 
-Start the app normally and open **Config → Input language**. Switch between English and Russian. The first row shows the current language even without a keyboard. If the row says **Demo**, close the demo and start the app without `--demo-ak820`.
+Open **Config** in the top bar and select **Input language**. Look for the globe directly below **App Settings**. Switch between English and Russian. The first row shows the current language even without a keyboard. If the row says **Demo**, close the demo and start the app without `--demo-ak820`.
 
-Enable the OS light and choose each language's behavior. For example, turn it off for English and select breathing for Russian. Normal hands control back to the keyboard.
+Enable **OS indicator on the keyboard**. The defaults are **LED off** for English and **LED on** for Russian. You can also choose **Slow pulse** or select **Normal** to return control to the keyboard. Leave the app or its background helper running so the light follows the input language.
 
 The helper reads the active Windows input thread or a supported macOS input source. On Linux it uses KDE’s layout service, GNOME with IBus, X11/XKB, Sway or Hyprland. On Sway, all keyboards must report the same supported language. On Hyprland, the helper reads the keyboard marked as primary. An unavailable source or another language leaves the keyboard in control once the three-second lease expires. The C and W lights work independently.
 
-To start without a window, enable **Launch at startup** and **Start in background** in **Config → App settings**. With the indicator enabled, only the helper starts. Leave one AK820 connected. To open the editor, launch AK Configurator again. After a communication error, use **Layout → Read again** once the connection is stable.
+To start without a window, enable **Launch at startup** and **Start in background** in **Config → App Settings**. With the indicator enabled, only the helper starts. Leave one AK820 connected. To open the editor, launch AK Configurator again. After a communication error, use **Layout → Read again** once the connection is stable.
 
 The Linux editor runs natively on Wayland and X11. Neither XWayland nor a GNOME extension is required for the editor. Automatic per-app lighting uses KWin on KDE Wayland, an optional extension on GNOME Wayland, `swaymsg` on Sway and `hyprctl` on Hyprland.
 
@@ -126,6 +126,6 @@ Choose **Technical report** next to an error or in **Config → App settings →
 
 ## Closing the app
 
-Use **Config → App settings** to choose the language and close behavior. Change the scale at the top right. At the bottom right, choose **Auto** to follow the system theme or select **Light** or **Dark**. If closing the window keeps the app in the tray, open it again from the tray or relaunch the same application. If the indicator is enabled, closing the editor can leave its helper running even without a tray icon.
+Use **Config → App Settings** to choose the language and close behavior. Change the scale at the top right. At the bottom right, choose **Auto** to follow the system theme or select **Light** or **Dark**. If closing the window keeps the app in the tray, open it again from the tray or relaunch the same application. If the indicator is enabled, closing the editor can leave its helper running even without a tray icon.
 
 The tray menu follows the app language. Choose **Quit AK Configurator** from the tray or press **Ctrl+Q** in the editor (**⌘Q** on macOS). This stops the helper as well. Quit before using [MCP](MCP.md) to change saved preferences or take control of the same keyboard.
