@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Offline safety checks for the macOS runner retry decision."""
 import unittest
+from unittest.mock import patch
 
+import wait_for_ak820_runner as runner
 from wait_for_ak820_runner import NO_RUNNER, TARGET, allocation_failure, candidate
 
 
@@ -32,6 +34,34 @@ class RunnerWaitTests(unittest.TestCase):
         self.assertIsNone(candidate([wrong], "v1.2.3", "abc", None))
         with self.assertRaises(ValueError):
             candidate([good, {**good, "id": 6}], "v1.2.3", "abc", None)
+
+    def test_confirmed_retry_then_success(self):
+        candidate_run = {"id": 4, "head_branch": "v1.2.3", "head_sha": "abc",
+                         "event": "push", "status": "completed", "conclusion": "failure", "run_attempt": 1}
+        success = {**candidate_run, "conclusion": "success", "run_attempt": 2}
+        replies = [{"sha": "abc"}, {"workflow_runs": [candidate_run]},
+                   {"jobs": [self.job]}, self.annotation,
+                   {"status": "completed", "run_attempt": 1}, None,
+                   {"workflow_runs": [success]}]
+        with patch.dict("os.environ", {"RELEASE_TAG": "v1.2.3", "CANDIDATE_RUN_ID": ""}), \
+             patch.object(runner, "api", side_effect=replies) as api, \
+             patch.object(runner.time, "sleep"):
+            self.assertEqual(runner.main(), 0)
+        posts = [call for call in api.call_args_list if call.kwargs.get("post")]
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(posts[0].args[0].endswith("/actions/jobs/9/rerun"))
+
+    def test_ambiguous_retry_request_stops_without_second_post(self):
+        candidate_run = {"id": 4, "head_branch": "v1.2.3", "head_sha": "abc",
+                         "event": "push", "status": "completed", "conclusion": "failure", "run_attempt": 1}
+        replies = [{"sha": "abc"}, {"workflow_runs": [candidate_run]},
+                   {"jobs": [self.job]}, self.annotation,
+                   {"status": "completed", "run_attempt": 1}, RuntimeError("timeout")]
+        with patch.dict("os.environ", {"RELEASE_TAG": "v1.2.3", "CANDIDATE_RUN_ID": ""}), \
+             patch.object(runner, "api", side_effect=replies) as api, \
+             patch.object(runner.time, "sleep"), self.assertRaisesRegex(ValueError, "outcome is unknown"):
+            runner.main()
+        self.assertEqual(sum(bool(call.kwargs.get("post")) for call in api.call_args_list), 1)
 
 
 if __name__ == "__main__":
