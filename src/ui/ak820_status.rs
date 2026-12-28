@@ -11,7 +11,7 @@ pub(super) struct ConnectedImage {
     pub(super) device: crate::device::Device,
     pub(super) image: crate::ak820::ImageContract,
     pub(super) saved_writes: bool,
-    pub(super) key_behavior: Option<crate::ak820_qs_versioned_offline::SettingsRecord>,
+    pub(super) key_behavior: Option<crate::ak820_storage::KeyboardSettings>,
 }
 
 pub(super) fn leave_service_pages(ctx: &egui::Context) {
@@ -91,7 +91,7 @@ impl EntropyApp {
 
     pub(super) fn ak820_key_behavior_snapshot(
         &self,
-    ) -> Option<&crate::ak820_qs_versioned_offline::SettingsRecord> {
+    ) -> Option<&crate::ak820_storage::KeyboardSettings> {
         let view = self.current_connection_view()?;
         if self.ak820_display_image()? != view.image
             || self

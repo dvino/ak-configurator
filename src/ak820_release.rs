@@ -453,7 +453,7 @@ pub(crate) fn sources_for_image(
     _image: crate::ak820::ImageContract,
 ) -> BackupResult<(&'static str, &'static str)> {
     #[cfg(test)]
-    if _image != crate::ak820::ImageContract::Beta6 {
+    if _image != crate::ak820::ImageContract::Beta7 {
         return archived_sources(_image);
     }
     Err("This image is unavailable to the legacy restore path".into())
@@ -565,19 +565,15 @@ pub(crate) fn bundled_defaults_for_image(
 }
 pub(crate) fn defaults_for_image(image: crate::ak820::ImageContract) -> BackupResult<Vec<u8>> {
     let (ihx, map) = sources_for_image(image)?;
-    let nvm = default_nvm(ihx, &read_symbols(map)?)?;
+    let symbols = read_symbols(map)?;
     #[cfg(test)]
-    let nvm = {
-        let mut nvm = nvm;
-        if image != crate::ak820::ImageContract::Beta6 {
-            // Historical packer vectors used reversed encoder storage. Keep
-            // those original hashes without changing the current defaults.
-            for pair in nvm[0x640..0x648].as_chunks_mut::<4>().0 {
-                pair.rotate_left(2);
-            }
-        }
-        nvm
+    let nvm = if image != crate::ak820::ImageContract::Beta7 {
+        crate::ak820_image_pack::archived_default_nvm(ihx, &symbols)?
+    } else {
+        default_nvm(ihx, &symbols)?
     };
+    #[cfg(not(test))]
+    let nvm = default_nvm(ihx, &symbols)?;
     #[cfg(test)]
     if matches!(image, crate::ak820::ImageContract::Beta5(_)) {
         // The pinned official schema02-to-03 migration calls settings_record()
@@ -866,6 +862,9 @@ mod tests {
         for row in &beta::beta5_firmware_matrix().profiles {
             let image = crate::ak820::ImageContract::Beta5(row.profile);
             let nvm = defaults_for_image(image).unwrap();
+            assert_eq!(nvm.len(), 0x2800);
+            assert_eq!(nvm[5], 0);
+            assert!(nvm[0x6c0..0x7f0].iter().all(|&byte| byte == 0));
             assert_eq!(&nvm[37..40], &[3, 0x20, 8]);
             assert_eq!(&nvm[0x6a8..0x6c0], &expected);
             assert_eq!(nvm[0x6a8 + 17], 0);

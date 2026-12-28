@@ -33,7 +33,7 @@ fn compile(step: &RestoreStep, image: ImageContract) -> Result<[u8; MSG_LEN]> {
         // particular neither opcode is in the ordinary editor allowlist.
         op @ ("reset_keymap" | "reset_macros") => {
             ensure!(
-                image == ImageContract::Beta6 && a.as_array().is_some_and(Vec::is_empty),
+                image == ImageContract::Beta7 && a.as_array().is_some_and(Vec::is_empty),
                 "Invalid factory command"
             );
             p[0] = if op == "reset_keymap" { 0x06 } else { 0x10 };
@@ -73,11 +73,15 @@ fn compile(step: &RestoreStep, image: ImageContract) -> Result<[u8; MSG_LEN]> {
                 let op = match a[0].as_str() {
                     Some("tap_dance") => 2,
                     Some("key_overrides") => 6,
+                    Some("alt_repeat_keys") => 8,
                     _ => bail!("Unknown extension restore"),
                 };
                 (op, byte(a, 1)?, data(&a[2])?)
             };
-            ensure!(bytes.len() == 10, "Invalid restore record width");
+            ensure!(
+                bytes.len() == if op == 8 { 6 } else { 10 },
+                "Invalid restore record width"
+            );
             let mut r = vec![0xfe, 13, op, index];
             r.extend(bytes);
             r
@@ -103,7 +107,11 @@ fn unlocked(reply: &[u8; MSG_LEN]) -> Result<()> {
 }
 
 fn read_nvm(send: &impl Fn(&[u8]) -> Result<[u8; MSG_LEN]>) -> Result<Vec<u8>> {
-    read_range(send, 0xc700, 0x2800)
+    read_range(
+        send,
+        crate::ak820_storage::START,
+        crate::ak820_storage::SIZE,
+    )
 }
 fn read_chunk(
     send: &impl Fn(&[u8]) -> Result<[u8; MSG_LEN]>,
@@ -125,9 +133,12 @@ fn verify_nvm(
     expected: &[u8],
     message: &'static str,
 ) -> Result<()> {
-    ensure!(expected.len() == 0x2800, "Invalid NVM length");
+    ensure!(
+        expected.len() == crate::ak820_storage::SIZE,
+        "Invalid NVM length"
+    );
     for (index, chunk) in expected.chunks(27).enumerate() {
-        let reply = read_chunk(send, 0xc700 + index * 27, chunk.len())?;
+        let reply = read_chunk(send, crate::ak820_storage::START + index * 27, chunk.len())?;
         ensure!(&reply[5..5 + chunk.len()] == chunk, message);
     }
     Ok(())
@@ -149,11 +160,11 @@ fn read_range(
 }
 fn macro_getter(expected: &[u8], send: &impl Fn(&[u8]) -> Result<[u8; MSG_LEN]>) -> Result<()> {
     ensure!(
-        expected.len() == 8192,
+        expected.len() == crate::ak820_storage::MACRO_BYTES,
         "Invalid planned macro getter length"
     );
-    for offset in (0..8192).step_by(28) {
-        let count = (8192 - offset).min(28);
+    for offset in (0..crate::ak820_storage::MACRO_BYTES).step_by(28) {
+        let count = (crate::ak820_storage::MACRO_BYTES - offset).min(28);
         let request = [0x0e, (offset >> 8) as u8, offset as u8, count as u8];
         let reply = send(&request)?;
         ensure!(
@@ -202,7 +213,7 @@ fn interrupted_snapshot(
     let initial = send(&[0xfd, 1])?;
     storage_ready(&initial)?;
     let rom = read_range(send, 0, 65536)?;
-    let image = ImageContract::Beta6;
+    let image = ImageContract::Beta7;
     crate::ak820_settings_model::validate_rom_envelope(
         &rom,
         plan.before_nvm(),
@@ -210,9 +221,11 @@ fn interrupted_snapshot(
         image,
     )
     .map_err(anyhow::Error::msg)?;
-    let verified =
-        crate::ak820_restore_plan::plan_interrupted_macros(plan.target(), &rom[0xc700..0xef00])
-            .map_err(anyhow::Error::msg)?;
+    let verified = crate::ak820_restore_plan::plan_interrupted_macros(
+        plan.target(),
+        &rom[crate::ak820_storage::RANGE],
+    )
+    .map_err(anyhow::Error::msg)?;
     ensure!(
         verified.steps() == plan.steps()
             && verified.expected_nvm() == plan.expected_nvm()
@@ -222,7 +235,7 @@ fn interrupted_snapshot(
     );
     // No macros are published after an interrupted upload. All other
     // exposed values must still agree with the original storage bytes.
-    macro_getter(&[0; 8192], send)?;
+    macro_getter(&[0; crate::ak820_storage::MACRO_BYTES], send)?;
     capture_reconcile_getters(
         crate::app::ak820_profile::ProfileId::Main,
         image,
@@ -250,19 +263,19 @@ impl HidDevice {
         {
             return Ok(false);
         }
-        let meta = self.ak820_read_rom(0xcef0, 3)?;
+        let meta = self.ak820_read_rom(crate::ak820_storage::START + 0x7f0, 3)?;
         if meta[0] == 0 {
             return Ok(false);
         }
         ensure!(meta[0] == 1, "Unknown macro status");
         self.ak820_storage_check()?;
-        let nvm = self.ak820_read_rom(0xc700, 0x2800)?;
+        let nvm = self.ak820_read_rom(crate::ak820_storage::START, crate::ak820_storage::SIZE)?;
         ensure!(
             nvm[0x7f0..0x7f3] == meta,
             "Macro status changed while reading"
         );
         let plan = crate::ak820_restore_plan::plan_interrupted_macros(
-            &capture_identity(ImageContract::Beta6)?,
+            &capture_identity(ImageContract::Beta7)?,
             &nvm,
         )
         .map_err(anyhow::Error::msg)?;
@@ -554,7 +567,7 @@ impl HidDevice {
             verify_nvm(&send, plan.expected_nvm(), "Final restore NVM differs")?;
             let restored_rom = read_range(&send, 0, 65536)?;
             ensure!(
-                restored_rom[0xc700..0xef00] == *plan.expected_nvm(),
+                restored_rom[crate::ak820_storage::RANGE] == *plan.expected_nvm(),
                 "NVM changed during final full capture"
             );
             ensure!(
@@ -652,7 +665,7 @@ mod tests {
         }
 
         fn replay(plan: &RestorePlan, records: &[Step]) {
-            let image = ImageContract::Beta6;
+            let image = ImageContract::Beta7;
             let (hid, log) = HidDevice::test_loaded_ak820_image(image);
             assert_eq!(records.len(), plan.steps().len());
             let mut nvm = plan.before_nvm();
@@ -680,7 +693,7 @@ mod tests {
         }
 
         let trace: Trace = serde_json::from_str(include_str!(
-            "../tests/fixtures/ak820-beta6-maintenance.json"
+            "../tests/fixtures/ak820-beta7-maintenance.json"
         ))
         .unwrap();
         let mut data = crate::ak820_update::current_defaults().unwrap().to_vec();
@@ -740,7 +753,7 @@ mod tests {
     fn every_transport_failure_stops_before_a_second_setter_without_replay() {
         let packets = [[5, 0, 0, 0, 0, 4], [5, 0, 0, 1, 0, 5]];
         // status, storage, setter, post-storage, all full NVM read packets.
-        let boundary_count = 4 + 0x2800usize.div_ceil(27);
+        let boundary_count = 4 + crate::ak820_storage::SIZE.div_ceil(27);
         for fail_at in 0..boundary_count {
             let requests = RefCell::new(Vec::<Vec<u8>>::new());
             let send = |r: &[u8]| -> Result<[u8; MSG_LEN]> {
@@ -753,7 +766,7 @@ mod tests {
                 for packet in packets {
                     checked_step(
                         &padded_request(&packet),
-                        &vec![0; 0x2800],
+                        &vec![0; crate::ak820_storage::SIZE],
                         &send,
                         |_| Ok(()),
                     )?;
@@ -793,7 +806,7 @@ mod tests {
             };
             let result = checked_step(
                 &padded_request(&[5, 0, 0, 0, 0, 4]),
-                &vec![0; 0x2800],
+                &vec![0; crate::ak820_storage::SIZE],
                 &send,
                 |_| {
                     ensure!(failure != 2, "rejected ACK");
@@ -819,7 +832,7 @@ mod tests {
         let verified = Cell::new(false);
         checked_step(
             &padded_request(&[5, 0, 0, 0, 0, 4]),
-            &vec![0; 0x2800],
+            &vec![0; crate::ak820_storage::SIZE],
             &send,
             |_| {
                 assert_eq!(requests.borrow().len(), 3);
@@ -833,7 +846,7 @@ mod tests {
         assert_eq!(requests[0], [0xfe, 5]);
         assert_eq!(requests[1], [0xfd, 1]);
         assert_eq!(requests[3], [0xfd, 1]);
-        assert_eq!(requests[4], [0xfd, 0, 0xc7, 0, 27]);
+        assert_eq!(requests[4], [0xfd, 0, 0xd7, 0, 27]);
         let last = requests.last().unwrap();
         let at = u16::from_be_bytes([last[2], last[3]]) as usize;
         assert_eq!(
@@ -861,13 +874,13 @@ mod tests {
         let run = || -> Result<()> {
             checked_step(
                 &padded_request(&[15, 0, 0, 16]),
-                &vec![0; 0x2800],
+                &vec![0; crate::ak820_storage::SIZE],
                 &send,
-                |_| macro_getter(&vec![0; 8192], &send),
+                |_| macro_getter(&vec![0; crate::ak820_storage::MACRO_BYTES], &send),
             )?;
             checked_step(
                 &padded_request(&[5, 0, 0, 0, 0, 4]),
-                &vec![0; 0x2800],
+                &vec![0; crate::ak820_storage::SIZE],
                 &send,
                 |_| Ok(()),
             )
@@ -883,11 +896,11 @@ mod tests {
     fn unapproved_restore_neither_reads_nor_unlocks_a_loaded_keyboard() {
         let plan = RestorePlan::untrusted_ui_fixture();
         for image in [
-            ImageContract::Beta6,
+            ImageContract::Beta7,
             ImageContract::Beta5(crate::app::ak820_profile::ProfileId::Main),
         ] {
             let (hid, recorder) = HidDevice::test_loaded_ak820_image(image);
-            if image == ImageContract::Beta6 {
+            if image == ImageContract::Beta7 {
                 let mut other = crate::ak820_update::Source::current();
                 other.code = "ee".repeat(32);
                 hid.test_set_update_source(other);

@@ -2,22 +2,26 @@
 
 # AK Configurator · native desktop
 
-The first desktop beta uses Entropy 0.10.0 [48c10912](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3) with one wired AK820 beta.6 build containing all 17 modules. Development continues in `desktop-dev`. Release preparation uses `desktop`. Do not select, import or migrate older images, projects or device backups. Keep existing private files untouched.
+The desktop editor uses Entropy 0.10.0 [48c10912](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). Development continues in `desktop-dev`. Release preparation uses `desktop`. Older projects and device backups stay private. The app does not import them.
 
 ## Current work
 
-Desktop beta.2 stays in development until the keyboard project publishes beta.7. The beta.6 editor, device backups, reset and recovery commands form an intermediate test baseline. Qualify beta.7 against the published assets before tagging the app. Keep the public release in the beta channel until the owner has tested it on the keyboard.
+Desktop beta.2 targets the one wired AK820 `main` build in [firmware beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7) with all 17 modules. The [published files, C52 model and local builds](STATUS.md) have been checked. Keep the app in the beta channel until the owner tests the keyboard.
 
-- Adapt the editor, local projects, MCP, backup, restore, reset and update packaging to the new settings format. Cover both namespaces, tapping, mouse keys, modifier swaps and Alternate Repeat.
-- Keep one editor target. Recognize verified beta.5 and beta.6 keyboards as update sources. Use the actual transfer declarations of the target and explain any reset before installation.
-- Repeat the C52, private model and six-platform checks on the final release inputs. Document the effective capabilities and limits in both languages.
+- The editor, projects, MCP, backups, restore and reset use the beta.7 format. Checks cover all 30 settings, both command families and boundary values.
+- The ten beta.5 builds and the single beta.6 build are update sources only. Tests cover a direct transfer between compatible builds, different defaults and the reset warning. Editor access and the update protocol are checked separately.
+- GNOME Wayland scene switching can use an optional extension installed through the app or MCP after consent to share window details. Tests ran in a separate GNOME Shell session.
+- Native Wayland windows ran in GNOME, KWin, Sway, Hyprland and Weston. Layout detection and app scene selection passed in Sway and Hyprland. Ambiguous replies leave the indicator mode unset.
+- The desktop and MCP transfer editor preferences and lighting through a local file dialog. Checks covered cancellation, retention of local permissions, reimporting safety copies and the bilingual walkthrough.
+- MCP now supports undo and redo, local labels, app and scene selection, music adjustments during playback, choosing the backup folder, Linux USB rule installation, technical reports and the key tester. Physical and OS confirmations remain in place. Retest both protocols on the packaged application.
+- Finish independent review. Build packages for all six platforms and check Windows signatures, checksums, installation and app updates. Compare the prerelease files with the verified packages.
 
 | Area | Implemented | Acceptance check |
 | --- | --- | --- |
 | Navigation | Layout, Advanced and Config use the native menu bar. Device details contain the update action. | Russian and English, Auto, Light and Dark, 800 × 500 and larger. No second toolbar, profile choice, installation plan or duplicate device selection. |
-| Keyboard updates | Beta.5 is an update source only. Discovery runs on connection and daily. The version and settings effect precede installation. [Checks](session-evidence/KEYBOARD-UPDATE.md) cover skipped releases, resets and transfers, replacement, withdrawal, cancellation and faults. | Recheck the package and protocol for each new release. Qualify confirmation, installation, reconnection and data retention separately on hardware. |
-| Vial | Eight standard settings and two AK820 settings share one editor. The [release files](session-evidence/BETA1-KEYBOARD.json) match the editor. | Replay the full C52 connection, lighting restore and lock sequence. Check all ten ranges via MCP. Repeat the file check if the supported build changes. |
-| Editor | Standard and Fn assignments, six layers, knob, macros, Combo, Tap Dance, Key Overrides, timing, file exchange and undo. | Compare with compiled defaults. Check each assignment destination, a project round trip, stale dialogs and incompatible files. |
+| Keyboard updates | Beta.5 and beta.6 are update sources only. Discovery runs on connection and daily. The version and settings effect precede installation. [Checks](session-evidence/KEYBOARD-UPDATE.md) cover skipped releases, resets and transfers, replacement, withdrawal, cancellation and faults. | Recheck the package and protocol for each new release. Qualify confirmation, installation, reconnection and data retention separately on hardware. |
+| Vial | The editor supports 26 standard and four AK820 settings. FE and FD assign different meanings to overlapping identifiers. | Check all 30 settings in the editor and MCP, reselecting the saved layer after DF, the 4096-byte macro limit and faults on the shared Tap Dance and Key Override page. Replay connection, lighting restore and lock on C52. |
+| Editor | Standard and Fn assignments, six layers, knob, macros, Combo, Tap Dance, Key Overrides, Alternate Repeat, timing, file exchange and undo. | Compare with compiled defaults. Check each assignment destination, a project round trip, stale dialogs and incompatible files. |
 | Connection | Check image and storage before exposing the editor. Keep the owner during input-language refreshes and explicit operations. | Deliberate disconnect, failure, stale generation, lock readback, cancellation of a pending hold, indicator lease and stable repaint checks. |
 | Lighting | Built-in effects, scenes, per-key colors, groups, quiet hours, music, OpenRGB and application switching. | Match all LEDs and return to the desktop scene after leaving the app. Check startup, stop, explicit restore, faults and exit. See [lighting](RGB-PLAN.md). |
 | MCP | Local editors, preferences, discovery, diagnostics and the same device gates as the desktop. | Check both protocol versions with independent clients. Exercise denied actions, privacy boundaries, physical confirmation and stale sessions. See [MCP](MCP.md). |
@@ -26,9 +30,9 @@ Desktop beta.2 stays in development until the keyboard project publishes beta.7.
 
 ## Release checks
 
-[Desktop beta.1](session-evidence/BETA1-PUBLICATION.md) is published. Repeat the checks below for each release. The remaining device checks require access to a wired AK820 with beta.6. Windows ARM64 still needs a foreground language switch and macOS needs a non-English source.
+[Desktop beta.1](session-evidence/BETA1-PUBLICATION.md) is published. Repeat the checks below for each release. The remaining device checks require access to a wired AK820 with beta.7. Windows ARM64 still needs a foreground language switch and macOS needs a non-English source.
 
-1. Reconcile the final beta.6 identity, capabilities, public defaults and permissions with the keyboard project. Regenerate the public metadata and repeat the independent byte comparison if any input changes.
+1. Reconcile the final beta.7 identity, capabilities, public defaults and permissions with the keyboard project. Regenerate the public metadata and repeat the independent byte comparison if any input changes.
 2. Run the offline suites and review the integrated code, guides and evidence independently. Resolve findings and repeat affected checks. Record results in [status](STATUS.md) and [review](REVIEW.md).
 3. Verify the app on native Windows, Linux and macOS, including ARM64. Test the input language in different windows and system audio on each supported platform.
 4. Qualify physical behavior separately. Device operations need explicit authorization. A real update also needs a permitted exact transition, protected data, fresh physical confirmation and successful readback. A test fixture cannot enable it.

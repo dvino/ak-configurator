@@ -175,7 +175,12 @@ fn tools() -> Vec<Tool> {
     vec![
         definition::<crate::ak820_offline_project::mcp::Request>(
             "ak820_project",
-            "Edit a local beta.6 project without HID. Use status, then new at revision 0. Read positions for key indices, legends, LEDs and bindings. Edit, undo, import or export by revision. Read ak820://catalog for settings and units. No file paths.",
+            "Edit a local beta.7 project without HID. Use status, then new at revision 0. Read positions for key indices, legends, LEDs and bindings. Edit, undo, redo, import or export by revision. Read ak820://catalog for settings and units. No file paths.",
+            false,
+        ),
+        definition::<crate::app::ak820_annotations_api::Request>(
+            "ak820_annotations",
+            "Read and edit desktop layer, macro and rule labels, descriptions and Combo colors. Close the desktop app. All actions require --mcp-expose-bindings. Changes require control and the revision returned for that field. Local only. No keyboard access or paths.",
             false,
         ),
         definition::<keycodes::Request>(
@@ -185,7 +190,7 @@ fn tools() -> Vec<Tool> {
         ),
         definition::<backend::keyboard::Request>(
             "ak820_keyboard",
-            "Use the session ID and generation from a full read. Read unlock state or Direct palette. With control access, request physical unlock, lock, set the OS indicator, apply one typed edit or play lighting. An rgb edit previews by default. Set save=true to persist the mode, speed, color and brightness, excluding the Direct palette. Track with ak820_operation. Never retries or automatically restores. Use follow_layout for the enabled layout indicator alone or pass follow_layout=true to play.",
+            "Use the session ID and generation from a full read. Read unlock state, history or Direct palette. To undo or redo a saved edit, pass the revision from history. Macro history requires --mcp-expose-bindings. With control access, request physical unlock, lock, set the OS indicator, apply one typed edit or play lighting. An rgb edit previews by default. Set save=true to persist the mode, speed, color and brightness, excluding the Direct palette. Track with ak820_operation. Never retries or automatically restores. Use follow_layout alone or with play. During playback, update_music and renew_playback take the active operation ID and playback_revision from progress. Check progress to confirm queued changes.",
             false,
         ),
         definition::<backend::maintenance::UpdateRequest>(
@@ -210,17 +215,17 @@ fn tools() -> Vec<Tool> {
         ),
         definition::<backend::maintenance::Help>(
             "ak820_help",
-            "Search built-in AK820 help in English or Russian. All words must match. Leave query empty for all topics.",
+            "Search built-in AK820 help in English or Russian. All words must match. Leave query empty for all topics. Set tour to true to include the five steps of the desktop tour.",
             true,
         ),
         definition::<lighting::Request>(
             "ak820_lighting",
-            "Edit lighting scenes, per-key colors and app rules. Preview built-ins, audio bars or OpenRGB frames. Load the desktop draft with load_desktop. save_desktop needs control and both revisions. No hardware writes.",
+            "Edit lighting scenes, per-key colors and app rules. Preview built-ins, audio bars or OpenRGB frames. Load the desktop draft with load_desktop. Use load_app and save_app to edit a saved app scene. Saving needs control and both revisions. Only discover_apps with explicit consent reads running applications. Bind by temporary selection. No hardware writes.",
             false,
         ),
         definition::<crate::app::ak820_preferences_api::Request>(
             "ak820_preferences",
-            "Read preferences or use input_language to sample the active English or Russian layout and its indicator mode. Updating preferences requires control access and the exact revision.",
+            "Read preferences or use input_language to sample the active English or Russian layout and its indicator mode. Changes require control access and the exact revision. Use backup_folder or usb_rule for status. Use export or import with confirm_file_dialog to let the user choose a local .entsettings file. Saved RGB rules can include program paths. Track dialogs and approved Linux USB rule setup with ak820_operation. gnome_focus checks window detection. install_gnome_focus installs and enables the bundled extension only with explicit user consent to share titles, app IDs and PIDs of open windows, including background windows, with other apps on the session bus.",
             false,
         ),
         definition::<crate::app::ak820_preferences_api::startup::Request>(
@@ -230,7 +235,7 @@ fn tools() -> Vec<Tool> {
         ),
         definition::<backend::application::Request>(
             "ak820_application",
-            "About this desktop app. With control access, check GitHub for updates or download a newer verified package by offer_id. Track with ak820_operation. No automatic installation, keyboard access or caller-supplied URLs.",
+            "About this desktop app and a local privacy-filtered technical report, optionally by operation_id. With control access, open or close a local key tester (no keystrokes shared), check GitHub for updates or download a newer verified package by offer_id. Track with ak820_operation. No automatic installation, keyboard access or caller-supplied URLs.",
             false,
         ),
         definition::<dto::Devices>(
@@ -366,6 +371,7 @@ mod schema_tests {
             names,
             [
                 "ak820_project",
+                "ak820_annotations",
                 "ak820_keycodes",
                 "ak820_keyboard",
                 "ak820_update",

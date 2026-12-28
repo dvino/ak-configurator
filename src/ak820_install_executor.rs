@@ -553,7 +553,9 @@ mod tests {
     #[test]
     fn complete_readback_checks_protected_bytes_and_short_read() {
         let p = fixture();
-        for offset in [0, 0x27c0, APP_START, 0xc700, APP_END, 65535, 65536] {
+        for offset in [
+            0, 0x27c0, APP_START, 0xc700, 0xd6ff, 0xd700, APP_END, 65535, 65536,
+        ] {
             let mut io = fake(&p);
             if offset == 65536 {
                 io.after.pop();

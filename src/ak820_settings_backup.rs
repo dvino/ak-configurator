@@ -17,7 +17,7 @@ pub const FORMAT_V3: &str = "ak820-settings-backup-3";
 pub const FILES: [(&str, usize); 5] = [
     ("settings.json", 512 * 1024),
     ("before-full-rom.bin", 65536),
-    ("saved-nvm.bin", 0x2800),
+    ("saved-nvm.bin", crate::ak820_storage::SIZE),
     ("read-log.jsonl", 8 * 1024 * 1024),
     (".gitignore", 2),
 ];
@@ -199,7 +199,7 @@ where
     ensure(matches.len() == 1, "Unsupported or ambiguous backup image")?;
     let source = matches[0].clone();
     ensure(
-        source.schema == crate::ak820_typed_storage::SCHEMA,
+        source.schema == crate::ak820_storage::SCHEMA,
         "Unsupported NVM schema",
     )?;
     ensure(
@@ -209,7 +209,7 @@ where
     )?;
     ensure(
         manifest["counts"]
-            == json!({"layers":6,"physical_keys":83,"assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":8192}),
+            == json!({"layers":6,"physical_keys":83,"assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":crate::ak820_storage::MACRO_BYTES}),
         "Backup dimensions differ",
     )?;
     let records = manifest["files"]
@@ -236,10 +236,13 @@ where
     let rom = &files["before-full-rom.bin"];
     let nvm = &files["saved-nvm.bin"];
     ensure(
-        rom.len() == 65536 && nvm.len() == 0x2800,
+        rom.len() == 65536 && nvm.len() == crate::ak820_storage::SIZE,
         "Incomplete ROM/NVM",
     )?;
-    ensure(&rom[0xc700..0xef00] == nvm, "NVM differs from ROM")?;
+    ensure(
+        &rom[crate::ak820_storage::RANGE] == nvm,
+        "NVM differs from ROM",
+    )?;
     let image = crate::ak820_settings_model::profile_image_for_identity(
         crate::app::ak820_profile::ProfileId::Main,
         &source,
@@ -268,16 +271,22 @@ pub(crate) fn versioned_metadata(
     nvm: &[u8],
 ) -> BackupResult<Value> {
     ensure(
-        image == crate::ak820::ImageContract::Beta6,
+        image == crate::ak820::ImageContract::Beta7,
         "Unsupported versioned backup image",
     )?;
-    let raw = nvm.get(0x6a8..0x6c0).ok_or("Incomplete saved QS record")?;
+    ensure(
+        nvm.len() == crate::ak820_storage::SIZE,
+        "Incomplete saved NVM",
+    )?;
+    let raw = nvm
+        .get(crate::ak820_storage::QS)
+        .ok_or("Incomplete saved QS record")?;
     crate::ak820_current::decode_settings(raw)?;
-    let persisted = (raw.starts_with(b"QS")).then_some(3);
+    let persisted = (raw.starts_with(b"QS")).then_some(4);
     Ok(json!({
         "observed_image": {"release": crate::ak820_current::RELEASE, "profile": "main", "byte_identical_alias": null},
         "source_catalog": {"contract_sha256":crate::ak820_current::DEFINITION_SHA256},
-        "qs": {"image_version":3, "record_version":persisted, "leader_default_ms":crate::ak820_current::LEADER_TIMEOUT_MS, "runtime_ids":image.qsid_ids()},
+        "qs": {"image_version":4, "record_version":persisted, "leader_default_ms":crate::ak820_current::LEADER_TIMEOUT_MS, "runtime_ids": &crate::ak820_storage::SETTING_IDS[..crate::ak820_storage::VIAL_COUNT], "ak820_ids":[22,23,24,25]},
         "selected_target": null, "target_qs_version": null, "trusted_receipt": null
     }))
 }
@@ -289,17 +298,20 @@ mod versioned_metadata_tests {
 
     #[test]
     fn only_current_image_describes_a_versioned_archive() {
-        let nvm = vec![0xff; 0x2800];
-        let image = ImageContract::Beta6;
+        let nvm = vec![0xff; crate::ak820_storage::SIZE];
+        let image = ImageContract::Beta7;
         let metadata = versioned_metadata(image, &nvm).unwrap();
         assert_eq!(
             metadata["observed_image"]["release"],
             crate::ak820_current::RELEASE
         );
         assert_eq!(metadata["observed_image"]["profile"], "main");
-        assert_eq!(metadata["qs"]["image_version"], 3);
+        assert_eq!(metadata["qs"]["image_version"], 4);
         assert_eq!(metadata["qs"]["leader_default_ms"], 300);
-        assert_eq!(metadata["qs"]["runtime_ids"], json!(image.qsid_ids()));
+        assert_eq!(
+            metadata["qs"]["runtime_ids"],
+            json!(&image.qsid_ids()[..26])
+        );
         for field in ["selected_target", "target_qs_version", "trusted_receipt"] {
             assert!(metadata[field].is_null());
         }
@@ -318,7 +330,7 @@ mod versioned_metadata_tests {
 
     #[test]
     fn mutations_and_old_envelopes_fail_before_the_trusted_decoder() {
-        let contract = ImageContract::Beta6;
+        let contract = ImageContract::Beta7;
         let row = contract.matrix_profile().unwrap();
         let exact = row.settings_identity.as_ref().unwrap();
         let image = ImageIdentity {
@@ -330,12 +342,12 @@ mod versioned_metadata_tests {
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         files.insert("settings.json".into(), b"{}\n".to_vec());
         files.insert("before-full-rom.bin".into(), vec![0; 65536]);
-        files.insert("saved-nvm.bin".into(), vec![0; 0x2800]);
+        files.insert("saved-nvm.bin".into(), vec![0; crate::ak820_storage::SIZE]);
         files.insert("read-log.jsonl".into(), Vec::new());
         files.insert(".gitignore".into(), b"*\n".to_vec());
         let records: Map<String, Value> =
             files.iter().map(|(k, v)| (k.clone(), record(v))).collect();
-        let manifest = json!({"format":FORMAT_V3,"created_utc":"2026-10-25T09:00:00+00:00","scope":"saved supported settings and exposed RGB values; not all current RAM","device":{"vid":0x320f,"pid":0x505b,"vial_uid":"0470ff9001b915d3"},"definition_sha256":image.definition_sha256,"nvm_schema":image.schema,"source_build_id":image.schema,"source_ihx_sha256":image.ihx_sha256,"code_sha256":image.code_sha256,"counts":{"layers":6,"physical_keys":83,"assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":8192},"files":records,"metadata":versioned_metadata(contract, &files["saved-nvm.bin"]).unwrap()});
+        let manifest = json!({"format":FORMAT_V3,"created_utc":"2026-10-25T09:00:00+00:00","scope":"saved supported settings and exposed RGB values; not all current RAM","device":{"vid":0x320f,"pid":0x505b,"vial_uid":"0470ff9001b915d3"},"definition_sha256":image.definition_sha256,"nvm_schema":image.schema,"source_build_id":image.schema,"source_ihx_sha256":image.ihx_sha256,"code_sha256":image.code_sha256,"counts":{"layers":6,"physical_keys":83,"assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":crate::ak820_storage::MACRO_BYTES},"files":records,"metadata":versioned_metadata(contract, &files["saved-nvm.bin"]).unwrap()});
         let check = |value: &Value| {
             validate_archive(
                 &canonical(value).unwrap(),
@@ -406,15 +418,15 @@ mod versioned_metadata_tests {
         for version in [RecordVersion::V1, RecordVersion::V2] {
             let mut mutated = files.clone();
             let raw = SettingsRecord::defaults(version).unwrap().encode();
-            mutated.get_mut("saved-nvm.bin").unwrap()[0x6a8..0x6c0].copy_from_slice(&raw);
-            mutated.get_mut("before-full-rom.bin").unwrap()[0xcda8..0xcdc0].copy_from_slice(&raw);
+            mutated.get_mut("saved-nvm.bin").unwrap()[0x780..0x798].copy_from_slice(&raw);
+            mutated.get_mut("before-full-rom.bin").unwrap()[0xde80..0xde98].copy_from_slice(&raw);
             let mut legacy = manifest.clone();
             for key in ["saved-nvm.bin", "before-full-rom.bin"] {
                 legacy["files"][key] = record(&mutated[key]);
             }
             assert_eq!(
                 reject_before_read(&legacy, &mutated, std::slice::from_ref(&image)),
-                "Expected AK820 settings version 3"
+                "Invalid settings header, reserved bytes or CRC"
             );
         }
         let mut mutated = files.clone();
@@ -435,24 +447,29 @@ mod versioned_metadata_tests {
     #[test]
     fn persisted_qs_header_is_distinct_from_image_format() {
         use crate::ak820_qs_versioned_offline::{RecordVersion, SettingsRecord};
-        let image = ImageContract::Beta6;
+        let image = ImageContract::Beta7;
         for version in [RecordVersion::V1, RecordVersion::V2, RecordVersion::V3] {
-            let mut nvm = vec![0; 0x2800];
-            let record = if version == RecordVersion::V3 {
-                crate::ak820_current::decode_settings(&[0; 24]).unwrap()
+            let mut nvm = vec![0; crate::ak820_storage::SIZE];
+            let bytes = if version == RecordVersion::V3 {
+                use crate::ak820_qs_versioned_offline::{ImageFormat, ImageVersion};
+                let fmt = ImageFormat::new(ImageVersion::V3, Some(300)).unwrap();
+                SettingsRecord::decode_for_formats(&[0; 24], fmt, fmt)
+                    .unwrap()
+                    .encode()
             } else {
-                SettingsRecord::defaults(version).unwrap()
+                SettingsRecord::defaults(version).unwrap().encode()
             };
-            nvm[0x6a8..0x6c0].copy_from_slice(&record.encode());
-            let metadata = versioned_metadata(image, &nvm);
-            if version == RecordVersion::V3 {
-                assert_eq!(metadata.unwrap()["qs"]["record_version"], 3);
-            } else {
-                assert!(metadata.is_err());
-            }
+            nvm[0x780..0x798].copy_from_slice(&bytes);
+            assert!(versioned_metadata(image, &nvm).is_err());
         }
-        let mut nvm = vec![0; 0x2800];
-        nvm[0x6a8] = 1;
+        let mut nvm = vec![0; crate::ak820_storage::SIZE];
+        let current = crate::ak820_current::decode_settings(&[0; 52]).unwrap();
+        nvm[crate::ak820_storage::QS].copy_from_slice(&current.encode());
+        assert_eq!(
+            versioned_metadata(image, &nvm).unwrap()["qs"]["record_version"],
+            4
+        );
+        nvm[0x780] = 1;
         assert!(versioned_metadata(image, &nvm).is_err());
     }
 }
@@ -475,11 +492,14 @@ pub fn transition_allowed(
     if !trusted(source) || !trusted(target) {
         return false;
     }
-    let known_schema = |schema| matches!(schema, 0x082001..=0x082003);
+    let known_schema = |schema| matches!(schema, 0x082001..=0x082004);
     if !known_schema(source.schema)
         || !known_schema(target.schema)
         || source.definition_sha256 != target.definition_sha256
         || (source.schema == 0x082003 && target.schema != 0x082003)
+        || ((source.schema == crate::ak820_storage::SCHEMA
+            || target.schema == crate::ak820_storage::SCHEMA)
+            && source.schema != target.schema)
     {
         return false;
     }
@@ -613,7 +633,7 @@ mod tests {
     // The decoder rejection proves envelope integrity is never sufficient.
     #[test]
     fn envelope_never_bypasses_trusted_decoder() {
-        let contract = crate::ak820::ImageContract::Beta6;
+        let contract = crate::ak820::ImageContract::Beta7;
         let exact = crate::ak820_current::matrix()
             .settings_identity
             .as_ref()
@@ -627,12 +647,12 @@ mod tests {
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         files.insert("settings.json".into(), b"{}\n".to_vec());
         files.insert("before-full-rom.bin".into(), vec![0; 65536]);
-        files.insert("saved-nvm.bin".into(), vec![0; 0x2800]);
+        files.insert("saved-nvm.bin".into(), vec![0; crate::ak820_storage::SIZE]);
         files.insert("read-log.jsonl".into(), Vec::new());
         files.insert(".gitignore".into(), b"*\n".to_vec());
         let records: Map<String, Value> =
             files.iter().map(|(k, v)| (k.clone(), record(v))).collect();
-        let mut manifest = json!({"format":FORMAT_V3,"metadata":versioned_metadata(contract,&files["saved-nvm.bin"]).unwrap(),"created_utc":"2026-10-25T09:00:00+00:00","scope":"saved supported settings and exposed RGB values; not all current RAM","device":{"vid":0x320f,"pid":0x505b,"vial_uid":"0470ff9001b915d3"},"definition_sha256":image.definition_sha256,"nvm_schema":image.schema,"source_build_id":image.schema,"source_ihx_sha256":image.ihx_sha256,"code_sha256":image.code_sha256,"counts":{"layers":6,"physical_keys":83,"assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":8192},"files":records});
+        let mut manifest = json!({"format":FORMAT_V3,"metadata":versioned_metadata(contract,&files["saved-nvm.bin"]).unwrap(),"created_utc":"2026-10-25T09:00:00+00:00","scope":"saved supported settings and exposed RGB values; not all current RAM","device":{"vid":0x320f,"pid":0x505b,"vial_uid":"0470ff9001b915d3"},"definition_sha256":image.definition_sha256,"nvm_schema":image.schema,"source_build_id":image.schema,"source_ihx_sha256":image.ihx_sha256,"code_sha256":image.code_sha256,"counts":{"layers":6,"physical_keys":83,"assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":crate::ak820_storage::MACRO_BYTES},"files":records});
         let raw = canonical(&manifest).unwrap();
         for field in ["created_utc", "scope"] {
             let mut incomplete = manifest.clone();

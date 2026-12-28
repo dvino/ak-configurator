@@ -12,6 +12,22 @@ pub(crate) struct Inputs {
 }
 
 impl Inputs {
+    pub(super) fn defaults(
+        &self,
+        image: &super::Source,
+        symbols: &crate::ak820_image_pack::Symbols,
+    ) -> Result<Vec<u8>, String> {
+        use crate::{ak820_image_pack as pack, ak820_storage as storage};
+
+        let declared = image.defaults()?;
+        let nvm =
+            pack::update_defaults(&self.ihx, symbols, declared.get(storage::LEADER_TIMEOUT)?)?;
+        if nvm[storage::QS] != declared.encode() {
+            return Err("Linked defaults differ from the release catalog".into());
+        }
+        Ok(nvm)
+    }
+
     pub(super) fn read(offer: &Offer, bytes: &[u8]) -> Result<Self, Issue> {
         Self::verified(&offer.release, &offer.bundle, bytes)
     }
@@ -117,6 +133,41 @@ impl Inputs {
     }
 }
 
+/// A blank QS record uses the installed image's defaults. Freeze those
+/// values in the outgoing payload even if the new image changes them.
+fn transferred_settings(source: &super::Source, rom: &[u8]) -> Result<Vec<u8>, String> {
+    use crate::{ak820_image_pack as pack, ak820_storage as storage};
+    if !source.settings_compatible || rom.len() != 65536 {
+        return Err("Incompatible keyboard settings".into());
+    }
+    let mut nvm = rom[storage::RANGE].to_vec();
+    if crate::ak820_current::blank_settings(&nvm[storage::QS]) {
+        if source.supports_editor() {
+            nvm[storage::QS].copy_from_slice(&super::current_defaults()?[storage::QS]);
+        } else {
+            let code = &rom[pack::APP_START..storage::START];
+            if sha256(code) != source.code {
+                return Err("Installed image differs from the release".into());
+            }
+            let declared = source.defaults()?;
+            let linked =
+                pack::installed_settings_defaults(code, declared.get(storage::LEADER_TIMEOUT)?)?;
+            if &linked != declared {
+                return Err("Installed defaults differ from the release catalog".into());
+            }
+            nvm[storage::QS].copy_from_slice(&declared.encode());
+        }
+    }
+    let rgb = crate::ak820_settings_backup::rgb_wire(&nvm[24..32], false)?;
+    crate::ak820_settings_model::settings_from_nvm_for_contract(
+        &nvm,
+        &rgb,
+        true,
+        Some(crate::ak820::ImageContract::Beta7),
+    )?;
+    Ok(nvm)
+}
+
 impl Offer {
     pub(crate) fn prepare_bytes(
         &self,
@@ -134,31 +185,24 @@ impl Offer {
         }
         pack::verify_update_source(&source, &self.source.code)?;
         let symbols = pack::read_symbols(&inputs.map)?;
-        let defaults = pack::update_defaults(&inputs.ihx, &symbols, self.release.leader_ms)?;
+        let defaults = inputs.defaults(target, &symbols)?;
         let nvm = if self.effect.reset() {
-            &defaults[..]
+            defaults
         } else {
-            // Validate every supported record before promising an exact copy.
-            // A failure cannot be turned into a defaults installation.
-            let nvm = &source[0xc700..0xef00];
-            let rgb = crate::ak820_settings_backup::rgb_wire(&nvm[24..32], false)?;
-            crate::ak820_settings_model::settings_from_nvm_for_contract(
-                nvm,
-                &rgb,
-                true,
-                Some(crate::ak820::ImageContract::Beta6),
-            )?;
-            nvm
+            transferred_settings(&self.source, &source)?
         };
         let payload = pack::pack_update(
             &source,
             &self.source.code,
             &inputs.ihx,
             &symbols,
-            nvm,
+            &nvm,
             &target.code,
         )?;
-        if payload[0xc700 - pack::APP_START..0xef00 - pack::APP_START] != *nvm {
+        if payload[crate::ak820_storage::START - pack::APP_START
+            ..crate::ak820_storage::END - pack::APP_START]
+            != nvm
+        {
             return Err("Unexpected settings in prepared update".into());
         }
         let mut expected = source.clone();
@@ -185,10 +229,46 @@ impl Offer {
             || expected[..pack::APP_START] != images.source()[..pack::APP_START]
             || expected[pack::APP_END..] != images.source()[pack::APP_END..]
             || expected[pack::APP_START..pack::APP_END] != *images.payload()
-            || (!self.effect.reset() && expected[0xc700..0xef00] != images.source()[0xc700..0xef00])
+            || (!self.effect.reset()
+                && expected[crate::ak820_storage::RANGE]
+                    != transferred_settings(&self.source, images.source())?)
         {
             return Err("Unexpected update boundaries or settings".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ak820_storage as storage;
+
+    #[test]
+    fn transfers_require_explicit_records_or_verified_source_defaults() {
+        let current = super::super::Source::current();
+        let mut later = current.clone();
+        later.tag = "v0.6.1".into();
+        later.code = "a".repeat(64);
+        let mut settings = super::super::current_defaults().unwrap().to_vec();
+        settings[3] = 4;
+        settings[5] &= !4;
+        let mut rom = vec![0; 65536];
+        rom[storage::RANGE].copy_from_slice(&settings);
+        for source in [&current, &later] {
+            assert_eq!(transferred_settings(source, &rom).unwrap(), settings);
+            assert!(transferred_settings(source, &rom[..70]).is_err());
+            for offset in [3, storage::QS.start, storage::QS.end - 1] {
+                let mut invalid = rom.clone();
+                invalid[storage::START + offset] ^= 1;
+                assert!(transferred_settings(source, &invalid).is_err());
+            }
+        }
+        for fill in [0, 0xff] {
+            let mut blank = rom.clone();
+            blank[storage::RANGE][storage::QS].fill(fill);
+            assert_eq!(transferred_settings(&current, &blank).unwrap(), settings);
+            assert!(transferred_settings(&later, &blank).is_err());
+        }
     }
 }

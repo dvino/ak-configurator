@@ -1,6 +1,8 @@
 //! Local application preferences exposed to MCP. This never accesses a keyboard.
 #[path = "ak820_preferences_api/startup.rs"]
 pub(crate) mod startup;
+#[path = "ak820_preferences_api/transfer.rs"]
+mod transfer;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -13,6 +15,43 @@ const MAX_SETTINGS_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) enum Request {
     Read {},
     InputLanguage {},
+    /// Save editor preferences and lighting in a new, user-selected .entsettings file.
+    /// Application rules in the local file may include executable paths.
+    Export {
+        revision: String,
+        confirm_file_dialog: bool,
+    },
+    /// Import from a user-selected .entsettings file after saving a local backup.
+    Import {
+        revision: String,
+        confirm_file_dialog: bool,
+    },
+    /// Report whether the current Linux USB access rule is installed.
+    UsbRule {},
+    /// Install the bundled USB rule after explicit approval and OS authorization.
+    InstallUsbRule {
+        revision: String,
+        confirm_usb_rule: bool,
+    },
+    /// Report whether a custom backup folder is configured, without revealing it.
+    BackupFolder {},
+    /// Let the local user choose a backup folder in an OS dialog.
+    ChooseBackupFolder {
+        revision: String,
+        confirm_folder_dialog: bool,
+    },
+    /// Restore the default backup folder.
+    ResetBackupFolder {
+        revision: String,
+    },
+    /// Check the optional GNOME Wayland focus extension without reading any window details into MCP.
+    GnomeFocus {},
+    /// Install and enable the bundled Entropy extension only after user consent.
+    InstallGnomeFocus {
+        revision: String,
+        /// Let session bus clients read titles, app IDs and process IDs for active and background windows.
+        confirm_session_window_details: bool,
+    },
     Set {
         revision: String,
         #[serde(default)]
@@ -118,9 +157,37 @@ pub(crate) enum LegendOrder {
     SecondaryFirst,
 }
 
+impl Request {
+    pub(crate) fn requires_control(&self) -> bool {
+        matches!(
+            self,
+            Self::Set { .. }
+                | Self::Export { .. }
+                | Self::Import { .. }
+                | Self::InstallGnomeFocus { .. }
+                | Self::InstallUsbRule { .. }
+                | Self::ChooseBackupFolder { .. }
+                | Self::ResetBackupFolder { .. }
+        )
+    }
+    pub(crate) fn interactive_stage(&self) -> Option<&'static str> {
+        match self {
+            Self::ChooseBackupFolder { .. } => Some("choosing_backup_folder"),
+            Self::InstallUsbRule { .. } => Some("awaiting_usb_permission"),
+            Self::Export { .. } => Some("exporting_preferences"),
+            Self::Import { .. } => Some("importing_preferences"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Editor {
     mock_data: Option<Vec<u8>>,
+    mock_transfer: Option<Vec<u8>>,
+    mock_backup: Option<Vec<u8>>,
+    mock_gnome_enabled: bool,
+    mock_usb_installed: bool,
 }
 
 impl Editor {
@@ -130,12 +197,122 @@ impl Editor {
         mock: bool,
         control: bool,
     ) -> Result<Value, String> {
-        if matches!(&req, Request::Set { .. }) && !control {
+        self.call_interactive(
+            req,
+            mock,
+            control,
+            &std::sync::atomic::AtomicBool::new(false),
+            &|| Ok(()),
+        )
+    }
+
+    pub(crate) fn call_interactive(
+        &mut self,
+        req: Request,
+        mock: bool,
+        control: bool,
+        cancel: &std::sync::atomic::AtomicBool,
+        begin_commit: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        if req.requires_control() && !control {
             return Err("Changing local preferences requires explicit control".into());
         }
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Operation cancelled".into());
+        }
         match req {
+            Request::Export {
+                revision,
+                confirm_file_dialog,
+            } => self.transfer(
+                transfer::Direction::Export,
+                mock,
+                &revision,
+                confirm_file_dialog,
+                cancel,
+                begin_commit,
+            ),
+            Request::Import {
+                revision,
+                confirm_file_dialog,
+            } => self.transfer(
+                transfer::Direction::Import,
+                mock,
+                &revision,
+                confirm_file_dialog,
+                cancel,
+                begin_commit,
+            ),
+            Request::UsbRule {} => self.usb_rule(mock, false),
+            Request::InstallUsbRule {
+                revision: expected,
+                confirm_usb_rule,
+            } => {
+                if !confirm_usb_rule {
+                    return Err("Confirm USB rule installation first".into());
+                }
+                self.check_revision(mock, &expected)?;
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Operation cancelled".into());
+                }
+                self.usb_rule(mock, true)
+            }
+            Request::BackupFolder {} => self.backup_folder(mock),
+            Request::ResetBackupFolder { revision: expected } => {
+                self.save_backup_folder(mock, &expected, None, cancel, begin_commit)
+            }
+            Request::ChooseBackupFolder {
+                revision: expected,
+                confirm_folder_dialog,
+            } => {
+                if !confirm_folder_dialog {
+                    return Err("Confirm opening the folder dialog first".into());
+                }
+                self.check_revision(mock, &expected)?;
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("Operation cancelled".into());
+                }
+                let selected = if mock {
+                    Some(std::path::PathBuf::from(if cfg!(windows) {
+                        "C:\\synthetic"
+                    } else {
+                        "/synthetic"
+                    }))
+                } else {
+                    transfer::choose_folder(cancel)?
+                };
+                match selected {
+                    Some(path) => {
+                        self.save_backup_folder(mock, &expected, Some(path), cancel, begin_commit)
+                    }
+                    None => {
+                        self.check_revision(mock, &expected)?;
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err("Operation cancelled".into());
+                        }
+                        Ok(json!({"cancelled":true,"synthetic":mock}))
+                    }
+                }
+            }
             Request::Set { .. } => self.transaction(mock, |data| process(data, req)),
             Request::Read {} => self.view(mock, |bytes| Ok(process(bytes, req)?.0)),
+            Request::GnomeFocus {} => self.gnome_focus(mock, false),
+            Request::InstallGnomeFocus {
+                revision: expected,
+                confirm_session_window_details,
+            } => {
+                if !confirm_session_window_details {
+                    return Err("Confirm sharing details of active and background windows on the session bus first".into());
+                }
+                self.view(mock, |bytes| {
+                    process(bytes, Request::Read {})?;
+                    if revision(bytes) != expected {
+                        return Err("Local preferences changed. Read them again".into());
+                    }
+                    Ok(())
+                })?;
+                self.gnome_focus(mock, true)
+            }
             Request::InputLanguage {} => {
                 let settings = self.indicator(mock)?;
                 // Sampling is explicit and returns only the supported language code.
@@ -148,6 +325,107 @@ impl Editor {
                     "enabled":settings.enabled,"mode":settings.mode(language),"synthetic":mock}))
             }
         }
+    }
+
+    fn check_revision(&mut self, mock: bool, expected: &str) -> Result<(), String> {
+        self.view(mock, |bytes| {
+            process(bytes, Request::Read {})?;
+            if revision(bytes) != expected {
+                return Err("Local preferences changed. Read them again".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn usb_rule(&mut self, mock: bool, install: bool) -> Result<Value, String> {
+        if mock {
+            if install {
+                self.mock_usb_installed = true;
+            }
+            return Ok(
+                json!({"supported":true,"installed":self.mock_usb_installed,"synthetic":true}),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if install {
+                super::app_settings_ui::install_usb_rule()
+                    .map_err(|_| "USB rule setup failed or was declined")?;
+            }
+            Ok(
+                json!({"supported":true,"installed":super::app_settings_ui::linux_vial_udev_rules_installed(),"synthetic":false}),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if install {
+                return Err("USB rule setup is available only on Linux".into());
+            }
+            Ok(json!({"supported":false,"installed":false,"synthetic":false}))
+        }
+    }
+
+    fn backup_folder(&mut self, mock: bool) -> Result<Value, String> {
+        self.view(mock, |bytes| {
+            process(bytes, Request::Read {})?;
+            let settings: super::AppSettings = serde_json::from_slice(bytes).map_err(|_| "Invalid local preferences")?;
+            if let Some(path) = &settings.ak820_backup_folder {
+                if !path.is_absolute() { return Err("Invalid backup folder preference".into()); }
+            }
+            Ok(json!({"custom":settings.ak820_backup_folder.is_some(),"revision":revision(bytes),"synthetic":mock}))
+        })
+    }
+
+    fn save_backup_folder(
+        &mut self,
+        mock: bool,
+        expected: &str,
+        path: Option<std::path::PathBuf>,
+        cancel: &std::sync::atomic::AtomicBool,
+        begin_commit: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        if let Some(path) = &path {
+            let text = path.to_str().ok_or("Invalid selected folder")?;
+            if !path.is_absolute() || text.len() > 4096 || text.chars().any(char::is_control) {
+                return Err("Invalid selected folder".into());
+            }
+        }
+        self.transaction(mock, |bytes| {
+            process(bytes, Request::Read {})?;
+            if revision(bytes) != expected { return Err("Local preferences changed. Read them again".into()); }
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) { return Err("Operation cancelled".into()); }
+            let mut raw = crate::ak820_settings_backup::parse_json(bytes).map_err(|_| "Invalid local preferences")?;
+            raw["ak820_backup_folder"] = serde_json::to_value(&path).map_err(|_| "Invalid selected folder")?;
+            let updated = serde_json::to_vec_pretty(&raw).map_err(|_| "Cannot encode preferences")?;
+            process(&updated, Request::Read {})?;
+            begin_commit()?;
+            Ok((json!({"custom":path.is_some(),"revision":revision(&updated),"cancelled":false,"synthetic":mock}), Some(updated)))
+        })
+    }
+
+    fn gnome_focus(&mut self, mock: bool, install: bool) -> Result<Value, String> {
+        let (supported, enabled, active) = if mock {
+            self.mock_gnome_enabled |= install;
+            (true, self.mock_gnome_enabled, self.mock_gnome_enabled)
+        } else {
+            #[cfg(target_os = "linux")]
+            let status = crate::app_discovery::gnome_focus_for_mcp(install)?;
+            #[cfg(not(target_os = "linux"))]
+            let status: Option<(bool, bool)> = None;
+            match status {
+                Some((enabled, active)) => (true, enabled, active),
+                None if install => return Err("GNOME Wayland is required".into()),
+                None => (false, false, false),
+            }
+        };
+        // This is a capability and consent check. No identity, PID, title,
+        // executable or list of windows belongs in the client response.
+        Ok(json!({
+            "supported": supported, "enabled": enabled, "active": active,
+            "restart_required": enabled && !active, "synthetic": mock,
+            "shares_on_session_bus": ["window_titles", "application_ids", "process_ids"],
+            "includes_background_windows": true
+        }))
     }
 
     /// Desktop preferences are atomically replaced. Readers can use a complete
@@ -196,6 +474,9 @@ impl Editor {
             let (response, updated) = f(&data)?;
             if let Some(updated) = updated {
                 write_file(&path, &updated)?;
+                if read_file(&path)? != updated {
+                    return Err("Local preferences did not match after saving".into());
+                }
             }
             Ok(response)
         })
@@ -534,6 +815,84 @@ fn process(data: &[u8], req: Request) -> Result<(Value, Option<Vec<u8>>), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gnome_focus_requires_control_consent_and_the_current_revision() {
+        let mut editor = Editor::default();
+        let data = editor.call(Request::Read {}, true, false).unwrap();
+        let current = data["revision"].as_str().unwrap();
+        let request = |revision: &str, confirm_session_window_details| Request::InstallGnomeFocus {
+            revision: revision.to_owned(),
+            confirm_session_window_details,
+        };
+        assert!(editor.call(request(current, true), true, false).is_err());
+        assert!(editor.call(request(current, false), true, true).is_err());
+        assert!(editor.call(request("old", true), true, true).is_err());
+        let initial = editor.call(Request::GnomeFocus {}, true, false).unwrap();
+        assert_eq!(initial["enabled"], false);
+        assert_eq!(initial["includes_background_windows"], true);
+        assert!(initial.get("title").is_none());
+        let enabled = editor.call(request(current, true), true, true).unwrap();
+        assert_eq!(enabled["active"], true);
+        assert_eq!(
+            editor.call(Request::GnomeFocus {}, true, false).unwrap(),
+            enabled
+        );
+        assert_eq!(editor.call(Request::Read {}, true, false).unwrap(), data);
+    }
+
+    #[test]
+    fn host_operations_require_control_consent_and_current_revision() {
+        use std::sync::atomic::AtomicBool;
+        let mut editor = Editor::default();
+        let revision = editor.call(Request::BackupFolder {}, true, false).unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let install = |revision: &str, confirm_usb_rule| Request::InstallUsbRule {
+            revision: revision.into(),
+            confirm_usb_rule,
+        };
+        assert!(editor.call(install(&revision, true), true, false).is_err());
+        assert!(editor.call(install(&revision, false), true, true).is_err());
+        assert!(editor.call(install("stale", true), true, true).is_err());
+        assert_eq!(
+            editor.call(install(&revision, true), true, true).unwrap()["installed"],
+            true
+        );
+        let choose = |revision: &str, confirm_folder_dialog| Request::ChooseBackupFolder {
+            revision: revision.into(),
+            confirm_folder_dialog,
+        };
+        assert!(editor.call(choose(&revision, true), true, false).is_err());
+        assert!(editor.call(choose(&revision, false), true, true).is_err());
+        assert!(editor.call(choose("stale", true), true, true).is_err());
+        let cancelled = AtomicBool::new(true);
+        assert!(editor
+            .call_interactive(choose(&revision, true), true, true, &cancelled, &|| Ok(()))
+            .is_err());
+        let chosen = editor.call(choose(&revision, true), true, true).unwrap();
+        assert_eq!(chosen["custom"], true);
+        assert!(!chosen.to_string().contains("synthetic/"));
+        assert!(editor
+            .save_backup_folder(true, &revision, None, &AtomicBool::new(false), &|| Ok(()))
+            .is_err());
+        let current = chosen["revision"].as_str().unwrap();
+        assert!(editor
+            .save_backup_folder(true, current, None, &cancelled, &|| Ok(()))
+            .is_err());
+        let reset = editor
+            .call(
+                Request::ResetBackupFolder {
+                    revision: current.into(),
+                },
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(reset["custom"], false);
+        assert!(serde_json::from_str::<Request>(r#"{"action":"choose_backup_folder","revision":"x","confirm_folder_dialog":true,"path":"/tmp"}"#).is_err());
+    }
+
     fn set(revision: String) -> Request {
         Request::Set {
             revision,
@@ -587,6 +946,7 @@ mod tests {
         data["future_setting"] = json!({"kept": true});
         let mut editor = Editor {
             mock_data: Some(serde_json::to_vec(&data).unwrap()),
+            ..Default::default()
         };
         let read = editor.call(Request::Read {}, true, false).unwrap();
         assert_eq!(read["close_to_tray_behavior"], "tray");

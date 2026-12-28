@@ -87,7 +87,7 @@ impl ImageFormat {
     }
 }
 // QSID, offset, width and the minimum, maximum and default for legacy test fixtures.
-// The current defaults are part of the checked-in beta.6 build metadata.
+// The v4 defaults come from the exact beta.7 build metadata.
 const FIELDS: [(u16, usize, usize, u16, u16, u16); 10] = [
     (1, 5, 1, 0, 15, 0),
     (2, 6, 2, 1, 1000, 40),

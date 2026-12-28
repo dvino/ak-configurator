@@ -393,7 +393,7 @@ impl EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         let scene_available = self
             .ak820_demo_profile
-            .is_some_and(|p| p==ak820_profile::ProfileId::Main && crate::ak820::ImageContract::Beta6.volatile_rgb())
+            .is_some_and(|p| p==ak820_profile::ProfileId::Main && crate::ak820::ImageContract::Beta7.volatile_rgb())
             || self.active_rgb_request().is_some_and(|r| r.image.volatile_rgb() && r.generation==self.connection_generation)
             || self.ak820_rgb_scene_running()
             || self.ak820_rgb_scene_owns_hid()

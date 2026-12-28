@@ -1,4 +1,4 @@
-//! Process-local AK820 lighting editor. No device or external input is opened here.
+//! Local AK820 lighting editor. Running-app discovery needs control and explicit consent.
 use crate::ak820_rgb::{Palette, Rgb, LED_COUNT, MAPPING_ID, SLOT_MAP};
 use crate::ak820_rgb_apps::{Look, Rules, Target};
 use crate::ak820_rgb_compositor::{Axis, Effect, Layer, QuietHours, Scene, LED_POINTS};
@@ -6,6 +6,8 @@ use chrono::Timelike;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::hash::BuildHasher;
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +76,24 @@ pub(super) enum Request {
     LoadDesktop {
         revision: u64,
     },
+    LoadApp {
+        revision: u64,
+        index: usize,
+    },
+    SaveApp {
+        revision: u64,
+        index: usize,
+        preferences_revision: String,
+    },
+    DiscoverApps {
+        revision: u64,
+        opt_in: bool,
+    },
+    BindDiscoveredApp {
+        revision: u64,
+        selection: String,
+        preset: Option<Look>,
+    },
     /// Persist the local draft. Both revisions must still match.
     SaveDesktop {
         revision: u64,
@@ -110,6 +130,8 @@ pub(super) enum Request {
     Apps {},
     PreviewApp {
         revision: u64,
+        /// Select an exact saved rule, including apps sharing one executable.
+        index: Option<usize>,
         executable: Option<String>,
         elapsed_ms: u64,
         local_minute: u16,
@@ -173,15 +195,77 @@ pub(super) enum AudioDisplay {
     Bass,
 }
 
+impl Request {
+    pub(super) fn requires_control(&self) -> bool {
+        matches!(
+            self,
+            Self::SaveDesktop { .. }
+                | Self::SaveApp { .. }
+                | Self::DiscoverApps { .. }
+                | Self::BindDiscoveredApp { .. }
+        )
+    }
+    pub(super) fn is_discovery(&self) -> bool {
+        matches!(
+            self,
+            Self::DiscoverApps { .. } | Self::BindDiscoveredApp { .. }
+        )
+    }
+}
+
+struct Selection {
+    token: String,
+    target: Target,
+    revision: u64,
+    expires: Instant,
+}
+type AppOrigin = Option<(usize, String, Target)>;
+
 #[derive(Default)]
 pub(super) struct Editor {
     scene: Scene,
     revision: u64,
     rules: Rules,
-    undo: Vec<(Scene, Rules)>,
-    redo: Vec<(Scene, Rules)>,
+    undo: Vec<(Scene, Rules, AppOrigin)>,
+    redo: Vec<(Scene, Rules, AppOrigin)>,
+    app_origin: AppOrigin,
+    selections: Vec<Selection>,
 }
 impl Editor {
+    fn discover_from(
+        &mut self,
+        revision: u64,
+        apps: Vec<crate::application_layouts::DetectedApplication>,
+    ) -> Result<Value, String> {
+        // Do not merge overlapping platform identities: that could bind an
+        // unrelated application. Omit every member of an ambiguous group.
+        if apps.len() > 256 {
+            return Err("too many running applications".into());
+        }
+        let mut choices = Vec::new();
+        for (i, target) in Target::choices(&apps).iter().enumerate() {
+            if choices.len() == 64 {
+                break;
+            }
+            let token_part = || {
+                std::collections::hash_map::RandomState::new().hash_one((
+                    revision,
+                    i,
+                    Instant::now(),
+                ))
+            };
+            let token = format!("{:016x}{:016x}", token_part(), token_part());
+            let name = target.choice_name();
+            choices.push(json!({"selection":token,"name":name}));
+            self.selections.push(Selection {
+                token,
+                target: target.clone(),
+                revision,
+                expires: Instant::now() + Duration::from_secs(60),
+            });
+        }
+        Ok(json!({"revision":revision,"apps":choices,"expires_in_seconds":60}))
+    }
     fn check(&self, revision: u64) -> Result<(), String> {
         if self.revision != revision {
             return Err("stale lighting revision".into());
@@ -201,8 +285,10 @@ impl Editor {
         self.undo.push((
             std::mem::replace(&mut self.scene, scene),
             self.rules.clone(),
+            self.app_origin.clone(),
         ));
         self.redo.clear();
+        self.selections.clear();
         self.revision = next;
         Ok(json!({"revision": self.revision}))
     }
@@ -216,11 +302,13 @@ impl Editor {
         } else {
             (&mut self.undo, &mut self.redo)
         };
-        let (scene, rules) = source.pop().ok_or("No lighting edit in this direction")?;
+        let (scene, rules, origin) = source.pop().ok_or("No lighting edit in this direction")?;
         destination.push((
             std::mem::replace(&mut self.scene, scene),
             std::mem::replace(&mut self.rules, rules),
+            std::mem::replace(&mut self.app_origin, origin),
         ));
+        self.selections.clear();
         self.revision = next;
         Ok(json!({"revision":next}))
     }
@@ -231,12 +319,26 @@ impl Editor {
         local_minute: u16,
     ) -> Result<[[u8; 3]; LED_COUNT], String> {
         self.check(revision)?;
-        self.scene
-            .render(elapsed_ms, local_minute)
-            .map_err(str::to_owned)
+        if self.app_origin.is_some() {
+            let desktop = self
+                .rules
+                .desktop_scene()
+                .unwrap_or_else(|| Look::Aurora.scene());
+            self.scene.render_capped(
+                elapsed_ms,
+                local_minute,
+                desktop.brightness_at(local_minute),
+            )
+        } else {
+            self.scene.render(elapsed_ms, local_minute)
+        }
+        .map_err(str::to_owned)
     }
     pub(super) fn playback(&self, revision: u64) -> Result<(Scene, Rules), String> {
         self.check(revision)?;
+        if self.app_origin.is_some() {
+            return Err("load the desktop scene before playback".into());
+        }
         self.scene.validate().map_err(str::to_owned)?;
         self.rules.compile().map_err(str::to_owned)?;
         Ok((self.scene.clone(), self.rules.clone()))
@@ -262,6 +364,140 @@ impl Editor {
     ) -> Result<Value, String> {
         use crate::app::ak820_preferences_api::DesktopLighting;
         match request {
+            Request::LoadApp { revision, index } => {
+                self.check(revision)?;
+                let saved = prefs.read_lighting(mock)?;
+                saved.rules.compile()?;
+                let scene = saved
+                    .rules
+                    .entries
+                    .get(index)
+                    .ok_or("unknown application binding")?
+                    .scene()?;
+                let target = saved.rules.entries[index].target.clone();
+                let mut result = self.update(revision, scene)?;
+                self.rules = saved.rules;
+                self.app_origin = Some((index, saved.revision.clone(), target));
+                result["preferences_revision"] = json!(saved.revision);
+                result["index"] = json!(index);
+                Ok(result)
+            }
+            Request::SaveApp {
+                revision,
+                index,
+                preferences_revision,
+            } => {
+                self.check(revision)?;
+                if !control {
+                    return Err("control access required".into());
+                }
+                let (loaded_index, loaded_revision, loaded_target) = self
+                    .app_origin
+                    .as_ref()
+                    .ok_or("load the application scene first")?;
+                if *loaded_index != index || loaded_revision != &preferences_revision {
+                    return Err("application draft does not match the saved revision".into());
+                }
+                let saved = prefs.read_lighting(mock)?;
+                if saved.revision != preferences_revision {
+                    return Err("stale preferences revision".into());
+                }
+                let expected = self
+                    .rules
+                    .entries
+                    .get(index)
+                    .ok_or("unknown application binding")?;
+                let actual = saved
+                    .rules
+                    .entries
+                    .get(index)
+                    .ok_or("unknown application binding")?;
+                if expected.target != actual.target || &actual.target != loaded_target {
+                    return Err("application binding changed".into());
+                }
+                let mut rules = saved.rules;
+                rules.set_scene(index, &self.scene)?;
+                rules.compile()?;
+                let changed = prefs.save_lighting(
+                    mock,
+                    control,
+                    DesktopLighting {
+                        revision: preferences_revision.clone(),
+                        rules: rules.clone(),
+                        music: saved.music,
+                    },
+                )?;
+                // Undo changes a local draft, never the saved file. The
+                // revision we just wrote is also the base for older drafts
+                // of that very same application, until an external change.
+                for (.., origin) in self.undo.iter_mut().chain(self.redo.iter_mut()) {
+                    if origin == &self.app_origin {
+                        if let Some((_, rev, _)) = origin {
+                            *rev = changed.clone();
+                        }
+                    }
+                }
+                self.rules = rules;
+                if let Some(origin) = self.app_origin.as_mut() {
+                    origin.1 = changed.clone();
+                }
+                Ok(
+                    json!({"revision":revision,"preferences_revision":changed,"index":index,"saved":true}),
+                )
+            }
+            Request::DiscoverApps { revision, opt_in } => {
+                self.check(revision)?;
+                if !control || !opt_in {
+                    return Err("control access and explicit discovery opt-in required".into());
+                }
+                self.selections.clear();
+                let apps = if mock {
+                    Vec::new()
+                } else {
+                    crate::app_discovery::lighting_application_choices()?
+                };
+                self.discover_from(revision, apps)
+            }
+            Request::BindDiscoveredApp {
+                revision,
+                selection,
+                preset,
+            } => {
+                self.check(revision)?;
+                if !control {
+                    return Err("control access required".into());
+                }
+                if self.app_origin.is_some() {
+                    return Err("load the desktop scene before editing application rules".into());
+                }
+                if selection.len() != 32 {
+                    return Err("invalid or expired application selection".into());
+                }
+                let target = self
+                    .selections
+                    .iter()
+                    .find(|s| {
+                        s.token == selection && s.revision == revision && Instant::now() < s.expires
+                    })
+                    .map(|s| s.target.clone())
+                    .ok_or("invalid or expired application selection")?;
+                if self
+                    .rules
+                    .entries
+                    .iter()
+                    .any(|entry| entry.target.same(&target))
+                {
+                    return Err("application identity overlaps an existing binding".into());
+                }
+                let mut rules = self.rules.clone();
+                let index = rules.bind(target, preset, &self.scene)?;
+                rules.compile()?;
+                let mut result = self.update(revision, self.scene.clone())?;
+                self.rules = rules;
+                self.selections.clear();
+                result["index"] = json!(index);
+                Ok(result)
+            }
             Request::LoadDesktop { revision } => {
                 self.check(revision)?;
                 let saved = prefs.read_lighting(mock)?;
@@ -271,6 +507,7 @@ impl Editor {
                     .unwrap_or_else(|| Look::Aurora.scene());
                 let mut result = self.update(revision, scene)?;
                 self.rules = saved.rules;
+                self.app_origin = None;
                 result["preferences_revision"] = json!(saved.revision);
                 result["music"] = json!(saved.music);
                 result["app_count"] = json!(self.rules.entries.len());
@@ -282,6 +519,9 @@ impl Editor {
                 music,
             } => {
                 self.check(revision)?;
+                if self.app_origin.is_some() {
+                    return Err("load the desktop scene first".into());
+                }
                 let mut rules = self.rules.clone();
                 rules.desktop = Some(self.scene.encode_preset()?);
                 let changed = prefs.save_lighting(
@@ -301,9 +541,12 @@ impl Editor {
 
     pub(super) fn call(&mut self, request: Request) -> Result<Value, String> {
         match request {
-            Request::SaveDesktop { .. } | Request::LoadDesktop { .. } => {
-                Err("Local preferences are unavailable".into())
-            }
+            Request::SaveDesktop { .. }
+            | Request::LoadDesktop { .. }
+            | Request::LoadApp { .. }
+            | Request::SaveApp { .. }
+            | Request::DiscoverApps { .. }
+            | Request::BindDiscoveredApp { .. } => Err("Local preferences are unavailable".into()),
             Request::Undo { revision } => self.history(revision, false),
             Request::Redo { revision } => self.history(revision, true),
             Request::BuiltinEffects {} => {
@@ -340,7 +583,13 @@ impl Editor {
                 preset,
             } => {
                 self.check(revision)?;
+                if self.app_origin.is_some() {
+                    return Err("load the desktop scene before editing application rules".into());
+                }
                 let mut next = self.rules.clone();
+                if executable.contains(['/', '\\']) {
+                    return Err("use the application name without a path".into());
+                }
                 let index = next.bind(Target::named(&executable)?, preset, &self.scene)?;
                 next.compile()?;
                 let mut result = self.update(revision, self.scene.clone())?;
@@ -350,6 +599,9 @@ impl Editor {
             }
             Request::UnbindApp { revision, index } => {
                 self.check(revision)?;
+                if self.app_origin.is_some() {
+                    return Err("load the desktop scene before editing application rules".into());
+                }
                 let mut next = self.rules.clone();
                 next.remove(index)?;
                 let result = self.update(revision, self.scene.clone())?;
@@ -363,20 +615,32 @@ impl Editor {
                     .iter()
                     .enumerate()
                     .map(|(index, entry)| {
-                        json!({
-                            "index":index,"executable":entry.target.executable,"preset":entry.look
-                        })
+                        let mut item = json!({
+                            "index":index,"executable":entry.target.short_name(),"preset":entry.look
+                        });
+                        let name = entry.target.choice_name();
+                        if name != entry.target.short_name() {
+                            item["name"] = json!(name);
+                        }
+                        item
                     })
                     .collect();
                 Ok(json!({"revision":self.revision,"apps":entries}))
             }
             Request::PreviewApp {
                 revision,
+                index,
                 executable,
                 elapsed_ms,
                 local_minute,
             } => {
                 self.check(revision)?;
+                if index.is_some() && executable.is_some() {
+                    return Err("select either a rule index or an executable".into());
+                }
+                if index.is_some_and(|i| i >= self.rules.entries.len()) {
+                    return Err("unknown application binding".into());
+                }
                 let rules = self.rules.compile()?;
                 let simulated = executable
                     .map(|name| {
@@ -388,15 +652,28 @@ impl Editor {
                         })
                     })
                     .transpose()?;
-                let index = rules.resolve(simulated.as_ref());
-                let colors = rules.frame(&self.scene, index, elapsed_ms, local_minute)?;
+                let index = index.or_else(|| rules.resolve(simulated.as_ref()));
+                let colors = if let Some((editing, _, _)) = &self.app_origin {
+                    if index == Some(*editing) {
+                        self.frame_at(revision, elapsed_ms, local_minute)?
+                    } else {
+                        let desktop = self
+                            .rules
+                            .desktop_scene()
+                            .unwrap_or_else(|| Look::Aurora.scene());
+                        rules.frame(&desktop, index, elapsed_ms, local_minute)?
+                    }
+                } else {
+                    rules.frame(&self.scene, index, elapsed_ms, local_minute)?
+                };
                 Ok(json!({"revision":revision,"active":index,"colors":colors.to_vec()}))
             }
             Request::Read {} | Request::Export {} => {
                 let preset = self.scene.encode_preset().map_err(str::to_owned)?;
                 let value: Value = serde_json::from_str(&preset).map_err(|e| e.to_string())?;
                 Ok(
-                    json!({"revision": self.revision, "preset": value,"can_undo":!self.undo.is_empty(),"can_redo":!self.redo.is_empty()}),
+                    json!({"revision": self.revision, "preset": value,"can_undo":!self.undo.is_empty(),"can_redo":!self.redo.is_empty(),
+                        "editing_app":self.app_origin.as_ref().map(|(index,_,_)|index)}),
                 )
             }
             Request::ExportPalette {} => {
@@ -540,6 +817,228 @@ mod tests {
     use super::*;
     fn request(value: Value) -> Request {
         serde_json::from_value(value).unwrap()
+    }
+    #[test]
+    fn selections_are_private_expiring_and_revision_checked() {
+        use crate::application_layouts::DetectedApplication;
+        let mut editor = Editor::default();
+        let app = DetectedApplication {
+            executable: "/private/path/editor".into(),
+            window_title: "secret title".into(),
+            ..Default::default()
+        };
+        let result = editor.discover_from(0, vec![app.clone(), app]).unwrap();
+        let text = result.to_string();
+        assert!(!text.contains("private") && !text.contains("secret"));
+        assert_eq!(result["apps"].as_array().unwrap().len(), 1);
+        assert_eq!(result["apps"][0]["name"], "editor");
+        assert_eq!(editor.selections[0].revision, 0);
+        editor.selections[0].expires = Instant::now();
+        assert!(Instant::now() >= editor.selections[0].expires);
+        assert!(
+            request(json!({"action":"discover_apps","revision":0,"opt_in":true}))
+                .requires_control()
+        );
+        assert!(
+            request(json!({"action":"discover_apps","revision":0,"opt_in":true})).is_discovery()
+        );
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn distinct_app_ids_on_one_runtime_can_be_bound_and_previewed_independently() {
+        use crate::application_layouts::DetectedApplication;
+        let mut editor = Editor::default();
+        let mut prefs = crate::app::ak820_preferences_api::Editor::default();
+        let apps: Vec<_> = ["org.test.Writer", "org.test.Editor"]
+            .into_iter()
+            .map(|class| DetectedApplication {
+                executable: "/private/path/electron".into(),
+                display_name: "secret display".into(),
+                window_title: "secret title".into(),
+                identities: vec!["electron".into(), class.into()],
+            })
+            .collect();
+        for (i, preset) in ["game", "sunset"].into_iter().enumerate() {
+            let discovery = editor.discover_from(i as u64, apps.clone()).unwrap();
+            let items = discovery["apps"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            assert_ne!(items[0]["name"], items[1]["name"]);
+            assert!(!discovery.to_string().contains("private"));
+            assert!(!discovery.to_string().contains("secret"));
+            let bind = request(json!({"action":"bind_discovered_app","revision":i,
+                "selection":items[i]["selection"],"preset":preset}));
+            let result = editor
+                .with_preferences(bind, &mut prefs, true, true)
+                .unwrap();
+            assert_eq!(result["index"], i);
+        }
+        let rules = editor.call(request(json!({"action":"apps"}))).unwrap();
+        assert_ne!(rules["apps"][0]["name"], rules["apps"][1]["name"]);
+        assert!(!rules.to_string().contains("private"));
+        assert!(!rules.to_string().contains("secret"));
+        let preview = |index: usize| {
+            json!({"action":"preview_app","revision":2,
+            "index":index,"elapsed_ms":500,"local_minute":60})
+        };
+        let playback = editor.rules.compile().unwrap();
+        for (i, app) in apps.iter().enumerate() {
+            let result = editor.call(request(preview(i))).unwrap();
+            assert_eq!(result["active"], i);
+            assert_eq!(playback.resolve(Some(app)), Some(i));
+        }
+        let mut ambiguous = preview(0);
+        ambiguous["executable"] = json!("electron");
+        assert!(editor.call(request(ambiguous)).is_err());
+        assert!(editor.call(request(preview(2))).is_err());
+    }
+
+    #[test]
+    fn discovery_requires_opt_in_and_selection_cannot_be_reused() {
+        use crate::application_layouts::DetectedApplication;
+        let mut editor = Editor::default();
+        let mut prefs = crate::app::ak820_preferences_api::Editor::default();
+        let discover = || request(json!({"action":"discover_apps","revision":0,"opt_in":true}));
+        assert!(editor
+            .with_preferences(discover(), &mut prefs, true, false)
+            .is_err());
+        assert!(editor
+            .with_preferences(
+                request(json!({"action":"discover_apps","revision":0,"opt_in":false})),
+                &mut prefs,
+                true,
+                true
+            )
+            .is_err());
+        assert_eq!(
+            editor
+                .with_preferences(discover(), &mut prefs, true, true)
+                .unwrap()["apps"],
+            json!([])
+        );
+        let result = editor
+            .discover_from(
+                0,
+                vec![DetectedApplication {
+                    executable: "editor".into(),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        let token = result["apps"][0]["selection"].as_str().unwrap();
+        let bind = || {
+            request(
+                json!({"action":"bind_discovered_app","revision":0,"selection":token,"preset":"game"}),
+            )
+        };
+        assert!(editor
+            .with_preferences(bind(), &mut prefs, true, false)
+            .is_err());
+        assert!(editor
+            .with_preferences(bind(), &mut prefs, true, true)
+            .is_ok());
+        assert!(editor
+            .with_preferences(bind(), &mut prefs, true, true)
+            .is_err());
+    }
+    #[test]
+    fn per_app_scene_update_preserves_identity_and_desktop() {
+        let mut rules = Rules::default();
+        let desktop = Look::Aurora.scene();
+        rules.desktop = Some(desktop.encode_preset().unwrap());
+        rules
+            .bind(Target::named("editor").unwrap(), Some(Look::Game), &desktop)
+            .unwrap();
+        rules
+            .bind(
+                Target::named("browser").unwrap(),
+                Some(Look::Tide),
+                &desktop,
+            )
+            .unwrap();
+        let before = rules.clone();
+        let scene = Look::Sunset.scene();
+        rules.set_scene(0, &scene).unwrap();
+        assert_eq!(rules.entries[0].target, before.entries[0].target);
+        assert_eq!(rules.entries[1], before.entries[1]);
+        assert_eq!(rules.desktop_scene(), Some(desktop));
+        assert_eq!(rules.entries[0].scene().unwrap(), scene);
+        assert!(rules.set_scene(2, &scene).is_err());
+    }
+    #[test]
+    fn app_draft_save_checks_revisions_and_retains_history() {
+        let mut editor = Editor::default();
+        let mut prefs = crate::app::ak820_preferences_api::Editor::default();
+        let loaded = editor
+            .with_preferences(
+                request(json!({"action":"load_desktop","revision":0})),
+                &mut prefs,
+                true,
+                true,
+            )
+            .unwrap();
+        editor
+            .call(request(
+                json!({"action":"bind_app","revision":1,"executable":"editor","preset":"game"}),
+            ))
+            .unwrap();
+        let saved = editor.with_preferences(request(json!({"action":"save_desktop","revision":2,"preferences_revision":loaded["preferences_revision"],"music":null})), &mut prefs, true, true).unwrap();
+        let desktop = prefs.read_lighting(true).unwrap().rules.desktop;
+        let app = editor
+            .with_preferences(
+                request(json!({"action":"load_app","revision":2,"index":0})),
+                &mut prefs,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(app["preferences_revision"], saved["preferences_revision"]);
+        let original = editor.rules.desktop.clone();
+        let mut night = Look::Aurora.scene();
+        night.quiet_hours = Some(crate::ak820_rgb_compositor::QuietHours {
+            start_minute: 1320,
+            end_minute: 360,
+            brightness: 3,
+        });
+        editor.rules.desktop = Some(night.encode_preset().unwrap());
+        let playback = editor.rules.compile().unwrap();
+        let expected = playback.frame(&night, Some(0), 750, 30).unwrap();
+        assert_ne!(expected, editor.scene.render(750, 30).unwrap());
+        for command in [
+            json!({"action":"preview_app","index":0,"revision":3,"elapsed_ms":750,"local_minute":30}),
+            json!({"action":"preview","revision":3,"elapsed_ms":750,"local_minute":30}),
+        ] {
+            let result = editor.call(request(command)).unwrap();
+            assert_eq!(result["colors"], json!(expected.to_vec()));
+        }
+        editor.rules.desktop = original;
+        editor
+            .call(request(
+                json!({"action":"set_brightness","revision":3,"brightness":20}),
+            ))
+            .unwrap();
+        let save = || {
+            request(
+                json!({"action":"save_app","revision":4,"index":0,"preferences_revision":app["preferences_revision"]}),
+            )
+        };
+        assert!(editor
+            .with_preferences(save(), &mut prefs, true, false)
+            .is_err());
+        editor
+            .with_preferences(save(), &mut prefs, true, true)
+            .unwrap();
+        assert!(editor
+            .with_preferences(save(), &mut prefs, true, true)
+            .is_err());
+        let rules = prefs.read_lighting(true).unwrap().rules;
+        assert_eq!(rules.desktop, desktop);
+        assert_eq!(rules.entries[0].scene().unwrap().base.brightness, 20);
+        editor
+            .call(request(json!({"action":"undo","revision":4})))
+            .unwrap();
+        editor
+            .call(request(json!({"action":"redo","revision":5})))
+            .unwrap();
     }
     #[test]
     fn closed_schema_and_bounds() {

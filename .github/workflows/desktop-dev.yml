@@ -111,7 +111,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Verify the single AK820 candidate (offline)
-        run: python .github/scripts/test_beta6_contract.py
+        run: python .github/scripts/test_beta7_contract.py
 
       - name: Test audio dependency setup (offline)
         shell: bash
@@ -145,10 +145,12 @@ jobs:
             libxkbcommon-x11-0 \
             libgl1-mesa-dev \
             xvfb \
+            weston \
             x11-utils \
             x11-xkb-utils \
             xdotool \
             dbus-x11 \
+            python3-gi \
             zenity
 
       - name: Check out pinned Windows audio build tools
@@ -262,6 +264,7 @@ jobs:
         shell: bash
         run: |
           python scripts/test_mcp_desktop.py --binary "${{ matrix.binary }}"
+          /usr/bin/python3 -B scripts/test_ak820_preferences_portal.py --binary "${{ matrix.binary }}"
           runner="$(cargo test --locked --features mcp-mock --bin ak-configurator --no-run --message-format=json | python -c '
           import json, sys
           (binary,) = [row["executable"] for row in map(json.loads, sys.stdin)
@@ -270,6 +273,11 @@ jobs:
           python scripts/test_ak820_layout_dbus.py --runner "$runner"
           bash scripts/test_ak820_lighting_x11.sh "$runner" "${{ matrix.binary }}"
           python scripts/test_ak820_lighting_pulse.py --runner "$runner" --binary target/audio-helper/cava
+
+      - name: Verify native Wayland windows and layout sockets (Linux)
+        if: startsWith(matrix.platform, 'linux-')
+        timeout-minutes: 3
+        run: python scripts/test_ak820_wayland.py --binary "${{ matrix.binary }}"
 
       - name: Execute native GUI runtime smoke under Xvfb (Linux)
         id: runtime_smoke_linux

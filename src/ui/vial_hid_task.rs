@@ -505,6 +505,7 @@ fn battery_refresh_delay(battery: Option<crate::hid::BatteryHalves>) -> std::tim
 #[derive(Clone)]
 pub(super) enum VialHidOperation {
     Ak820RgbWrite(Ak820RgbWrite),
+    Ak820Table(super::ak820_dynamic_write::Write),
     Ak820BackupCapture {
         request_id: u64,
     },
@@ -665,7 +666,7 @@ trait UnlockIo {
 #[cfg(not(target_arch = "wasm32"))]
 impl UnlockIo for &crate::hid::HidDevice {
     fn is_ak820(&self) -> bool {
-        self.ak820_image() == Some(crate::ak820::ImageContract::Beta6)
+        self.ak820_image() == Some(crate::ak820::ImageContract::Beta7)
     }
     fn stop_owned_wait(&mut self, reason: UnlockResult) -> anyhow::Result<UnlockResult> {
         if !self.is_ak820() {
@@ -968,6 +969,7 @@ impl VialHidOperation {
 enum VialHidOutcome {
     UnlockSession(UnlockResult),
     Ak820RgbWritten,
+    Ak820TableWritten,
     Ak820BackupCaptured(crate::ak820_backup_capture::CapturedBackup),
     Ak820Restored(super::ak820_restore_request::RestoreCompleted),
     Ak820RestoreCancelled {
@@ -1101,6 +1103,10 @@ fn run_vial_hid_operation_with_progress(
             &status,
         )
         .map(VialHidOutcome::UnlockSession),
+        VialHidOperation::Ak820Table(edit) => {
+            edit.run(hid, cancel)?;
+            Ok(VialHidOutcome::Ak820TableWritten)
+        }
         VialHidOperation::Ak820RgbWrite(request) => {
             let hid = hid.require_vial()?;
             anyhow::ensure!(
@@ -1199,7 +1205,7 @@ fn run_vial_hid_operation_with_progress(
             })
         }
         VialHidOperation::Lock => {
-            if hid.ak820_image() == Some(crate::ak820::ImageContract::Beta6) {
+            if hid.ak820_image() == Some(crate::ak820::ImageContract::Beta7) {
                 hid.require_vial()?.ak820_lock_verified()?;
             } else {
                 hid.lock()?;
@@ -1570,6 +1576,7 @@ impl EntropyApp {
             && !self.pending_layout_undo
             && !self.combo_dirty
             && !self.key_override_dirty
+            && !self.ak820_tables_pending()
             && !self.keycode_picker.macros_dirty
             && !self.import_pending()
             && self.pending_file_dialog.is_none()
@@ -1768,6 +1775,7 @@ impl EntropyApp {
         if matches!(
             operation,
             VialHidOperation::Ak820RgbWrite(_) | VialHidOperation::UnlockSession(_)
+                | VialHidOperation::Ak820Table(_)
         ) && !self.validate_selected_hid_owner()
         {
             return VialHidTaskStart::NoDevice;
@@ -2212,6 +2220,12 @@ impl EntropyApp {
             });
         self.vial_hid_task = None;
         if result.generation != self.connection_generation || !target_matches {
+            if matches!(result.operation, VialHidOperation::Ak820Table(_))
+                && result.generation == self.connection_generation
+            {
+                self.retire_unconfirmed_hid_loan(result.hid_device.as_ref());
+                self.discard_unconfirmed_tables();
+            }
             if matches!(result.operation, VialHidOperation::Lock) {
                 if let Some(retirement) = result.hid_device.as_ref().and_then(|hid| hid.retirement_handle()) {
                     retirement.retire();
@@ -2233,6 +2247,19 @@ impl EntropyApp {
             return;
         }
 
+        if matches!(result.operation, VialHidOperation::Ak820Table(_))
+            && (!self.ak820_table_owner_current()
+                || result.hid_device.as_ref().is_some_and(|hid| {
+                    hid.ak820_image() != Some(crate::ak820::ImageContract::Beta7)
+                        || !self
+                            .current_connection_view()
+                            .is_some_and(|v| hid.is_bound_to(&v.device))
+                }))
+        {
+            self.retire_unconfirmed_hid_loan(result.hid_device.as_ref());
+            self.discard_unconfirmed_tables();
+            return;
+        }
         if let VialHidOperation::Ak820RgbWrite(request) = &result.operation {
             let returned_image_matches = result
                 .hid_device
@@ -2379,6 +2406,11 @@ impl EntropyApp {
                 self.finish_vial_unlock_poll(true, false, 0)
             }
             Ok(VialHidOutcome::UnlockSession(_)) => unreachable!("unconfirmed result handled above"),
+            Ok(VialHidOutcome::Ak820TableWritten) => {
+                if let VialHidOperation::Ak820Table(edit) = result.operation {
+                    self.confirm_ak820_table(edit);
+                }
+            }
             Ok(VialHidOutcome::Ak820RgbWritten) => {
                 if let VialHidOperation::Ak820RgbWrite(request) = result.operation {
                     log::debug!("RGB request {} completed", request.request_id);
@@ -2933,6 +2965,13 @@ impl EntropyApp {
         error: String,
         disconnected: bool,
     ) {
+        if matches!(operation, VialHidOperation::Ak820Table(_)) {
+            self.discard_unconfirmed_tables();
+            if disconnected {
+                self.clear_connected_keyboard_state(self.status_msg.clone());
+            }
+            return;
+        }
         if let VialHidOperation::Ak820RgbWrite(request) = &operation {
             self.rgb_draft = None;
             self.rgb_uncertain = Some(request.generation);
@@ -3091,6 +3130,7 @@ impl EntropyApp {
             VialHidOperation::Ak820BackupCapture { .. } | VialHidOperation::Ak820Restore { .. } => {
                 unreachable!("backup operation handled above")
             }
+            VialHidOperation::Ak820Table(_) => unreachable!("table edit handled above"),
             VialHidOperation::Ak820RgbWrite(_) => {
                 self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
                     "Изменение RGB остановлено. Прочитайте настройки снова."
@@ -3248,7 +3288,8 @@ mod repeat_lifecycle_tests {
     #[test]
     fn rgb_delayed_worker_coalesces_and_quit_discards_draft() {
         let (mut app, ctx, _) = app();
-        let (hid, recorder) = crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        let (hid, recorder) =
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         let image = hid.ak820_image().unwrap();
         app.hid_device = Some(hid.into());
         let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
@@ -4984,12 +5025,12 @@ mod tests {
     }
 
     #[test]
-    fn beta6_lock_ack_needs_a_locked_readback_before_the_owner_returns() {
+    fn beta7_lock_ack_needs_a_locked_readback_before_the_owner_returns() {
         for case in ["locked", "unlocked", "waiting", "timeout"] {
             let ctx = egui::Context::default();
             let mut app = EntropyApp::new_inert_for_test();
             let (hid, log) =
-                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
             let d = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
             log.bind_device(d.clone());
             app.device_manager.replace_devices(vec![d]);
@@ -5027,7 +5068,7 @@ mod tests {
     }
 
     #[test]
-    fn beta6_unlock_stops_a_healthy_wait_but_does_not_repeat_a_failed_packet() {
+    fn beta7_unlock_stops_a_healthy_wait_but_does_not_repeat_a_failed_packet() {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct Stop<'a>(&'a AtomicBool, &'static str, Duration, std::sync::Arc<AtomicBool>);
         impl UnlockClock for Stop<'_> {
@@ -5063,7 +5104,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut app = EntropyApp::new_inert_for_test();
             let (hid, log) =
-                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
             let d = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
             log.bind_device(d.clone());
             app.device_manager.replace_devices(vec![d]);
@@ -6038,7 +6079,7 @@ mod ak820_backup_task_tests {
 
     fn ready_app() -> EntropyApp {
         let mut app = EntropyApp::new_inert_for_test();
-        let image = crate::ak820::ImageContract::Beta6;
+        let image = crate::ak820::ImageContract::Beta7;
         let (hid, recorder) = crate::hid::HidDevice::test_loaded_ak820_image(image);
         let device = crate::device::Device {
             name: "AK820".into(),

@@ -611,7 +611,7 @@ fn inspect_loaded_bytes(
     let ihx = text_field("source_ihx_sha256")?;
     let code = text_field("code_sha256")?;
     let definition = text_field("definition_sha256")?;
-    if schema != crate::ak820_typed_storage::SCHEMA || format != FORMAT_V3 {
+    if schema != crate::ak820_storage::SCHEMA || format != FORMAT_V3 {
         return Err(E::Version);
     }
     let identity = ImageIdentity {
@@ -762,8 +762,11 @@ fn make_manifest(profile: ProfileId, files: &BTreeMap<String, Vec<u8>>) -> Backu
     let parsed =
         crate::ak820::parse_manifest(rom.get(0xef80..0xefc0).ok_or("Incomplete capture ROM")?)
             .map_err(|_| "Invalid capture manifest")?;
-    let image = crate::ak820::contract_for_hash(parsed.schema, &sha256(&rom[0x2800..0xc700]))
-        .ok_or("Unknown exact capture image")?;
+    let image = crate::ak820::contract_for_hash(
+        parsed.schema,
+        &sha256(&rom[0x2800..crate::ak820_storage::START]),
+    )
+    .ok_or("Unknown exact capture image")?;
     if !image.backup_authorized() {
         return Err("Backup is unavailable for this image".into());
     }
@@ -796,7 +799,7 @@ fn make_manifest(profile: ProfileId, files: &BTreeMap<String, Vec<u8>>) -> Backu
         "source_ihx_sha256": identity.ihx_sha256,
         "code_sha256": identity.code_sha256,
         "counts": {"layers": 6, "physical_keys": 83, "assignments": 498,
-            "encoder_assignments": 12, "macros": 16, "macro_capacity": 8192},
+            "encoder_assignments": 12, "macros": 16, "macro_capacity": crate::ak820_storage::MACRO_BYTES},
         "scope": "saved supported settings and exposed RGB values; not all current RAM",
         "files": records,
     });
@@ -915,21 +918,21 @@ fn mcp_backup_private_container_rejects_unknown_and_duplicate_schema() {
 
 #[cfg(all(test, feature = "mcp"))]
 #[test]
-#[ignore = "requires the isolated, synthetic beta.6 ROM model in AK820_BETA6_MODEL_ROM"]
+#[ignore = "requires the isolated, synthetic beta.7 ROM model in AK820_BETA7_MODEL_ROM"]
 fn private_current_model_roundtrips_native_and_mcp_archives() {
     use crate::ak820::ImageContract;
     use crate::ak820_backup_capture::CapturedBackup;
     use crate::ak820_installer::{classify_snapshot, SnapshotKind};
-    let path = std::env::var_os("AK820_BETA6_MODEL_ROM").expect("private model path required");
+    let path = std::env::var_os("AK820_BETA7_MODEL_ROM").expect("private model path required");
     let rom = std::fs::read(path).expect("cannot read isolated ROM model");
     assert_eq!(rom.len(), 65536);
     assert_eq!(
         classify_snapshot(&rom).unwrap(),
-        SnapshotKind::Project(ImageContract::Beta6)
+        SnapshotKind::Project(ImageContract::Beta7)
     );
     let capture = CapturedBackup::from_rom(ProfileId::Main, rom.clone(), true)
-        .expect("exact beta.6 model must decode offline");
-    assert_eq!(capture.image(), ImageContract::Beta6);
+        .expect("exact beta.7 model must decode offline");
+    assert_eq!(capture.image(), ImageContract::Beta7);
     assert_eq!(
         capture.identity().definition_sha256,
         crate::ak820_current::matrix()
@@ -938,7 +941,7 @@ fn private_current_model_roundtrips_native_and_mcp_archives() {
             .unwrap()
             .definition_sha256
     );
-    assert!(capture.nvm() == &rom[0xc700..0xef00]);
+    assert!(capture.nvm() == &rom[crate::ak820_storage::RANGE]);
     assert!(capture.image().backup_authorized());
     let archive = validate_captured(&capture).unwrap();
     let (payload, exported) = encode_private_capture(&capture).unwrap();
@@ -977,7 +980,7 @@ fn private_current_model_roundtrips_native_and_mcp_archives() {
         0x27c1,
         0x2800,
         0x6800,
-        0xc700 + 0x6a8 + 2,
+        crate::ak820_storage::START + crate::ak820_storage::QS.start + 2,
         0xef42,
         0xef80,
         0xef90,
@@ -1014,7 +1017,7 @@ pub(crate) fn publish_install_snapshot(
 /// Keep every interrupted byte without labelling the result as a usable
 /// settings archive. It cannot provide any OEM recovery provenance.
 pub(crate) fn publish_interrupted_macros(path: &Path, rom: &[u8]) -> BackupResult<()> {
-    if rom.len() != 65536 || rom[0xcef0] != 1 {
+    if rom.len() != 65536 || rom[crate::ak820_storage::START + 0x7f0] != 1 {
         return Err("Missing interrupted macro upload".into());
     }
     publish_memory_snapshot(path, rom, None, MACRO_COPY)?;
@@ -1245,7 +1248,7 @@ mod inspection_tests {
     #[test]
     fn ak820_backup_inspection_legacy_denials_are_bounded() {
         use crate::ak820::ImageContract;
-        let identity = ImageContract::Beta6
+        let identity = ImageContract::Beta7
             .matrix_profile()
             .unwrap()
             .settings_identity
@@ -1254,7 +1257,10 @@ mod inspection_tests {
         let mut files = BTreeMap::new();
         files.insert("settings.json".to_owned(), b"{}\n".to_vec());
         files.insert("before-full-rom.bin".to_owned(), vec![0; 65536]);
-        files.insert("saved-nvm.bin".to_owned(), vec![0; 0x2800]);
+        files.insert(
+            "saved-nvm.bin".to_owned(),
+            vec![0; crate::ak820_storage::SIZE],
+        );
         files.insert("read-log.jsonl".to_owned(), Vec::new());
         files.insert(".gitignore".to_owned(), b"*\n".to_vec());
         let records: serde_json::Map<String, Value> = files
@@ -1267,7 +1273,7 @@ mod inspection_tests {
             "definition_sha256":identity.definition_sha256,"nvm_schema":identity.nvm_schema,
             "source_build_id":identity.nvm_schema,"source_ihx_sha256":identity.ihx_sha256,
             "code_sha256":identity.code_sha256,"counts":{"layers":6,"physical_keys":83,
-            "assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":8192},"files":records});
+            "assignments":498,"encoder_assignments":12,"macros":16,"macro_capacity":crate::ak820_storage::MACRO_BYTES},"files":records});
         let dir = tempfile::tempdir().unwrap();
         // The reader rejects symlink ancestors. Resolve the owned fixture path
         // so platforms with a symlinked temporary root exercise manifest checks.
@@ -1301,7 +1307,10 @@ mod inspection_tests {
         changed["code_sha256"] = json!(beta5.code_sha256);
         changed["definition_sha256"] = json!(beta5.definition_sha256);
         changed["nvm_schema"] = json!(beta5.nvm_schema);
-        check(&canonical(&changed).unwrap(), BackupInspectionError::Image);
+        check(
+            &canonical(&changed).unwrap(),
+            BackupInspectionError::Version,
+        );
         for (field, value) in [
             ("format", json!("ak820-settings-backup-99")),
             ("format", json!(crate::ak820_settings_backup::FORMAT)),

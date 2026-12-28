@@ -10,9 +10,9 @@
 
 This document sets requirements for AK Configurator, maintained in the separate `dvino/ak-configurator` repository. It reuses Entropy, whose pinned upstream source is [48c109128f7111664247f1164543fd379718fee3](https://github.com/ergohaven/entropy/tree/48c109128f7111664247f1164543fd379718fee3). AK820 firmware remains in `dvino/ak820`. It does not confirm that these features have been implemented or authorize operations on a physical keyboard. Current source files, built artifacts, and installed firmware are checked separately.
 
-The native desktop configurator is the first milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
+The native desktop configurator is the first milestone. No browser client is implemented in this milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
 
-The reference editor targets the single [beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) image. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
+The reference editor targets the single wired AK820 `main` image from beta.7, with all 17 modules. The ten exact beta.5 images and the beta.6 `main` image are update sources only. A source-to-target settings transfer is allowed only for an explicitly checked pair; absence of a transfer pair does not by itself block an otherwise approved update. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
 
 ## 1. Goal and scope
 
@@ -24,7 +24,7 @@ The reference editor targets the single [beta.6 release](https://github.com/dvin
 
 **Acceptance:** flashing is available only for the listed model and a confirmed revision. An unknown device or protected area blocks the write and explains why.
 
-**AKW-003 · Web/Desktop.** Use the wired AK820 `main` build with all 17 modules. Do not offer profile selection, custom builds, import of old projects or restoration of incompatible backups. Recognize the ten exact beta.5 images for updating only. Allow later approved `main` builds in the editor only with a matching contract. A name or version string alone grants no permissions.
+**AKW-003 · Web/Desktop.** Use the single wired AK820 beta.7 `main` build with all 17 modules. Do not offer profile selection, custom builds, import of old projects or restoration of incompatible backups. Recognize the ten exact beta.5 images and the beta.6 `main` image as update sources only. Allow later approved `main` builds in the editor only with a matching contract. A name or version string alone grants no permissions.
 
 **Acceptance** Check public defaults, limits and modules against the exact compiled source. Track identity, release status, runtime commands, saved writes, backup, restore, installation and physical tests separately. Unknown identity or a missing permission blocks the corresponding operation.
 
@@ -58,7 +58,7 @@ The reference editor targets the single [beta.6 release](https://github.com/dvin
 
 **Acceptance:** after a disconnect, the interface does not show success or continue without a new check and confirmation.
 
-**AKW-015 · Image contract.** Bind the beta.6 capabilities, matrix and bilingual help by stable IDs and exact IHX identity. Preserve the configuration, schema `0x082003`, settings record v3, modules, table counts, active settings IDs, action restrictions and explicit transition policy. Distinguish the linked fingerprint from SHA256 of packed CODE over `[0x2800, 0xC700)`. Matching settings requires an independently checked packed identity.
+**AKW-015 · Image contract.** Bind the beta.7 capabilities, matrix and bilingual help by stable IDs and exact IHX identity. Preserve the configuration, schema `0x082004`, settings record v4, modules, table counts, active settings IDs, action restrictions and explicit transition policy. The capability catalog’s `code_identity` covers two linked CODE ranges, `[0x28A0, 0x3000)` and `[0x3027, 0xD700)`. For beta.7, independently verify `code_sha256` over the entire packed CODE range `[0x2800, 0xD700)` against the manifest and release catalog. Matching settings requires an explicitly checked source-to-target pair and packed identity.
 
 **Acceptance** Reject mismatches, duplicate and unknown fields, missing identity, unsupported modules and invalid transitions. The offline example opens without a device and cannot change the active image.
 
@@ -80,7 +80,7 @@ The reference editor targets the single [beta.6 release](https://github.com/dvin
 
 **Acceptance:** after caching, the editor and help open offline. Availability of a new release offline is not promised.
 
-**AKW-024 · Editors.** Expose all supported actions for six layers, 83 positions, both knob directions, 16 macros, RGB, eight two-key combos, eight Tap Dance entries, eight Key Overrides and ten QMK settings. Distinguish the matrix, encoder, macro events, combo triggers and outputs, dances and overrides. Allow `LT(layer, MCn)` on physical keys only. Use two distinct ordinary combo triggers. Support permitted media and Caps Word outputs.
+**AKW-024 · Editors.** Expose all supported actions for six layers, 83 positions, both knob directions, 16 macros and RGB. Provide eight entries each for Combo, Tap Dance, Key Overrides and Alternate Repeat, 26 classic Vial settings and four AK820-specific settings (30 settings fields total). Validate actions for their destination. Allow `LT(layer, MCn)` on physical keys only. Allow Tap Dance on knob directions too. Save partial Combo rows. A working Combo requires two to four distinct ordinary keys and an output. Allow supported media actions, Caps Word and unmodified Mouse Keys as Combo and Tap Dance outputs.
 
 **Acceptance** Validate ranges, reserved bytes, CRC, defaults and per-entry terms before writing. Require acknowledgment, getter and full NVM readback including neighbors for persistent setters. Preserve blank storage for unchanged effective defaults. Mark session modes, Dynamic Macros and Direct colors as temporary. Reserved storage never enables a control.
 
@@ -120,7 +120,7 @@ The reference editor targets the single [beta.6 release](https://github.com/dvin
 
 **Acceptance** Stop on backup or read failure. Never discard or silently truncate incompatible data. Preserve private files from previous versions without accepting them.
 
-**AKW-042 · Web/Desktop.** Back up and verify the keyboard before an update. Keep settings only for a supported, explicit source-to-target pair. Otherwise use the new release defaults and show the reason before the user clicks Update and again at confirmation. A failed transfer must stop the update.
+**AKW-042 · Web/Desktop.** Back up and verify the keyboard before an update. Keep settings only for a supported, explicit source-to-target pair, including a checked pair from a beta.5 or beta.6 update source to the current target when one is defined. Otherwise use the new release defaults and show the reason before the user clicks Update and again at confirmation. An attempted transfer that fails must stop the update.
 
 **Acceptance** Distinguish no backward compatibility, unknown compatibility and unsupported transfer. Never switch from promised retention to reset on error. Keep the private copy and verify the resulting image including settings.
 
@@ -132,7 +132,7 @@ The reference editor targets the single [beta.6 release](https://github.com/dvin
 
 **Acceptance:** all required device-specific data and protected areas are checked before writing; an archived file does not replace these checks.
 
-**AKW-045 · Backup compatibility.** Use the exact beta.6 `ak820-settings-backup-3` contract in Rust. Preserve all typed storage, including inactive values. Restore requires a complete match and separate permission. Earlier backup formats and cross-version migration are excluded.
+**AKW-045 · Backup compatibility.** Use the exact `ak820-settings-backup-3` contract in Rust with the beta.7 schema and image identity. Preserve all typed storage, including inactive values. Restore requires a complete match and separate permission. Earlier backup formats and cross-version backup migration are excluded.
 
 **Acceptance** Compare bytes, defaults and invalid cases with the reference. Reject duplicate, unknown or missing fields, inaccessible data and unsupported values before the first write. An offline project or a partial layout is insufficient for recovery.
 
@@ -212,7 +212,7 @@ Development trials may cover a subset of platforms. Record each tested OS, archi
 
 **Acceptance:** record the source revision, licenses, feature gaps, native and browser feasibility evidence, and untested conditions. A launching interface alone does not prove an operation works.
 
-**AKW-083 · Release.** Before a commit, obtain an independent review of code, documentation, and verification evidence. Close findings and recheck substantive fixes. The standalone firmware installer is a temporary path while the companion is being implemented; retire it after the companion can safely select, validate, install and verify the supported target. Companion builds target Windows and Linux x86_64 and arm64, and macOS arm64 and x86_64, with SHA256 files and RU/EN instructions. Instructions explain package selection and download, checksum verification, extraction and launch.
+**AKW-083 · Release.** Before a commit, obtain an independent review of code, documentation, and verification evidence. Close findings and recheck substantive fixes. Keep the desktop release on the beta channel until the owner has completed physical keyboard testing; do not publish a stable release before that test. The standalone firmware installer is a temporary path while the companion is being implemented; retire it after the companion can safely select, validate, install and verify the supported target. Companion builds target Windows and Linux x86_64 and arm64, and macOS arm64 and x86_64, with SHA256 files and RU/EN instructions. Instructions explain package selection and download, checksum verification, extraction and launch.
 
 **Acceptance:** instructions match the actual packages and commands. The site offers a button to reload an updated version. It does not reload the page during a write, firmware installation, or rollback.
 
@@ -224,4 +224,4 @@ Development trials may cover a subset of platforms. Record each tested OS, archi
 
 **Acceptance:** the report maps every applicable requirement to code and tests with passed, failed, missing, skipped or hardware-gated status. Cover complete successful image verification through full settings loading, both encoder mappings, every capability/source context and failure at every mutation stage. Hardware-only gates name the exact remaining operation: identity/USB behavior, fresh unlock, flash/readback, physical input or persistence. Offline preparation is not blocked merely because hardware qualification remains open.
 
-Use [the plan](PLAN.md) and [status](STATUS.md) to track acceptance by platform. Exercise successful paths and safe stops for damaged files, incompatible data, wrong identity, revoked releases, timeouts and readback mismatches. Distinguish future browser and OEM recovery requirements from features enabled on beta.6.
+Use [the plan](PLAN.md) and [status](STATUS.md) to track acceptance by platform. Exercise successful paths and safe stops for damaged files, incompatible data, wrong identity, revoked releases, timeouts and readback mismatches. Distinguish future browser and OEM recovery requirements from the single beta.7 editor target and beta.5/beta.6 update sources.

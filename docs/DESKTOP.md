@@ -6,24 +6,45 @@
 
 ## Try a layout without a keyboard
 
-Select **Open AK820 demo** on the connection screen, or launch `ak-configurator --demo-ak820`. The example runs separately. It uses the public beta.6 layout and has no access to USB, system audio or a listening OpenRGB port.
+Select **Open AK820 demo** on the connection screen, or launch `ak-configurator --demo-ak820`. The example runs separately. It uses the built-in AK820 example layout and has no access to USB, system audio or a listening OpenRGB port.
 
 1. Click a key. Search by action or key name and choose the result. Try `Ctrl Alt Win` or `Ctrl+Alt+Super`. Search accepts `Win`, `Cmd`, `Super` and `GUI` on every platform. **Undo** reverses the last assignment. The editor filters actions for each destination.
 2. Select layer **1** to see Fn. The standard Fn key holds this layer while pressed. Layer **0** is the base. A transparent key inherits from below. An empty key sends nothing.
 3. Select the knob press or either turn direction. The standard turns change volume. With Fn they rewind and fast-forward.
 4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. You can undo that load. Closing the demo discards unsaved work.
 
-The file contains local assignments, layer names, macros and advanced settings. It may contain private text. Only a matching version 3 project opens. Lighting scenes have separate files. Neither file is a backup of the keyboard.
+The file contains local assignments, layer names, macros and advanced settings. It may contain private text. Only a matching version 4 project opens. Lighting scenes have separate files. Neither file is a backup of the keyboard.
+
+Choose **Config → App settings → Interactive tour → Show tour**. Try assigning Esc to the sample Caps Lock key. The keyboard and project stay unchanged. Use the left and right arrows to move between steps and Esc to exit.
+
+## Transfer app settings
+
+Choose **Config → App settings → Export settings** and enter a new name ending in `.entsettings`. The file includes appearance, language, scale, editor and window closing preferences, RGB scenes, app rules and music settings. Rules can include executable paths. Keep the file private.
+
+To bring these settings to another installation, stop lighting playback and choose **Import settings**. Select an AK Configurator file up to 16 MiB. The app saves the previous settings in `backups` beside its preferences file. The report shows the path. Import that copy to restore the previous settings.
+
+If the app cannot verify the file after replacing it, the new settings remain active. Check them after restarting. Extra fields in local settings stay on this computer, even when another option in the same section changes. The export excludes these fields. When a list is replaced or reordered, the app does not copy extra fields between entries.
+
+Startup, logging, the keyboard backup folder and input language indicator settings stay local. For the keyboard itself, use [Backups and reset](#backups-and-factory-reset).
+
+## Test keys
+
+In the editor or demo, choose **Config → Key tester**. Click the test area and press a key or a combination. The window displays held keys, modifiers and the last key. Press **Ctrl+Enter** or **Close** to exit. To open a separate window, run `ak-configurator --key-tester`. Use `--key-tester=en` or `--key-tester=ru` to choose a language. Choose **Clear** to clear the display and return focus to the test area.
+
+The system can intercept shortcuts before they reach the window. Identical actions from two keyboards or an encoder look the same. The tester clears its display on loss of focus. It saves no input, sends none to MCP and makes no keyboard changes.
 
 ## Advanced actions
 
 | Under Advanced | What to do |
 | --- | --- |
-| Macros | Enter ASCII text, taps, presses, releases and delays, then assign the macro to a key. The 16 slots share 8192 bytes. |
-| Combo | Choose two distinct basic keys and the result of pressing them together. Eight slots share a 40 ms interval by default. Media actions and Caps Word can be results. |
-| Tap Dance | Assign up to four actions for tap, hold, double tap and tap then hold. Assign one of the eight entries to a key. |
-| Key Overrides | Choose the trigger, modifiers, layers and replacement for each of eight entries. |
-| Key behavior | Edit timing, Auto Shift, Grave Escape and Caps Word. The Combo interval also changes in the Combo editor. Auto Shift starts off. |
+| Macros | Enter ASCII text, taps, presses, releases and delays, then assign the macro to a key. The 16 slots share 4096 bytes. |
+| Combo | Choose two to four distinct basic keys and the result of pressing them together. Eight slots share a 40 ms interval by default. Combo and Tap Dance can send media actions, Caps Word and unmodified Mouse Keys. |
+| Tap Dance | Assign one of eight entries to a key or a knob direction. A key supports tap, hold, double tap and tap then hold. Turn the knob one or two steps in the assigned direction for a single or double tap. |
+| Key Overrides | In each of eight slots, pick the trigger and replacement in either order. A new rule applies on all six layers. Adjust layers and modifiers as needed. An ordinary key assigned to a knob direction can trigger a rule too. |
+| Alternate Repeat | Assign the action to a key and choose one of eight slots. Select the last key and its replacement, then enable the rule. **Both ways** also matches the pair in reverse. **Default replacement** allows a blank source. A blank result on a matching rule suppresses the built-in alternative. |
+| Key behavior | Edit timing, base layer, Auto Shift, Grave Escape and Caps Word. The Combo interval also changes in the Combo editor. Auto Shift starts off. |
+
+In Key behavior, Mouse keys, Key swaps and NKRO, and Input language, hover over the **ⓘ** next to a setting or move focus to it with Tab. Click it or press Enter to open the corresponding help article.
 
 Layer 1 and layer 2 together activate layer 3. There are six layers. **F1** opens searchable help for the editor and all 17 modules. Caps Word language controls word boundaries. Use **Config → Input language** to follow the computer's layout.
 
@@ -35,13 +56,13 @@ In **Advanced → Key behavior → Auto Shift**, enable **Shift on hold** and ch
 
 The two macro delays control how long a macro holds a key during a tap. Basic Caps Lock taps have their own delay. Extended taps, including Caps Lock, use the general delay. Neither setting slows down physical Auto Shift taps.
 
-The Combo interval and the tap or hold threshold accept 0–10,000 ms. Zero leaves no time for the second Combo key. A zero One Shot timeout waits indefinitely. The Caps Word language and the Leader timeout are specific to AK820. The eight other settings appear in Vial as well.
+The Combo interval and the tap or hold threshold accept 0–10,000 ms. Zero leaves no time for the second Combo key. A zero One Shot timeout waits indefinitely. The keyboard exposes 26 standard Vial settings and four AK820-specific settings. The latter include the Caps Word language, Leader timeout, saved layer and One Shot. Standard Vial settings can also be edited in Vial; the AK820-specific fields use the same keyboard storage but are not standard Vial settings.
 
 ## Connect a keyboard
 
 On Linux, choose **Set up access** if offered on the welcome screen or under **Config → App settings → AK820 USB access**. Approve the one-time setup as an administrator. The app checks its udev rule. If setup fails, follow the message on the welcome screen or hover over the USB access row. The demo needs no USB permissions. For Flatpak, configure USB access on the host. The setup button is unavailable in the sandbox.
 
-Connect the wired AK820 via USB. If several keyboards are listed, select the one you want. **Layout → About the keyboard** shows the verified version. The editor supports the single [beta.6 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6). With beta.5 the app offers an update first. Identification uses the keyboard data as well as the version number.
+Connect the wired AK820 via USB. If several keyboards are listed, select the one you want. **Layout → About the keyboard** shows the verified version. The editor supports the single beta.7 Main build. Identification uses keyboard data as well as the version number. A beta.5 or beta.6 keyboard can be offered the bundled beta.7 update, including offline. The update resets keyboard settings because these versions are not backward compatible.
 
 Click a key or the knob to assign an action. **Advanced** contains macros, Combo, Tap Dance, Key Overrides and key behavior. The editor checks saved changes by reading them back. Let the current change finish before unplugging the keyboard.
 
@@ -54,8 +75,8 @@ Open **Layout → Backups and reset**. Without a keyboard, **Layout → Backups*
 - **Save backup** reads and verifies the keyboard. Leave the files together. The folder contains private keyboard data and may contain macro text.
 - **Choose backup folder…** changes the location used by the app and MCP. New copies go there. Older folders stay where they were.
 - Select a date or use **Open backup…** to select a copy's `manifest.json`. **Restore backup…** compares it with the keyboard and lists the sections that will change. Only a complete copy from the same supported build can be restored.
-- **Reset keyboard…** restores factory keys, knob, key behavior and lighting. It clears macros, Combo, Tap Dance and Key Overrides. It keeps the installed firmware and the settings on this computer.
-- Before a change, the app saves a verified copy of the current settings. Wait for the prompt, then hold Esc and left Ctrl for three seconds. Keep the keyboard connected through verification. If everything already matches, nothing is written.
+- **Reset keyboard…** restores factory keys, knob, key behavior and lighting. It clears macros, Combo, Tap Dance, Key Overrides and Alternate Repeat rules. It keeps the installed firmware and the settings on this computer.
+- Before a change, the app saves a verified copy of the current settings. Wait for the prompt, then hold Esc and left Ctrl for three seconds. Keep the keyboard connected through verification. Restoring a matching backup skips the write. A factory reset always reapplies the base layer and resets temporary settings, even if the saved values already match.
 - To undo a reset or restore, select **Restore previous settings…** or choose the dated copy in the list. Review the differences and confirm again. Stopping after a write can leave partial changes. The app does not attempt an automatic rollback.
 - **Delete…** removes the selected settings backup after confirmation. A full memory copy made before an update appears separately and cannot be used to transfer settings.
 
@@ -71,9 +92,13 @@ Start the app normally and open **Config → Input language**. Switch between En
 
 Enable the OS light and choose each language's behavior. For example, turn it off for English and select breathing for Russian. Normal hands control back to the keyboard.
 
-The helper reads the active Windows input thread or a supported macOS input source. On Linux it uses KDE's layout service, GNOME with IBus or X11/XKB. Wayland requires a supported desktop service. An unavailable source or another language leaves the keyboard in control once the three-second lease expires. The C and W lights work independently.
+The helper reads the active Windows input thread or a supported macOS input source. On Linux it uses KDE’s layout service, GNOME with IBus, X11/XKB, Sway or Hyprland. On Sway, all keyboards must report the same supported language. On Hyprland, the helper reads the keyboard marked as primary. An unavailable source or another language leaves the keyboard in control once the three-second lease expires. The C and W lights work independently.
 
 To start without a window, enable **Launch at startup** and **Start in background** in **Config → App settings**. With the indicator enabled, only the helper starts. Leave one AK820 connected. To open the editor, launch AK Configurator again. After a communication error, use **Layout → Read again** once the connection is stable.
+
+The Linux editor runs natively on Wayland and X11. Neither XWayland nor a GNOME extension is required for the editor. Automatic per-app lighting uses KWin on KDE Wayland, an optional extension on GNOME Wayland, `swaymsg` on Sway and `hyprctl` on Hyprland.
+
+While the editor is closed, the enabled helper checks for firmware updates on connection and daily. When the editor opens, it shows any failures or available updates and checks the current connection and release again before installation.
 
 ## Lighting
 
@@ -81,17 +106,23 @@ Open **Config → RGB**. Preview a built-in effect, then choose **Save to keyboa
 
 ## Updating the keyboard
 
-1. Connect the keyboard. With beta.5 the update page opens automatically. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
+1. Connect the keyboard. With beta.5 or beta.6 the update page can offer the bundled beta.7 build. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
 2. Click **Update** once. The app stops playback, checks the files and saves a private copy. If the copy cannot be verified, the update stops.
 3. Wait for the prompt. Hold Esc and left Ctrl together for three seconds. The keyboard reports the countdown. Releasing either key early restarts it. Keep the keyboard connected through verification.
 
-**Beta.5 → beta.6 resets keyboard settings because there is no backward compatibility.** Computer preferences, the input language indicator settings and local projects stay in place. See [keyboard updates](KEYBOARD-UPDATE.md) for future versions, offline use and cancellation.
+**Beta.5 or beta.6 → beta.7 resets keyboard settings because there is no backward compatibility.** App preferences, input-language indicator settings, offline projects and scene files stay on the computer. The separate full memory copy made before the update is private and is not an ordinary settings backup or a supported restore source. See [keyboard updates](KEYBOARD-UPDATE.md) for future versions, offline use and cancellation.
 
 If a read times out, storage fails or readback differs, check the reported cause. Avoid a blind retry or reset. [Verification status](STATUS.md) distinguishes offline checks from physical behavior.
 
 ## Update the app
 
 Open **Config → About the app**. By default the app looks for stable versions. If it says **No stable release yet**, turn on **Include prereleases** to see betas. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
+
+## Save a technical report
+
+Choose **Technical report** next to an error or in **Config → App settings → Troubleshooting**. Review the versions, connection checks and operation stage. Copy the text or save a new JSON file. Existing files are left untouched. The report excludes layouts, macros, key events, personal paths and log contents.
+
+**Report an issue** opens a blank GitHub form. Attach the report and submit it manually if needed. Ordinary error messages and the separate local log may contain personal details.
 
 ## Closing the app
 

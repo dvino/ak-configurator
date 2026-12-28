@@ -4,6 +4,7 @@ use super::*;
 use crate::ak820_update::{self, Failure, Offer};
 #[path = "ak820_install/discovery.rs"]
 mod discovery;
+pub(super) use discovery::{HelperNotice, HelperUpdates};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 
@@ -70,6 +71,62 @@ impl Runtime {
             crate::ak820_install_executor::request_cancel(&worker.progress, &worker.cancel);
         }
         self.waiting = None;
+    }
+}
+
+fn report_failure(failure: Failure) -> crate::ak820_report::Operation {
+    use crate::ak820_report::Operation;
+    let reason = match failure {
+        Failure::Release(issue) => issue.code(),
+        Failure::Unavailable => "update_unavailable",
+        Failure::Connection => "connection_failed",
+        Failure::Folder => "backup_folder_unavailable",
+        Failure::Capture => "snapshot_unverified",
+        Failure::Preparation => "preparation_failed",
+        Failure::Safety => "backup_unverified",
+        Failure::Hold => "physical_hold_missing",
+        Failure::Stopped => "stopped_before_write",
+        Failure::Handoff => "loader_unavailable",
+        Failure::Unverified => "readback_unconfirmed",
+        Failure::Timeout => "hold_timeout",
+        Failure::Cancelled => {
+            return Operation {
+                stage: "updating",
+                state: "cancelled",
+                reason: None,
+            }
+        }
+    };
+    Operation::failed("updating", reason)
+}
+
+impl EntropyApp {
+    pub(super) fn update_report_status(
+        &self,
+    ) -> (Option<&'static str>, Option<crate::ak820_report::Operation>) {
+        use crate::ak820_report::Operation;
+        let check = self
+            .keyboard_update_check()
+            .map(|d| match d.result.as_ref() {
+                None => "checking",
+                Some(Ok(offer)) if offer.offline => "bundled_offline",
+                Some(Ok(_)) => "update_available",
+                Some(Err(issue)) => issue.code(),
+            });
+        let runtime = &self.ak820_install_runtime;
+        let operation = if runtime.waiting_for_owner() || runtime.owns_hid() {
+            Some(Operation::running("updating"))
+        } else {
+            runtime.result.map(|result| match result {
+                Ok(()) => Operation {
+                    stage: "updating",
+                    state: "completed",
+                    reason: None,
+                },
+                Err(error) => report_failure(error),
+            })
+        };
+        (check, operation)
     }
 }
 

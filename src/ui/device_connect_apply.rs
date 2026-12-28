@@ -1642,7 +1642,7 @@ impl EntropyApp {
                     || !(interrupted
                         || hid
                             .ak820_update_source()
-                            .is_some_and(|s| !s.editor_compatible))
+                            .is_some_and(|s| !s.supports_editor()))
                     || !bound.is_some_and(|dev| dev.is_ak820() && hid.is_bound_to(dev))
                 {
                     self.show_connection_failure("Keyboard changed during verification".into());
@@ -1936,6 +1936,7 @@ impl EntropyApp {
                     .is_some_and(|matrix| matrix.capabilities.dynamic_entries.key_overrides > 0)
                     && !self.key_override_entries.is_empty();
                 self.keycode_picker.ak820_image = ak820_image;
+                self.remember_ak820_tables();
                 self.keycode_picker
                     .set_ak820_source(crate::keycode_picker::Ak820KeycodeSource::Matrix);
                 self.keycode_picker.ak820_contract_revision = self

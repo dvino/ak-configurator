@@ -965,7 +965,7 @@ pub(super) fn load_app_settings() -> AppSettings {
     // Resolve ancillary libraries before migration persistence: the external
     // pictogram file is authoritative and must not be replaced by stale JSON.
     #[cfg(not(target_arch = "wasm32"))]
-    if settings.application_layouts.values().any(|s|s.resident_mapping_version==0 && s.layouts.get("default").is_some_and(|p|p.layers[0].len()==62)) {
+    if settings.application_layouts.values().any(|s|s.resident_mapping_version==0 && s.layouts.get("default").is_some_and(|p|p.layers.first().is_some_and(|l|l.len()==62))) {
         let original=settings.clone();
         for layouts in settings.application_layouts.values_mut() {layouts.normalize();}
         if let Err(e)=try_save_app_settings(&settings) {log::error!("Resident100 migration blocked: {e:#}");settings=original;}
@@ -996,8 +996,117 @@ pub(super) fn take_settings_serialization_count()->usize {
     SETTINGS_SERIALIZATION_COUNT.with(|n|n.replace(0))
 }
 
+/// Carry forward only local keys that neither typed version knows. Removed
+/// entries stay removed. Array positions are not stable identities, so never
+/// attach an older entry's private data to a different or reordered record.
+fn keep_local_fields(
+    original: serde_json::Value,
+    before: &serde_json::Value,
+    after: &mut serde_json::Value,
+) -> bool {
+    use serde_json::Value;
+    match (original, before, after) {
+        (Value::Object(raw), Value::Object(old), Value::Object(new)) => {
+            let mut changed = false;
+            for (name, value) in raw {
+                match (old.get(&name), new.get_mut(&name)) {
+                    (None, None) => {
+                        new.insert(name, value);
+                        changed = true;
+                    }
+                    (Some(previous), Some(current)) => {
+                        changed |= keep_local_fields(value, previous, current);
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        }
+        (Value::Array(raw), Value::Array(old), Value::Array(new)) if old == new && raw != *new => {
+            *new = raw;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn local_settings_bytes(
+    settings: &AppSettings,
+    previous: Option<&(Vec<u8>, AppSettings)>,
+) -> std::io::Result<Vec<u8>> {
+    let encoded = serde_json::to_vec_pretty(settings)?;
+    let Some((bytes, old)) = previous else {
+        return Ok(encoded);
+    };
+    if encoded == *bytes {
+        return Ok(encoded);
+    }
+    let mut original: serde_json::Value = serde_json::from_slice(bytes)?;
+    // The legacy alias has already been consumed by theme_preference.
+    if let Some(fields) = original.as_object_mut() {
+        fields.remove("dark_mode");
+    }
+    // Compare the same on-disk number representation on both sides.
+    let before = serde_json::from_slice(&serde_json::to_vec(old)?)?;
+    let mut after = serde_json::from_slice(&encoded)?;
+    if keep_local_fields(original, &before, &mut after) {
+        return Ok(serde_json::to_vec_pretty(&after)?);
+    }
+    Ok(encoded)
+}
+
+#[test]
+fn keep_local_fields_respects_removed_entries_and_changed_lists() {
+    use serde_json::json;
+    let original = json!({
+        "group": {"keep": {"known": 1, "extra": 7}, "remove": {"extra": 8}},
+        "unchanged": [{"key": 1, "extra": 9}],
+        "reordered": [{"key": 1, "extra": 10}, {"key": 2}]
+    });
+    let before = json!({
+        "group": {"keep": {"known": 1}, "remove": {}},
+        "unchanged": [{"key": 1}],
+        "reordered": [{"key": 1}, {"key": 2}]
+    });
+    let mut after = json!({
+        "group": {"keep": {"known": 2}},
+        "unchanged": [{"key": 1}],
+        "reordered": [{"key": 2}, {"key": 1}]
+    });
+    assert!(keep_local_fields(original, &before, &mut after));
+    assert_eq!(
+        after,
+        json!({
+            "group": {"keep": {"known": 2, "extra": 7}},
+            "unchanged": [{"key": 1, "extra": 9}],
+            "reordered": [{"key": 2}, {"key": 1}]
+        })
+    );
+}
+
+fn read_local_document(path: &std::path::Path) -> std::io::Result<Option<(Vec<u8>, AppSettings)>> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let settings = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+            Ok(Some((bytes, settings)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn try_save_app_settings(settings: &AppSettings)->anyhow::Result<()> {
+pub(super) fn try_save_app_settings(settings: &AppSettings) -> anyhow::Result<()> {
+    save_settings_with_commit(settings, &mut |_| {})
+}
+
+/// Publish the committed value before any fallible durability checks. The
+/// callback runs under the save lock and must not perform another save.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn save_settings_with_commit(
+    settings: &AppSettings,
+    committed: &mut dyn FnMut(&AppSettings),
+) -> anyhow::Result<()> {
     #[cfg(test)]
     SETTINGS_SERIALIZATION_COUNT.with(|n|n.set(n.get()+1));
     let _guard = APP_SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1015,24 +1124,24 @@ pub(super) fn try_save_app_settings(settings: &AppSettings)->anyhow::Result<()> 
     } else {None};
     let settings=canonical.as_ref().unwrap_or(settings);
     // A worker can record a recovery receipt after the GUI last read preferences.
+    let original = read_local_document(&path).context("refuse to overwrite invalid existing settings")?;
     let mut merged;
-    let settings = if let Some(previous) = read_settings_for_save(&path)? {
+    let settings = if let Some((_, previous)) = &original {
         merged = settings.clone();
-        merged.ak820_recovery_manifests.extend(previous.ak820_recovery_manifests);
+        merged.ak820_recovery_manifests.extend(previous.ak820_recovery_manifests.iter().cloned());
         &merged
     } else {
         settings
     };
-    let bytes=serde_json::to_vec_pretty(settings)?;
-    let original=match std::fs::read(&path) {Ok(bytes)=>Some(bytes),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(e.into())};
-    if let Some(old_bytes)=original {
+    let bytes = local_settings_bytes(settings, original.as_ref())?;
+    if let Some((old_bytes, old)) = original {
         if old_bytes==bytes {
+            committed(settings);
             std::fs::OpenOptions::new().read(true).write(true).open(&path)?.sync_all()?;
             sync_settings_parent(parent)?;
             let pic=pictogram_library_path();if !pic.exists(){write_pictogram_file(&pic,&settings.saved_pictograms)?;}return Ok(());
         }
-        let old:AppSettings=serde_json::from_slice(&old_bytes).context("refuse to overwrite invalid existing settings")?;
-        if old.application_layouts.values().any(|s|s.resident_mapping_version==0 && s.layouts.get("default").is_some_and(|p|p.layers[0].len()==62)) {
+        if old.application_layouts.values().any(|s|s.resident_mapping_version==0 && s.layouts.get("default").is_some_and(|p|p.layers.first().is_some_and(|l|l.len()==62))) {
             let mut backup=path.with_extension("resident100-backup.json");
             if backup.exists() && std::fs::read(&backup)?!=old_bytes {
                 // Keep a valid earlier migration image intact. The intermediate
@@ -1049,6 +1158,7 @@ pub(super) fn try_save_app_settings(settings: &AppSettings)->anyhow::Result<()> 
     }
     let mut tmp=tempfile::NamedTempFile::new_in(parent)?;std::io::Write::write_all(&mut tmp,&bytes)?;tmp.as_file().sync_all()?;
     replace_local_file(tmp, &path)?;
+    committed(settings);
     sync_settings_parent(parent)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1140,13 +1250,7 @@ pub(super) fn record_ak820_recovery_manifest(
 }
 
 pub(super) fn read_settings_for_save(path: &std::path::Path) -> std::io::Result<Option<AppSettings>> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(std::io::Error::other),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    Ok(read_local_document(path)?.map(|(_, settings)| settings))
 }
 
 /// A stale GUI preferences value must never discard a receipt saved by the
@@ -1156,13 +1260,14 @@ fn save_app_settings_durable(
     path: &std::path::Path,
     settings: &AppSettings,
 ) -> std::io::Result<()> {
+    let original = read_local_document(path)?;
     let mut merged = settings.clone();
-    if let Some(previous) = read_settings_for_save(path)? {
+    if let Some((_, previous)) = &original {
         merged
             .ak820_recovery_manifests
-            .extend(previous.ak820_recovery_manifests);
+            .extend(previous.ak820_recovery_manifests.iter().cloned());
     }
-    let data = serde_json::to_vec_pretty(&merged).map_err(std::io::Error::other)?;
+    let data = local_settings_bytes(&merged, original.as_ref())?;
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("Missing settings directory"))?;
@@ -1360,7 +1465,7 @@ pub(super) fn save_combo_names(names: &[String], device_name: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash)]
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub(super) enum RuleMetadataFeature {
     Combo,
     KeyOverride,
@@ -1401,6 +1506,55 @@ pub(super) fn load_rule_descriptions(feature: RuleMetadataFeature, device_name: 
 }
 
 impl EntropyApp {
+    pub(super) fn rule_edit_pending(&self, feature: RuleMetadataFeature) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self
+            .ak820_dynamic
+            .pending_rules
+            .iter()
+            .any(|(f, _)| *f == feature);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = feature;
+            false
+        }
+    }
+
+    // Undo snapshots contain the whole table. A second edit of any slot in
+    // this feature must wait until the deferred snapshot has been committed.
+    pub(super) fn rule_input_pending(&self, feature: RuleMetadataFeature) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if feature == RuleMetadataFeature::Combo
+            && self.keycode_picker.ak820_profile
+            && !self.ak820_demo
+            && self.pending_settings_write_value(2).is_some()
+        {
+            return true;
+        }
+        self.rule_edit_pending(feature)
+    }
+
+    pub(super) fn rule_edits_blocked(&self, feature: RuleMetadataFeature) -> bool {
+        self.rule_input_pending(feature) || self.ak820_persistent_edits_blocked()
+    }
+
+    // A clear or undo may update persistent local files as well as a device
+    // row. Keep its local part on the UI thread until readback has succeeded.
+    pub(super) fn commit_rule_edit(
+        &mut self,
+        feature: RuleMetadataFeature,
+        commit: impl FnOnce(&mut Self) + Send + Sync + 'static,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.ak820_rule_needs_write(feature) {
+            self.ak820_dynamic
+                .pending_rules
+                .push((feature, Box::new(commit)));
+            return;
+        }
+        commit(self);
+    }
+
     pub(super) fn rule_metadata_value(
         &self, feature: RuleMetadataFeature, slot: usize, description: bool,
     ) -> &str {
@@ -1728,6 +1882,27 @@ mod tests {
             }
             assert_eq!(std::fs::read(app_settings_path().with_extension("resident100-backup.json")).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn legacy_entry_without_layers_survives_preferences_load_and_save() {
+        let _scope = ScopedTempConfig::new();
+        let mut settings = AppSettings::default();
+        settings.application_layouts.insert("older".into(), Default::default());
+        let mut doc = serde_json::to_value(&settings).unwrap();
+        let device = &mut doc["application_layouts"]["older"];
+        device["resident_mapping_version"] = serde_json::json!(0);
+        let entry = device["layouts"]["default"].as_object_mut().unwrap();
+        assert!(entry.remove("layers").is_some());
+        let path = app_settings_path();
+        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let mut restored = load_app_settings();
+        assert!(restored.application_layouts["older"].layouts["default"].layers.is_empty());
+        restored.diagnostics_enabled = !restored.diagnostics_enabled;
+        try_save_app_settings(&restored).unwrap();
+        let saved = read_settings_for_save(&path).unwrap().unwrap();
+        assert_eq!(saved.diagnostics_enabled, restored.diagnostics_enabled);
+        assert!(saved.application_layouts["older"].layouts["default"].layers.is_empty());
     }
 
     #[test]

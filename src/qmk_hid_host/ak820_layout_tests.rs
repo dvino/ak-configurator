@@ -80,7 +80,7 @@ fn private_wayland_layout_sources() {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap();
     let index = Arc::new(AtomicU32::new(0));
     let connection = match desktop.as_str() {
-        "KDE" => {
+        "KDE" | "sway" | "Hyprland" => {
             let bus = Builder::session()
                 .unwrap()
                 .serve_at(KDE_LAYOUT_PATH, KdeSource(index.clone()))
@@ -103,6 +103,12 @@ fn private_wayland_layout_sources() {
         "Other" => None,
         unknown => panic!("Unknown test desktop {unknown}"),
     };
+    let stale_kde = matches!(desktop.as_str(), "sway" | "Hyprland");
+    if stale_kde {
+        assert!(KdeLayoutTracker::new().is_some());
+        assert!(!kde_layout_available());
+        assert!(!platform_layout_check().ok);
+    }
     let mut detector = Ak820LayoutDetector::new();
     for (group, language) in [
         (0, None),
@@ -112,7 +118,11 @@ fn private_wayland_layout_sources() {
         (0, None),
     ] {
         index.store(group, Ordering::Release);
-        let expected = if connection.is_some() { language } else { None };
+        let expected = if connection.is_some() && !stale_kde {
+            language
+        } else {
+            None
+        };
         assert_eq!(detector.current(), expected, "{desktop} group {group}");
     }
     drop(connection);

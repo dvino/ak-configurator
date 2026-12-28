@@ -34,6 +34,7 @@ pub(super) enum SettingsWriteStatus {
 enum SettingsWriteTarget {
     Ak820 {
         display_label: String,
+        combo_history: Option<ComboIntervalEdit>,
     },
     Module {
         group_title: String,
@@ -81,7 +82,7 @@ impl SettingsWriteTarget {
     fn display_label(&self) -> &str {
         match self {
             Self::Module { display_label, .. }
-            | Self::Ak820 { display_label }
+            | Self::Ak820 { display_label, .. }
             | Self::Touchpad { display_label }
             | Self::TapHold { display_label }
             | Self::OneShot { display_label }
@@ -345,7 +346,7 @@ fn run_settings_write(
                 device.ak820_saved_writes_allowed(),
                 "AK820 settings session changed"
             );
-            let packet = crate::ak820::ImageContract::Beta6
+            let packet = crate::ak820::ImageContract::Beta7
                 .setting_set(request.qsid, request.requested)
                 .ok_or_else(|| anyhow::anyhow!("Invalid AK820 setting"))?;
             // The checked path validates the namespace, status, value and
@@ -365,15 +366,12 @@ fn run_settings_write(
             }
         };
     }
-    // Check the physical session at dispatch as well as enqueue: a queued
-    // generic request must never acquire AK820's different QSID 22 meaning.
-    if request.qsid == 22
-        && matches!(&request.target, SettingsWriteTarget::TapHold { .. })
-        && hid.is_ak820_session()
-    {
+    // A generic request from a previous keyboard must never bypass the
+    // namespace, storage and range checks of the AK820 target above.
+    if hid.is_ak820_session() {
         return (
             Err(ModuleSettingWritebackError::SetFailed(
-                "AK820 QSID 22 is not permissive hold".to_owned(),
+                "AK820 settings require a verified typed transaction".to_owned(),
             )),
             false,
         );
@@ -687,6 +685,22 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn queue_ak820_setting_write(&mut self, qsid: u16, old_value: u16, requested: u16) {
+        self.queue_ak820_setting(qsid, old_value, requested, None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn queue_combo_interval(&mut self, old: u16, value: u16, edit: ComboIntervalEdit) {
+        self.queue_ak820_setting(2, old, value, Some(edit));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn queue_ak820_setting(
+        &mut self,
+        qsid: u16,
+        old_value: u16,
+        requested: u16,
+        combo_history: Option<ComboIntervalEdit>,
+    ) {
         // Committing a value in Combo supersedes an unflushed edit of the same
         // interval in Key behavior. Keep the other drafts in their original order.
         self.qmk_settings_write_queue.discard_ak820_draft(qsid);
@@ -700,10 +714,13 @@ impl EntropyApp {
             id: 0,
             generation: self.settings_write_generation,
             qsid,
-            width: if matches!(qsid, 1 | 3 | 22) { 1 } else { 2 },
+            width: crate::ak820_storage::wire_width(qsid).expect("known AK820 setting") as u8,
             old_value,
             requested,
-            target: SettingsWriteTarget::Ak820 { display_label },
+            target: SettingsWriteTarget::Ak820 {
+                display_label,
+                combo_history,
+            },
         });
     }
 
@@ -1093,12 +1110,16 @@ impl EntropyApp {
                 self.auto_shift_options.loaded = true;
             }
             4 => self.auto_shift_timeout = Some(value),
+            5 => self.one_shot_settings.tap_toggle = value as u8,
             6 => self.one_shot_settings.timeout = value,
-            7 => self.tap_hold_settings.tapping_term = value,
-            18 => self.tap_hold_settings.tap_code_delay = value,
-            19 => self.tap_hold_settings.tap_hold_caps_delay = value,
-            // Caps Word language and Leader delay belong to the typed
-            // AK820 record only, never generic tap-hold IDs 22 and 23.
+            7 | 18..=20 | 22..=27 => {
+                super::ak820_connection::apply_tap_hold(&mut self.tap_hold_settings, id, value)
+            }
+            9..=17 => {
+                super::ak820_connection::apply_mouse(&mut self.mouse_keys_settings, id, value)
+            }
+            21 => self.magic_settings.bits = value,
+            // Caps Word and Leader use a separate namespace.
             _ => {}
         }
     }
@@ -1115,6 +1136,24 @@ impl EntropyApp {
             return;
         }
         self.hid_device = hid_device;
+        if matches!(request.target, SettingsWriteTarget::Ak820 { .. })
+            && (!self.validate_selected_hid_owner() || self.current_connection_view().is_none())
+        {
+            let error = crate::i18n::tr_catalog(
+                self.app_settings.language,
+                "settings_write.device_disconnected",
+            )
+            .to_owned();
+            self.settings_write_queue.complete(
+                request.id,
+                request.qsid,
+                SettingsWriteStatus::Failed(error.clone()),
+            );
+            self.settings_write_queue.fail_pending(&error);
+            self.qmk_settings_write_queue.clear();
+            self.status_msg = error;
+            return;
+        }
         let universal_geometry = request.is_qmk_universal(103);
         if universal_geometry {
             // Even a superseded request describes the current device state until
@@ -1151,8 +1190,18 @@ impl EntropyApp {
                     self.qmk_settings_write_queue
                         .record_confirmed_value(request.qsid, readback);
                 }
-                if matches!(request.target, SettingsWriteTarget::Ak820 { .. }) {
+                if let SettingsWriteTarget::Ak820 { combo_history, .. } = request.target {
+                    let previous_interval = self.combo_term;
                     self.accept_ak820_behavior(request.qsid, readback);
+                    if let Some(edit) = combo_history {
+                        self.confirm_combo_interval(
+                            previous_interval.unwrap_or(request.old_value),
+                            readback,
+                            edit,
+                        );
+                    } else if request.qsid == 2 && previous_interval != Some(readback) {
+                        self.discard_combo_interval_history();
+                    }
                 }
                 if matches!(request.target, SettingsWriteTarget::AutoShift { .. }) {
                     // Track the last acknowledged value even when there is a

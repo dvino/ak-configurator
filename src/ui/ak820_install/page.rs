@@ -58,6 +58,7 @@ fn user_can_request(app: &EntropyApp) -> bool {
         && !app.pending_layout_undo
         && !app.keycode_picker.macros_dirty
         && !app.key_override_dirty
+        && !app.ak820_tables_pending()
         && !app.exit_after_hid_write
 }
 
@@ -267,6 +268,12 @@ fn result_page(
         } else {
             tr(ru, "Close", "Закрыть")
         };
+        if let Err(failure) = result {
+            if failure != Failure::Cancelled {
+                crate::app::ak820_report_ui::link(ui, ru, super::report_failure(failure));
+                ui.add_space(6.0);
+            }
+        }
         if modern_button(ui, action, size, true).clicked() || escape {
             app.ak820_install_runtime.show_overview();
             if needs_app && !escape {
@@ -320,7 +327,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
         .or_else(|| lookup.map(|d| d.source.clone()))
         .or_else(|| selected_verified(app).map(|(_, source)| source));
     let needs_editor =
-        issue == Some(Issue::Current) && source.as_ref().is_some_and(|s| !s.editor_compatible);
+        issue == Some(Issue::Current) && source.as_ref().is_some_and(|s| !s.supports_editor());
     let offer = shown.as_ref().map(|o| o.target());
     let effect = shown
         .as_ref()
@@ -391,7 +398,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 "Для редактирования нужна новая версия AK Configurator",
             ),
         ),
-        None if source.as_ref().is_some_and(|s| !s.editor_compatible) => (
+        None if source.as_ref().is_some_and(|s| !s.supports_editor()) => (
             "AJAZZ AK820",
             tr(
                 ru,
@@ -450,10 +457,18 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                     tr(ru, "Bundled · offline", "Встроенная версия · без сети"),
                 ));
             }
-            if shown.as_ref().is_some_and(|o| !o.target_editable()) {
+            if let Some(offer) = shown.as_ref().filter(|o| !o.target_editable()) {
                 rows.push((
-                    tr(ru, "Editor", "Редактор"),
-                    tr(ru, "Newer app required", "Нужна новая версия приложения"),
+                    if offer.target_update_source_supported() {
+                        tr(ru, "Editor", "Редактор")
+                    } else {
+                        tr(ru, "Editor and later updates", "Редактор и обновления")
+                    },
+                    tr(
+                        ru,
+                        "Update the app after installation",
+                        "После установки обновите приложение",
+                    ),
                 ));
             }
             if app.ak820_rgb_scene_running() {
@@ -471,7 +486,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 },
             ));
         } else if let Some(source) = &source {
-            if source.editor_compatible {
+            if source.supports_editor() {
                 rows.push((tr(ru, "Layers", "Слои"), &layers));
                 rows.push((tr(ru, "Macros", "Макросы"), &macros));
                 rows.push((tr(ru, "RGB LEDs", "Светодиоды RGB"), &leds));

@@ -5,9 +5,10 @@
 use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
 
 struct Sandbox {
-    // Retain ownership even when a test uses its separate config root.
-    _root: tempfile::TempDir,
+    // main owns the TempDir. Static destructors never run on process exit.
+    root: PathBuf,
     smoke: bool,
+    tester: Option<crate::i18n::Language>,
 }
 
 static SANDBOX: OnceLock<Sandbox> = OnceLock::new();
@@ -20,13 +21,17 @@ pub(crate) fn smoke_requested() -> bool {
     SANDBOX.get().is_some_and(|sandbox| sandbox.smoke)
 }
 
-pub(crate) fn config_dir() -> Option<PathBuf> {
-    SANDBOX
-        .get()
-        .map(|sandbox| sandbox._root.path().join("config"))
+pub(crate) fn tester_language() -> Option<crate::i18n::Language> {
+    SANDBOX.get().and_then(|sandbox| sandbox.tester)
 }
 
-pub(crate) fn initialize(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    SANDBOX.get().map(|sandbox| sandbox.root.join("config"))
+}
+
+pub(crate) fn initialize(
+    args: impl IntoIterator<Item = OsString>,
+) -> Result<Option<tempfile::TempDir>, String> {
     let args: Vec<_> = args.into_iter().skip(1).collect();
     // The upstream .entlayout command cannot represent the AK820 project or
     // authorize a device backup. Reject even an inline form before dispatching
@@ -68,21 +73,38 @@ pub(crate) fn initialize(args: impl IntoIterator<Item = OsString>) -> Result<(),
     }
     let smoke = args.iter().any(|arg| arg == "--runtime-smoke");
     let demo = args.iter().any(|arg| arg == "--demo-ak820");
-    if !smoke && !demo {
-        return Ok(());
+    let tester = args
+        .iter()
+        .find(|arg| arg.to_string_lossy().starts_with("--key-tester"))
+        .map(|arg| match arg.to_str() {
+            Some("--key-tester") => Ok(crate::i18n::default_language()),
+            Some("--key-tester=en") => Ok(crate::i18n::Language::English),
+            Some("--key-tester=ru") => Ok(crate::i18n::Language::Russian),
+            _ => Err("Use --key-tester, --key-tester=en or --key-tester=ru".to_owned()),
+        })
+        .transpose()?;
+    if !smoke && !demo && tester.is_none() {
+        return Ok(None);
     }
     // Offline GUI modes are deliberately not combined with helper/export/MCP
     // modes. In particular a malformed smoke invocation cannot start live HID.
     if args.len() != 1 {
-        return Err("Use --runtime-smoke or --demo-ak820 as the only argument".into());
+        return Err(
+            "Use --runtime-smoke, --key-tester or --demo-ak820 as the only argument".into(),
+        );
     }
     let root = tempfile::Builder::new()
         .prefix("ak-configurator-offline-")
         .tempdir()
         .map_err(|_| "Cannot create isolated application storage")?;
     SANDBOX
-        .set(Sandbox { _root: root, smoke })
-        .map_err(|_| "Application isolation was already initialized".to_owned())
+        .set(Sandbox {
+            root: root.path().to_owned(),
+            smoke,
+            tester,
+        })
+        .map_err(|_| "Application isolation was already initialized".to_owned())?;
+    Ok(Some(root))
 }
 
 pub(crate) const EXIT_INSTANCE_RUNNING: i32 = 3;
@@ -157,6 +179,11 @@ mod tests {
     #[test]
     fn conflicting_offline_modes_fail_before_initialization() {
         for args in [
+            vec!["app", "--key-tester=ru", "--ak820-helper"],
+            vec!["app", "--key-tester=en", "--demo-ak820"],
+            vec!["app", "--key-tester", "--device=test"],
+            vec!["app", "--key-tester=xx"],
+            vec!["app", "--key-tester", "--mcp-stdio"],
             vec!["app", "--runtime-smoke", "--ak820-helper"],
             vec!["app", "--demo-ak820", "--entropy-hid-proxy"],
             vec!["app", "--runtime-smoke", "--mcp-stdio"],

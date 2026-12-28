@@ -55,6 +55,21 @@ pub(crate) const CONTROLS: &[Control] = &[
         ru: ("Комбо\nВкл/выкл", "Переключить комбо"),
     },
     Control {
+        code: 0x7c5a, name: "OS_ON",
+        en: ("One Shot\nOn","Enable One Shot modifiers and layers"),
+        ru: ("One Shot\nВкл","Включить одноразовые модификаторы и слои"),
+    },
+    Control {
+        code: 0x7c5b, name: "OS_OFF",
+        en: ("One Shot\nOff","Disable One Shot modifiers and layers"),
+        ru: ("One Shot\nВыкл","Отключить одноразовые модификаторы и слои"),
+    },
+    Control {
+        code: 0x7c5c, name: "OS_TOGG",
+        en: ("One Shot\nToggle","Toggle One Shot modifiers and layers"),
+        ru: ("One Shot\nВкл/выкл","Переключить одноразовые модификаторы и слои"),
+    },
+    Control {
         code: 0x7c5d, name: "KO_TOGG",
         en: ("Override\nToggle", "Toggle Key Overrides"),
         ru: ("Замены\nВкл/выкл", "Переключить переопределения клавиш"),

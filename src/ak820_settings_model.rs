@@ -8,6 +8,7 @@ use crate::ak820_qs_versioned_offline::{RecordVersion, SettingsRecord};
 use crate::ak820_settings_backup::{
     macro_logical_length, rgb_wire, sha256, BackupResult, ImageIdentity,
 };
+use crate::ak820_storage as storage;
 use crate::ak820_typed_storage::{Extensions, NonQsExtensions, SCHEMA};
 use crate::app::ak820_profile::ProfileId;
 use serde_json::{json, Map, Value};
@@ -60,7 +61,12 @@ pub(crate) struct NvmLayout {
 }
 /// Validate the complete NVM size, magic and known schema before slicing records.
 pub(crate) fn validate_nvm_structure(nvm: &[u8], schema: u32) -> BackupResult<NvmLayout> {
-    require(nvm.len() == 0x2800, "Incomplete NVM")?;
+    let size = if schema == storage::SCHEMA {
+        storage::SIZE
+    } else {
+        0x2800
+    };
+    require(nvm.len() == size, "Incomplete NVM")?;
     require(
         nvm[..2] == [0xe6, 0xfe] && nvm[37..40] == schema.to_le_bytes()[..3],
         "NVM magic/schema differs; explicit migration required",
@@ -68,6 +74,7 @@ pub(crate) fn validate_nvm_structure(nvm: &[u8], schema: u32) -> BackupResult<Nv
     let (meta, start, capacity) = match schema {
         0x082001 => (0x2f0, 0x300, 9472),
         0x082002 | 0x082003 => (0x7f0, 0x800, 8192),
+        storage::SCHEMA => (0x7f0, 0x800, storage::MACRO_BYTES),
         _ => return Err("Unknown NVM schema".into()),
     };
     Ok(NvmLayout {
@@ -103,6 +110,10 @@ pub(crate) fn validate_nvm(nvm: &[u8], schema: u32) -> BackupResult<NvmMetadata>
     let layout = validate_nvm_structure(nvm, schema)?;
     if schema == SCHEMA {
         Extensions::decode_nvm(nvm)?;
+    } else if schema == storage::SCHEMA {
+        storage::Entries::decode_nvm(nvm)?;
+        storage::KeyboardSettings::from_nvm(nvm)?;
+        current_combo_settings(nvm)?;
     }
     layout.validate_macros(nvm)
 }
@@ -141,6 +152,19 @@ fn macro_commands(stream: &[u8]) -> BackupResult<Value> {
     }
     Ok(Value::Array(result))
 }
+fn current_combo_settings(nvm: &[u8]) -> BackupResult<Value> {
+    let mut entries = Vec::new();
+    for row in nvm[0x658..0x6a8].chunks_exact(10) {
+        let keys = std::array::from_fn(|i| le(&row[2 * i..2 * i + 2]));
+        require(
+            crate::ak820::ImageContract::Beta7.valid_combo(keys, le(&row[8..])),
+            "Unsupported Combo inputs or output",
+        )?;
+        entries.push(hex(row));
+    }
+    Ok(json!({"version":2,"entries_hex":entries}))
+}
+
 fn combo_settings(nvm: &[u8], combo_media: bool) -> BackupResult<Value> {
     let mut entries = Vec::new();
     for i in 0..8 {
@@ -354,12 +378,16 @@ fn derive_settings(
                 .push(json!({"layer":layer,"direction":direction,"keycode":be(&nvm[at..at+2])}));
         }
     }
-    let mut result = json!({"keys":keys,"encoders":encoders,"layout_options":nvm[40],"macros":{"count":16,"capacity":8192,"published_length":meta.published_macro_length,"logical_length":meta.logical_macro_length,"data_hex":hex(stream),"commands":macro_commands(stream)?},"rgb":{"saved_config_hex":hex(&nvm[24..32]),"current_mode_hex":hex(rgb_mode),"saved_source":"NVM[24:32]","current_source":"VialRGB 0x08/0x41"},"limitations":LIMITATIONS});
+    let mut result = json!({"keys":keys,"encoders":encoders,"layout_options":nvm[40],"macros":{"count":16,"capacity":if meta.schema == storage::SCHEMA {storage::MACRO_BYTES} else {8192},"published_length":meta.published_macro_length,"logical_length":meta.logical_macro_length,"data_hex":hex(stream),"commands":macro_commands(stream)?},"rgb":{"saved_config_hex":hex(&nvm[24..32]),"current_mode_hex":hex(rgb_mode),"saved_source":"NVM[24:32]","current_source":"VialRGB 0x08/0x41"},"limitations":LIMITATIONS});
     if let Some(extensions) = extensions()? {
         result["extensions"] = extensions;
     }
     if combos {
-        result["combos"] = combo_settings(nvm, combo_media)?;
+        result["combos"] = if meta.schema == storage::SCHEMA {
+            current_combo_settings(nvm)?
+        } else {
+            combo_settings(nvm, combo_media)?
+        };
     }
     Ok(result)
 }
@@ -394,7 +422,7 @@ pub(crate) fn validate_rom_envelope(
     image: crate::ak820::ImageContract,
 ) -> BackupResult<()> {
     require(
-        image == crate::ak820::ImageContract::Beta6,
+        image == crate::ak820::ImageContract::Beta7,
         "Unknown settings image",
     )?;
     let contract = crate::ak820_current::matrix();
@@ -407,11 +435,11 @@ pub(crate) fn validate_rom_envelope(
         "Archive image differs from exact catalog settings contract",
     )?;
     require(
-        exact.combos_version == 1 && exact.extensions_version == Some(1),
+        exact.combos_version == 2 && exact.extensions_version == Some(1),
         "Unsupported typed contract version",
     )?;
     require(
-        rom.len() == 65536 && nvm.len() == 0x2800,
+        rom.len() == 65536 && nvm.len() == storage::SIZE,
         "Incomplete ROM/NVM",
     )?;
     let mut protected = Vec::with_capacity(0x2800);
@@ -426,7 +454,7 @@ pub(crate) fn validate_rom_envelope(
         "Permanent boot marker missing",
     )?;
     require(
-        sha256(&rom[0x2800..0xc700]) == identity.code_sha256,
+        sha256(&rom[0x2800..storage::START]) == identity.code_sha256,
         "Packed CODE differs from exact image",
     )?;
     let manifest = &rom[0xef80..0xefc0];
@@ -444,7 +472,7 @@ pub(crate) fn validate_rom_envelope(
         rom[0xef40..0xef80].iter().all(|&b| b == 0),
         "Journal header is not empty",
     )?;
-    require(&rom[0xc700..0xef00] == nvm, "Saved NVM differs from ROM")
+    require(&rom[storage::RANGE] == nvm, "Saved NVM differs from ROM")
 }
 #[cfg(test)]
 pub(crate) fn exact_qs_format(image: crate::ak820::ImageContract) -> BackupResult<ImageFormat> {
@@ -472,17 +500,23 @@ pub(crate) fn settings_from_nvm_for_contract(
     combos: bool,
     image: Option<crate::ak820::ImageContract>,
 ) -> BackupResult<Value> {
-    if image == Some(crate::ak820::ImageContract::Beta6) {
-        let layout = validate_nvm_structure(nvm, SCHEMA)?;
-        let record = crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])?;
-        return settings_from_versioned_record(
-            nvm,
-            rgb,
-            combos,
-            OfflineSettingsCapabilities { combo_media: true },
-            layout,
-            record,
-        );
+    if image == Some(crate::ak820::ImageContract::Beta7) {
+        let layout = validate_nvm_structure(nvm, storage::SCHEMA)?;
+        let record = storage::KeyboardSettings::from_nvm(nvm)?;
+        let rows = storage::Entries::decode_nvm(nvm)?;
+        let meta = layout.validate_macros(nvm)?;
+        return derive_settings(nvm, rgb, combos, true, meta, || {
+            let mut fields = Map::new();
+            for &key in storage::SETTING_IDS {
+                fields.insert(storage::storage_key(key), json!(record.get(key)?));
+            }
+            Ok(Some(json!({
+                "version":1, "qmk_settings":fields,
+                "tap_dance": rows.tap_dance.map(|entry|hex(&entry)),
+                "key_overrides": rows.key_overrides.map(|entry|hex(&entry)),
+                "alt_repeat_keys": rows.alt_repeat_keys.map(|entry|hex(&entry)),
+            })))
+        });
     }
     #[cfg(not(test))]
     return Err("Missing current image identity".into());
@@ -1141,10 +1175,10 @@ mod tests {
 
     #[test]
     fn archive_identity_matches_only_current_main_and_all_exact_fields() {
-        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta6};
+        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta7};
         for row in crate::app::ak820_profile::profiles() {
             let p = row.profile;
-            for image in [Beta2(p), Beta3(p), Beta4(p), Beta5(p), Beta6] {
+            for image in [Beta2(p), Beta3(p), Beta4(p), Beta5(p), Beta7] {
                 let exact = image
                     .matrix_profile()
                     .unwrap()
@@ -1159,7 +1193,7 @@ mod tests {
                 };
                 assert_eq!(
                     profile_image_for_identity(p, &identity),
-                    (image == Beta6 && p == ProfileId::Main).then_some(image)
+                    (image == Beta7 && p == ProfileId::Main).then_some(image)
                 );
                 for field in 0..4 {
                     let mut wrong = identity.clone();
@@ -1178,7 +1212,7 @@ mod tests {
                 };
                 assert_eq!(
                     profile_image_for_identity(other, &identity),
-                    (image == Beta6 && other == ProfileId::Main).then_some(image)
+                    (image == Beta7 && other == ProfileId::Main).then_some(image)
                 );
                 assert!(validate_image_archive(
                     b"{}",
@@ -1193,7 +1227,7 @@ mod tests {
 
     #[test]
     fn exact_image_decoder_selects_release_and_never_trusts_synthetic_roms() {
-        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta6};
+        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta7};
         let rom = vec![0; 65536];
         let nvm = &rom[0xc700..0xef00];
         for row in crate::app::ak820_profile::profiles() {
@@ -1223,23 +1257,26 @@ mod tests {
                     "Unknown settings image"
                 );
                 assert!(
-                    decode_trusted_rom_for_image(&rom, nvm, &identity(image), Beta6)
+                    decode_trusted_rom_for_image(&rom, nvm, &identity(image), Beta7)
                         .unwrap_err()
                         .contains("catalog")
                 );
             }
-            assert!(
-                decode_trusted_rom_for_image(&rom, nvm, &identity(Beta6), Beta6)
-                    .unwrap_err()
-                    .contains("protected")
-            );
+            assert!(decode_trusted_rom_for_image(
+                &rom,
+                &rom[storage::RANGE],
+                &identity(Beta7),
+                Beta7
+            )
+            .unwrap_err()
+            .contains("protected"));
             assert!(crate::ak820_installer::classify_snapshot(&rom).is_err());
         }
     }
 
     #[test]
     fn synthesized_rom_never_qualifies() {
-        let id = crate::ak820::ImageContract::Beta6;
+        let id = crate::ak820::ImageContract::Beta7;
         let exact = crate::ak820_current::matrix()
             .settings_identity
             .as_ref()
@@ -1250,9 +1287,9 @@ mod tests {
             definition_sha256: exact.definition_sha256.clone(),
             schema: exact.nvm_schema,
         };
-        let n = modeled_nvm(identity.schema);
+        let n = crate::ak820_update::current_defaults().unwrap();
         let mut rom = vec![0; 65536];
-        rom[0xc700..0xef00].copy_from_slice(&n);
+        rom[storage::RANGE].copy_from_slice(n);
         assert!(decode_trusted_rom_for_image(&rom, &n, &identity, id)
             .unwrap_err()
             .contains("protected"));

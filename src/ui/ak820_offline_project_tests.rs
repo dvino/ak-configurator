@@ -39,7 +39,7 @@ fn current_project_roundtrip_and_undo_preserve_edits_without_device() {
     source.combo_entries[4].output = 0xa8u16.into();
     let saved = exported(&source);
     let document: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    assert_eq!(document["version"], 3);
+    assert_eq!(document["version"], 4);
     assert_eq!(document["targetRelease"], crate::ak820_current::RELEASE);
 
     let (mut target, _) = app();
@@ -91,7 +91,11 @@ fn export_cannot_silently_truncate_or_translate_non_ak820_triggers() {
     assert!(export_project(&project).is_err());
     project.combo_entries[0] = combo;
     project.combo_entries[0].keys[2] = 7u16.into();
+    project.combo_entries[0].keys[3] = 8u16.into();
+    assert!(export_project(&project).is_ok());
+    project.combo_entries[0].keys[3] = 7u16.into();
     assert!(export_project(&project).is_err());
+    project.combo_entries[0].keys[3] = 8u16.into();
     project.combo_entries[0].keys[2] =
         crate::universal_symbols::binding(crate::universal_symbols::USER_SYMBOL_START);
     assert!(export_project(&project).is_err());

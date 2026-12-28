@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the native Linux layout detector on disposable D-Bus sessions."""
+"""Exercise native Linux input language and window focus detection on disposable D-Bus sessions."""
 import argparse
 import os
 from pathlib import Path
@@ -7,7 +7,8 @@ import subprocess
 import sys
 import tempfile
 
-TEST = "qmk_hid_host::ak820_layout_tests::private_wayland_layout_sources"
+LAYOUT = "qmk_hid_host::ak820_layout_tests::private_wayland_layout_sources"
+FOCUS = "app_discovery::tests::gnome_focus_follows_activation_loss_and_a_new_owner"
 
 
 def main():
@@ -31,17 +32,23 @@ def main():
         ibus.write_text('#!/bin/sh\n[ "$1" = address ] || exit 1\nprintf "%s\\n" "$DBUS_SESSION_BUS_ADDRESS"\n',
                         encoding="utf-8")
         ibus.chmod(0o700)
-        for desktop in ("KDE", "GNOME", "Other"):
+        for desktop, test in (("KDE", LAYOUT), ("GNOME", LAYOUT), ("Other", LAYOUT),
+                              ("sway", LAYOUT), ("Hyprland", LAYOUT), ("GNOME", FOCUS)):
+            case = "window focus" if test == FOCUS else "layout source"
             env = {"HOME": directory, "XDG_RUNTIME_DIR": directory, "XDG_CONFIG_HOME": directory,
                    "PATH": f"{root}:/usr/bin:/bin", "XDG_SESSION_TYPE": "wayland",
                    "XDG_CURRENT_DESKTOP": desktop, "AK820_PRIVATE_LAYOUT_BUS": f"{root}/bus"}
+            if desktop in ("sway", "Hyprland"):
+                # The KDE service is alive on this bus, but neither local
+                # compositor socket is. Never read a different session.
+                env.update(SWAYSOCK=f"{root}/absent.sock", HYPRLAND_INSTANCE_SIGNATURE="stale")
             result = subprocess.run(["dbus-run-session", f"--config-file={config}", "--",
-                                     str(runner), "--ignored", "--exact", TEST],
+                                     str(runner), "--ignored", "--exact", test],
                                     env=env, text=True, timeout=30, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT)
             if result.returncode or "test result: ok. 1 passed;" not in result.stdout:
-                raise RuntimeError(f"{desktop} fixture failed\n{result.stdout}")
-            print(f"{desktop} layout source on a private D-Bus session passed")
+                raise RuntimeError(f"{desktop} {case} fixture failed\n{result.stdout}")
+            print(f"{desktop} {case} on a private D-Bus session passed")
 
 
 if __name__ == "__main__":

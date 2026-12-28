@@ -8,8 +8,53 @@ use crate::app::ak820_restore_request::PreparedRestore;
 use std::sync::{atomic::AtomicU32, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const IMAGE: ImageContract = ImageContract::Beta6;
-const NVM: std::ops::Range<usize> = 0xc700..0xef00;
+const IMAGE: ImageContract = ImageContract::Beta7;
+const NVM: std::ops::Range<usize> = 0xd700..0xef00;
+
+/// Every field differs from the factory record. This forces a restore through
+/// both command families, including selectors with the same numeric ID.
+pub(crate) fn personal_settings() -> crate::ak820_storage::KeyboardSettings {
+    use crate::ak820_storage as storage;
+    let mut settings = storage::KeyboardSettings::factory().unwrap();
+    for &id in storage::SETTING_IDS {
+        let before = settings.get(id).unwrap();
+        let value = match id {
+            1 => 7,
+            11 => 265,
+            21 => 1023,
+            storage::LEADER_TIMEOUT => 950,
+            storage::DEFAULT_LAYER_MASK => 32,
+            _ => {
+                let (min, max) = storage::KeyboardSettings::bounds(id).unwrap();
+                if before == max {
+                    min
+                } else {
+                    before + 1
+                }
+            }
+        };
+        assert_ne!(before, value, "unchanged field {id}");
+        settings.set(id, value).unwrap();
+    }
+    settings
+}
+
+pub(crate) fn assert_restored_fields(packets: &[[u8; 32]]) {
+    let settings = personal_settings();
+    let writes: Vec<_> = packets
+        .iter()
+        .filter(|packet| matches!(packet[..2], [0xfe | 0xfd, 11]))
+        .collect();
+    assert_eq!(writes.len(), 30);
+    for &id in crate::ak820_storage::SETTING_IDS {
+        let packet = IMAGE.setting_set(id, settings.get(id).unwrap()).unwrap();
+        assert_eq!(
+            writes.iter().filter(|p| p[..6] == packet).count(),
+            1,
+            "field {id}"
+        );
+    }
+}
 
 #[derive(Default)]
 struct Board {
@@ -23,13 +68,9 @@ struct Board {
     setters: Vec<u8>,
 }
 
-fn row(base: usize, slot: usize) -> usize {
-    base + (slot / 6) * 64 + (slot % 6) * 10
-}
-
 impl Board {
     fn new() -> Self {
-        let path = std::env::var_os("AK820_BETA6_MODEL_ROM").expect("isolated model required");
+        let path = std::env::var_os("AK820_BETA7_MODEL_ROM").expect("isolated model required");
         let mut rom = std::fs::read(path).unwrap();
         let data = &mut rom[NVM];
         let defaults = data.to_owned();
@@ -39,20 +80,21 @@ impl Board {
             "factory keys"
         );
         assert!(
-            defaults[0x6a8..0x6c0] == factory[0x6a8..0x6c0],
+            defaults[0x780..0x7b4] == factory[0x780..0x7b4],
             "factory settings"
         );
         data[0x40..0x42].copy_from_slice(&4u16.to_be_bytes());
         data[0x640..0x644].copy_from_slice(&[0, 5, 0, 6]);
-        data[40] = 1;
-        data[0x658..0x662].copy_from_slice(&[4, 0, 5, 0, 0x20, 8, 1, 0, 6, 0]);
-        data[0x700..0x70a].copy_from_slice(&[4, 0, 5, 0, 0, 0, 0, 0, 150, 0]);
-        data[0x780..0x78a].copy_from_slice(&[4, 0, 5, 0, 1, 0, 1, 0, 0, 7]);
-        let mut qs = crate::ak820_current::decode_settings(&defaults[0x6a8..0x6c0]).unwrap();
-        for (id, value) in [(1, 7), (22, 0), (23, 950)] {
-            qs.set(id, value).unwrap();
+        let settings = personal_settings();
+        data[crate::ak820_storage::QS].copy_from_slice(&settings.record.encode());
+        for id in crate::ak820_storage::HEADER_IDS {
+            settings.apply_to(id, data).unwrap();
         }
-        data[0x6a8..0x6c0].copy_from_slice(&qs.encode());
+        data[40] = 1;
+        data[0x658..0x662].copy_from_slice(&[4, 0, 5, 0, 7, 0, 8, 0, 6, 0]);
+        data[0x700..0x70a].copy_from_slice(&[4, 0, 5, 0, 0, 0, 0, 0, 150, 0]);
+        data[0x7ea..0x7f0].copy_from_slice(&[4, 0, 5, 0, 2, 10]);
+        data[0x754..0x75e].copy_from_slice(&[4, 0, 5, 0, 1, 0, 1, 0, 0, 7]);
         data[0x7f1..0x7f3].copy_from_slice(&58_u16.to_le_bytes());
         data[0x800..0x82a].fill(b'x');
         data[0x82a..0x83a].fill(0);
@@ -149,7 +191,7 @@ impl Board {
                 }
             }
             (8, 0x41) => r[2..8].copy_from_slice(&self.rgb),
-            (0x0e, _) if self.rom[0xcef0] != 0 => r[4..].fill(0),
+            (0x0e, _) if self.rom[0xdef0] != 0 => r[4..].fill(0),
             (0x0e, _) => {
                 let at = usize::from(u16::from_be_bytes([p[1], p[2]]));
                 let data = &self.rom[NVM];
@@ -161,26 +203,24 @@ impl Board {
                 let at = 0x658 + p[3] as usize * 10;
                 r.fill(0);
                 r[1..11].copy_from_slice(&self.rom[NVM][at..at + 10]);
-                r[5..9].fill(0);
             }
             (0xfe, 13) if p[2] == 0 => {
                 r.fill(0);
-                r[..3].copy_from_slice(&[8, 8, 8]);
-                r[31] = 1;
+                r[..4].copy_from_slice(&[8, 8, 8, 8]);
+                r[31] = 3;
             }
             (0xfe, 9) => {
                 r.fill(0xff);
                 let from = u16::from_le_bytes([p[2], p[3]]);
-                for (pair, id) in r.chunks_exact_mut(2).zip(
-                    [1u16, 2, 3, 4, 6, 7, 18, 19]
-                        .into_iter()
-                        .filter(|id| *id > from),
-                ) {
+                for (pair, id) in r
+                    .chunks_exact_mut(2)
+                    .zip((1u16..=27).filter(|id| *id != 8 && *id > from))
+                {
                     pair.copy_from_slice(&id.to_le_bytes());
                 }
             }
             (4, _) | (0xfe, 3 | 10) | (0xfd, 10) => n = 4,
-            (0xfe, 13) if matches!(p[2], 1 | 5) => n = 4,
+            (0xfe, 13) if matches!(p[2], 1 | 5 | 7) => n = 4,
             (2, 2) => n = 2,
             (12 | 13, _) => n = 1,
             _ => {
@@ -190,14 +230,17 @@ impl Board {
                 let data = &mut self.rom[NVM];
                 match (p[0], p[1]) {
                     (0x06, 0) => {
+                        data[3] = 1;
+                        data[5] |= 4;
                         data[0x40..0x658].copy_from_slice(&self.defaults[0x40..0x658]);
-                        data[0x6a8..0x6c0].copy_from_slice(&self.defaults[0x6a8..0x6c0]);
+                        data[0x780..0x7b4].copy_from_slice(&self.defaults[0x780..0x7b4]);
                         for i in 0..8 {
                             let at = 0x658 + i * 10;
-                            data[at..at + 10].copy_from_slice(&[0, 0, 0, 0, 0x20, 8, 1, 0, 0, 0]);
-                            let at = row(0x6c0, i);
+                            data[at..at + 10].fill(0);
+                            data[0x7c0 + i * 6..0x7c6 + i * 6].fill(0);
+                            let at = 0x6c4 + i * 10;
                             data[at..at + 10].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 200, 0]);
-                            let at = row(0x740, i);
+                            let at = 0x718 + i * 10;
                             data[at..at + 10].fill(0);
                         }
                     }
@@ -240,24 +283,23 @@ impl Board {
                     (0xfe, 13) => {
                         let i = usize::from(p[3]);
                         let at = match p[2] {
-                            2 => row(0x6c0, i),
+                            2 => 0x6c4 + i * 10,
                             4 => 0x658 + i * 10,
-                            6 => row(0x740, i),
+                            6 => 0x718 + i * 10,
+                            8 => 0x7c0 + i * 6,
                             _ => unreachable!(),
                         };
-                        data[at..at + 10].copy_from_slice(&p[4..14]);
-                        if p[2] == 4 {
-                            data[at + 4..at + 8].copy_from_slice(&[0x20, 8, 1, 0]);
-                        }
+                        let size = if p[2] == 8 { 6 } else { 10 };
+                        data[at..at + size].copy_from_slice(&p[4..4 + size]);
                         r[0] = 0;
                     }
                     (0xfe | 0xfd, 11) => {
                         let mut record =
-                            crate::ak820_current::decode_settings(&data[0x6a8..0x6c0]).unwrap();
+                            crate::ak820_storage::KeyboardSettings::from_nvm(data).unwrap();
                         let id = u16::from_le_bytes([p[2], p[3]]);
-                        assert_eq!(IMAGE.setting_prefix(id), Some(p[0]));
+                        let id = crate::ak820_storage::setting_key(p[0], id).unwrap();
                         record.set(id, u16::from_le_bytes([p[4], p[5]])).unwrap();
-                        data[0x6a8..0x6c0].copy_from_slice(&record.encode());
+                        record.apply_to(id, data).unwrap();
                         r[0] = 0;
                     }
                     _ => panic!("unexpected opcode {:02x} {:02x}", p[0], p[1]),
@@ -277,8 +319,8 @@ pub(crate) fn modeled_sessions(interrupted: bool) -> impl Fn() -> TestSession {
     let mut board = Board::new();
     board.unlocked = false;
     if interrupted {
-        board.rom[0xcef0] = 1;
-        board.rom[0xcf00..0xcf1c].fill(b'y');
+        board.rom[0xdef0] = 1;
+        board.rom[0xdf00..0xdf1c].fill(b'y');
     }
     let board = Arc::new(Mutex::new(board));
     move || {
@@ -298,7 +340,7 @@ pub(crate) fn modeled_keyboard() -> TestSession {
 }
 
 #[test]
-#[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+#[ignore = "requires an isolated AK820_BETA7_MODEL_ROM"]
 fn private_current_reset_restore_cycle() {
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
@@ -336,10 +378,10 @@ fn private_current_reset_restore_cycle() {
     let saved = files::read_backup_auto(&entry.path, Some(&id)).unwrap();
     assert!(saved.nvm() == before.nvm());
     let now = hid.ak820_capture_backup(&cancel, &progress).unwrap();
-    assert!(plan_factory_reset(now.profile(), now.identity(), now.nvm())
-        .unwrap()
-        .steps()
-        .is_empty());
+    let repeat = plan_factory_reset(now.profile(), now.identity(), now.nvm()).unwrap();
+    assert_eq!(repeat.steps().len(), 1);
+    assert_eq!(repeat.steps()[0].command(), "reset_keymap");
+    assert!(repeat.before_nvm() == repeat.expected_nvm());
     let plan = plan_restore(
         saved.archive(),
         saved.nvm(),
@@ -374,11 +416,12 @@ fn private_current_reset_restore_cycle() {
     assert_eq!(requests.iter().filter(|p| p[0] == 6).count(), 1);
     assert_eq!(requests.iter().filter(|p| p[0] == 16).count(), 1);
     assert_eq!(requests.iter().filter(|p| p[..2] == [0xfe, 6]).count(), 3);
+    assert_restored_fields(&requests);
     assert!(requests.iter().all(|p| p[0] != 10 && p[..2] != [0xfe, 12]));
 }
 
 #[test]
-#[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+#[ignore = "requires an isolated AK820_BETA7_MODEL_ROM"]
 fn private_current_macro_repair_faults() {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Fault {
@@ -396,8 +439,8 @@ fn private_current_macro_repair_faults() {
     ] {
         let (hid, log) = HidDevice::test_ak820_device(false);
         let mut b = Board::new();
-        b.rom[0xcef0] = 1;
-        b.rom[0xcf00..0xcf1c].fill(b'y');
+        b.rom[0xdef0] = 1;
+        b.rom[0xdf00..0xdf1c].fill(b'y');
         let board = Arc::new(Mutex::new(b));
         let model = board.clone();
         let armed = Arc::new(AtomicBool::new(false));
@@ -409,7 +452,7 @@ fn private_current_macro_repair_faults() {
                 match (fault, p[0], p[1]) {
                     (Fault::UnexpectedMacro, 14, _) => reply[4] = b'x',
                     (Fault::Storage, 0xfd, 1) => reply[4] = 1,
-                    (Fault::BadReset, 16, _) => board.rom[0xc740] ^= 1,
+                    (Fault::BadReset, 16, _) => board.rom[0xd740] ^= 1,
                     _ => {}
                 }
             }
@@ -422,7 +465,7 @@ fn private_current_macro_repair_faults() {
         armed.store(true, Ordering::Release);
         match fault {
             Fault::StaleOwner => hid.ak820_set_source(crate::ak820_update::Source::current()),
-            Fault::ChangedData => board.lock().unwrap().rom[0xc740] ^= 1,
+            Fault::ChangedData => board.lock().unwrap().rom[0xd740] ^= 1,
             Fault::WrongCode => board.lock().unwrap().rom[0x2810] ^= 1,
             _ => {}
         }
@@ -431,7 +474,7 @@ fn private_current_macro_repair_faults() {
         let mut saved = false;
         let result = hid.ak820_clear_interrupted_macros(
             &plan, &cancel, &progress, &Default::default(), |rom| {
-                assert!(rom == board.lock().unwrap().rom && rom[0xcef0] == 1);
+                assert!(rom == board.lock().unwrap().rom && rom[0xdef0] == 1);
                 ensure!(fault != Fault::SaveFailed, "No space for snapshot");
                 saved = true;
                 Ok(())
@@ -449,7 +492,7 @@ fn private_current_macro_repair_faults() {
 }
 
 #[test]
-#[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+#[ignore = "requires an isolated AK820_BETA7_MODEL_ROM"]
 fn private_current_reset_faults() {
     use std::os::unix::fs::PermissionsExt;
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

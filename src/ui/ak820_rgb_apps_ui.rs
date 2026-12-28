@@ -49,6 +49,10 @@ impl SceneChoice {
     }
 }
 
+pub(super) fn reset_selection(ctx: &egui::Context, id: egui::Id) {
+    ctx.data_mut(|d| d.remove::<Choices>(id));
+}
+
 impl Choices {
     fn active(&self, rules: &Rules) -> Option<usize> {
         let target = self.selected.as_ref()?;
@@ -146,6 +150,56 @@ pub(super) fn save_rules(app: &mut EntropyApp, rules: Rules, ru: bool) -> Result
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn gnome_setup(
+    app: &mut EntropyApp,
+    ui: &mut egui::Ui,
+    ru: bool,
+    unavailable: bool,
+    playing: bool,
+) -> bool {
+    app.poll_gnome_integration_install(ui.ctx());
+    let busy = app.gnome_integration_install_task.is_some();
+    if !busy && !unavailable {
+        // A later disable must offer setup again.
+        app.gnome_integration_install_result = None;
+        return false;
+    }
+    let result = app.gnome_integration_install_result.as_ref();
+    let conflict =
+        matches!(result, Some(Err(error)) if error == crate::app_discovery::GNOME_FILES_CONFLICT);
+    let feedback = busy || result.is_some();
+    let retry = !busy && !conflict && !result.is_some_and(|value| value.is_ok());
+    ui.horizontal_wrapped(|ui| {
+        if retry
+            && ui
+                .link(if ru {
+                    "Настроить GNOME"
+                } else {
+                    "Set up GNOME"
+                })
+                .clicked()
+        {
+            app.gnome_confirmation_open = true;
+        }
+        if feedback {
+            let (message, color) = app.gnome_integration_install_feedback(
+                app.app_settings.language,
+                ui.visuals().dark_mode,
+            );
+            ui.colored_label(color, message);
+        } else {
+            ui.label(match (playing, ru) {
+                (true, true) => "Активное окно недоступно. Включена подсветка рабочего стола.",
+                (true, false) => "No active window is available. Using desktop lighting.",
+                (false, true) => "Для автопереключения сцен нужно расширение Entropy.",
+                (false, false) => "Automatic scene switching needs the Entropy extension.",
+            });
+        }
+    });
+    true
+}
+
 pub(super) fn apps_page(
     app: &mut EntropyApp,
     ui: &mut egui::Ui,
@@ -169,6 +223,8 @@ pub(super) fn apps_page(
     {
         apps.push(saved.clone());
     }
+    #[cfg(target_os = "linux")]
+    let mut gnome = false;
     let unavailable = if app.ak820_demo {
         for name in if ru {
             ["Пример игры", "Редактор"]
@@ -183,11 +239,12 @@ pub(super) fn apps_page(
         false
     } else {
         let snapshot = crate::app_discovery::application_discovery_snapshot();
-        for item in crate::app_discovery::running_application_choices(&snapshot.available)
-            .iter()
-            .filter_map(Target::from_app)
-            .take(128)
+        #[cfg(target_os = "linux")]
         {
+            gnome = snapshot.foreground_status.backend == crate::app_discovery::GNOME_FOCUS_BACKEND;
+        }
+        let running_apps = crate::app_discovery::running_application_choices(&snapshot.available);
+        for item in Target::choices(&running_apps).into_iter().take(128) {
             if !apps.iter().any(|a| a.same(&item)) {
                 apps.push(item);
             }
@@ -207,7 +264,7 @@ pub(super) fn apps_page(
     };
     let labels: Vec<_> = apps
         .iter()
-        .map(|a| a.label.clone())
+        .map(Target::display_label)
         .chain(std::iter::once(manual_label.into()))
         .collect();
     let selected = choices
@@ -222,14 +279,24 @@ pub(super) fn apps_page(
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(1));
     }
-    ui.label(match (unavailable, playing, ru) {
-        (true,true,true) => "Активное окно недоступно. Включена подсветка рабочего стола.",
-        (true,true,false) => "No active window is available. Using desktop lighting.",
-        (true,false,true) => "Система не сообщает активное окно. Можно настроить и посмотреть сцену без автопереключения.",
-        (true,false,false) => "Active window unavailable. You can edit and preview scenes without automatic switching.",
-        (false,_,true) => "Назначьте сцену игре или программе. Программы без своей сцены используют подсветку рабочего стола.",
-        (false,_,false) => "Assign a scene to a game or app. Apps without a scene use the desktop lighting.",
-    });
+    #[cfg(target_os = "linux")]
+    let setup_shown = !app.ak820_demo
+        && (gnome
+            || app.gnome_integration_install_task.is_some()
+            || (!unavailable && app.gnome_integration_install_result.is_some()))
+        && gnome_setup(app, ui, ru, unavailable, playing);
+    #[cfg(not(target_os = "linux"))]
+    let setup_shown = false;
+    if !setup_shown {
+        ui.label(match (unavailable, playing, ru) {
+            (true,true,true) => "Активное окно недоступно. Включена подсветка рабочего стола.",
+            (true,true,false) => "No active window is available. Using desktop lighting.",
+            (true,false,true) => "Система не сообщает активное окно. Можно настроить и посмотреть сцену без автопереключения.",
+            (true,false,false) => "Active window unavailable. You can edit and preview scenes without automatic switching.",
+            (false,_,true) => "Назначьте сцену игре или программе. Программы без своей сцены используют подсветку рабочего стола.",
+            (false,_,false) => "Assign a scene to a game or app. Apps without a scene use the desktop lighting.",
+        });
+    }
     ui.add_space(6.);
     let width = ui.available_width();
     let gap = ui.spacing().item_spacing.x;
@@ -444,7 +511,7 @@ pub(super) fn apps_page(
                     remove = Some(i);
                 }
                 if ui
-                    .selectable_label(active == Some(i), &binding.target.label)
+                    .selectable_label(active == Some(i), binding.target.display_label())
                     .clicked()
                 {
                     choices.choose(&rules, Some(binding.target.clone()));

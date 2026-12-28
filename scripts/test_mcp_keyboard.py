@@ -2,7 +2,7 @@
 import json
 import time
 
-from test_mcp_editors import _call
+from test_mcp_editors import _call, VIAL, BOARD
 
 
 def _wait(client, accepted, error=None):
@@ -26,9 +26,44 @@ def _wait(client, accepted, error=None):
     raise AssertionError("Synthetic command did not finish")
 
 
+def exercise_annotations(client, control):
+    def call(action, error=None, **args):
+        return client.tool("ak820_annotations", {"action": action, **args}, error)["data"]
+
+    call("read", "INVALID_ARGUMENT", target="layer", field="name", path="rejected")
+    if not client.expose:
+        call("read", "authorization_denied", target="macro", field="name")
+        call("set_color", "authorization_denied", index=0, value=42, revision="stale")
+        return
+    for target, count in (("layer", 6), ("macro", 16), ("tap_dance", 8), ("combo", 8),
+                          ("key_override", 8), ("alt_repeat", 8)):
+        for field in (["name"] if target == "layer" else ["name", "description"]):
+            route = dict(target=target, field=field)
+            before = call("read", **route)
+            assert len(before["values"]) == count
+            update = dict(**route, revision=before["revision"], value="Тест", index=count - 1)
+            if not control:
+                call("set_text", "authorization_denied", **update)
+                continue
+            call("set_text", "INVALID_ANNOTATION", **{**update, "value": "a" * 121})
+            call("set_text", "INVALID_ANNOTATION", **{**update, "index": count})
+            changed = call("set_text", **update)
+            call("set_text", "INVALID_ANNOTATION", **update)
+            assert changed == call("read", **route) and changed["values"][-1] == "Тест"
+            cleared = call("clear", **route, index=count - 1, revision=changed["revision"])
+            assert cleared["values"] == before["values"]
+    if control:
+        initial = call("read", target="combo", field="color")
+        changed = call("set_color", index=0, value=0x123456, revision=initial["revision"])
+        assert changed["values"][0] == 0x123456
+        call("set_color", "INVALID_ANNOTATION", index=1, value=0x123456, revision=changed["revision"])
+        call("set_color", "INVALID_ANNOTATION", index=1, value=0x1000000, revision=changed["revision"])
+
+
 def exercise_keyboard(client, control):
     assert client.backend == "mock"
     assert client.resource("ak820://server")["access"] == ("control" if control else "read-only")
+    exercise_annotations(client, control)
     client.tool("ak820_devices", {"refresh": True})
 
     def connect(load):
@@ -57,6 +92,14 @@ def exercise_keyboard(client, control):
     for language, query in [("en", "caps word"), ("ru", "клавиши")]:
         help_result = client.tool("ak820_help", {"language": language, "query": query})
         assert help_result["evidence"] == "local_help" and help_result["data"]["topics"]
+        assert "tour" not in help_result["data"]
+        guided = client.tool("ak820_help", {"language": language, "query": query, "tour": True})["data"]
+        assert guided["topics"] == help_result["data"]["topics"]
+        steps = guided["tour"]
+        assert len(steps) == 5 and all(set(step) == {"title", "text"} for step in steps)
+        assert "Esc" in steps[1]["text"] and ".ak820project.json" in steps[3]["text"]
+        assert ("слой" if language == "ru" else "layer") in steps[2]["text"].lower()
+        assert "F1" in steps[-1]["text"] and ".entlayout" not in str(steps)
         for topic in help_result["data"]["topics"]:
             content = (topic["title"] + " " + topic["text"]).lower()
             assert all(word in content for word in query.split())
@@ -165,10 +208,13 @@ def exercise_keyboard(client, control):
                               ("macros", {"slot": 0, "offset": 1}), ("identity", {}),
                               ("combos", {"layer": 2}), ("macros", {"slot": 0, "layer": 2})]:
             read(section, "INVALID_ARGUMENT", include_values=True, **args)
-    assert len(read("settings")["qsid"]) == 10
+    assert len(read("settings")["qsid"]) == 30
     key = dict(kind="key", layer=0, row=0, column=0, binding=4)
+    assert perform("history")["undo_depth"] == 0
     if not control:
         for action, args in [("unlock", {}), ("lock", {}), ("apply", {"edit": key}),
+                             ("undo", {"revision": 0}), ("redo", {"revision": 0}),
+                             ("renew_playback", {"operation_id": "no", "playback_revision": 0, "duration_ms": 500}),
                              ("show_frame", {"revision": 0, "elapsed_ms": 0}),
                              ("load_palette", {"preset": json.dumps(palette)}),
                              ("follow_layout", {"duration_ms": 200}),
@@ -197,16 +243,46 @@ def exercise_keyboard(client, control):
         key, dict(kind="encoder", layer=2, direction="counterclockwise", binding=9),
         dict(kind="encoder", layer=2, direction="clockwise", binding=7),
         dict(kind="macros", slots=[[{"kind": "tap", "value": 4}]] + [[]] * 15),
-        dict(kind="combo", index=2, keys=[4, 5, 0, 0], output=6),
+        dict(kind="combo", index=2, keys=[4, 5, 6, 7], output=0x5221),
+        dict(kind="alt_repeat", index=7, keycode=4, alt_keycode=5, allowed_mods=3, options=10),
         dict(kind="tap_dance", index=5, outputs=[4, 5, 6, 7], term=250),
         dict(kind="key_override", index=6, trigger=4, replacement=7, layers=63,
              trigger_mods=1, negative_mod_mask=0, suppressed_mods=0, options=7),
         dict(kind="qsid", id=2, value=42),
+        dict(kind="qsid", namespace="ak820", id=24, value=16),
+        dict(kind="qsid", namespace="ak820", id=25, value=0),
+        dict(kind="qsid", namespace="vial", id=24, value=1),
+        dict(kind="qsid", namespace="vial", id=25, value=456),
         dict(kind="rgb", effect=6, speed=45, hue=12, saturation=146, brightness=60),
         dict(kind="rgb", effect=2, speed=90, hue=35, saturation=154, brightness=128, save=True),
     ]
     for edit in edits:
-        assert perform("apply", edit=edit)["scope"] == "simulation"
+        result = perform("apply", edit=edit)
+        assert result["scope"] == "simulation"
+        if edit["kind"] == "macros":
+            assert result["undoable"] == client.expose
+    history = perform("history")
+    count = len(edits) - 1 if client.expose else len(edits) - 5
+    assert history["undo_depth"] == count and history["redo_depth"] == 0
+    assert "macros" not in history and "bindings" not in history
+    rev = history["revision"]
+    perform("undo", "HISTORY_STALE", revision=rev - 1)
+    assert perform("lock")["unlocked"] is False
+    perform("undo", "DEVICE_LOCKED", revision=rev)
+    assert perform("unlock")["unlocked"]
+    for _ in range(count):
+        result = perform("undo", revision=rev)
+        rev += 1
+        assert result["history"]["revision"] == rev
+    perform("undo", "HISTORY_EMPTY", revision=rev)
+    assert perform("history")["redo_depth"] == count
+    assert read("rgb")["effect"] == 0
+    if client.expose:
+        assert read("macros")["lengths"] == [0] * 16
+    for _ in range(count):
+        rev = perform("redo", revision=rev)["history"]["revision"]
+    perform("redo", "HISTORY_EMPTY", revision=rev)
+    assert read("rgb")["effect"] == 2
     assert read("macros") == {"count": 16, "lengths": [3] + [0] * 15}
     assert read("layout")["redacted"]
     if client.expose:
@@ -214,7 +290,8 @@ def exercise_keyboard(client, control):
         assert next(k["binding"] for k in keys if k["row"] == k["column"] == 0) == 4
         encoders = read("layout", include_values=True, layer=2)["encoders"]
         assert {e["direction"]: e["binding"] for e in encoders} == {"counterclockwise": 9, "clockwise": 7}
-        assert read("combos", include_values=True)["entries"][2]["output"] == 6
+        assert read("combos", include_values=True)["entries"][2]["output"] == 0x5221
+        assert read("alt_repeat", include_values=True)["entries"][7]["alt_keycode"] == 5
         assert read("tap_dance", include_values=True)["entries"][5]["tapping_term"] == 250
         assert read("key_overrides", include_values=True)["entries"][6]["replacement"] == 7
         first = read("macros", include_values=True, slot=0)
@@ -230,7 +307,27 @@ def exercise_keyboard(client, control):
         assert "example" not in json.dumps(read("macros"))
     else:
         read("macros", "authorization_denied", include_values=True, slot=0)
-    assert next(row["value"] for row in read("settings")["qsid"] if row["id"] == 2) == 42
+    settings = {(r["namespace"], r["id"]): r["value"] for r in read("settings")["qsid"]}
+    assert settings["vial", 2] == 42
+    assert (settings["vial", 24], settings["vial", 25]) == (1, 456)
+    assert (settings["ak820", 24], settings["ak820", 25]) == (16, 0)
+    for namespace, rows in (("vial", VIAL), ("ak820", BOARD)):
+        for setting, (low, high, _) in rows.items():
+            for value in (high, low):
+                assert perform("apply", edit=dict(kind="qsid", namespace=namespace, id=setting, value=value))["scope"] == "simulation"
+                values = {(r["namespace"], r["id"]): r["value"] for r in read("settings")["qsid"]}
+                assert len(values) == 30 and values[namespace, setting] == value
+            perform("apply", "INVALID_EDIT", edit=dict(kind="qsid", namespace=namespace, id=setting, value=high + 1))
+    for setting in BOARD:
+        perform("apply", "INVALID_EDIT", edit=dict(kind="qsid", id=setting, value=1))
+    perform("apply", "INVALID_EDIT", edit=dict(kind="qsid", namespace="ak820", id=24, value=3))
+    submit("apply", error="INVALID_ARGUMENT", edit=dict(kind="qsid", namespace="unknown", id=2, value=1))
+    slots = [[{"kind": "text", "value": "a" * 4080}]] + [[]] * 15
+    assert perform("apply", edit=dict(kind="macros", slots=slots))["scope"] == "simulation"
+    assert read("macros")["lengths"] == [4080] + [0] * 15
+    slots[0][0]["value"] += "a"
+    perform("apply", "INVALID_EDIT", edit=dict(kind="macros", slots=slots))
+    assert read("macros")["lengths"] == [4080] + [0] * 15
     assert read("rgb")["brightness"] == 128
     assert not perform("lock")["unlocked"]
     perform("apply", "DEVICE_LOCKED", edit=key)
@@ -266,7 +363,44 @@ def exercise_keyboard(client, control):
         assert perform("play", revision=2, source={"kind": kind}, duration_ms=110)["frames"] >= 1
     for source in [{"kind": "system_audio"}, {"kind": "open_rgb", "port": 6742}]:
         perform("play", "SIMULATION_ONLY", revision=2, source=source, duration_ms=110)
+    def playing_progress(accepted, revision):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            status = client.tool("ak820_operation", {
+                "action": "status", "operation_id": accepted["data"]["operation_id"]})["data"]
+            assert status["state"] == "running", status
+            detail = status.get("progress", {})
+            if detail.get("playback_revision") == revision:
+                return detail
+            time.sleep(0.01)
+        raise AssertionError("Playback change not observed")
+
+    visual = dict(display="pulse", colors="ice", color=[155, 32, 99])
+    music = submit("play", revision=2, source={"kind": "spectrum_test"}, duration_ms=3000)
+    operation = music["data"]["operation_id"]
+    assert playing_progress(music, 0)["music"]["display"] == "spectrum"
+    submit("update_music", error="PLAYBACK_INACTIVE", operation_id="old", playback_revision=0, **visual)
+    submit("update_music", error="INVALID_ARGUMENT", operation_id=operation, playback_revision=0,
+           **visual, automatic_gain=False)
+    client.tool("ak820_keyboard", {**session, "session_generation": session["session_generation"] + 1,
+                "command": {"action": "update_music", "operation_id": operation, "playback_revision": 0, **visual}},
+                "SESSION_STALE")
+    assert submit("update_music", operation_id=operation, playback_revision=0, **visual)["data"]["queued"]
+    submit("update_music", error="PLAYBACK_STALE", operation_id=operation, playback_revision=0, **visual)
+    assert playing_progress(music, 1)["music"] == visual
+    for invalid in [0, 100, 3600001]:
+        submit("renew_playback", error="INVALID_ARGUMENT", operation_id=operation, playback_revision=1,
+               duration_ms=invalid)
+    renewed = submit("renew_playback", operation_id=operation, playback_revision=1, duration_ms=3600000)
+    assert renewed["data"]["playback_revision"] == 2
+    assert playing_progress(music, 2)["duration_ms"] >= 3600000
+    client.tool("ak820_operation", {"action": "cancel", "operation_id": operation})
+    _wait(client, music, "CANCELLED")
+    submit("update_music", error="PLAYBACK_INACTIVE", operation_id=operation, playback_revision=2, **visual)
     playing = submit("play", revision=2, source={"kind": "scene"}, duration_ms=20000)
+    assert playing_progress(playing, 0)["music"] is None
+    submit("update_music", error="INVALID_LIGHTING", operation_id=playing["data"]["operation_id"],
+           playback_revision=0, **visual)
     submit("lock", error="OPERATION_BUSY")
     client.tool("ak820_operation", {"action": "cancel", "operation_id": playing["data"]["operation_id"]})
     _wait(client, playing, "CANCELLED")
@@ -277,6 +411,7 @@ def exercise_keyboard(client, control):
     close(session)
     session = connect("full")
     assert not perform("unlock_status")["unlocked"]
+    assert perform("history")["undo_depth"] == 0
     perform("restore_effect", "NO_CAPTURE")
     close(session)
 
@@ -294,9 +429,80 @@ def exercise_local_controls(client, control):
     info = app("about")["data"]
     assert info["version"] and info["synthetic"] and not info["network_accessed"]
     app("about", "INVALID_ARGUMENT", path="not-allowed")
+    app("open_key_tester", "INVALID_ARGUMENT")
+    app("open_key_tester", "INVALID_ARGUMENT", confirm_open_window=True, path="/rejected")
+    app("open_key_tester", "INVALID_ARGUMENT", confirm_open_window=True, language="xx")
+    if control:
+        app("open_key_tester", "INVALID_ARGUMENT", confirm_open_window=False)
+        request = app("open_key_tester", confirm_open_window=True, language="russian")
+        assert _wait(client, request)["data"] == {"synthetic": True, "window_open": True, "input_exposed": False}
+        report = app("report", operation_id=request["data"]["operation_id"])["data"]
+        assert report["operation"] == {"stage": "key_tester", "state": "completed", "reason": None}
+        assert request["data"]["operation_id"] not in str(report)
+        _wait(client, app("open_key_tester", confirm_open_window=True), "OPERATION_BUSY")
+        assert _wait(client, app("close_key_tester"))["data"]["window_open"] is False
+    else:
+        app("open_key_tester", "authorization_denied", confirm_open_window=True)
+        app("close_key_tester", "authorization_denied")
     app("check", "INVALID_ARGUMENT", url="invalid")
     app("install", "INVALID_ARGUMENT")
     app("download", "INVALID_ARGUMENT", offer_id="unknown", path="not-allowed")
+    def preferences(action, error=None, **args):
+        return client.tool("ak820_preferences", {"action": action, **args}, error)
+
+    folder = preferences("backup_folder")["data"]
+    assert set(folder) == {"revision", "custom", "synthetic"} and not folder["custom"]
+    rule = preferences("usb_rule")["data"]
+    assert rule == {"supported": True, "installed": False, "synthetic": True}
+    for action, confirmation in (("choose_backup_folder", "confirm_folder_dialog"),
+                                 ("install_usb_rule", "confirm_usb_rule")):
+        args = {"revision": folder["revision"], confirmation: True}
+        preferences(action, "INVALID_ARGUMENT", revision=folder["revision"])
+        preferences(action, "INVALID_ARGUMENT", **args, path="rejected")
+        if not control:
+            preferences(action, "authorization_denied", **args)
+            continue
+        _wait(client, preferences(action, **{**args, confirmation: False}), "PREFERENCES_UNAVAILABLE")
+        _wait(client, preferences(action, **{**args, "revision": "stale"}), "PREFERENCES_UNAVAILABLE")
+        result = _wait(client, preferences(action, **args))["data"]
+        if action == "choose_backup_folder":
+            assert result["custom"] and not result["cancelled"]
+            assert set(result) == {"revision", "custom", "synthetic", "cancelled"}
+            preferences("reset_backup_folder", "PREFERENCES_UNAVAILABLE", revision=folder["revision"])
+            assert preferences("backup_folder")["data"]["custom"]
+            folder = preferences("reset_backup_folder", revision=result["revision"])["data"]
+            assert not folder["custom"]
+        else:
+            assert result["installed"] and preferences("usb_rule")["data"] == result
+    if not control:
+        preferences("reset_backup_folder", "authorization_denied", revision=folder["revision"])
+        assert preferences("backup_folder")["data"] == folder
+        assert preferences("usb_rule")["data"] == rule
+    current = preferences("read")["data"]
+    for action in ("export", "import"):
+        args = {"confirm_file_dialog": True, "revision": current["revision"]}
+        preferences(action, "INVALID_ARGUMENT", **args, path="/rejected")
+        preferences(action, "INVALID_ARGUMENT", **args, contents="rejected")
+        preferences(action, "INVALID_ARGUMENT", revision=current["revision"])
+        if not control:
+            preferences(action, "authorization_denied", **args)
+            continue
+        _wait(client, preferences(action, **{**args, "confirm_file_dialog": False}), "PREFERENCES_UNAVAILABLE")
+        _wait(client, preferences(action, **{**args, "revision": "stale"}), "PREFERENCES_UNAVAILABLE")
+        if action == "import":
+            changed = preferences("set", revision=current["revision"], theme="dark" if current["theme"] != "dark" else "light",
+                                  diagnostics_enabled=not current["diagnostics_enabled"])["data"]
+            _wait(client, preferences(action, **args), "PREFERENCES_UNAVAILABLE")
+            args["revision"] = changed["revision"]
+        result = _wait(client, preferences(action, **args))["data"]
+        updated = preferences("read")["data"]
+        assert result == {"revision": updated["revision"], "backup_created": action == "import",
+                          "cancelled": False, "synthetic": True}
+        if action == "export":
+            assert updated == current
+        else:
+            assert updated["theme"] == current["theme"] and updated["diagnostics_enabled"] == changed["diagnostics_enabled"]
+            preferences("set", revision=updated["revision"], diagnostics_enabled=current["diagnostics_enabled"])
     before = startup("read")
     revision = before["revision"]
     assert revision == client.tool("ak820_preferences", {"action": "read"})["data"]["revision"]

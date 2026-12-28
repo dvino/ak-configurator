@@ -1,9 +1,14 @@
-//! Synthetic, preverified beta.6 connection reads; no CODE identity or hardware is verified.
+//! Synthetic, preverified beta.7 connection reads; no CODE identity or hardware is verified.
 use super::*;
+use crate::ak820_storage::{self as storage, CAPS_WORD_LANGUAGE, LEADER_TIMEOUT};
+
+const VIAL_IDS: [u16; 26] = [
+    1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+];
 
 fn test_device() -> crate::device::Device {
     crate::device::Device {
-        name: "synthetic beta.6".into(),
+        name: "synthetic beta.7".into(),
         manufacturer: "AJAZZ".into(),
         vendor_id: crate::ak820::VID,
         product_id: crate::ak820::PID,
@@ -15,7 +20,7 @@ fn test_device() -> crate::device::Device {
     }
 }
 
-pub(super) fn beta6_scripted(
+pub(super) fn beta7_scripted(
     alter: Option<&'static str>,
 ) -> (crate::hid::HidDevice, crate::hid::TestHidRecorder) {
     scripted_with(alter, |_, _| Ok(()))
@@ -33,7 +38,7 @@ fn scripted_with(
 ) -> (crate::hid::HidDevice, crate::hid::TestHidRecorder) {
     use crate::ak820_rgb::SLOT_MAP;
     let (hid, log) =
-        crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::Beta6);
+        crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::Beta7);
     let image = hid.ak820_image().unwrap();
     let mut compressed = Vec::new();
     lzma_rs::xz_compress(
@@ -49,7 +54,7 @@ fn scripted_with(
         .iter()
         .map(|v| v.as_u64().unwrap() as u16)
         .collect();
-    let mut nvm = vec![0; 0x2800];
+    let mut nvm = storage::fresh_settings();
     nvm[..2].copy_from_slice(&[0xE6, 0xFE]);
     nvm[37..40].copy_from_slice(&image.schema().to_le_bytes()[..3]);
     for layer in 0..6 {
@@ -71,25 +76,23 @@ fn scripted_with(
     nvm[0x1A] = 200;
     nvm[0x1B] = 100;
     nvm[0x1C] = 42;
-    if matches!(alter, Some("v3") | Some("bad_crc") | Some("old_qs")) {
-        let mut record = if alter == Some("old_qs") {
-            crate::ak820_qs_versioned_offline::SettingsRecord::defaults(
-                crate::ak820_qs_versioned_offline::RecordVersion::V1,
-            )
-            .unwrap()
-        } else {
-            crate::ak820_current::decode_settings(&[0; 24]).unwrap()
-        };
-        if alter == Some("v3") {
-            record.set(3, 9).unwrap();
-            record.set(23, 456).unwrap();
-        }
-        nvm[0x6a8..0x6c0].copy_from_slice(&record.encode());
+    if alter == Some("old_qs") {
+        let legacy = crate::ak820_qs_versioned_offline::SettingsRecord::defaults(
+            crate::ak820_qs_versioned_offline::RecordVersion::V1,
+        )
+        .unwrap()
+        .encode();
+        nvm[storage::QS.start..storage::QS.start + legacy.len()].copy_from_slice(&legacy);
+    } else if matches!(alter, Some("v4") | Some("bad_crc")) {
+        let mut record = crate::ak820_current::decode_settings(&[0; 52]).unwrap();
+        record.set(3, 9).unwrap();
+        record.set(LEADER_TIMEOUT, 456).unwrap();
+        nvm[storage::QS].copy_from_slice(&record.encode());
         if alter == Some("bad_crc") {
-            nvm[0x6a8 + 22] ^= 1;
+            nvm[storage::QS.end - 1] ^= 1;
         }
     }
-    let ids = [1u16, 2, 3, 4, 6, 7, 18, 19];
+    let ids = VIAL_IDS;
     let modes: Vec<u8> = image.rgb_modes().to_vec();
     let counts = image.dynamic_counts();
     let mut nvm_passes = 0usize;
@@ -118,9 +121,9 @@ fn scripted_with(
                 r[0] = 0x0C;
                 r[1] = 16;
             }
-            (0x0D, _) => r[..3].copy_from_slice(&[0x0D, 0x20, 0]),
+            (0x0D, _) => r[..3].copy_from_slice(&[0x0D, 0x10, 0]),
             (0xFE, 13) if p[2] == 0 => {
-                r[..4].copy_from_slice(&[counts.0, counts.1, counts.2, 0]);
+                r[..4].copy_from_slice(&[counts.0, counts.1, counts.2, counts.3]);
                 r[31] = counts.4;
             }
             (0x12, _) => {
@@ -142,11 +145,12 @@ fn scripted_with(
             (0xFE, 13) if p[2] == 3 => {}
             (0xFE, 13) if p[2] == 1 => {
                 r[0] = 0;
+                r[9..11].copy_from_slice(&200u16.to_le_bytes());
             }
-            (0xFE, 13) if p[2] == 5 => {
+            (0xFE, 13) if matches!(p[2], 5 | 7) => {
                 r[0] = 0;
             }
-            (0xFE, 13) if p[2] == 2 || p[2] == 6 => {
+            (0xFE, 13) if matches!(p[2], 2 | 4 | 6 | 8) => {
                 return Some(Err(
                     "read-only connection issued a typed setter opcode".into()
                 ));
@@ -161,25 +165,30 @@ fn scripted_with(
             }
             (0xFE | 0xFD, 10) => {
                 let id = u16::from_le_bytes([p[2], p[3]]);
-                assert_eq!(p[0], if matches!(id, 22 | 23) { 0xFD } else { 0xFE });
-                r[0] = 0;
-                // Independent wire fixture. Never derive the getter responses from
-                // the same decoder that reconciles them against saved storage.
-                let v: u16 = match id {
-                    1 | 6 | 18 => 0,
-                    2 => 40,
-                    3 if alter == Some("v3") => 9,
-                    3 => 0,
-                    4 => 175,
-                    7 => 200,
-                    19 => 80,
-                    22 => 1,
-                    23 if alter == Some("v3") => 456,
-                    23 => 300,
+                // Wire defaults are intentionally independent of the NVM codec.
+                let v: u16 = match (p[0], id) {
+                    (0xfd, 22) => 1,
+                    (0xfd, 23) if alter == Some("v4") => 456,
+                    (0xfd, 23) => 300,
+                    (0xfd, 24 | 25) => 1,
+                    (0xfe, 3) if alter == Some("v4") => 9,
+                    (0xfe, 1 | 3 | 18 | 21..=24 | 26 | 27) => 0,
+                    (0xfe, 2 | 17) => 40,
+                    (0xfe, 4) => 175,
+                    (0xfe, 5 | 20) => 5,
+                    (0xfe, 6) => 5000,
+                    (0xfe, 7 | 25) => 200,
+                    (0xfe, 9 | 12 | 14) => 10,
+                    (0xfe, 10) => 20,
+                    (0xfe, 11 | 16) => 8,
+                    (0xfe, 13) => 30,
+                    (0xfe, 15 | 19) => 80,
                     _ => panic!("unexpected QSID {id}"),
                 };
                 r[1..3].copy_from_slice(&v.to_le_bytes());
-                if matches!(id, 1 | 3 | 22) {
+                if (p[0] == 0xfe && matches!(id, 1 | 3 | 5 | 20 | 22..=24 | 26))
+                    || (p[0] == 0xfd && matches!(id, 22 | 24 | 25))
+                {
                     r[2] = p[2];
                 }
             }
@@ -202,11 +211,11 @@ fn scripted_with(
                 let at = u16::from_be_bytes([p[2], p[3]]) as usize;
                 let n = p[4] as usize;
                 r[..5].copy_from_slice(&p[..5]);
-                if at == 0xC700 {
+                if at == 0xD700 {
                     nvm_passes += 1;
                 }
-                r[5..5 + n].copy_from_slice(&nvm[at - 0xC700..at - 0xC700 + n]);
-                if alter == Some("nvm") && nvm_passes > 2 && at == 0xC700 {
+                r[5..5 + n].copy_from_slice(&nvm[at - 0xD700..at - 0xD700 + n]);
+                if alter == Some("nvm") && nvm_passes > 2 && at == 0xD700 {
                     r[5] ^= 1;
                 }
             }
@@ -215,7 +224,7 @@ fn scripted_with(
                 r.fill(0xFF);
                 r[..6].copy_from_slice(&[0, 0, 0, 0, 0, 5]);
             }
-            _ => return Some(Err(format!("unexpected beta6 request: {p:02x?}"))),
+            _ => return Some(Err(format!("unexpected beta7 request: {p:02x?}"))),
         }
         if alter == Some("storage") && p[..2] == [0xFD, 1] {
             r[2] = 0;
@@ -235,6 +244,8 @@ fn scripted_with(
         if (alter == Some("typed") && p[..2] == [0xFE, 10])
             || (alter == Some("leader") && p[..4] == [0xFD, 10, 23, 0])
             || (alter == Some("caps") && p[..4] == [0xFD, 10, 22, 0])
+            || (alter == Some("layer") && p[..4] == [0xFD, 10, 24, 0])
+            || (alter == Some("oneshot") && p[..4] == [0xFD, 10, 25, 0])
         {
             r[1] ^= 1;
         }
@@ -263,10 +274,10 @@ fn assert_read_only(log: &crate::hid::TestHidRecorder) {
             matches!(p[0], 1 | 0x0C | 0x0D | 0x0E | 0x11 | 0x12)
                 || (p[0] == 8 && matches!(p[1], 0x40..=0x44))
                 || (p[0] == 0xFD && p[1] <= 1)
-                || matches!(&p[..4], [0xFD, 10, 22 | 23, 0])
+                || matches!(&p[..4], [0xFD, 10, 22..=25, 0])
                 || (p[0] == 0xFE
                     && (matches!(p[1], 0..=3 | 5 | 9 | 10)
-                        || (p[1] == 13 && matches!(p[2], 0 | 1 | 3 | 5)))),
+                        || (p[1] == 13 && matches!(p[2], 0 | 1 | 3 | 5 | 7)))),
             "non-read packet"
         );
     }
@@ -280,24 +291,24 @@ fn assert_read_only(log: &crate::hid::TestHidRecorder) {
 }
 
 #[test]
-fn preverified_beta6_complete_synthetic_read() {
-    let (hid, log) = beta6_scripted(None);
+fn preverified_beta7_complete_synthetic_read() {
+    let (hid, log) = beta7_scripted(None);
     let result = load_verified_ak820(&test_device(), hid, |_| Ok(())).unwrap();
     assert_eq!(result.layer_count, 6);
     assert_eq!(result.layout.layers.len(), 6);
-    assert_eq!(result.supported_qmk_settings, [1, 2, 3, 4, 6, 7, 18, 19]);
+    assert_eq!(result.supported_qmk_settings, VIAL_IDS);
     let behavior = result.ak820_key_behavior.as_ref().unwrap();
     assert_eq!(behavior.get(2).unwrap(), result.combo_term.unwrap());
     assert_eq!(behavior.get(3).unwrap(), 0);
-    assert_eq!(behavior.get(22).unwrap(), 1);
-    assert_eq!(behavior.get(23).unwrap(), 300);
+    assert_eq!(behavior.get(CAPS_WORD_LANGUAGE).unwrap(), 1);
+    assert_eq!(behavior.get(LEADER_TIMEOUT).unwrap(), 300);
     assert!(result.hid_device.as_ref().unwrap().ak820_editing_ready());
     assert_read_only(&log);
-    let (hid, _) = beta6_scripted(Some("v3"));
+    let (hid, _) = beta7_scripted(Some("v4"));
     let saved = load_verified_ak820(&test_device(), hid, |_| Ok(())).unwrap();
     let behavior = saved.ak820_key_behavior.unwrap();
     assert_eq!(behavior.get(3).unwrap(), 9);
-    assert_eq!(behavior.get(23).unwrap(), 456);
+    assert_eq!(behavior.get(LEADER_TIMEOUT).unwrap(), 456);
     let ids: Vec<_> = log
         .requests()
         .iter()
@@ -306,29 +317,24 @@ fn preverified_beta6_complete_synthetic_read() {
         .collect();
     assert_eq!(
         ids,
-        [
-            (0xfe, 1),
-            (0xfe, 2),
-            (0xfe, 3),
-            (0xfe, 4),
-            (0xfe, 6),
-            (0xfe, 7),
-            (0xfe, 18),
-            (0xfe, 19),
-            (0xfd, 22),
-            (0xfd, 23)
-        ]
+        VIAL_IDS
+            .into_iter()
+            .map(|id| (0xfe, id as u8))
+            .chain((22..=25).map(|id| (0xfd, id)))
+            .collect::<Vec<_>>()
     );
 }
 
 #[test]
-fn preverified_beta6_rejects_mismatches_and_storage_fault() {
+fn preverified_beta7_rejects_mismatches_and_storage_fault() {
     for fault in [
         "definition",
         "keymap",
         "typed",
         "leader",
         "caps",
+        "layer",
+        "oneshot",
         "mixed",
         "duplicate",
         "qcount",
@@ -340,7 +346,7 @@ fn preverified_beta6_rejects_mismatches_and_storage_fault() {
         "old_qs",
         "bad_crc",
     ] {
-        let (hid, log) = beta6_scripted(Some(fault));
+        let (hid, log) = beta7_scripted(Some(fault));
         assert!(
             load_verified_ak820(&test_device(), hid, |_| Ok(())).is_err(),
             "{fault}"
@@ -361,12 +367,12 @@ fn older_preverified_images_are_rejected_before_hid_reads() {
 }
 
 #[test]
-fn beta6_public_definition_matches_exact_image_identity() {
+fn beta7_public_definition_matches_exact_image_identity() {
     let json: serde_json::Value =
         serde_json::from_str(include_str!("../../assets/ak820/layout.json")).unwrap();
     let mut canonical = serde_json::to_vec_pretty(&json).unwrap();
     canonical.push(b'\n');
-    let identity = crate::ak820::ImageContract::Beta6
+    let identity = crate::ak820::ImageContract::Beta7
         .matrix_profile()
         .unwrap()
         .settings_identity
@@ -379,20 +385,22 @@ fn beta6_public_definition_matches_exact_image_identity() {
 }
 
 #[test]
-fn beta6_blank_qs_defaults_and_legacy_record_rejection() {
-    let blank = [0; 24];
+fn beta7_blank_qs_defaults_and_legacy_record_rejection() {
+    let blank = [0; 52];
     let qs = crate::ak820_current::decode_settings(&blank).unwrap();
     for (id, value) in [
         (1, 0),
         (2, 40),
         (3, 0),
         (4, 175),
-        (6, 0),
+        (6, 5000),
         (7, 200),
         (18, 0),
         (19, 80),
-        (22, 1),
-        (23, 300),
+        (22, 0),
+        (23, 0),
+        (CAPS_WORD_LANGUAGE, 1),
+        (LEADER_TIMEOUT, 300),
     ] {
         assert_eq!(qs.get(id).unwrap(), value);
     }
@@ -457,9 +465,9 @@ fn complete_verified_connection_reads_actual_definition_and_all_settings() {
         vec![0, 1, 2, 6, 13, 14, 31]
     );
     assert!(result.vial_features.repeat_key && result.vial_features.alt_repeat_key);
-    assert!(!result.vial_features.persistent_default_layer);
+    assert!(result.vial_features.persistent_default_layer && result.vial_features.layer_lock);
     assert!(result.about_info.qmk_settings);
-    assert!(!result.mouse_keys_settings.supported);
+    assert!(result.mouse_keys_settings.supported);
     assert!(result.layout.live_features.is_empty());
     assert!(!result.layout.live_features.extended_host_protocol);
     assert_eq!(
@@ -470,9 +478,10 @@ fn complete_verified_connection_reads_actual_definition_and_all_settings() {
         ),
         (42, 80, 200)
     );
-    assert_eq!(result.about_info.macro_memory_bytes, Some(8192));
+    assert_eq!(result.about_info.macro_memory_bytes, Some(4096));
     assert!(!result.supports_rmk_native_key_actions);
-    assert_eq!(result.supported_qmk_settings.len(), 8);
+    assert_eq!(result.supported_qmk_settings.len(), 26);
+    assert_eq!(result.alt_repeat_entries.len(), 8);
     assert_eq!(result.tap_dance_entries.len(), 8);
     assert_eq!(result.key_override_entries.len(), 8);
     assert!(result.hid_device.as_ref().unwrap().ak820_editing_ready());
@@ -487,9 +496,12 @@ fn required_read_timeouts_never_return_a_partial_success() {
         vec![0xFE, 13, 3],
         vec![0xFE, 13, 1],
         vec![0xFE, 13, 5],
+        vec![0xFE, 13, 7],
         vec![0xFE, 10],
         vec![0xFD, 10, 22],
         vec![0xFD, 10, 23],
+        vec![0xFD, 10, 24],
+        vec![0xFD, 10, 25],
         vec![0xFD, 0],
         vec![8, 0x44],
         vec![0xFE, 3],
@@ -585,7 +597,7 @@ fn current_example_has_both_public_layers_and_vial_encoder_order() {
 }
 
 // The non-settings reads still use the synthetic transport. Every settings
-// packet below was returned by the linked beta.6 code on a simulated C52.
+// packet below was returned by the linked beta.7 code on a simulated C52.
 #[test]
 fn replay_linked_vial_and_private_settings_through_the_connection() {
     #[derive(serde::Deserialize)]
@@ -596,11 +608,11 @@ fn replay_linked_vial_and_private_settings_through_the_connection() {
     #[derive(serde::Deserialize)]
     struct Case {
         name: String,
-        record: [u8; 24],
+        record: Vec<u8>,
         replies: Vec<(u8, u8, u8, [u8; 32])>,
     }
     let fixture: Capture = serde_json::from_str(include_str!(
-        "../../tests/fixtures/ak820-beta6-vial-settings.json"
+        "../../tests/fixtures/ak820-beta7-vial-settings.json"
     ))
     .unwrap();
     assert_eq!(fixture.ihx_sha256, crate::ak820_current::IHX_SHA256);
@@ -611,18 +623,30 @@ fn replay_linked_vial_and_private_settings_through_the_connection() {
         .zip(["default", "minimum", "maximum"])
     {
         assert_eq!(case.name, expected);
-        let record = case.record;
+        let record: [u8; 52] = case.record.try_into().unwrap();
         let mut replies = case.replies;
-        assert_eq!(replies.len(), 21);
-        let rejected = replies.split_off(11);
+        assert_eq!(replies.len(), 58);
+        let layer = if expected == "maximum" { 32 } else { 1 };
+        let enabled = u8::from(expected != "minimum");
+        let rejected = replies.split_off(33);
+        // Only full pages require another query. The extra cursor tests termination.
+        assert_eq!(replies.remove(2), (0xfe, 9, 27, [0xff; 32]));
         let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cursor = next.clone();
         let (hid, log) = scripted(move |p, r| {
             if p[..2] == [0xfd, 0] {
-                // A 24-byte record can span two 27-byte read windows.
+                // A 52-byte record crosses 27-byte read windows.
                 let start = usize::from(u16::from_be_bytes([p[2], p[3]]));
                 for (offset, out) in r[5..5 + usize::from(p[4])].iter_mut().enumerate() {
-                    if let Some(byte) = record.get((start + offset).wrapping_sub(0xc700 + 0x6a8)) {
+                    if start + offset == storage::START + 3 {
+                        *out = layer;
+                    }
+                    if start + offset == storage::START + 5 {
+                        *out = 0x10 | (enabled << 2);
+                    }
+                    if let Some(byte) = record
+                        .get((start + offset).wrapping_sub(storage::START + storage::QS.start))
+                    {
                         *out = *byte;
                     }
                 }
@@ -636,26 +660,39 @@ fn replay_linked_vial_and_private_settings_through_the_connection() {
             Ok(())
         });
         let result = load_verified_ak820(&test_device(), hid, |_| Ok(())).unwrap();
-        assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed), 11);
-        assert_eq!(result.ak820_key_behavior.unwrap().encode(), record);
-        assert_eq!(result.supported_qmk_settings, [1, 2, 3, 4, 6, 7, 18, 19]);
+        assert_eq!(next.load(std::sync::atomic::Ordering::Relaxed), 32);
+        let saved = result.ak820_key_behavior.as_ref().unwrap();
+        assert_eq!(saved.get(storage::DEFAULT_LAYER_MASK), Ok(layer.into()));
+        assert_eq!(saved.get(storage::ONE_SHOT_ENABLED), Ok(enabled.into()));
+        assert_eq!(result.ak820_key_behavior.unwrap().record.encode(), record);
+        assert_eq!(result.supported_qmk_settings, VIAL_IDS);
         assert_read_only(&log);
-        let image = crate::ak820::ImageContract::Beta6;
+        let image = crate::ak820::ImageContract::Beta7;
         let mut ids = Vec::new();
         for (prefix, op, id, reply) in rejected {
             assert_eq!(op, 10);
             assert!(matches!(prefix, 0xfd | 0xfe));
-            assert_ne!(image.setting_prefix(u16::from(id)).unwrap(), prefix);
+            assert_eq!(storage::setting_key(prefix, u16::from(id)), None);
             assert_eq!(reply[..4], [255, 10, id, 0]);
-            ids.push(u16::from(id));
+            ids.push((prefix, u16::from(id)));
             // Each rejected packet gets a fresh session. A previous fault
             // must not mask a later admission error.
             let (hid, log) = crate::hid::HidDevice::test_preverified_ak820_image(image);
             assert!(hid.usb_send(&[prefix, op, id, 0]).is_err());
             assert!(log.requests().is_empty());
         }
-        ids.sort_unstable();
-        assert_eq!(ids, image.qsid_ids());
+        assert_eq!(
+            ids,
+            [(0xfe, 0), (0xfe, 8), (0xfe, 28)]
+                .into_iter()
+                .chain(
+                    VIAL_IDS
+                        .into_iter()
+                        .filter(|id| !matches!(id, 22..=25))
+                        .map(|id| (0xfd, id))
+                )
+                .collect::<Vec<_>>()
+        );
     }
 }
 
@@ -685,11 +722,11 @@ fn replay_linked_connection_rgb_restore_and_lock() {
         block
     }
     let trace: Capture = serde_json::from_str(include_str!(
-        "../../tests/fixtures/ak820-beta6-session.json"
+        "../../tests/fixtures/ak820-beta7-session.json"
     ))
     .unwrap();
     assert_eq!(trace.ihx_sha256, crate::ak820_current::IHX_SHA256);
-    assert_eq!(trace.connection.len(), 967);
+    assert_eq!(trace.connection.len(), 692);
 
     for (mode, lighting) in [(2, trace.built_in), (1, trace.direct)] {
         let mut packets: VecDeque<_> = trace
@@ -701,7 +738,7 @@ fn replay_linked_connection_rgb_restore_and_lock() {
             .collect();
         let count = packets.len();
         let (hid, log) =
-            crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::Beta6);
+            crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::Beta7);
         log.respond_by(move |p| {
             let (request, reply) = packets.pop_front().expect("unrecorded request");
             assert_eq!(request, *p, "packet {}", count - packets.len());
@@ -711,10 +748,10 @@ fn replay_linked_connection_rgb_restore_and_lock() {
         assert_read_only(&log);
         assert_eq!(log.requests().len(), trace.connection.len());
         assert_eq!(loaded.layout.layers.len(), 6);
-        assert_eq!(loaded.supported_qmk_settings, [1, 2, 3, 4, 6, 7, 18, 19]);
+        assert_eq!(loaded.supported_qmk_settings, VIAL_IDS);
         let behavior = loaded.ak820_key_behavior.as_ref().unwrap();
-        assert_eq!(behavior.get(22).unwrap(), 1);
-        assert_eq!(behavior.get(23).unwrap(), 300);
+        assert_eq!(behavior.get(CAPS_WORD_LANGUAGE).unwrap(), 1);
+        assert_eq!(behavior.get(LEADER_TIMEOUT).unwrap(), 300);
         let hid = loaded.hid_device.as_ref().unwrap().as_vial().unwrap();
         assert!(hid.ak820_editing_ready() && !hid.ak820_saved_writes_allowed());
         for indicator in [

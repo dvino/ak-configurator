@@ -3,6 +3,20 @@ import base64
 import json
 
 
+# Public beta.7 settings, keyed by namespace to keep IDs 22–25 distinct.
+# Each value is (minimum, maximum, default). The default layer is one-hot.
+VIAL = {
+    1: (0, 15, 0), 2: (0, 10000, 40), 3: (0, 127, 0), 4: (0, 1000, 175),
+    5: (0, 50, 5), 6: (0, 60000, 5000), 7: (0, 10000, 200),
+    9: (0, 10000, 10), 10: (0, 10000, 20), 11: (0, 1000, 8), 12: (0, 1000, 10),
+    13: (0, 1000, 30), 14: (0, 10000, 10), 15: (0, 10000, 80),
+    16: (0, 1000, 8), 17: (0, 1000, 40), 18: (0, 1000, 0), 19: (0, 1000, 80),
+    20: (0, 100, 5), 21: (0, 1023, 0), 22: (0, 1, 0), 23: (0, 1, 0),
+    24: (0, 1, 0), 25: (0, 10000, 200), 26: (0, 1, 0), 27: (0, 10000, 0),
+}
+BOARD = {22: (0, 1, 1), 23: (1, 1000, 300), 24: (1, 32, 1), 25: (0, 1, 1)}
+
+
 def _call(client, tool, args, error=None):
     result = client.request("tools/call", {"name": tool, "arguments": args})
     value = result.get("structuredContent")
@@ -18,7 +32,8 @@ def _call(client, tool, args, error=None):
     else:
         assert not result.get("isError") and value.get("error") is None, (tool, value.get("error"))
         expected = {"ak820_project": "local_project", "ak820_lighting": "local_preview", "ak820_preferences": "host_model"}
-        if tool == "ak820_lighting" and args["action"] in ("save_desktop", "load_desktop"):
+        if tool == "ak820_lighting" and args["action"] in (
+                "save_desktop", "load_desktop", "load_app", "save_app", "discover_apps", "bind_discovered_app"):
             expected[tool] = "host_model"
         assert value.get("evidence") == expected[tool]
     return value.get("data")
@@ -36,7 +51,7 @@ def exercise_editors(client):
     project("unknown", "INVALID_ARGUMENT")
     assert project("new", revision=0)["revision"] == 1
     identity = project("read", section="identity", offset=0, limit=1)["items"][0]
-    assert identity["targetRelease"] == "v0.6.0-beta.6"
+    assert identity["targetRelease"] == "v0.6.0-beta.7"
     assert identity["profileId"] == "main"
     layers = project("read", section="layers", offset=0, limit=16)
     encoders = project("read", section="encoders", offset=0, limit=16)
@@ -74,14 +89,19 @@ def exercise_editors(client):
     assert project("read", section="layers", offset=0, limit=1)["items"][0][0] == 4
     assert project("undo", revision=2)["revision"] == 3
     assert project("read", section="layers", offset=0, limit=1)["items"][0] == layers["items"][0]
-    assert project("set_encoder", revision=3, layer=0, index=0, keycode=4)["revision"] == 4
+    project("set_encoder", "INVALID_PROJECT", revision=3, layer=0, index=0, keycode=0x5708)
+    assert project("set_encoder", revision=3, layer=0, index=0, keycode=0x5707)["revision"] == 4
+    assert project("read", section="encoders", offset=0, limit=1)["items"][0][0] == 0x5707
+    project("set_macro", "INVALID_PROJECT", revision=4, index=0, name="test", description="", actions=[{"kind": "tap", "value": 0x5700}])
     assert project("set_macro", revision=4, index=0, name="test", description="", actions=[{"kind": "tap", "value": 4}])["revision"] == 5
     assert project("read", section="macros", offset=0, limit=1)["items"][0]["actions"] == [{"kind": "tap", "value": 4}]
     project("set_qsid", "INVALID_PROJECT", revision=5, qsid=65535, value=1)
-    project("set_combo", "INVALID_PROJECT", revision=5, index=0, keys=[4, 4], output=6, name="", description="", color=0)
-    assert project("set_combo", revision=5, index=0, keys=[4, 5], output=6, name="test", description="", color=0)["revision"] == 6
+    project("set_combo", "INVALID_PROJECT", revision=5, index=0, keys=[4, 5, 6, 4], output=6, name="", description="", color=0)
+    project("set_combo", "INVALID_PROJECT", revision=5, index=0, keys=[4, 5, 0, 0], output=0x01cd, name="", description="", color=0)
+    assert project("set_combo", revision=5, index=0, keys=[4, 5, 6, 7], output=0x5221, name="test", description="", color=0)["revision"] == 6
     assert project("set_qsid", revision=6, qsid=2, value=42)["revision"] == 7
-    assert project("set_tap_dance", revision=7, index=0, outputs=[4, 0, 0, 0], term=200, name="test", description="")["revision"] == 8
+    project("set_tap_dance", "INVALID_PROJECT", revision=7, index=0, outputs=[0x1df, 0, 0, 0], term=200, name="test", description="")
+    assert project("set_tap_dance", revision=7, index=0, outputs=[4, 0xcd, 0xdf, 0], term=200, name="test", description="")["revision"] == 8
     entry = {"trigger": 4, "replacement": 5, "layers": 1, "mods": 0, "negative": 0, "suppressed": 0, "options": 1}
     assert project("set_key_override", revision=8, index=0, entry=entry, name="test", description="")["revision"] == 9
     data = bytearray()
@@ -102,17 +122,55 @@ def exercise_editors(client):
     assert project("import_finish", revision=9)["revision"] == 10
     assert project("undo", revision=10)["revision"] == 11
 
+    # Sixteen slot terminators consume 16 of the 4096 bytes.
+    macro = dict(index=0, name="test", description="")
+    assert project("set_macro", revision=11, actions=[{"kind": "text", "value": "a" * 4080}], **macro)["revision"] == 12
+    assert project("read", section="macros", offset=0, limit=1)["items"][0]["actions"] == [{"kind": "text", "value": "a" * 4080}]
+    project("set_macro", "INVALID_PROJECT", revision=12, actions=[{"kind": "text", "value": "a" * 4081}], **macro)
+    assert project("undo", revision=12)["revision"] == 13
+
     # Exercise every newly valid extreme and reject adjacent out-of-range values
     # without consuming the project revision.
-    rev = 11
-    for setting, low, high in [(1, 0, 15), (2, 0, 10000), (3, 0, 127), (4, 0, 1000), (6, 0, 60000),
-                               (7, 0, 10000), (18, 0, 1000), (19, 0, 1000), (22, 0, 1), (23, 1, 1000)]:
-        project("set_qsid", "INVALID_PROJECT", revision=rev, qsid=setting, value=high + 1)
-        if low:
-            project("set_qsid", "INVALID_PROJECT", revision=rev, qsid=setting, value=low - 1)
-        for value in (high, low):
-            assert project("set_qsid", revision=rev, qsid=setting, value=value)["revision"] == rev + 1
-            rev += 1
+    rev = 13
+    project("set_qsid", "INVALID_ARGUMENT", revision=rev, namespace="unknown", qsid=2, value=1)
+    for setting in BOARD:
+        project("set_qsid", "INVALID_PROJECT", revision=rev, qsid=setting, value=1)
+    for namespace, rows in [("vial", VIAL), ("ak820", BOARD)]:
+        for setting, (low, high, _) in rows.items():
+            args = dict(qsid=setting, namespace=namespace)
+            project("set_qsid", "INVALID_PROJECT", revision=rev, value=high + 1, **args)
+            if low:
+                project("set_qsid", "INVALID_PROJECT", revision=rev, value=low - 1, **args)
+            if namespace == "ak820" and setting == 24:
+                for mask in [3, 5, 31]:
+                    project("set_qsid", "INVALID_PROJECT", revision=rev, value=mask, **args)
+            for value in (high, low):
+                assert project("set_qsid", revision=rev, value=value, **args)["revision"] == rev + 1
+                rev += 1
+                pages = [project("read", section="settings", offset=o, limit=16) for o in (0, 16)]
+                settings = {(s["namespace"], s["qsid"]): s["value"] for p in pages for s in p["items"]}
+                assert len(settings) == 30 and settings[namespace, setting] == value
+    page = project("read", section="settings", offset=16, limit=16)
+    assert page["total"] == 30
+    assert {(s["namespace"], s["qsid"]) for s in page["items"] if s["qsid"] in BOARD} == {
+        (ns, i) for ns in ("vial", "ak820") for i in BOARD}
+    pair = dict(index=7, keycode=4, alt_keycode=5, allowed_mods=1, options=10,
+                name="Example", description="Both directions")
+    assert project("set_alt_repeat", revision=rev, **pair)["revision"] == rev + 1
+    result = project("read", section="alt_repeat", offset=7, limit=1)
+    assert result["total"] == 8
+    assert result["items"][0] == {k: v for k, v in pair.items() if k != "index"}
+
+    status = project("status")
+    assert status["undoDepth"] == 64 and status["redoDepth"] == 0
+    revision = status["revision"]
+    for step in range(2):
+        revision = project("undo", revision=revision)["revision"]
+    project("redo", "INVALID_PROJECT", revision=revision - 1)
+    assert project("status")["redoDepth"] == 2
+    for step in range(2):
+        revision = project("redo", revision=revision)["revision"]
+    assert project("read", section="alt_repeat", offset=7, limit=1)["items"] == result["items"]
 
     lighting("read", "INVALID_ARGUMENT", extra=True)
     lighting("unknown", "INVALID_ARGUMENT")
@@ -176,6 +234,10 @@ def exercise_editors(client):
     assert change_light("bind_app", executable="example.exe", preset="game")["index"] == 0
     assert preview("example.exe")["active"] == 0
     game = preview("example.exe")["colors"]
+    exact = dict(revision=revision, elapsed_ms=730, local_minute=765)
+    assert lighting("preview_app", index=0, **exact)["colors"] == game
+    lighting("preview_app", "INVALID_LIGHTING", index=0, executable="example.exe", **exact)
+    lighting("preview_app", "INVALID_LIGHTING", index=1, **exact)
     assert game != painted and preview("other.exe")["colors"] == painted
     assert preview()["active"] is None and preview()["colors"] == painted
     change_light("undo")
@@ -204,10 +266,18 @@ def exercise_editors(client):
                     colors=[[255, 0, 0]] * 82)["colors"] == [[160, 0, 0]] * 82
 
     prefs = _call(client, "ak820_preferences", {"action": "read"})
+    focus = _call(client, "ak820_preferences", {"action": "gnome_focus"})
+    assert not focus["active"] and not focus["enabled"]
+    _call(client, "ak820_preferences", {"action": "install_gnome_focus", "revision": prefs["revision"],
+                                        "confirm_session_window_details": True}, "authorization_denied")
+    assert _call(client, "ak820_preferences", {"action": "gnome_focus"}) == focus
     _call(client, "ak820_preferences", {"action": "set", "revision": prefs["revision"], "theme": "dark"}, "authorization_denied")
     _call(client, "ak820_preferences", {"action": "read", "extra": True}, "INVALID_ARGUMENT")
     assert _call(client, "ak820_preferences", {"action": "read"}) == prefs
     lighting("save_desktop", "authorization_denied", revision=revision, preferences_revision=prefs["revision"])
+    lighting("discover_apps", "authorization_denied", revision=revision, opt_in=True)
+    lighting("bind_discovered_app", "authorization_denied", revision=revision, selection="x" * 32)
+    lighting("save_app", "authorization_denied", revision=revision, index=0, preferences_revision=prefs["revision"])
     saved = lighting("load_desktop", revision=revision)
     assert saved["app_count"] == 0 and saved["preferences_revision"] == prefs["revision"]
     assert _call(client,"ak820_preferences",{"action":"read"}) == prefs
@@ -222,6 +292,24 @@ def exercise_control_preferences(client):
                                       "mode": "normal", "synthetic": True}
     prefs("input_language", "INVALID_ARGUMENT", title=True)
     revision = old["revision"]
+    focus = prefs("gnome_focus")
+    assert focus == {"supported": True, "enabled": False, "active": False,
+                     "restart_required": False, "synthetic": True,
+                     "includes_background_windows": True,
+                     "shares_on_session_bus": ["window_titles", "application_ids", "process_ids"]}
+    prefs("gnome_focus", "INVALID_ARGUMENT", title=True)
+    prefs("install_gnome_focus", "INVALID_ARGUMENT", revision=revision)
+    prefs("install_gnome_focus", "INVALID_ARGUMENT", revision=revision,
+          confirm_session_window_details=True, path="/rejected")
+    prefs("install_gnome_focus", "PREFERENCES_UNAVAILABLE", revision=revision,
+          confirm_session_window_details=False)
+    prefs("install_gnome_focus", "PREFERENCES_UNAVAILABLE", revision="obsolete",
+          confirm_session_window_details=True)
+    assert prefs("gnome_focus") == focus
+    enabled = prefs("install_gnome_focus", revision=revision, confirm_session_window_details=True)
+    assert enabled == {**focus, "enabled": True, "active": True}
+    assert prefs("gnome_focus") == enabled
+    assert prefs("read") == old
     for scale in (0.4, 2.1, 1.05):
         prefs("set", "PREFERENCES_UNAVAILABLE", revision=revision, ui_scale=scale)
     prefs("set", "PREFERENCES_UNAVAILABLE", revision=revision)
@@ -275,3 +363,32 @@ def exercise_control_preferences(client):
     assert lighting("preview_app", revision=6, executable="demo.exe", elapsed_ms=81, local_minute=542)["active"] == 0
     assert lighting("undo", revision=6)["revision"] == 7
     assert lighting("apps")["apps"] == [] and prefs("read") == current
+    lighting("load_app", "INVALID_LIGHTING", revision=6, index=0)
+    lighting("load_app", "INVALID_LIGHTING", revision=7, index=99)
+    loaded_app = lighting("load_app", revision=7, index=0)
+    assert loaded_app["revision"] == 8 and loaded_app["preferences_revision"] == current["revision"]
+    app_scene = lighting("export")["preset"]
+    assert app_scene != scene
+    assert lighting("set_brightness", revision=8, brightness=28)["revision"] == 9
+    lighting("save_app", "INVALID_LIGHTING", revision=8, index=0, preferences_revision=current["revision"])
+    lighting("save_app", "INVALID_LIGHTING", revision=9, index=0, preferences_revision="stale")
+    lighting("save_app", "INVALID_LIGHTING", revision=9, index=1, preferences_revision=current["revision"])
+    lighting("save_desktop", "INVALID_LIGHTING", revision=9, preferences_revision=current["revision"])
+    after = lighting("export")["preset"]
+    assert after != app_scene
+    saved_app = lighting("save_app", revision=9, index=0, preferences_revision=current["revision"])
+    assert saved_app["saved"] and saved_app["preferences_revision"] != current["revision"]
+    assert lighting("apps")["apps"] == [{"index": 0, "executable": "demo.exe", "preset": None}]
+    loaded = lighting("load_desktop", revision=9)
+    assert loaded["app_count"] == 1 and all(loaded["music"][k] == v for k, v in music.items())
+    assert lighting("read")["preset"] == scene
+    assert lighting("load_app", revision=10, index=0)["revision"] == 11
+    assert lighting("export")["preset"] == after
+    assert lighting("load_desktop", revision=11)["revision"] == 12
+    lighting("discover_apps", "INVALID_ARGUMENT", revision=12)
+    lighting("discover_apps", "INVALID_LIGHTING", revision=12, opt_in=False)
+    discovered = lighting("discover_apps", revision=12, opt_in=True)
+    assert discovered["expires_in_seconds"] == 60 and discovered["apps"] == []
+    lighting("bind_discovered_app", "INVALID_LIGHTING", revision=12, selection="f" * 32)
+    lighting("bind_discovered_app", "INVALID_ARGUMENT", revision=12, selection="f" * 32, path="/rejected")
+    assert lighting("read")["preset"] == scene

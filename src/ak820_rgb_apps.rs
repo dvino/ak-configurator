@@ -148,7 +148,7 @@ impl Target {
             return None;
         }
         let name = app.name().trim();
-        Some(Self {
+        let mut target = Self {
             executable: executable.into(),
             label: if text_ok(name) { name } else { executable }.into(),
             identities: app
@@ -158,7 +158,83 @@ impl Target {
                 .take(16)
                 .cloned()
                 .collect(),
-        })
+        };
+        // An empty identity list denotes an explicitly typed process rule.
+        // Discovery without an app ID must remain limited to unclassified
+        // windows even if a named app later uses the same executable.
+        if cfg!(target_os = "linux") && executable.starts_with('/') && target.identities.is_empty()
+        {
+            if target.short_name().is_empty() {
+                return None;
+            }
+            target.identities.push(target.short_name().to_owned());
+        }
+        Some(target)
+    }
+
+    pub(crate) fn short_name(&self) -> &str {
+        self.executable.rsplit(['/', '\\']).next().unwrap_or("")
+    }
+
+    /// Disambiguate shared runtimes without exposing paths, process IDs,
+    /// window titles or arbitrary display text in an MCP discovery reply.
+    pub(crate) fn choice_name(&self) -> String {
+        let short = self.short_name();
+        if !cfg!(target_os = "linux") || !self.executable.starts_with('/') {
+            return short.to_owned();
+        }
+        let mut ids = self
+            .identities
+            .iter()
+            .map(String::as_str)
+            .filter(|id| {
+                !id.eq_ignore_ascii_case(short)
+                    && id.len() <= 128
+                    && id.chars().any(char::is_alphabetic)
+                    && id
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() || ids.len() > 2 {
+            short.to_owned()
+        } else {
+            format!("{short} · {}", ids.join(", "))
+        }
+    }
+
+    pub(crate) fn display_label(&self) -> String {
+        let name = self.choice_name();
+        if name == self.short_name() {
+            self.label.clone()
+        } else {
+            name
+        }
+    }
+
+    /// Keep separate identities through discovery. Hide choices that
+    /// genuinely cannot be distinguished by the user or during playback.
+    pub(crate) fn choices(apps: &[DetectedApplication]) -> Vec<Self> {
+        let mut targets = Vec::new();
+        for target in apps.iter().filter_map(Self::from_app) {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        let names = targets.iter().map(Self::choice_name).collect::<Vec<_>>();
+        let mut unique = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            if !target.short_name().is_empty()
+                && !targets.iter().enumerate().any(|(j, other)| {
+                    i != j && (target.same(other) || names[i].eq_ignore_ascii_case(&names[j]))
+                })
+            {
+                unique.push(target.clone());
+            }
+        }
+        unique
     }
 
     pub(crate) fn named(executable: &str) -> Result<Self, &'static str> {
@@ -180,7 +256,9 @@ impl Target {
         self.identities.len() <= 16 && text_ok(&self.label) && self.ids().all(text_ok)
     }
     pub(crate) fn same(&self, other: &Target) -> bool {
-        self == other || self.match_score(&other.executable, &other.identities) > 0
+        self == other
+            || self.match_score(&other.executable, &other.identities) > 0
+            || other.match_score(&self.executable, &self.identities) > 0
     }
 
     fn score(&self, app: &DetectedApplication) -> usize {
@@ -188,6 +266,42 @@ impl Target {
     }
 
     fn match_score(&self, executable: &str, identities: &[String]) -> usize {
+        // A class-only fallback cannot prove the path of a discovered
+        // executable. An explicitly typed name can still match an alias.
+        if cfg!(target_os = "linux")
+            && self.executable.starts_with('/')
+            && !self.identities.is_empty()
+            && !executable.starts_with('/')
+        {
+            return 0;
+        }
+        if cfg!(target_os = "linux")
+            && self.executable.starts_with('/')
+            && executable.starts_with('/')
+        {
+            if self.executable != executable {
+                return 0;
+            }
+            // An Electron process can host different apps at different times.
+            // Ignore the shared executable itself, but require every window ID
+            // from a discovered target to agree before selecting its scene.
+            let common = |id: &str| id == executable || id == self.short_name();
+            let specific = |id: &&String| !common(id);
+            if !self.identities.is_empty()
+                && (!self
+                    .identities
+                    .iter()
+                    .filter(specific)
+                    .all(|id| identities.contains(id))
+                    || !identities
+                        .iter()
+                        .filter(specific)
+                        .all(|id| self.identities.contains(id)))
+            {
+                return 0;
+            }
+            return usize::MAX;
+        }
         // ASCII launcher aliases can collapse unrelated names such as
         // "Игра 2" and "Редактор 2" into a single digit. Preserve the full
         // name for a manual binding, and prefer platform IDs when available.
@@ -261,6 +375,16 @@ pub(crate) struct Rules {
 }
 
 impl Rules {
+    pub(crate) fn set_scene(&mut self, index: usize, scene: &Scene) -> Result<(), &'static str> {
+        let encoded = scene.encode_preset()?;
+        let binding = self
+            .entries
+            .get_mut(index)
+            .ok_or("unknown application binding")?;
+        binding.look = None;
+        binding.custom = Some(encoded);
+        Ok(())
+    }
     pub(crate) fn desktop_scene(&self) -> Option<Scene> {
         Scene::decode_preset(self.desktop.as_deref()?).ok()
     }
@@ -370,6 +494,83 @@ mod tests {
             window_title: "PRIVATE WINDOW TITLE".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn ambiguous_window_identities_do_not_create_selectable_bindings() {
+        let mut a = app("writer");
+        a.identities = vec!["common-app".into()];
+        let mut b = app("editor");
+        b.identities = a.identities.clone();
+        let same_a = a.clone();
+        let c = app("clear");
+        assert_eq!(
+            Target::choices(&[a, same_a, b, c.clone(), c])
+                .iter()
+                .map(Target::short_name)
+                .collect::<Vec<_>>(),
+            ["clear"]
+        );
+        assert!(Target::choices(&[app("/one/game"), app("/two/game")]).is_empty());
+        #[cfg(target_os = "linux")]
+        {
+            let rule = Target::from_app(&app("/one/game")).unwrap();
+            assert!(rule.score(&app("/one/game")) > 0);
+            assert_eq!(rule.score(&app("/two/game")), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shared_executable_never_selects_another_windows_scene() {
+        let mut writer = app("/usr/bin/electron");
+        writer.identities = vec!["electron".into(), "org.writer".into(), "Shared".into()];
+        let mut editor = writer.clone();
+        editor.identities[1] = "org.editor".into();
+        let writer_target = Target::from_app(&writer).unwrap();
+        let editor_target = Target::from_app(&editor).unwrap();
+        let playback = Playback {
+            scenes: vec![(writer_target.clone(), Look::Game.scene())],
+        };
+        assert_eq!(playback.resolve(Some(&writer)), Some(0));
+        assert_eq!(playback.resolve(Some(&editor)), None);
+        assert_eq!(playback.resolve(Some(&app("/usr/bin/electron"))), None);
+        assert!(!writer_target.same(&editor_target));
+        for ids in [vec![], vec!["electron".into()]] {
+            let mut plain = app("/usr/bin/electron");
+            plain.identities = ids;
+            let discovered = Target::from_app(&plain).unwrap();
+            assert!(discovered.score(&plain) > 0);
+            assert_eq!(discovered.score(&writer), 0);
+            assert_eq!(discovered.score(&editor), 0);
+            let playback = Playback {
+                scenes: vec![
+                    (discovered, Look::Tide.scene()),
+                    (writer_target.clone(), Look::Game.scene()),
+                ],
+            };
+            for class in ["electron", "org.writer"] {
+                let mut missing_process = app(class);
+                missing_process.identities.push(class.into());
+                assert_eq!(playback.resolve(Some(&missing_process)), None);
+            }
+        }
+        let manual = Target::named("/usr/bin/electron").unwrap();
+        assert!(manual.same(&writer_target) && writer_target.same(&manual));
+        editor.identities[1] = "org.wri-ter".into();
+        assert_eq!(playback.resolve(Some(&editor)), None);
+        writer.identities.reverse();
+        assert_eq!(playback.resolve(Some(&writer)), Some(0));
+        let choices = Target::choices(&[writer, editor]);
+        assert_eq!(choices.len(), 2);
+        assert!(choices[0].display_label().contains("org.writer"));
+        assert!(choices[1].display_label().contains("org.wri-ter"));
+        assert!(!choices[0].choice_name().contains('/'));
+        let mut ambiguous = app("/usr/bin/electron");
+        ambiguous.identities = vec!["/one/secret".into(), "1234".into()];
+        let mut other = ambiguous.clone();
+        other.identities[0] = "/two/secret".into();
+        assert!(Target::choices(&[ambiguous, other]).is_empty());
     }
 
     #[test]

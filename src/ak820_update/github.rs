@@ -380,6 +380,10 @@ pub(super) fn resolve(fetch: &impl Fetch, history: &History, code: &str) -> Resu
     if !release.protocol_declared() {
         let bundle = row.download(fetch, BUNDLE)?;
         super::package::Inputs::verified(&release, &row.asset(BUNDLE)?, &bundle)?;
+        // A release can be a valid installation target even when it supplies
+        // no contract for a future hold and loader transition. Pinned sources
+        // are identified separately, before this network lookup.
+        return Err(Issue::NewApp);
     }
     history.check_code(code)?;
     history.check(&release.image.tag, &row.pin()?)?;

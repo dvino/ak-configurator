@@ -838,6 +838,7 @@ fn changed_sections(plan: &crate::ak820_restore_plan::RestorePlan, ru: bool) -> 
             Settings => tr(ru, "key behavior", "поведение клавиш"),
             TapDance => "Tap Dance",
             KeyOverrides => "Key Overrides",
+            AltRepeat => "Alternate Repeat",
             Lighting => tr(ru, "saved lighting", "сохранённая подсветка"),
             LightingPreview => tr(ru, "lighting preview", "предпросмотр подсветки"),
         })
@@ -854,19 +855,11 @@ fn draw_preview(
     ru: bool,
 ) {
     if !value.changed {
-        ui.strong(if reset {
-            tr(
-                ru,
-                "Factory settings are already in use.",
-                "На клавиатуре уже заводские настройки.",
-            )
-        } else {
-            tr(
-                ru,
-                "The keyboard already matches this backup.",
-                "Настройки клавиатуры уже совпадают с копией.",
-            )
-        });
+        ui.strong(tr(
+            ru,
+            "The keyboard already matches this backup.",
+            "Настройки клавиатуры уже совпадают с копией.",
+        ));
         return;
     }
     ui.strong(if reset {
@@ -1660,12 +1653,49 @@ fn draw_operation(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn report_problem(state: &WindowState) -> Option<crate::ak820_report::Operation> {
+    use super::vial_hid_task::CaptureFailure;
+    use crate::ak820_report::Operation;
+    if let Some(cause) = state.capture_error {
+        let reason = match cause {
+            CaptureFailure::OperationBusy => "operation_busy",
+            CaptureFailure::LeaseBusy => "device_busy",
+            CaptureFailure::Disconnected => "disconnected",
+            CaptureFailure::Cancelled => return None,
+            CaptureFailure::Storage => "storage_unverified",
+            CaptureFailure::Reconciliation => "reconciliation_failed",
+            CaptureFailure::Failed => "capture_failed",
+        };
+        return Some(Operation::failed("backing_up", reason));
+    }
+    let reason = match state.error? {
+        Problem::Restore => return Some(Operation::failed("restoring", "readback_unconfirmed")),
+        Problem::File => "file_unavailable",
+        Problem::Inspection(cause) => match cause {
+            files::BackupInspectionError::Image => "unsupported_image",
+            files::BackupInspectionError::Version => "unsupported_format",
+            files::BackupInspectionError::Policy => "policy_denied",
+            files::BackupInspectionError::Invalid => "invalid_backup",
+            files::BackupInspectionError::Io => "read_failed",
+            files::BackupInspectionError::Changed => "files_changed",
+        },
+        Problem::Changed => "connection_changed",
+        Problem::Incompatible => "incompatible",
+    };
+    Some(Operation::failed("backup", reason))
+}
+
 fn draw_status(ui: &mut egui::Ui, state: &WindowState, ru: bool) {
     if let Some(cause) = state.capture_error {
         ui.colored_label(egui::Color32::LIGHT_RED, capture_problem_text(cause, ru));
     }
     if let Some(error) = state.error {
         ui.colored_label(egui::Color32::LIGHT_RED, problem_text(error, ru));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(action) = report_problem(state) {
+        super::ak820_report_ui::link(ui, ru, action);
     }
     if state.file_busy() {
         ui.spinner();
@@ -1883,7 +1913,9 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
 
     let view = BackupView {
         ru,
-        busy,
+        // The worker starts after drawing. Reserve this frame too, so a
+        // history scan cannot swallow a click on a newly enabled action.
+        busy: busy || file_action.is_some(),
         connected,
         can_capture,
         metrics,

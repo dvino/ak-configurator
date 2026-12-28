@@ -19,7 +19,7 @@ use crate::hid::HidDevice;
 pub(crate) use catalog::Source;
 pub(crate) use discovery::{check, resolve_source, Issue, Offer, SettingsEffect};
 #[cfg(test)]
-pub(crate) use discovery_tests::test_successor;
+pub(crate) use discovery_tests::{test_successor, test_successor_with_protocol};
 pub(crate) use package::Inputs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
@@ -50,14 +50,54 @@ pub(crate) fn current_defaults() -> Result<&'static [u8], String> {
             let offer = discovery::bundled(&source, true).map_err(|_| "Invalid update metadata")?;
             let inputs = Inputs::read(
                 &offer,
-                include_bytes!("../assets/ak820/beta6-firmware-bundle.zip"),
+                include_bytes!("../assets/ak820/beta7-firmware-bundle.zip"),
             )
             .map_err(|_| "Invalid bundled release")?;
             let symbols = crate::ak820_image_pack::read_symbols(&inputs.map)?;
-            crate::ak820_image_pack::update_defaults(&inputs.ihx, &symbols, offer.release.leader_ms)
+            let nvm = inputs.defaults(&offer.release.image, &symbols)?;
+            verify_editor_defaults(&nvm)?;
+            Ok(nvm)
         })
         .as_deref()
         .map_err(Clone::clone)
+}
+
+fn verify_editor_defaults(nvm: &[u8]) -> Result<(), String> {
+    use crate::{ak820_current as current, ak820_storage as storage};
+    let settings = storage::KeyboardSettings::factory()?;
+    if nvm.len() != storage::SIZE
+        || nvm[storage::QS] != settings.record.encode()
+        || storage::KeyboardSettings::from_nvm(nvm)? != settings
+    {
+        return Err("Bundled factory settings do not match the editor".into());
+    }
+    for (layer, keys) in current::default_layers().iter().enumerate() {
+        let start = 0x40 + layer * 256;
+        if !nvm[start..start + 256]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
+            .eq(keys.iter().copied())
+        {
+            return Err("Bundled keymap does not match the editor".into());
+        }
+        let start = 0x640 + layer * 4;
+        // The stored order is CW, CCW. Vial exposes the reverse order.
+        if !nvm[start..start + 4]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .rev()
+            .copied()
+            .map(u16::from_be_bytes)
+            .eq(current::default_encoders()[layer])
+        {
+            return Err("Bundled encoder does not match the editor".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -172,7 +212,10 @@ fn bind_snapshot(
     if rom.len() != 65536 || !catalog::digest(id) || !catalog::digest(confirmation) {
         return Err("Missing exact installation inputs".into());
     }
-    let code = crate::ak820_settings_backup::sha256(&rom[0x2800..0xc700]);
+    let parsed = crate::ak820::parse_manifest(&rom[0xef80..0xefc0])
+        .map_err(|_| "Invalid application manifest")?;
+    let end = crate::ak820_storage::nvm_start(parsed.schema).ok_or("Unknown storage layout")?;
+    let code = crate::ak820_settings_backup::sha256(&rom[0x2800..end]);
     crate::ak820_image_pack::verify_update_source(rom, &code)?;
     let source = match Source::pinned(&code) {
         Some(known) => known,
@@ -203,7 +246,7 @@ pub(crate) enum HoldExit {
 }
 
 /// Run only after a validated start acknowledgement on the same handle.
-/// beta.6 suppresses ordinary input while waiting. A voluntary stop or
+/// beta.7 suppresses ordinary input while waiting. A voluntary stop or
 /// expiry of our prompt must end the wait, even if the last poll just
 /// confirmed it. A USB failure is terminal and never calls `stop`.
 pub(crate) fn wait_for_hold<E>(
@@ -287,7 +330,7 @@ impl HoldProgress {
     }
 }
 
-/// A new hold always starts after FE08 plus a locked FE05 read. beta.6
+/// A new hold always starts after FE08 plus a locked FE05 read. beta.7
 /// advances its counter during matrix scans, independently of polling.
 pub(crate) fn hold_ticks(reply: &[u8; 32]) -> Result<u8, &'static str> {
     match reply[..3] {
@@ -507,7 +550,7 @@ mod tests {
             Source::pinned("cd11665942abb5dc01b3bdce0c73b1520c6e106a9cb8d754b891b12171e4f784")
                 .unwrap();
         let offer = test_bundled(&source);
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         for cancelled in [true, false] {
             let progress = AtomicU32::new(0);
             assert_eq!(

@@ -1,8 +1,8 @@
 //! Portable local example projects. This format is deliberately unrelated to
 //! firmware backup archives: it contains no OEM ROM, device identity or restore
 //! authorization. Canonical geometry comes from the bundled example template.
-use crate::ak820_qs_versioned_offline::SettingsRecord;
-use crate::ak820_typed_storage::{slot_offset, KeyOverride, TapDance, SCHEMA};
+use crate::ak820_storage::{self as storage, slot_offset, SettingsRecord, SCHEMA};
+use crate::ak820_typed_storage::{KeyOverride, TapDance};
 use crate::app::ak820_offline_extensions::OfflineExtensions;
 use crate::app::ak820_profile::{KeycodeSource, ProfileId};
 use crate::app::{Ak820OfflineProfileProject, ComboEntry};
@@ -37,6 +37,8 @@ struct Project {
     tap_dance_descriptions: Vec<String>,
     key_override_names: Vec<String>,
     key_override_descriptions: Vec<String>,
+    alt_repeat_names: Vec<String>,
+    alt_repeat_descriptions: Vec<String>,
     layer_names: Vec<String>,
     rgb: Rgb,
     extensions: Option<Records>,
@@ -89,8 +91,11 @@ struct Rgb {
 struct Records {
     schema: u32,
     settings: Vec<u8>,
+    default_layer_mask: u8,
+    one_shot_enabled: bool,
     tap_dance: Vec<Vec<u8>>,
     key_overrides: Vec<Vec<u8>>,
+    alt_repeat_keys: Vec<Vec<u8>>,
 }
 fn require(ok: bool, message: &str) -> Result<()> {
     if ok {
@@ -113,7 +118,7 @@ fn parse(raw: &[u8]) -> Result<Project> {
         project.format == FORMAT,
         "Unsupported offline project format",
     )?;
-    require(project.version == 3, "Unsupported offline project version")?;
+    require(project.version == 4, "Unsupported offline project version")?;
     require(
         project.target_release == crate::ak820_current::RELEASE,
         "Offline project targets a different firmware release",
@@ -149,7 +154,7 @@ pub(crate) fn profile_id(raw: &[u8]) -> Result<ProfileId> {
 }
 fn check_code(profile: ProfileId, code: u16, source: KeycodeSource) -> Result<()> {
     require(
-        profile == ProfileId::Main && crate::ak820::ImageContract::Beta6.assignable(code, source),
+        profile == ProfileId::Main && crate::ak820::ImageContract::Beta7.assignable(code, source),
         "Keycode is unsupported for profile/source",
     )
 }
@@ -244,14 +249,12 @@ impl Action {
     }
 }
 fn carrier() -> Vec<u8> {
-    let mut nvm = vec![0; 0x2800];
-    nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
-    nvm
+    storage::fresh_settings()
 }
 fn settings(raw: &[u8]) -> Result<SettingsRecord> {
     require(
-        raw.len() == 24 && raw[2] == 3,
-        "Only canonical QS v3 is supported",
+        raw.len() == storage::QS_BYTES && raw[2] == 4,
+        "Only canonical QS v4 is supported",
     )?;
     let value = crate::ak820_current::decode_settings(raw)?;
     require(raw == value.encode(), "Noncanonical QMK settings record")?;
@@ -260,40 +263,50 @@ fn settings(raw: &[u8]) -> Result<SettingsRecord> {
 impl Records {
     fn from_nvm(nvm: &[u8]) -> Result<Self> {
         let ext = OfflineExtensions::from_nvm(nvm)?;
-        let raw = &ext.nvm()[0x6a8..0x6c0];
+        let raw = &ext.nvm()[storage::QS];
         let value = crate::ak820_current::decode_settings(raw)?;
-        let mut td = Vec::new();
-        let mut ko = Vec::new();
-        for i in 0..8 {
-            let at = slot_offset(true, i)?;
-            td.push(TapDance::decode(&nvm[at..at + 10])?.encode()?.to_vec());
-            let at = slot_offset(false, i)?;
-            ko.push(KeyOverride::decode(&nvm[at..at + 10])?.encode()?.to_vec());
-        }
+        let rows = storage::Entries::decode_nvm(nvm)?;
         Ok(Self {
             schema: SCHEMA,
             settings: value.encode().to_vec(),
-            tap_dance: td,
-            key_overrides: ko,
+            default_layer_mask: nvm[3],
+            one_shot_enabled: nvm[5] & 4 != 0,
+            tap_dance: rows.tap_dance.iter().map(|r| r.to_vec()).collect(),
+            key_overrides: rows.key_overrides.iter().map(|r| r.to_vec()).collect(),
+            alt_repeat_keys: rows.alt_repeat_keys.iter().map(|r| r.to_vec()).collect(),
         })
     }
+    fn keyboard_settings(&self) -> Result<storage::KeyboardSettings> {
+        storage::KeyboardSettings::new(
+            settings(&self.settings)?,
+            self.default_layer_mask,
+            self.one_shot_enabled,
+        )
+    }
+
     fn candidate(&self, profile: ProfileId) -> Result<Vec<u8>> {
         require(
             profile == ProfileId::Main
                 && self.schema == SCHEMA
                 && self.tap_dance.len() == 8
-                && self.key_overrides.len() == 8,
+                && self.key_overrides.len() == 8
+                && self.alt_repeat_keys.len() == 8,
             "Invalid typed record schema/count",
         )?;
-        settings(&self.settings)?;
+        let keys = self.keyboard_settings()?;
         let mut nvm = carrier();
-        nvm[0x6a8..0x6c0].copy_from_slice(&self.settings);
+        for key in storage::HEADER_IDS {
+            keys.apply_to(key, &mut nvm)?;
+        }
+        nvm[storage::QS].copy_from_slice(&self.settings);
         for i in 0..8 {
             let at = slot_offset(true, i)?;
-            nvm[at..at + 10].copy_from_slice(&TapDance::decode(&self.tap_dance[i])?.encode()?);
-            let at = slot_offset(false, i)?;
             nvm[at..at + 10]
-                .copy_from_slice(&KeyOverride::decode(&self.key_overrides[i])?.encode()?);
+                .copy_from_slice(&TapDance::decode_current(&self.tap_dance[i])?.encode_current()?);
+            let at = slot_offset(false, i)?;
+            nvm[at..at + 10].copy_from_slice(&storage::key_override(&self.key_overrides[i])?);
+            let at = storage::alt_offset(i)?;
+            nvm[at..at + 6].copy_from_slice(&storage::alt_repeat(&self.alt_repeat_keys[i])?);
         }
         Ok(nvm)
     }
@@ -346,6 +359,8 @@ impl Project {
             &self.tap_dance_descriptions,
             &self.key_override_names,
             &self.key_override_descriptions,
+            &self.alt_repeat_names,
+            &self.alt_repeat_descriptions,
         ] {
             require(
                 labels.len() == 8 && labels.iter().all(|name| name.chars().count() <= 120),
@@ -381,7 +396,7 @@ impl Project {
             action_capacity += encoded.len();
         }
         require(
-            stream_capacity <= 8192 && action_capacity <= 8192,
+            stream_capacity <= storage::MACRO_BYTES && action_capacity <= storage::MACRO_BYTES,
             "Macros exceed profile capacity",
         )?;
         require(
@@ -391,21 +406,9 @@ impl Project {
             "Invalid Combo term",
         )?;
         for c in &self.combos {
-            let [a, b, x, y] = c.keys;
-            let empty = c.keys == [0; 4] && c.output == 0;
             require(
                 c.layer.is_none()
-                    && x == 0
-                    && y == 0
-                    && (empty
-                        || ((4..=0xa4).contains(&a)
-                            && (4..=0xa4).contains(&b)
-                            && a != b
-                            && (c.output == 0x7c73
-                                || (0xa8..=0xc2).contains(&c.output)
-                                || (c.output < 0x2000
-                                    && ((4..=0xa4).contains(&(c.output & 255))
-                                        || (0xe0..=0xe7).contains(&(c.output & 255))))))),
+                    && crate::ak820::ImageContract::Beta7.valid_combo(c.keys, c.output),
                 "Unsupported Combo record",
             )?;
         }
@@ -452,7 +455,7 @@ pub(crate) fn export_project(p: &Ak820OfflineProfileProject) -> Result<Vec<u8>> 
     )?;
     let doc = Project {
         format: FORMAT.into(),
-        version: 3,
+        version: 4,
         target_release: crate::ak820_current::RELEASE.into(),
         profile_id: p.profile.as_str().into(),
         source_catalog_sha256: crate::ak820_current::DEFINITION_SHA256.into(),
@@ -502,6 +505,8 @@ pub(crate) fn export_project(p: &Ak820OfflineProfileProject) -> Result<Vec<u8>> 
         tap_dance_descriptions: p.tap_dance_descriptions.clone(),
         key_override_names: p.key_override_names.clone(),
         key_override_descriptions: p.key_override_descriptions.clone(),
+        alt_repeat_names: p.alt_repeat_names.clone(),
+        alt_repeat_descriptions: p.alt_repeat_descriptions.clone(),
         layer_names: p.layer_names.clone(),
         rgb: Rgb {
             effect: p.rgb_settings.effect,
@@ -557,6 +562,8 @@ pub(crate) fn import_project(
     template.tap_dance_descriptions = doc.tap_dance_descriptions;
     template.key_override_names = doc.key_override_names;
     template.key_override_descriptions = doc.key_override_descriptions;
+    template.alt_repeat_names = doc.alt_repeat_names;
+    template.alt_repeat_descriptions = doc.alt_repeat_descriptions;
     template.layer_names = doc.layer_names;
     template.rgb_settings.effect = doc.rgb.effect;
     template.rgb_settings.brightness = doc.rgb.brightness;
@@ -581,9 +588,18 @@ mod current_tests {
     fn current_records_roundtrip_and_reject_prior_and_boundaries() {
         let nvm = carrier();
         let records = Records::from_nvm(&nvm).unwrap();
-        assert_eq!(settings(&records.settings).unwrap().get(22).unwrap(), 1);
         assert_eq!(
-            settings(&records.settings).unwrap().get(23).unwrap(),
+            settings(&records.settings)
+                .unwrap()
+                .get(storage::CAPS_WORD_LANGUAGE)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            settings(&records.settings)
+                .unwrap()
+                .get(storage::LEADER_TIMEOUT)
+                .unwrap(),
             crate::ak820_current::LEADER_TIMEOUT_MS
         );
         let rebuilt = records.candidate(ProfileId::Main).unwrap();

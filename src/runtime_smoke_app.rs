@@ -159,6 +159,10 @@ impl RuntimeSmokeApp {
 }
 
 impl eframe::App for RuntimeSmokeApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        eframe::App::raw_input_hook(&mut self.inner, ctx, input);
+    }
+
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         eframe::App::clear_color(&self.inner, visuals)
     }

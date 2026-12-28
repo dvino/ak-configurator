@@ -12,10 +12,10 @@ use std::collections::BTreeMap;
 fn previous() -> Source {
     Source::pinned("cd11665942abb5dc01b3bdce0c73b1520c6e106a9cb8d754b891b12171e4f784").unwrap()
 }
-const BUNDLED: &[u8] = include_bytes!("../../assets/ak820/beta6-firmware-bundle.zip");
-const SIX: &[u8] = include_bytes!("../../assets/ak820/beta6-release-catalog.json");
-const SIX_MATRIX: &[u8] = include_bytes!("../../assets/ak820/beta6-firmware-matrix.json");
-const SIX_CAPS: &[u8] = include_bytes!("../../assets/ak820/beta6-capability-catalog.json");
+const BUNDLED: &[u8] = include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip");
+const SEVEN: &[u8] = include_bytes!("../../assets/ak820/beta7-release-catalog.json");
+const SEVEN_MATRIX: &[u8] = include_bytes!("../../assets/ak820/beta7-firmware-matrix.json");
+const SEVEN_CAPS: &[u8] = include_bytes!("../../assets/ak820/beta7-capability-catalog.json");
 
 #[test]
 fn actual_beta5_images_have_one_target_and_no_editor_access() {
@@ -29,7 +29,7 @@ fn actual_beta5_images_have_one_target_and_no_editor_access() {
     for row in rows {
         let image = Source::pinned(row["code_sha256"].as_str().unwrap()).unwrap();
         assert_eq!(image.ihx, row["ihx_sha256"]);
-        assert!(!image.editor_compatible);
+        assert!(!image.settings_compatible);
         let offer = bundled(&image, false).unwrap();
         assert_eq!(offer.target(), BASE_TAG);
         assert!(offer.target_editable());
@@ -44,6 +44,34 @@ fn actual_beta5_images_have_one_target_and_no_editor_access() {
         bundled(&Source::current(), false).unwrap_err(),
         Issue::Current
     );
+}
+
+#[test]
+fn actual_beta6_main_is_update_only_and_warns_before_reset() {
+    let bytes = include_bytes!("../../assets/ak820/beta6-release-catalog.json");
+    let row = &parse_json(bytes).unwrap()["flashing_authorized_images"][0];
+    let source = Source::pinned(row["code_sha256"].as_str().unwrap()).unwrap();
+    assert_eq!(source.tag, "v0.6.0-beta.6");
+    assert_eq!(source.catalog, sha256(bytes));
+    assert_eq!(source.ihx, row["ihx_sha256"]);
+    assert_eq!(source.schema(), 0x082003);
+    assert!(!source.settings_compatible);
+    let offer = bundled(&source, false).unwrap();
+    assert_eq!(offer.target(), BASE_TAG);
+    assert_eq!(offer.effect, SettingsEffect::Reset);
+    assert!(offer.target_editable());
+    assert!(Inputs::read(&offer, BUNDLED).is_ok());
+}
+
+#[test]
+fn factory_settings_keymap_and_both_encoder_directions_must_match_the_editor() {
+    let factory = super::current_defaults().unwrap();
+    assert!(super::verify_editor_defaults(&factory[..100]).is_err());
+    for offset in [3, 5, 0x40, 0x23f, 0x640, 0x642, 0x644, 0x646, 0x780] {
+        let mut changed = factory.to_vec();
+        changed[offset] ^= if offset == 5 { 4 } else { 1 };
+        assert!(super::verify_editor_defaults(&changed).is_err());
+    }
 }
 
 #[test]
@@ -76,25 +104,50 @@ impl Fetch for Site {
 }
 const INDEX: &str = "https://api.github.com/repos/dvino/ak820/releases?per_page=20&page=1";
 
+fn published_predecessors() -> Vec<Source> {
+    let mut sources = BTreeMap::new();
+    for bytes in [
+        include_bytes!("../../assets/ak820/beta5-release-catalog.json").as_slice(),
+        include_bytes!("../../assets/ak820/beta6-release-catalog.json").as_slice(),
+    ] {
+        let catalog = parse_json(bytes).unwrap();
+        for row in catalog["flashing_authorized_images"].as_array().unwrap() {
+            let code = row["code_sha256"].as_str().unwrap();
+            let source = Source::pinned(code).unwrap();
+            assert!(!source.supports_editor());
+            assert_eq!(source.catalog, sha256(bytes));
+            assert_eq!(source.ihx, row["ihx_sha256"]);
+            assert!(sources.insert(code.to_owned(), source).is_none());
+        }
+    }
+    assert_eq!(sources.len(), 11);
+    sources.into_values().collect()
+}
+
 #[test]
 fn network_failures_are_distinct_from_current_and_cannot_clear_a_block() {
     let site = Site(BTreeMap::new());
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let obs = ReleaseObservation::default();
-    let available = discover(&previous(), &obs, &site, &history).unwrap();
-    assert!(available.offline);
-    assert_eq!(available.id(), bundled(&previous(), false).unwrap().id());
-    assert_eq!(available.effect, SettingsEffect::Reset);
+    let sources = published_predecessors();
+    for source in &sources {
+        let available = discover(source, &obs, &site, &history).unwrap();
+        assert!(available.offline);
+        assert_eq!(available.id(), bundled(source, false).unwrap().id());
+        assert_eq!(available.effect, SettingsEffect::Reset);
+    }
     assert_eq!(
         discover(&Source::current(), &obs, &site, &history).unwrap_err(),
         Issue::Offline
     );
     history.block(BASE_TAG).unwrap();
-    assert_eq!(
-        discover(&previous(), &obs, &site, &history).unwrap_err(),
-        Issue::Withdrawn
-    );
+    for source in &sources {
+        assert_eq!(
+            discover(source, &obs, &site, &history).unwrap_err(),
+            Issue::Withdrawn
+        );
+    }
 }
 
 #[test]
@@ -108,7 +161,7 @@ fn private_approved_updates_match_tagged_packers() {
     };
     let sources = read("AK820_UPDATE_SOURCES");
     let expected = read("AK820_UPDATE_TARGET");
-    assert_eq!(sources.len(), 10 * 65536);
+    assert_eq!(sources.len(), 11 * 65536);
     assert_eq!(expected.len(), APP_END - APP_START);
     let mut installed = sources[..65536].to_vec();
     installed[APP_START..APP_END].copy_from_slice(&expected);
@@ -250,10 +303,10 @@ fn validate_modeled_successor(mut installed: Vec<u8>, model: Vec<u8>) {
         (MATRIX, read(MATRIX)),
         (BUNDLE, read(BUNDLE)),
     ]);
-    let v = "v0.6.0-beta.7";
+    let v = "v0.6.0-beta.8";
     // A real user edit no longer matches the original NVM digest. The packed
     // CODE must still match exactly, as checked by the production path.
-    installed[0xc740..0xc742].copy_from_slice(&[0, 4]);
+    installed[0xd740..0xd742].copy_from_slice(&[0, 4]);
     let source = Source::current();
     for reset in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
@@ -292,20 +345,152 @@ fn validate_modeled_successor(mut installed: Vec<u8>, model: Vec<u8>) {
             "model output differs from tagged reference"
         );
         assert_eq!(
-            plan.payload()[0x9f00..0xc700] == installed[0xc700..0xef00],
+            plan.payload()[0xaf00..0xc700] == installed[0xd700..0xef00],
             !reset
         );
+        assert!(!offer.target_editable());
+        // Both targets can be installed from the known source. The reset case
+        // intentionally lacks the publisher's wired protocol declaration.
+        assert_eq!(offer.target_update_source_supported(), !reset);
+        let target = &offer.release.image;
+        let receipt = super::discovery::Receipt::from_verified(&offer).unwrap();
+        let obs = ReleaseObservation::default();
+        let warm = receipt.matches(&target.code, &obs, &history);
+        let cold = super::github::resolve(&site, &history, &target.code);
+        if reset {
+            assert_eq!(warm, Err(Issue::NewApp));
+            assert_eq!(cold, Err(Issue::NewApp));
+        } else {
+            assert_eq!(warm, Ok(Some(target.clone())));
+            assert_eq!(cold, Ok(target.clone()));
+        }
+        assert_eq!(plan.payload()[0xaf00 + 0x786], if reset { 41 } else { 40 });
+        for fill in [0, 0xff] {
+            let mut blank = installed.clone();
+            blank[crate::ak820_storage::RANGE][crate::ak820_storage::QS].fill(fill);
+            let plan = PreparedInstallation::prepare(blank.clone(), &inputs, &offer)
+                .expect("blank source with known effective defaults");
+            assert!(plan.validate(&source, &offer).is_ok());
+            assert!(plan.source_matches(&blank));
+            assert!(plan.payload() == expected);
+        }
+        if !reset {
+            let mut successor = installed.clone();
+            successor[crate::ak820_image_pack::APP_START..crate::ak820_image_pack::APP_END]
+                .copy_from_slice(plan.payload());
+            validate_next_transfer(
+                &mut site,
+                &history,
+                successor,
+                read("next"),
+                &files,
+                &installed,
+            );
+            for offset in [3, 0x780, 0x7b2] {
+                let mut bad = installed.clone();
+                bad[crate::ak820_storage::START + offset] ^= 1;
+                assert!(PreparedInstallation::prepare(bad, &inputs, &offer).is_err());
+            }
+        }
         let mut bad = installed.clone();
-        bad[0xc700] = 0;
+        bad[0xd700] = 0;
         assert!(PreparedInstallation::prepare(bad, &inputs, &offer).is_err());
     }
 }
 
+/// The installed successor uses 41 ms when its QS record is erased.
+/// The editor image uses 40 ms and the second successor would use 42 ms.
+fn validate_next_transfer(
+    site: &mut Site,
+    history: &History,
+    mut rom: Vec<u8>,
+    model: Vec<u8>,
+    first_release: &BTreeMap<&str, Vec<u8>>,
+    original: &[u8],
+) {
+    use crate::{ak820_image_pack as pack, ak820_install_executor::PreparedInstallation};
+    use std::io::{Cursor, Read};
+
+    let mut zip = zip::ZipArchive::new(Cursor::new(model)).unwrap();
+    let mut read = |name| {
+        let mut data = Vec::new();
+        zip.by_name(name)
+            .unwrap()
+            .take(1024 * 1024)
+            .read_to_end(&mut data)
+            .unwrap();
+        data
+    };
+    let next = "v0.6.0-beta.9";
+    let next_files: BTreeMap<_, _> = [CATALOG, CAPS, MATRIX, BUNDLE]
+        .map(|name| (name, read(name)))
+        .into();
+    site.add(next, next_files.clone());
+    let code = sha256(&rom[pack::APP_START..crate::ak820_storage::START]);
+    let installed = super::github::resolve(site, history, &code).unwrap();
+    assert!(!installed.supports_editor());
+    let obs = ReleaseObservation::default();
+    let offer = discover(&installed, &obs, site, history).unwrap();
+    assert_eq!(offer.target(), next);
+    assert_eq!(offer.effect, SettingsEffect::Preserve);
+    let inputs = offer.inputs(site).unwrap();
+    for fill in [None, Some(0), Some(0xff)] {
+        if let Some(byte) = fill {
+            rom[crate::ak820_storage::RANGE][crate::ak820_storage::QS].fill(byte);
+        }
+        let expected = read(if fill.is_some() { "implicit" } else { "kept" });
+        let plan = PreparedInstallation::prepare(rom.clone(), &inputs, &offer)
+            .expect("valid future source with known effective settings");
+        assert!(plan.validate(&installed, &offer).is_ok());
+        assert!(plan.payload() == expected);
+        let (_, sealed) =
+            super::bind_snapshot(&rom, &offer.id(), plan.confirmation(), site, history, &obs)
+                .expect("independent helper checks the same future source defaults");
+        assert!(sealed.payload() == expected);
+    }
+
+    // Model a build that applies 43 ms at boot but still contains a unique
+    // 41 ms table. Its published field default is bound to the exact image.
+    // Reject the contradiction as either a target or a blank source.
+    let mut files = first_release.clone();
+    let mut caps = parse_json(&files[CAPS]).unwrap();
+    let combo = &mut caps["images"][0]["module_storage"]["modules"]["qmk_settings"]["fields"][1];
+    assert_eq!(combo["qsid"], 2);
+    assert_eq!(combo["default"], 41);
+    combo["default"] = json!(43);
+    let bytes = serde_json::to_vec(&caps).unwrap();
+    let mut catalog = parse_json(&files[CATALOG]).unwrap();
+    catalog["assets"][CAPS] = json!({"size":bytes.len(),"sha256":sha256(&bytes)});
+    files.insert(CAPS, bytes);
+    files.insert(CATALOG, serde_json::to_vec(&catalog).unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let history = History(tmp.path().into());
+    let mut site = Site::new();
+    site.add(&installed.tag, files);
+    let target = discover(&Source::current(), &obs, &site, &history).unwrap();
+    let inputs = target.inputs(&site).unwrap();
+    let rejected = PreparedInstallation::prepare(original.to_vec(), &inputs, &target);
+    assert_eq!(
+        rejected.err().as_deref(),
+        Some("Linked defaults differ from the release catalog")
+    );
+    site.add(next, next_files);
+    let installed = super::github::resolve(&site, &history, &code).unwrap();
+    let offer = discover(&installed, &obs, &site, &history).unwrap();
+    assert_eq!(offer.effect, SettingsEffect::Preserve);
+    let inputs = offer.inputs(&site).unwrap();
+    let rejected = PreparedInstallation::prepare(rom, &inputs, &offer);
+    assert_eq!(
+        rejected.err().as_deref(),
+        Some("Installed defaults differ from the release catalog")
+    );
+}
+
 fn base_files() -> BTreeMap<&'static str, Vec<u8>> {
     BTreeMap::from([
-        (CATALOG, SIX.to_vec()),
-        (MATRIX, SIX_MATRIX.to_vec()),
-        (CAPS, SIX_CAPS.to_vec()),
+        (CATALOG, SEVEN.to_vec()),
+        (MATRIX, SEVEN_MATRIX.to_vec()),
+        (CAPS, SEVEN_CAPS.to_vec()),
         (BUNDLE, BUNDLED.to_vec()),
     ])
 }
@@ -313,16 +498,14 @@ fn base_files() -> BTreeMap<&'static str, Vec<u8>> {
 /// Artificial future release metadata for selection tests only. The actual
 /// package still has the old bytes, so it cannot produce an accepted image.
 fn future_files(tag: &str, policy: Value, transfer: bool) -> BTreeMap<&'static str, Vec<u8>> {
-    let mut catalog = parse_json(SIX).unwrap();
-    let mut matrix = parse_json(SIX_MATRIX).unwrap();
-    let mut caps = parse_json(SIX_CAPS).unwrap();
-    if !policy.is_null() {
-        catalog["update_policy"] = policy;
-    }
+    let mut catalog = parse_json(SEVEN).unwrap();
+    let mut matrix = parse_json(SEVEN_MATRIX).unwrap();
+    let mut caps = parse_json(SEVEN_CAPS).unwrap();
+    catalog["update_policy"] = if policy.is_null() { json!({}) } else { policy };
     if catalog["update_policy"].get("update_protocol").is_none() {
         catalog["update_policy"]["update_protocol"] = json!(UPDATE_PROTOCOL);
     }
-    // Do not carry beta.6's explicit no-migration policy into a simulated release.
+    // Do not carry beta.7's explicit no-migration policy into a simulated release.
     caps["images"][0]["module_storage"]["migration"]
         .as_object_mut()
         .unwrap()
@@ -390,10 +573,23 @@ impl Site {
 
 /// Display-only future offer. Its bundle intentionally cannot pass preparation.
 pub(crate) fn test_successor(transfer: bool) -> std::sync::Arc<super::Offer> {
-    let v = "v0.6.0-beta.7";
+    test_successor_with_protocol(transfer, true)
+}
+
+pub(crate) fn test_successor_with_protocol(
+    transfer: bool,
+    declared: bool,
+) -> std::sync::Arc<super::Offer> {
+    let v = "v0.6.0-beta.8";
     let tmp = tempfile::tempdir().unwrap();
     let mut site = Site::new();
-    site.add(v, future_files(v, Value::Null, transfer));
+    let mut files = future_files(v, Value::Null, transfer);
+    if !declared {
+        let mut catalog = parse_json(&files[CATALOG]).unwrap();
+        catalog.as_object_mut().unwrap().remove("update_policy");
+        files.insert(CATALOG, serde_json::to_vec(&catalog).unwrap());
+    }
+    site.add(v, files);
     discover(
         &Source::current(),
         &ReleaseObservation::default(),
@@ -416,33 +612,46 @@ fn no_per_version_rebuild_or_settings_whitelist_for_installation() {
     );
     let base = discover(&previous(), &obs, &site, &history).unwrap();
     assert!(!base.offline && base.effect.reset());
-    let v7 = "v0.6.0-beta.7";
-    site.add(v7, future_files(v7, Value::Null, true));
-    let seven = discover(&installed, &obs, &site, &history).unwrap();
-    assert_eq!(seven.target(), v7);
-    assert_eq!(seven.effect, SettingsEffect::Preserve);
+    let v8 = "v0.6.0-beta.8";
+    site.add(v8, future_files(v8, Value::Null, true));
+    let eight = discover(&installed, &obs, &site, &history).unwrap();
+    assert_eq!(eight.target(), v8);
+    assert_eq!(eight.effect, SettingsEffect::Preserve);
     assert_eq!(
         discover(&previous(), &obs, &site, &history).unwrap().effect,
-        SettingsEffect::Unknown
+        SettingsEffect::Reset
     );
     assert!(
-        seven.inputs(&site).is_err(),
+        eight.inputs(&site).is_err(),
         "mock metadata cannot qualify the actual bytes"
     );
-    let newer = super::github::resolve(&site, &history, &seven.release.image.code).unwrap();
-    assert_eq!(newer, seven.release.image);
-    assert!(newer.editor_compatible);
+    let newer = super::github::resolve(&site, &history, &eight.release.image.code).unwrap();
+    assert_eq!(newer, eight.release.image);
+    assert!(newer.settings_compatible);
+    assert!(!eight.target_editable());
+    assert!(!newer.supports_editor());
+    let (hid, _) =
+        crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+    assert!(hid.ak820_editing_ready());
+    hid.test_set_update_source(newer.clone());
+    assert!(hid.ak820_update_control());
+    assert!(hid.ak820_image().is_none());
+    assert!(!hid.ak820_editing_ready());
+    assert!(!hid.ak820_saved_writes_allowed());
+    assert!(!hid.ak820_os_indicator_available());
+    hid.test_set_update_source(Source::current());
+    assert!(!hid.ak820_editing_ready());
+    let v11 = "v0.6.0-beta.11";
+    site.add(v11, future_files(v11, Value::Null, false));
     let v10 = "v0.6.0-beta.10";
-    site.add(v10, future_files(v10, Value::Null, false));
-    let v9 = "v0.6.0-beta.9";
-    site.add(v9, future_files(v9, Value::Null, true));
-    let ten = discover(&installed, &obs, &site, &history).unwrap();
-    assert_eq!(ten.target(), v10);
-    assert_eq!(ten.effect, SettingsEffect::Unknown);
-    assert_ne!(ten.id(), seven.id());
+    site.add(v10, future_files(v10, Value::Null, true));
+    let latest = discover(&installed, &obs, &site, &history).unwrap();
+    assert_eq!(latest.target(), v11);
+    assert_eq!(latest.effect, SettingsEffect::Unknown);
+    assert_ne!(latest.id(), eight.id());
     assert_eq!(
         discover(&newer, &obs, &site, &history).unwrap().target(),
-        v10
+        v11
     );
     let stable = "v0.6.0";
     site.add(
@@ -467,7 +676,7 @@ fn no_per_version_rebuild_or_settings_whitelist_for_installation() {
 #[test]
 fn explicit_conflicts_precede_even_a_valid_settings_transition() {
     let source = Source::current();
-    let v = "v0.6.0-beta.7";
+    let v = "v0.6.0-beta.8";
     for (policy, expected) in [
         (json!({"blocked_sources":[source.code]}), Issue::Conflict),
         (json!({"blocked_sources":[source.ihx]}), Issue::Conflict),
@@ -497,7 +706,7 @@ fn changes_withdrawals_and_partial_listings_cannot_replace_the_displayed_release
     let temp = tempfile::tempdir().unwrap();
     let history = History(temp.path().into());
     let obs = ReleaseObservation::default();
-    let v = "v0.6.0-beta.7";
+    let v = "v0.6.0-beta.8";
     let mut site = Site::new();
     site.add(v, future_files(v, Value::Null, false));
     let offer = discover(&Source::current(), &obs, &site, &history).unwrap();
@@ -539,7 +748,7 @@ fn changes_withdrawals_and_partial_listings_cannot_replace_the_displayed_release
 
 #[test]
 #[ignore = "provide an offline GitHub release list in AK820_PUBLIC_RELEASES"]
-fn published_release_api_replay_matches_embedded_beta6_and_native_assets() {
+fn published_release_api_replay_matches_embedded_beta7_and_native_assets() {
     let path = std::env::var_os("AK820_PUBLIC_RELEASES").unwrap();
     let site = Site(BTreeMap::from([(
         INDEX.to_string(),
@@ -550,10 +759,16 @@ fn published_release_api_replay_matches_embedded_beta6_and_native_assets() {
     assert_eq!(row.pin().unwrap(), base_pin());
     let temp = tempfile::tempdir().unwrap();
     let history = History(temp.path().into());
-    let offer = discover(&previous(), &ReleaseObservation::default(), &site, &history).unwrap();
-    assert!(!offer.offline);
-    assert_eq!(offer.target(), BASE_TAG);
-    assert!(offer.inputs(&site).is_ok());
+    for source in published_predecessors() {
+        let offer = discover(&source, &ReleaseObservation::default(), &site, &history).unwrap();
+        assert!(!offer.offline);
+        assert_eq!(offer.target(), BASE_TAG);
+        assert_eq!(offer.id(), bundled(&source, true).unwrap().id());
+        assert_eq!(offer.effect, SettingsEffect::Reset);
+        assert!(offer.target_editable());
+        assert!(offer.target_update_source_supported());
+        assert!(offer.inputs(&site).is_ok());
+    }
     assert_eq!(
         discover(
             &Source::current(),
@@ -624,7 +839,7 @@ fn incomplete_first_publication_is_recoverable_without_weakening_known_pins() {
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let mut site = Site::new();
-    let v = "v0.6.0-beta.7";
+    let v = "v0.6.0-beta.8";
     let mut missing = future_files(v, Value::Null, false);
     missing.remove(BUNDLE);
     site.add(v, missing);
@@ -651,7 +866,7 @@ fn incomplete_first_publication_is_recoverable_without_weakening_known_pins() {
         Issue::Withdrawn
     );
     assert_eq!(offer.check(&obs, &history).unwrap_err(), Issue::Withdrawn);
-    let next = "v0.6.0-beta.8";
+    let next = "v0.6.0-beta.9";
     complete.add(next, future_files(next, Value::Null, false));
     assert_eq!(
         discover(&previous(), &obs, &complete, &history)
@@ -667,7 +882,7 @@ fn pages_drafts_duplicates_numeric_order_and_unavailable_index_are_distinct() {
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let mut site = Site::new();
-    let v = "v0.6.0-beta.10";
+    let v = "v0.6.0-beta.11";
     site.add(v, future_files(v, Value::Null, false));
     let mut second_page = Vec::new();
     site.edit_index(|rows| {
@@ -766,7 +981,7 @@ fn short_pages_with_a_next_link_cannot_claim_current_or_withdrawal() {
 
 #[test]
 fn malformed_or_negative_final_approval_never_unlocks_an_installation() {
-    let v = "v0.6.0-beta.7";
+    let v = "v0.6.0-beta.8";
     let obs = ReleaseObservation::default();
     for (name, path, value) in [
         (CATALOG, "/flashing_authorized", json!(false)),
@@ -798,8 +1013,59 @@ fn malformed_or_negative_final_approval_never_unlocks_an_installation() {
 }
 
 #[test]
+fn all_published_qs_defaults_are_checked_apart_from_the_transfer_format() {
+    use crate::ak820_storage as storage;
+
+    let tag = "v0.6.0-beta.8";
+    let files = future_files(tag, Value::Null, true);
+    let mut caps = parse_json(&files[CAPS]).unwrap();
+    let mut matrix = parse_json(&files[MATRIX]).unwrap();
+    let mut catalog = parse_json(&files[CATALOG]).unwrap();
+    let mut expected = storage::KeyboardSettings::factory().unwrap().record;
+    let mut keys = Vec::new();
+    for (name, id, prefix) in [
+        ("qmk_settings", "qsid", 0xfe),
+        ("ak820_settings", "selector", 0xfd),
+    ] {
+        let fields = &mut caps["images"][0]["module_storage"]["modules"][name]["fields"];
+        for field in fields.as_array_mut().unwrap() {
+            let key = storage::setting_key(prefix, field[id].as_u64().unwrap() as u16).unwrap();
+            keys.push(key);
+            let (lo, hi) = storage::SettingsRecord::bounds(key).unwrap();
+            let value = if expected.get(key) == Ok(hi) { lo } else { hi };
+            expected.set(key, value).unwrap();
+            field["default"] = json!(value);
+        }
+    }
+    assert_eq!(keys, &storage::SETTING_IDS[..storage::VIAL_COUNT + 2]);
+    for module in ["qmk_settings", "ak820_settings", "ak820_header"] {
+        let fields = caps["images"][0]["module_storage"]["modules"][module]["fields"]
+            .as_array_mut()
+            .unwrap();
+        fields.reverse();
+        fields[0]["name"] = json!("Renamed field");
+        fields[1]["description"] = json!("Translated explanation");
+    }
+    matrix["profiles"][0]["settings_identity"]["leader_default"]["milliseconds"] =
+        json!(expected.get(storage::LEADER_TIMEOUT).unwrap());
+    let matrix = serde_json::to_vec(&matrix).unwrap();
+    let caps = serde_json::to_vec(&caps).unwrap();
+    for (name, bytes) in [(MATRIX, &matrix), (CAPS, &caps)] {
+        catalog["assets"][name] = json!({"size":bytes.len(),"sha256":sha256(bytes)});
+    }
+    let catalog = serde_json::to_vec(&catalog).unwrap();
+    let release = Published::verified(tag, &catalog, &matrix, &caps).unwrap();
+    assert_eq!(release.image.defaults(), Ok(&expected));
+    assert_eq!(
+        release.effect(&Source::current()),
+        Ok(SettingsEffect::Preserve)
+    );
+    assert!(!release.image.supports_editor());
+}
+
+#[test]
 fn explicit_storage_limits_override_an_inconsistent_transfer_promise() {
-    let v = "v0.6.0-beta.7";
+    let v = "v0.6.0-beta.8";
     for (field, value, expected) in [
         (
             "/images/0/module_storage/migration/scope",
@@ -831,13 +1097,64 @@ fn explicit_storage_limits_override_an_inconsistent_transfer_promise() {
             json!(2),
             Ok(SettingsEffect::UnsupportedTransfer),
         ),
+        (
+            "/images/0/module_storage/modules/qmk_settings/fields/1/default",
+            json!(41),
+            Ok(SettingsEffect::Preserve),
+        ),
+        (
+            "/images/0/module_storage/modules/qmk_settings/fields/1/default",
+            Value::Null,
+            Err(Issue::Invalid),
+        ),
+        (
+            "/images/0/module_storage/modules/qmk_settings/fields/1/default",
+            json!(10_001),
+            Err(Issue::Invalid),
+        ),
+        (
+            "/images/0/module_storage/modules/qmk_settings/fields/1/offset",
+            json!(1925),
+            Err(Issue::NewApp),
+        ),
+        (
+            "/images/0/module_storage/modules/qmk_settings/fields/1/qsid",
+            json!(1),
+            Err(Issue::NewApp),
+        ),
+        (
+            "/images/0/module_storage/modules/ak820_settings/fields/1/default",
+            json!(301),
+            Err(Issue::Invalid),
+        ),
+        (
+            "/images/0/module_storage/modules/ak820_header/fields/0/default",
+            json!(2),
+            Err(Issue::NewApp),
+        ),
+        (
+            "/images/0/module_storage/modules/ak820_header/fields/0/selector",
+            json!(25),
+            Err(Issue::NewApp),
+        ),
+        (
+            "/images/0/module_storage/modules/ak820_settings/fields/1/width_bytes",
+            json!(1),
+            Err(Issue::NewApp),
+        ),
+        (
+            "/images/0/module_storage/modules/qmk_settings/fields/1/requires_conversion",
+            json!(true),
+            Err(Issue::NewApp),
+        ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let mut files = future_files(v, json!({"settings_backward_compatible":true}), true);
         let mut caps = parse_json(&files[CAPS]).unwrap();
         let migration = &mut caps["images"][0]["module_storage"]["migration"];
         migration["scope"] = Value::Null;
-        *caps.pointer_mut(field).unwrap() = value;
+        let (parent, property) = field.rsplit_once('/').unwrap();
+        caps.pointer_mut(parent).unwrap()[property] = value;
         let bytes = serde_json::to_vec(&caps).unwrap();
         let mut catalog = parse_json(&files[CATALOG]).unwrap();
         catalog["assets"][CAPS] = json!({"size":bytes.len(),"sha256":sha256(&bytes)});
@@ -899,7 +1216,7 @@ fn cold_recognition_uses_one_catalog_read_and_honors_the_editor_minimum() {
             self.0.get(url, limit)
         }
     }
-    let tag = "v0.6.0-beta.7";
+    let tag = "v0.6.0-beta.8";
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let mut site = Counted(Site::new(), std::cell::Cell::new(0));
@@ -909,7 +1226,7 @@ fn cold_recognition_uses_one_catalog_read_and_honors_the_editor_minimum() {
     );
     let image = super::github::resolve(&site, &history, &sha256(tag.as_bytes())).unwrap();
     assert_eq!(site.1.get(), 1);
-    assert!(!image.editor_compatible);
+    assert!(!image.settings_compatible);
     assert_eq!(image.tag, tag);
     assert_eq!(
         discover(
@@ -938,7 +1255,7 @@ fn with_code(tag: &str, code: &str) -> BTreeMap<&'static str, Vec<u8>> {
 
 #[test]
 fn the_same_code_under_two_tags_never_chooses_a_transfer_by_release_order() {
-    let first = "v0.6.0-beta.7";
+    let first = "v0.6.0-beta.8";
     let second = "v0.6.0-rc.1";
     let alias = sha256(first.as_bytes());
     let mut site = Site::new();
@@ -973,7 +1290,7 @@ fn the_same_code_under_two_tags_never_chooses_a_transfer_by_release_order() {
 
 #[test]
 fn alias_of_pinned_code_prevents_an_unsafe_source_or_target_even_after_losing_connectivity() {
-    let alias = "v0.6.0-beta.8";
+    let alias = "v0.6.0-beta.9";
     for code in [previous().code, Source::current().code] {
         for skip in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
@@ -1005,7 +1322,7 @@ fn prereleases_follow_semver_and_require_the_same_public_permissions() {
     let obs = ReleaseObservation::default();
     let mut site = Site::new();
     for (tag, status) in [
-        ("v0.6.0-beta.10", "beta"),
+        ("v0.6.0-beta.11", "beta"),
         ("v0.6.0-rc.1", "rc"),
         ("v0.6.0-rc.10", "prerelease"),
         ("v0.6.0", "stable"),
@@ -1042,13 +1359,22 @@ fn a_new_source_without_a_declared_protocol_needs_matching_public_evidence() {
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let mut site = Site::new();
-    let tag = "v0.6.0-beta.7";
+    let tag = "v0.6.0-beta.8";
     let mut files = future_files(tag, Value::Null, true);
     let mut catalog = parse_json(&files[CATALOG]).unwrap();
     catalog.as_object_mut().unwrap().remove("update_policy");
     files.insert(CATALOG, serde_json::to_vec(&catalog).unwrap());
     site.add(tag, files);
-    // The test bundle contains the beta.6 policy, for a different IHX.
+    let obs = ReleaseObservation::default();
+    let offer = discover(&Source::current(), &obs, &site, &history).unwrap();
+    assert!(!offer.target_update_source_supported());
+    assert!(!offer.target_editable());
+    let receipt = super::discovery::Receipt::from_verified(&offer).unwrap();
+    assert_eq!(
+        receipt.matches(&offer.release.image.code, &obs, &history),
+        Err(Issue::NewApp)
+    );
+    // The test bundle contains the beta.7 policy, for a different IHX.
     assert_eq!(
         super::github::resolve(&site, &history, &sha256(tag.as_bytes())).unwrap_err(),
         Issue::Invalid
@@ -1057,14 +1383,14 @@ fn a_new_source_without_a_declared_protocol_needs_matching_public_evidence() {
 
 #[test]
 fn an_unrelated_incomplete_intermediate_does_not_prevent_a_direct_update() {
-    let v7 = "v0.6.0-beta.7";
     let v8 = "v0.6.0-beta.8";
+    let v9 = "v0.6.0-beta.9";
     for missing in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let history = History(tmp.path().into());
         let mut site = Site::new();
         let obs = ReleaseObservation::default();
-        site.add(v7, future_files(v7, Value::Null, false));
+        site.add(v8, future_files(v8, Value::Null, false));
         let old = discover(&Source::current(), &obs, &site, &history).unwrap();
         site.edit_index(|rows| {
             let assets = rows[1]["assets"].as_array_mut().unwrap();
@@ -1076,9 +1402,9 @@ fn an_unrelated_incomplete_intermediate_does_not_prevent_a_direct_update() {
                 }
             }
         });
-        site.add(v8, future_files(v8, Value::Null, true));
+        site.add(v9, future_files(v9, Value::Null, true));
         let offer = discover(&Source::current(), &obs, &site, &history).unwrap();
-        assert_eq!(offer.target(), v8);
+        assert_eq!(offer.target(), v9);
         assert_eq!(offer.effect, SettingsEffect::Preserve);
         assert_eq!(old.check(&obs, &history), Err(Issue::Withdrawn));
         let found = super::github::resolve(&site, &history, &offer.release.image.code).unwrap();
@@ -1098,11 +1424,11 @@ fn cold_recognition_scans_each_complete_candidate_once_even_when_the_newest_does
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let mut site = Site::new();
-    for tag in ["v0.6.0-beta.7", "v0.6.0-beta.8", "v0.6.0-beta.9"] {
+    for tag in ["v0.6.0-beta.8", "v0.6.0-beta.9", "v0.6.0-beta.10"] {
         site.add(tag, future_files(tag, Value::Null, false));
     }
     let site = SingleRead(site, Default::default());
-    let tag = "v0.6.0-beta.8";
+    let tag = "v0.6.0-beta.9";
     let source = super::github::resolve(&site, &history, &sha256(tag.as_bytes())).unwrap();
     assert_eq!(source.tag, tag);
     assert_eq!(site.1.borrow().len(), 6); // index + three catalogs + two identity documents
@@ -1115,8 +1441,8 @@ fn cannot_report_current_after_a_code_collision_or_ignore_an_unknown_protocol_al
     let mut site = Site::new();
     let obs = ReleaseObservation::default();
     let source = Source::current();
-    let tag = "v0.6.0-beta.7";
-    let newer = "v0.6.0-beta.8";
+    let tag = "v0.6.0-beta.8";
+    let newer = "v0.6.0-beta.9";
     let mut files = with_code(tag, &source.code);
     let mut catalog = parse_json(&files[CATALOG]).unwrap();
     catalog["update_policy"]["update_protocol"] = json!("future");
@@ -1214,6 +1540,7 @@ fn an_unchanged_publication_of_the_bundled_build_is_already_installed() {
     );
     let upgrade = discover(&previous(), &obs, &site, &history).unwrap();
     assert_eq!(upgrade.target(), "v0.6.0");
+    assert!(upgrade.target_editable());
     assert_eq!(upgrade.effect, SettingsEffect::Reset);
     assert!(upgrade.inputs(&site).is_ok());
     site.add("v0.7.0", future_files("v0.7.0", Value::Null, true));
@@ -1276,7 +1603,7 @@ fn remembered_code_cannot_be_reissued_with_changed_policy_even_after_withdrawal(
 
 #[test]
 fn a_conditional_or_duplicated_transfer_cannot_authorize_an_exact_copy() {
-    let v = "v0.6.0-beta.7";
+    let v = "v0.6.0-beta.8";
     for duplicate in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let history = History(tmp.path().into());

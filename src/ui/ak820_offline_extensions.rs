@@ -1,25 +1,29 @@
-//! In-memory editors for schema03 examples. No device or transport access.
-use crate::ak820_qs_versioned_offline::SettingsRecord;
-use crate::ak820_typed_storage::{slot_offset, KeyOverride, NonQsExtensions, TapDance};
+//! In-memory editors for local projects. No device or transport access.
+use crate::ak820_storage::{self as storage, slot_offset, KeyboardSettings};
+use crate::ak820_typed_storage::{KeyOverride, TapDance};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Extensions {
-    settings: SettingsRecord,
+    settings: KeyboardSettings,
     tap_dance: [TapDance; 8],
     key_overrides: [KeyOverride; 8],
+    alt_repeat: [[u8; 6]; 8],
 }
 impl Extensions {
     fn decode_nvm(nvm: &[u8]) -> Result<Self, String> {
-        if nvm.len() != 0x2800 || nvm[37..40] != [3, 0x20, 8] {
-            return Err("Invalid offline carrier".into());
+        let entries = storage::Entries::decode_nvm(nvm)?;
+        let settings = KeyboardSettings::from_nvm(nvm)?;
+        let mut tap_dance = [TapDance::default(); 8];
+        let mut key_overrides = [KeyOverride::default(); 8];
+        for i in 0..8 {
+            tap_dance[i] = TapDance::decode_current(&entries.tap_dance[i])?;
+            key_overrides[i] = KeyOverride::decode_current(&entries.key_overrides[i])?;
         }
-        let raw = &nvm[0x6a8..0x6c0];
-        let settings = crate::ak820_current::decode_settings(raw)?;
-        let slots = NonQsExtensions::decode_nvm(nvm)?;
         Ok(Self {
             settings,
-            tap_dance: slots.tap_dance,
-            key_overrides: slots.key_overrides,
+            tap_dance,
+            key_overrides,
+            alt_repeat: entries.alt_repeat_keys,
         })
     }
     fn apply_to_nvm(&self, before: &[u8], profile: ProfileId) -> Result<Vec<u8>, String> {
@@ -28,14 +32,19 @@ impl Extensions {
         }
         let old = Self::decode_nvm(before)?;
         let mut after = before.to_vec();
-        if self.settings != old.settings {
-            after[0x6a8..0x6c0].copy_from_slice(&self.settings.encode());
+        if self.settings.record != old.settings.record {
+            after[storage::QS].copy_from_slice(&self.settings.record.encode());
+        }
+        for key in storage::HEADER_IDS {
+            self.settings.apply_to(key, &mut after)?;
         }
         for i in 0..8 {
             let at = slot_offset(true, i)?;
-            after[at..at + 10].copy_from_slice(&self.tap_dance[i].encode()?);
+            after[at..at + 10].copy_from_slice(&self.tap_dance[i].encode_current()?);
             let at = slot_offset(false, i)?;
-            after[at..at + 10].copy_from_slice(&self.key_overrides[i].encode()?);
+            after[at..at + 10].copy_from_slice(&self.key_overrides[i].encode_current()?);
+            let at = storage::alt_offset(i)?;
+            after[at..at + 6].copy_from_slice(&storage::alt_repeat(&self.alt_repeat[i])?);
         }
         Ok(after)
     }
@@ -110,13 +119,15 @@ mod settings;
 
 impl super::EntropyApp {
     /// Entropy's own editors own the visible slots. A project import replaces
-    /// both editor tables together and cannot leave a pending write behind.
+    /// all editor tables together and cannot leave a pending write behind.
     pub(super) fn load_local_editors(&mut self) {
         let Some(extensions) = &self.ak820_offline_extensions else {
             return;
         };
         let model = &extensions.draft;
         self.combo_term = Some(extensions.combo_term());
+        self.mouse_keys_settings.supported = true;
+        self.magic_settings.supported = true;
         self.combo_term_dirty = false;
         self.combo_dirty = false;
         self.keycode_picker.supports_tap_dance = true;
@@ -152,6 +163,21 @@ impl super::EntropyApp {
         self.key_override_dirty = false;
         self.key_override_undo_stack.clear();
         self.key_override_pick_target = None;
+        self.keycode_picker.supports_alt_repeat_key = true;
+        self.alt_repeat_entries = model
+            .alt_repeat
+            .iter()
+            .map(|row| super::AltRepeatKeyEntry {
+                keycode: u16::from_le_bytes([row[0], row[1]]),
+                alt_keycode: u16::from_le_bytes([row[2], row[3]]),
+                allowed_mods: row[4],
+                options: super::AltRepeatKeyOptionsState::from_bits(row[5]),
+            })
+            .collect();
+        self.selected_alt_repeat = 0;
+        self.alt_repeat_visible_count = self.alt_repeat_entries.len();
+        self.alt_repeat_undo_stack.clear();
+        self.alt_repeat_pick_target = None;
     }
 
     /// Check the entire local snapshot before offering it to the file worker.
@@ -164,6 +190,7 @@ impl super::EntropyApp {
         if next.invalid
             || self.keycode_picker.tap_dance_entries.len() != 8
             || self.key_override_entries.len() != 8
+            || self.alt_repeat_entries.len() != 8
         {
             return Err("Missing or invalid AK820 editor entries".into());
         }
@@ -189,16 +216,18 @@ impl super::EntropyApp {
             next.draft.key_overrides[i] = KeyOverride {
                 trigger: code(row.trigger)?,
                 replacement: code(row.replacement)?,
-                layers: if row.layers == u16::MAX {
-                    0x3f
-                } else {
-                    row.layers
-                },
+                layers: row.layers,
                 mods: row.trigger_mods,
                 negative: row.negative_mod_mask,
                 suppressed: row.suppressed_mods,
                 options: row.options.bits(),
             };
+        }
+        for (i, row) in self.alt_repeat_entries.iter().enumerate() {
+            let [a, b] = row.keycode.to_le_bytes();
+            let [c, d] = row.alt_keycode.to_le_bytes();
+            next.draft.alt_repeat[i] =
+                storage::alt_repeat(&[a, b, c, d, row.allowed_mods, row.options.bits()])?;
         }
         next.nvm = next.draft.apply_to_nvm(&next.nvm, ProfileId::Main)?;
         Ok(next)
@@ -209,9 +238,15 @@ impl super::EntropyApp {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: egui::Rect) {
     let lang = app.app_settings.language;
-    let title = text(lang, "Key behavior", "Поведение клавиш");
+    let tab = app.settings_tab;
+    let title = match tab {
+        super::SettingsTab::MouseKeys => text(lang, "Mouse keys", "Клавиши мыши"),
+        super::SettingsTab::Magic => text(lang, "Key swaps and NKRO", "Замены клавиш и NKRO"),
+        _ => text(lang, "Key behavior", "Поведение клавиш"),
+    };
     if app.ak820_demo {
         if let Some(state) = app.ak820_offline_extensions.as_mut() {
+            let previous_interval = app.combo_term;
             super::settings_page(
                 ui,
                 rect,
@@ -222,7 +257,7 @@ pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: eg
                     "Изменения действуют в этом проекте",
                 ),
                 |ui| {
-                    if settings::show(ui, lang, &mut state.draft.settings, true)
+                    if settings::show(ui, lang, &mut state.draft.settings, true, tab).changed
                         && state.apply(ProfileId::Main)
                     {
                         app.combo_term = Some(state.combo_term());
@@ -244,6 +279,9 @@ pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: eg
                     }
                 },
             );
+            if app.combo_term != previous_interval {
+                app.discard_combo_interval_history();
+            }
             return;
         }
     } else if let Some(mut loaded) = app.ak820_key_behavior_snapshot().cloned() {
@@ -276,10 +314,12 @@ pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: eg
         };
         super::settings_page(ui, rect, title, hint, |ui| {
             let previous = loaded.clone();
-            if settings::show(ui, lang, &mut loaded, editable) && editable {
+            let edits = settings::show(ui, lang, &mut loaded, editable, tab);
+            if editable && (edits.changed || edits.reapply_layer) {
                 for &id in crate::ak820_current::SETTING_IDS {
                     if let (Ok(old), Ok(new)) = (previous.get(id), loaded.get(id)) {
-                        if old != new {
+                        if old != new || (edits.reapply_layer && id == storage::DEFAULT_LAYER_MASK)
+                        {
                             app.debounce_key_behavior(ui.ctx(), id, old, new);
                         }
                     }
@@ -315,9 +355,30 @@ mod current_tests {
             (7, 0),
             (18, 1000),
             (19, 999),
-            (22, 0),
-            (23, 410),
+            (5, 8),
+            (9, 100),
+            (10, 200),
+            (11, 300),
+            (12, 400),
+            (13, 500),
+            (14, 600),
+            (15, 700),
+            (16, 800),
+            (17, 900),
+            (20, 6),
+            (21, 1023),
+            (22, 1),
+            (23, 1),
+            (24, 1),
+            (25, 420),
+            (26, 1),
+            (27, 80),
+            (crate::ak820_storage::CAPS_WORD_LANGUAGE, 0),
+            (crate::ak820_storage::LEADER_TIMEOUT, 410),
+            (storage::DEFAULT_LAYER_MASK, 1 << 4),
+            (storage::ONE_SHOT_ENABLED, 0),
         ];
+        assert_eq!(values.len(), storage::SETTING_IDS.len());
         for (id, value) in values {
             draft.draft.settings.set(id, value).unwrap();
         }
@@ -337,11 +398,12 @@ mod current_tests {
         assert!(app.undo_ak820_project_import());
         assert_eq!(before, export(&app));
         assert!(app.hid_device.is_none());
+        assert!(app.shared_hid_output.is_none());
     }
     #[test]
-    fn defaults_timing_and_v3_boundaries() {
-        let mut nvm = vec![0; 0x2800];
-        nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
+    fn defaults_timing_and_v4_boundaries() {
+        let mut nvm = storage::fresh_settings();
+        nvm[37..40].copy_from_slice(&[4, 0x20, 8]);
         let mut state = OfflineExtensions::from_nvm(&nvm).unwrap();
         assert_eq!(state.combo_term(), 40);
         assert!(state.set_combo_term(0).unwrap());
@@ -355,12 +417,16 @@ mod current_tests {
             10_000
         );
         let mut bad = state.nvm().to_vec();
-        bad[0x6aa] = 2;
+        bad[storage::QS.start + 2] = 2;
         assert!(OfflineExtensions::from_nvm(&bad).is_err());
         assert!(state.draft.settings.set(3, 2).is_ok());
         assert!(state.draft.settings.set(3, 127).is_ok());
         assert!(state.draft.settings.set(3, 128).is_err());
         assert!(state.draft.settings.set(3, 0x1d).is_ok());
-        assert!(state.draft.settings.set(23, 1001).is_err());
+        assert!(state
+            .draft
+            .settings
+            .set(storage::LEADER_TIMEOUT, 1001)
+            .is_err());
     }
 }

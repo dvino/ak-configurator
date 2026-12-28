@@ -21,6 +21,7 @@ enum AltRepeatRow {
     Default,
     Bidirectional,
     IgnoreHandedness,
+    Enabled,
     Name,
     Description,
 }
@@ -92,30 +93,47 @@ const ALT_REPEAT_LAYOUT: [(FeatureEditorGuideStep, &[AltRepeatRow]); 6] = [
     ),
 ];
 
-fn alt_repeat_full_rows() -> Vec<AltRepeatRow> {
-    let mut rows = vec![
-        Heading("rule_editor_metadata.group"),
-        Slot,
-        Name,
-        Description,
-        Heading("alt_repeat_editor.mapping_group"),
-        LastKey,
-        AltKey,
-        Heading("alt_repeat_editor.conditions_group"),
-    ];
+fn alt_repeat_full_rows(ak820: bool) -> Vec<AltRepeatRow> {
+    let mut rows = if ak820 {
+        vec![Slot, LastKey, AltKey]
+    } else {
+        vec![
+            Heading("rule_editor_metadata.group"),
+            Slot,
+            Name,
+            Description,
+            Heading("alt_repeat_editor.mapping_group"),
+            LastKey,
+            AltKey,
+        ]
+    };
+    rows.push(Heading("alt_repeat_editor.conditions_group"));
     rows.extend_from_slice(MODIFIER_ROWS);
     rows.push(Heading("alt_repeat_editor.behavior_group"));
+    if ak820 {
+        rows.push(Enabled);
+    }
     rows.extend_from_slice(BEHAVIOR_ROWS);
+    if ak820 {
+        rows.extend([Heading("rule_editor_metadata.group"), Name, Description]);
+    }
     rows
 }
 
 #[cfg(test)]
 #[test]
 fn alt_repeat_full_editor_starts_with_metadata_and_guide_ends_with_it() {
-    assert_eq!(&alt_repeat_full_rows()[..5], &[
-        Heading("rule_editor_metadata.group"), Slot, Name, Description,
-        Heading("alt_repeat_editor.mapping_group"),
-    ]);
+    assert!(alt_repeat_full_rows(true).starts_with(&[Slot, LastKey, AltKey]));
+    assert_eq!(
+        &alt_repeat_full_rows(false)[..5],
+        &[
+            Heading("rule_editor_metadata.group"),
+            Slot,
+            Name,
+            Description,
+            Heading("alt_repeat_editor.mapping_group"),
+        ]
+    );
     assert_eq!(ALT_REPEAT_LAYOUT.last().unwrap().1, &[Name, Description]);
 }
 
@@ -167,6 +185,31 @@ fn alt_repeat_metadata_clear_and_undo_do_not_write_hid() {
     assert!(recorder.requests().is_empty());
 }
 
+#[cfg(test)]
+#[test]
+fn ak820_edit_preserves_disabled_alt_repeat_row() {
+    let ctx = egui::Context::default();
+    let cc = eframe::CreationContext::_new_kittest(ctx);
+    let mut app = EntropyApp::new_ak820_demo(&cc);
+    let current = AltRepeatKeyEntry {
+        keycode: 4,
+        alt_keycode: 5,
+        ..AltRepeatKeyEntry::default()
+    };
+    app.alt_repeat_entries = vec![current.clone()];
+    let mut edited = current.clone();
+    edited.allowed_mods = 1;
+    app.apply_alt_repeat_controls(0, current, edited.clone());
+    assert_eq!(app.alt_repeat_entries[0], edited);
+    assert!(!app.alt_repeat_entries[0].options.enabled);
+    let mut enabled = edited.clone();
+    enabled.options.enabled = true;
+    app.apply_alt_repeat_controls(0, edited.clone(), enabled.clone());
+    assert_eq!(app.alt_repeat_entries[0], enabled);
+    app.apply_alt_repeat_controls(0, enabled, edited.clone());
+    assert_eq!(app.alt_repeat_entries[0], edited);
+}
+
 impl EntropyApp {
     pub(super) fn draw_alt_repeat_settings_page(
         &mut self,
@@ -174,8 +217,23 @@ impl EntropyApp {
         content_rect: egui::Rect,
     ) {
         let lang = self.app_settings.language;
-        let title = crate::i18n::tr(lang, crate::i18n::Key::AltRepeatTitle);
-        let description = crate::i18n::tr(lang, crate::i18n::Key::AltRepeatDescription);
+        let (title, description) = if self.keycode_picker.ak820_profile {
+            match lang {
+                crate::i18n::Language::Russian => (
+                    "Альтернативный повтор",
+                    "Выберите, какую клавишу отправлять вместо последней нажатой",
+                ),
+                crate::i18n::Language::English => (
+                    "Alternate Repeat",
+                    "Choose which key to send in place of the last key pressed",
+                ),
+            }
+        } else {
+            (
+                crate::i18n::tr(lang, crate::i18n::Key::AltRepeatTitle),
+                crate::i18n::tr(lang, crate::i18n::Key::AltRepeatDescription),
+            )
+        };
         if self.alt_repeat_entries.is_empty() {
             settings_page(ui, content_rect, title, description, |ui| {
                 crate::ui_style::modal_empty_state(
@@ -200,16 +258,21 @@ impl EntropyApp {
         );
     }
 
-    pub(super) fn push_alt_repeat_undo(&mut self) {
-        self.push_alt_repeat_undo_with_metadata(None);
+    fn push_alt_repeat_undo_with_metadata(&mut self, metadata: Option<RuleMetadataUndo>) {
+        let snapshot = self.alt_repeat_snapshot(metadata);
+        self.save_alt_repeat_undo(snapshot);
     }
 
-    fn push_alt_repeat_undo_with_metadata(&mut self, metadata: Option<RuleMetadataUndo>) {
-        self.alt_repeat_undo_stack.push((
+    fn alt_repeat_snapshot(&self, metadata: Option<RuleMetadataUndo>) -> AltRepeatUndoSnapshot {
+        (
             self.alt_repeat_entries.clone(),
             metadata,
             self.selected_alt_repeat,
-        ));
+        )
+    }
+
+    fn save_alt_repeat_undo(&mut self, snapshot: AltRepeatUndoSnapshot) {
+        self.alt_repeat_undo_stack.push(snapshot);
         if self.alt_repeat_undo_stack.len() > 64 {
             self.alt_repeat_undo_stack.remove(0);
         }
@@ -217,6 +280,11 @@ impl EntropyApp {
 
     fn alt_repeat_entry_exists(entry: &AltRepeatKeyEntry) -> bool {
         entry.keycode != 0 || entry.alt_keycode != 0 || entry.allowed_mods != 0
+    }
+
+    fn alt_repeat_slot_used(&self, entry: &AltRepeatKeyEntry) -> bool {
+        Self::alt_repeat_entry_exists(entry)
+            || (self.keycode_picker.ak820_profile && entry.options.bits() != 0)
     }
 
     pub(super) fn normalize_alt_repeat_entry(entry: &mut AltRepeatKeyEntry) {
@@ -227,16 +295,33 @@ impl EntropyApp {
         let Some(entry) = self.alt_repeat_entries.get_mut(idx) else {
             return;
         };
-        Self::normalize_alt_repeat_entry(entry);
+        if !self.keycode_picker.ak820_profile {
+            Self::normalize_alt_repeat_entry(entry);
+        }
         self.write_alt_repeat_entry_exact(idx);
     }
 
-    fn write_alt_repeat_entry_exact(&mut self, idx: usize) {
+    fn write_alt_repeat_entry_exact(&mut self, idx: usize) -> bool {
+        if self.ak820_demo {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.keycode_picker.ak820_profile {
+            if self.ak820_persistent_edits_blocked() || idx >= self.alt_repeat_entries.len() {
+                self.discard_unconfirmed_tables();
+                return false;
+            }
+            self.ak820_dynamic.repeat_dirty = true;
+            return true;
+        }
+        if self.ak820_persistent_edits_blocked() {
+            return false;
+        }
         let Some(entry) = self.alt_repeat_entries.get(idx) else {
-            return;
+            return false;
         };
         let Some(hid) = &self.hid_device else {
-            return;
+            return self.ak820_demo;
         };
         if let Err(e) = hid.set_alt_repeat_key(
             idx as u8,
@@ -247,11 +332,18 @@ impl EntropyApp {
         ) {
             self.status_msg = format!("Failed to save Alt Repeat {}: {}", idx + 1, e);
             log::warn!("set_alt_repeat_key({idx}) failed: {e}");
+            return false;
         }
+        true
     }
 
     fn open_alt_repeat_picker(&mut self, target: AltRepeatPickField) {
+        if self.rule_edits_blocked(RuleMetadataFeature::AltRepeat) {
+            return;
+        }
         self.alt_repeat_pick_target = Some(target);
+        self.keycode_picker
+            .set_ak820_source(crate::keycode_picker::Ak820KeycodeSource::Matrix);
         self.keycode_picker
             .open_full_key_picker(crate::keycode_picker::KeycodeTab::Basic);
         self.keycode_picker.set_assignment_target(target.binding_target());
@@ -261,7 +353,11 @@ impl EntropyApp {
         self.selected_alt_repeat = 0;
         self.alt_repeat_visible_count = 1;
         self.settings_tab = SettingsTab::AltRepeat;
-        self.main_menu_tab = MainMenuTab::Settings;
+        self.main_menu_tab = if self.keycode_picker.ak820_profile {
+            MainMenuTab::Advanced
+        } else {
+            MainMenuTab::Settings
+        };
     }
 
     fn draw_alt_repeat_editor_content(
@@ -269,6 +365,9 @@ impl EntropyApp {
         ui: &mut egui::Ui,
         guide_rows: Option<&[AltRepeatRow]>,
     ) {
+        if self.rule_input_pending(RuleMetadataFeature::AltRepeat) {
+            ui.disable();
+        }
         let dark = ui.visuals().dark_mode;
         if self.selected_alt_repeat >= self.alt_repeat_entries.len() {
             self.selected_alt_repeat = 0;
@@ -282,8 +381,6 @@ impl EntropyApp {
         let mut edited = current.clone();
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
         let content_width = crate::ui_style::settings_page_list_width(ui);
-        let row_height = metrics.settings_keycap_row_height();
-        let keycap_size = metrics.settings_keycap_size();
         let control_width = metrics.settings_control_width();
         let control_height = metrics.settings_control_height();
         let mod_control_width = metrics.value(210.0);
@@ -345,7 +442,7 @@ impl EntropyApp {
             );
             crate::i18n::tr_text(self.app_settings.language, tip.trim_end_matches('.'))
         };
-        let selected_empty = !Self::alt_repeat_entry_exists(&edited)
+        let selected_empty = !self.alt_repeat_slot_used(&edited)
             && self
                 .alt_repeat_names
                 .get(idx)
@@ -364,6 +461,11 @@ impl EntropyApp {
 
         let actions = FeatureEditorActionBar::new(ui, metrics);
         let action_size = actions.size(metrics.size(104.0, 32.0));
+        let (keycap_size, row_height) = metrics.rule_keycap_geometry(
+            ui.available_height(),
+            actions.reserve(action_size),
+            self.keycode_picker.ak820_profile && guide_rows.is_none(),
+        );
         let draw_rows = |app: &mut Self,
                          ui: &mut egui::Ui,
                          edited: &mut AltRepeatKeyEntry,
@@ -426,7 +528,7 @@ impl EntropyApp {
                                                         .alt_repeat_entries
                                                         .get(entry_idx)
                                                         .map(|entry| {
-                                                            !Self::alt_repeat_entry_exists(entry)
+                                                            !app.alt_repeat_slot_used(entry)
                                                         })
                                                         .unwrap_or(true)
                                                         && app
@@ -512,7 +614,9 @@ impl EntropyApp {
                             ui, row_layout, app.app_settings.language, feature, idx, description,
                             Vec2::new(control_width, control_height),
                             app.rule_metadata_value(feature, idx, description),
-                        ) {
+                        )
+                        .filter(|_| !app.rule_input_pending(feature))
+                        {
                             if !description {
                                 let undo = app.rule_metadata_undo(feature, idx, false);
                                 app.push_alt_repeat_undo_with_metadata(Some(undo));
@@ -533,10 +637,11 @@ impl EntropyApp {
                             )),
                             keycap_size,
                             |ui| {
-                                let resp = crate::ui_style::modern_keycap_button(
+                                let resp = crate::ui_style::modern_keycap_button_sized(
                                     ui,
                                     &last_key_label,
                                     true,
+                                    keycap_size,
                                 );
                                 if resp.clicked() {
                                     app.open_alt_repeat_picker(AltRepeatPickField::LastKey);
@@ -558,8 +663,12 @@ impl EntropyApp {
                             )),
                             keycap_size,
                             |ui| {
-                                let resp =
-                                    crate::ui_style::modern_keycap_button(ui, &alt_key_label, true);
+                                let resp = crate::ui_style::modern_keycap_button_sized(
+                                    ui,
+                                    &alt_key_label,
+                                    true,
+                                    keycap_size,
+                                );
                                 if resp.clicked() {
                                     app.open_alt_repeat_picker(AltRepeatPickField::AltKey);
                                 }
@@ -693,6 +802,27 @@ impl EntropyApp {
                             },
                         );
                     }
+                    Enabled => {
+                        row_layout.show(
+                            ui,
+                            crate::i18n::tr_catalog(
+                                app.app_settings.language,
+                                "rule_editor_metadata.enabled",
+                            ),
+                            Some(crate::i18n::tr_catalog(
+                                app.app_settings.language,
+                                "rule_editor_metadata.enabled_hint",
+                            )),
+                            switch_size,
+                            |ui| {
+                                crate::ui_style::settings_switch_sized(
+                                    ui,
+                                    &mut edited.options.enabled,
+                                    switch_size,
+                                );
+                            },
+                        );
+                    }
                     AltRepeatRow::Default => {
                         row_layout.show(
                             ui,
@@ -781,7 +911,7 @@ impl EntropyApp {
             return;
         }
 
-        let rows = alt_repeat_full_rows();
+        let rows = alt_repeat_full_rows(self.keycode_picker.ak820_profile);
         crate::ui_style::modal_content(
             ui,
             crate::ui_style::ModalLayout::new(content_width).with_top_padding(4.0),
@@ -824,17 +954,20 @@ impl EntropyApp {
         );
     }
 
-    fn apply_alt_repeat_controls(
+    pub(super) fn apply_alt_repeat_controls(
         &mut self,
         idx: usize,
         current: AltRepeatKeyEntry,
         edited: AltRepeatKeyEntry,
     ) {
         // Compare before normalization so paint/navigation never rewrites an existing entry.
-        if edited != current {
-            self.push_alt_repeat_undo();
+        if edited != current && !self.rule_edits_blocked(RuleMetadataFeature::AltRepeat) {
+            let snapshot = self.alt_repeat_snapshot(None);
             self.alt_repeat_entries[idx] = edited;
             self.write_alt_repeat_entry(idx);
+            self.commit_rule_edit(RuleMetadataFeature::AltRepeat, move |app| {
+                app.save_alt_repeat_undo(snapshot);
+            });
         }
     }
 
@@ -845,32 +978,49 @@ impl EntropyApp {
         })
     }
 
-    fn clear_alt_repeat_slot(&mut self, slot: usize) {
-        if !self.alt_repeat_clear_enabled(slot) {
+    pub(super) fn clear_alt_repeat_slot(&mut self, slot: usize) {
+        if self.rule_edits_blocked(RuleMetadataFeature::AltRepeat)
+            || !self.alt_repeat_clear_enabled(slot)
+        {
             return;
         }
         let feature = RuleMetadataFeature::AltRepeat;
         let undo = self.rule_metadata_undo(feature, slot, true);
-        self.push_alt_repeat_undo_with_metadata(Some(undo));
+        let snapshot = self.alt_repeat_snapshot(Some(undo));
         if self.alt_repeat_entries[slot] != AltRepeatKeyEntry::default() {
             self.alt_repeat_entries[slot] = AltRepeatKeyEntry::default();
             self.write_alt_repeat_entry_exact(slot);
         }
-        self.clear_rule_metadata(feature, slot);
+        self.commit_rule_edit(feature, move |app| {
+            app.save_alt_repeat_undo(snapshot);
+            app.clear_rule_metadata(feature, slot);
+        });
     }
 
-    fn undo_alt_repeat_edit(&mut self) {
-        let Some((entries, metadata, selected)) = self.alt_repeat_undo_stack.pop() else {
+    pub(super) fn undo_alt_repeat_edit(&mut self) {
+        let feature = RuleMetadataFeature::AltRepeat;
+        if self.rule_edits_blocked(feature) {
+            return;
+        }
+        let Some((entries, metadata, selected)) = self.alt_repeat_undo_stack.last().cloned() else {
             return;
         };
         let previous = std::mem::replace(&mut self.alt_repeat_entries, entries);
         for (slot, before) in previous.iter().enumerate() {
-            if self.alt_repeat_entries.get(slot).is_some_and(|after| before != after) {
-                self.write_alt_repeat_entry_exact(slot);
+            if self
+                .alt_repeat_entries
+                .get(slot)
+                .is_some_and(|after| before != after)
+                && !self.write_alt_repeat_entry_exact(slot)
+            {
+                break;
             }
         }
-        self.selected_alt_repeat = selected.min(self.alt_repeat_entries.len().saturating_sub(1));
-        self.restore_rule_metadata(RuleMetadataFeature::AltRepeat, metadata);
+        self.commit_rule_edit(feature, move |app| {
+            app.alt_repeat_undo_stack.pop();
+            app.selected_alt_repeat = selected.min(app.alt_repeat_entries.len().saturating_sub(1));
+            app.restore_rule_metadata(feature, metadata);
+        });
     }
 
     fn draw_alt_repeat_editor_actions(
@@ -887,7 +1037,8 @@ impl EntropyApp {
         crate::ui_style::allocate_ui_at_rect(ui, actions_rect, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = action_gap;
-                let clear_enabled = self.alt_repeat_clear_enabled(idx);
+                let clear_enabled = !self.rule_edits_blocked(RuleMetadataFeature::AltRepeat)
+                    && self.alt_repeat_clear_enabled(idx);
                 let clear_resp = crate::ui_style::modern_button_with_font(
                     ui,
                     crate::i18n::tr_catalog(self.app_settings.language, "alt_repeat_editor.clear"),
@@ -899,7 +1050,8 @@ impl EntropyApp {
                     self.clear_alt_repeat_slot(idx);
                 }
 
-                let undo_enabled = !self.alt_repeat_undo_stack.is_empty();
+                let undo_enabled = !self.rule_edits_blocked(RuleMetadataFeature::AltRepeat)
+                    && !self.alt_repeat_undo_stack.is_empty();
                 let undo_resp = crate::ui_style::modern_button_with_font(
                     ui,
                     crate::i18n::tr_catalog(self.app_settings.language, "alt_repeat_editor.undo"),

@@ -185,7 +185,7 @@ pub(crate) fn classify_snapshot(rom: &[u8]) -> BackupResult<SnapshotKind> {
     if rom.len() != 65536 {
         return Err("Snapshot must contain exactly 65536 bytes".into());
     }
-    let image = crate::ak820::ImageContract::Beta6;
+    let image = crate::ak820::ImageContract::Beta7;
     let exact = crate::ak820_current::matrix()
         .settings_identity
         .as_ref()
@@ -196,7 +196,7 @@ pub(crate) fn classify_snapshot(rom: &[u8]) -> BackupResult<SnapshotKind> {
         definition_sha256: exact.definition_sha256.clone(),
         schema: exact.nvm_schema,
     };
-    decode_trusted_rom_for_image(rom, &rom[0xc700..0xef00], &identity, image)?;
+    decode_trusted_rom_for_image(rom, &rom[crate::ak820_storage::RANGE], &identity, image)?;
     Ok(SnapshotKind::Project(image))
 }
 
@@ -274,7 +274,9 @@ mod tests {
         assert!(checked.verify_full_readback(&expected).is_ok());
         assert!(raw.verify_full_readback(&expected).is_ok());
         let mut reads = Vec::new();
-        for offset in [0, APP_START, 0xc700, 0xef00, 0xef80, 0xef90, APP_END, 65535] {
+        for offset in [
+            0, APP_START, 0xc700, 0xd6ff, 0xd700, 0xef00, 0xef80, 0xef90, APP_END, 65535,
+        ] {
             let mut changed = expected.clone();
             changed[offset] ^= 1;
             reads.push(changed);
@@ -331,7 +333,7 @@ mod tests {
                 .is_err());
             }
         }
-        for size in [0, 1, 0xc700, 65535, 65536, 65537] {
+        for size in [0, 1, 0xc700, 0xd700, 65535, 65536, 65537] {
             assert!(classify_snapshot(&vec![0; size]).is_err());
         }
     }
@@ -348,6 +350,8 @@ mod tests {
             APP_START,
             0xc6ff,
             0xc700,
+            0xd6ff,
+            0xd700,
             0xeeff,
             0xef00,
             0xef40,

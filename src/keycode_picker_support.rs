@@ -303,9 +303,53 @@ impl KeycodePicker {
         let KeyBinding::Vial(value) = binding else {
             return Support::Unsupported("AK820 accepts only Vial keycodes");
         };
+        if matches!(
+            target,
+            BindingTarget::AltRepeatTrigger | BindingTarget::AltRepeatOutput
+        ) {
+            return if self.supports_alt_repeat_key
+                && self.ak820_image == Some(crate::ak820::ImageContract::Beta7)
+                && source == Ak820KeycodeSource::Matrix
+                && crate::ak820_storage::alt_code(value)
+            {
+                Support::Supported
+            } else {
+                Support::Unsupported("Invalid AK820 Alternate Repeat action")
+            };
+        }
+        if self.ak820_image == Some(crate::ak820::ImageContract::Beta7)
+            && matches!(target, BindingTarget::ComboOutput | BindingTarget::TapDance)
+        {
+            let enabled = match target {
+                BindingTarget::ComboOutput => self.supports_combo,
+                _ => self.supports_tap_dance && !self.tap_dance_entries.is_empty(),
+            };
+            return if enabled
+                && source == Ak820KeycodeSource::Matrix
+                && crate::ak820_storage::generated_output(value)
+            {
+                Support::Supported
+            } else {
+                Support::Unsupported("Invalid AK820 Combo or Tap Dance output")
+            };
+        }
         if target == BindingTarget::TapDance {
-            if self.ak820_image.is_none() || !self.supports_tap_dance || self.tap_dance_entries.is_empty() { return Support::Unsupported("Tap Dance is unavailable for this AK820 image"); }
-            return if (crate::ak820_typed_storage::TapDance { outputs: [value, 0, 0, 0], term: 0 }).encode().is_ok() { Support::Supported } else { Support::Unsupported("Invalid AK820 Tap Dance output") };
+            if self.ak820_image.is_none()
+                || !self.supports_tap_dance
+                || self.tap_dance_entries.is_empty()
+            {
+                return Support::Unsupported("Tap Dance is unavailable for this AK820 image");
+            }
+            let output = crate::ak820_typed_storage::TapDance {
+                outputs: [value, 0, 0, 0],
+                term: 0,
+            };
+            let allowed = output.encode();
+            return if allowed.is_ok() {
+                Support::Supported
+            } else {
+                Support::Unsupported("Invalid AK820 Tap Dance output")
+            };
         }
         if matches!(target, BindingTarget::Macro | BindingTarget::MacroHold) && (!self.supports_macro || self.macro_count == 0) { return Support::Unsupported("Macros are unavailable for this AK820 image"); }
         if (0x7700..=0x77ff).contains(&value) && (!self.supports_macro || usize::from(value - 0x7700) >= self.macro_count) { return Support::Unsupported("Macro slot is unavailable for this AK820 image"); }

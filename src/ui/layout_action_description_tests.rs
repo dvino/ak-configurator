@@ -105,6 +105,21 @@ fn layout_hover_shows_conditional_notes_only_at_their_related_keys() {
 }
 
 #[test]
+fn beta7_knob_overrides_and_blank_default_replacements_have_rule_notes() {
+    let mut app = example();
+    app.selected_layer = 0;
+    app.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::Beta7);
+    let tip = app.layout_binding_hover_text(4.into(), &[], false, true);
+    assert!(tip.contains("Only with Shift"), "{tip}");
+    assert!(!tip.contains("Two keys together"));
+    app.alt_repeat_entries[2].alt_keycode = 0;
+    app.alt_repeat_entries[2].options.default_to_this_alt_key = true;
+    app.alt_repeat_descriptions[2] = "Suppress built-in replacement".into();
+    let tip = app.layout_binding_hover_text(0x7C7A.into(), &[], true, true);
+    assert!(tip.contains("Suppress built-in replacement"), "{tip}");
+}
+
+#[test]
 fn alternate_repeat_fallback_is_a_rule_note_on_the_activation_binding_only() {
     let mut app = example();
     app.alt_repeat_entries[2].options.default_to_this_alt_key = true;

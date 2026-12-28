@@ -42,7 +42,7 @@ fn mcp_backup_failed_bootstrap_cannot_admit_diagnostic_capture() {
 #[test]
 fn no_capture_packets_for_current_unverified_or_previous_images() {
     for image in [
-        Some(ImageContract::Beta6),
+        Some(ImageContract::Beta7),
         Some(ImageContract::Beta5(ProfileId::Main)),
         None,
     ] {
@@ -88,7 +88,7 @@ fn modeled_getter(p: &[u8], nvm: &[u8]) -> [u8; 32] {
 
 pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContract) -> [u8; 32] {
     let contract = image.matrix_profile().unwrap();
-    let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(nvm).unwrap();
+    let current = image == ImageContract::Beta7;
     let mut r = [0; 32];
     match (p[0], p.get(1).copied().unwrap_or(0)) {
         (4, _) => {
@@ -109,6 +109,10 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
             r[0] = contract.capabilities.dynamic_entries.tap_dance;
             r[1] = contract.capabilities.dynamic_entries.combos;
             r[2] = contract.capabilities.dynamic_entries.key_overrides;
+            if current {
+                r[3] = 8;
+                r[31] = 3;
+            }
         }
         (0xfe, 9) => {
             r.fill(0xff);
@@ -116,6 +120,8 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
                 .capabilities
                 .runtime_qmk_settings_ids
                 .iter()
+                .filter(|&&id| id > u16::from_le_bytes([p[2], p[3]]))
+                .take(16)
                 .enumerate()
             {
                 r[i * 2..i * 2 + 2].copy_from_slice(&id.to_le_bytes());
@@ -127,7 +133,7 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
         }
         (0x0d, _) => {
             r[0] = 0x0d;
-            r[1] = 0x20;
+            r[1] = if current { 0x10 } else { 0x20 };
         }
         (0x0e, _) => {
             r[..4].copy_from_slice(p);
@@ -136,14 +142,11 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
         }
         (0xfe | 0xfd, 10) => {
             let id = u16::from_le_bytes([p[2], p[3]]);
-            let private = image == ImageContract::Beta6 && matches!(id, 22 | 23);
-            assert_eq!(p[0], if private { 0xfd } else { 0xfe });
-            let value = if image == ImageContract::Beta6 {
-                use crate::ak820_qs_versioned_offline::SettingsRecord;
-                let format = crate::ak820_settings_model::exact_qs_format(image).unwrap();
-                SettingsRecord::decode_for_formats(&nvm[0x6a8..0x6c0], format, format)
+            let key = image.setting_key(p[0], id).unwrap();
+            let value = if current {
+                storage::KeyboardSettings::from_nvm(nvm)
                     .unwrap()
-                    .get(id)
+                    .get(key)
                     .unwrap()
             } else {
                 crate::ak820_typed_storage::Extensions::decode_nvm(nvm)
@@ -153,15 +156,26 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
                     .unwrap()
             };
             r[1..3].copy_from_slice(&value.to_le_bytes());
-            if matches!(id, 1 | 3 | 22) {
-                r[2] = if image == ImageContract::Beta6 {
-                    p[2]
-                } else {
-                    0xa5
-                };
+            if current && storage::wire_width(key) == Some(1) {
+                r[2] = p[2];
+            }
+            if !current && matches!(id, 1 | 3 | 22) {
+                r[2] = 0xa5;
             }
         }
+        (0xfe, 13) if current && matches!(p[2], 1 | 3 | 5 | 7) => {
+            let (at, len) = match p[2] {
+                1 => (0x6c4, 10),
+                3 => (0x658, 10),
+                5 => (0x718, 10),
+                7 => (0x7c0, 6),
+                _ => unreachable!(),
+            };
+            let start = at + len * usize::from(p[3]);
+            r[1..1 + len].copy_from_slice(&nvm[start..start + len]);
+        }
         (0xfe, 13) if p[2] == 1 || p[2] == 5 => {
+            let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(nvm).unwrap();
             let raw = if p[2] == 1 {
                 extensions.tap_dance[p[3] as usize].encode()
             } else {
@@ -188,34 +202,36 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
 }
 
 #[test]
-fn beta6_reconciles_each_v3_qsid_and_rejects_any_mismatch() {
-    use crate::ak820_qs_versioned_offline::SettingsRecord;
+fn beta7_reconciles_each_v4_qsid_and_rejects_any_mismatch() {
     let profile = ProfileId::Main;
-    let image = ImageContract::Beta6;
-    let format = crate::ak820_settings_model::exact_qs_format(image).unwrap();
+    let image = ImageContract::Beta7;
     for value in [1, 300, 1000] {
-        let (mut nvm, _) = reconciliation_fixture();
-        let mut qs = SettingsRecord::decode_for_formats(&[0xff; 24], format, format).unwrap();
+        let mut nvm = crate::ak820_update::current_defaults().unwrap().to_vec();
+        let mut qs = crate::ak820_current::decode_settings(&nvm[storage::QS]).unwrap();
         qs.set(3, 29).unwrap();
-        qs.set(22, 0).unwrap();
-        qs.set(23, value).unwrap();
-        nvm[0x6a8..0x6c0].copy_from_slice(&qs.encode());
+        qs.set(22, 1).unwrap();
+        qs.set(23, 1).unwrap();
+        qs.set(storage::CAPS_WORD_LANGUAGE, 0).unwrap();
+        qs.set(storage::LEADER_TIMEOUT, value).unwrap();
+        nvm[storage::QS].copy_from_slice(&qs.encode());
         let rgb = crate::ak820_settings_backup::rgb_wire_for_profile(&nvm[24..32], false, profile)
             .unwrap();
-        let settings = crate::ak820_settings_model::settings_from_nvm_for_formats_offline(
+        let settings = crate::ak820_settings_model::settings_from_nvm_for_contract(
             &nvm,
             &rgb,
             true,
-            format,
-            format,
-            crate::ak820_settings_model::OfflineSettingsCapabilities { combo_media: true },
+            Some(image),
         )
         .unwrap();
         let mut ids = Vec::new();
         assert!(
             capture_reconcile_getters(profile, image, &nvm, &settings, &mut |p| {
                 if matches!(p, [0xfe | 0xfd, 10, ..]) {
-                    ids.push(u16::from_le_bytes([p[2], p[3]]));
+                    ids.push(
+                        image
+                            .setting_key(p[0], u16::from_le_bytes([p[2], p[3]]))
+                            .unwrap(),
+                    );
                 }
                 Ok(modeled_getter_for_image(p, &nvm, image))
             })
@@ -227,8 +243,8 @@ fn beta6_reconciles_each_v3_qsid_and_rejects_any_mismatch() {
             let result = capture_reconcile_getters(profile, image, &nvm, &settings, &mut |p| {
                 assert!(!hit, "continued after failed QSID {id}");
                 let mut reply = modeled_getter_for_image(p, &nvm, image);
-                if p == [if id >= 22 { 0xfd } else { 0xfe }, 10, id as u8, 0] {
-                    reply[if id == 23 { 2 } else { 1 }] ^= 1;
+                if p == image.setting_get(id).unwrap() {
+                    reply[if id == storage::LEADER_TIMEOUT { 2 } else { 1 }] ^= 1;
                     hit = true;
                 }
                 Ok(reply)
@@ -272,17 +288,22 @@ fn capture_reconciles_all_modeled_durable_getters_and_allows_volatile_rgb_differ
 }
 
 #[test]
-fn beta6_refuses_older_settings_without_sending_a_qsid_request() {
+fn beta7_refuses_older_settings_without_sending_a_qsid_request() {
     use crate::ak820_qs_versioned_offline::{RecordVersion, SettingsRecord};
     for version in [RecordVersion::V1, RecordVersion::V2] {
-        let (mut nvm, settings) = reconciliation_fixture();
-        nvm[0x6a8..0x6c0].copy_from_slice(&SettingsRecord::defaults(version).unwrap().encode());
-        let image = ImageContract::Beta6;
+        let mut nvm = crate::ak820_update::current_defaults().unwrap().to_vec();
+        let settings = serde_json::Value::Null;
+        nvm[storage::QS.start..storage::QS.start + 24]
+            .copy_from_slice(&SettingsRecord::defaults(version).unwrap().encode());
+        let image = ImageContract::Beta7;
         let result = capture_reconcile_getters(ProfileId::Main, image, &nvm, &settings, &mut |p| {
             assert!(!matches!(p, [0xfe | 0xfd, 10, ..]));
             Ok(modeled_getter_for_image(p, &nvm, image))
         });
-        assert!(result.unwrap_err().to_string().contains("version 3"));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid settings header"));
     }
 }
 

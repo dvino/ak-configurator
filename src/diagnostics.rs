@@ -11,12 +11,14 @@ const ROTATED_LOG_COUNT: usize = 3;
 
 static LOGGER: DiagnosticsLogger = DiagnosticsLogger {
     enabled: AtomicBool::new(false),
+    failed: AtomicBool::new(false),
     file: Mutex::new(None),
 };
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 struct DiagnosticsLogger {
     enabled: AtomicBool,
+    failed: AtomicBool,
     file: Mutex<Option<std::fs::File>>,
 }
 
@@ -50,18 +52,21 @@ impl Log for DiagnosticsLogger {
             return;
         }
 
-        if let Ok(mut file) = self.file.lock() {
-            if let Some(file) = file.as_mut() {
-                let _ = file.write_all(line.as_bytes());
-                let _ = file.flush();
+        if let Ok(mut slot) = self.file.lock() {
+            if slot.as_mut().is_some_and(|file| {
+                file.write_all(line.as_bytes())
+                    .and_then(|_| file.flush())
+                    .is_err()
+            }) {
+                self.fail(&mut slot);
             }
         }
     }
 
     fn flush(&self) {
-        if let Ok(mut file) = self.file.lock() {
-            if let Some(file) = file.as_mut() {
-                let _ = file.flush();
+        if let Ok(mut slot) = self.file.lock() {
+            if slot.as_mut().is_some_and(|file| file.flush().is_err()) {
+                self.fail(&mut slot);
             }
         }
     }
@@ -84,49 +89,79 @@ pub(crate) fn init(enabled: bool) {
         "macOS runtime architecture: {}",
         crate::hid::macos_runtime_architecture_status()
     );
-    if enabled {
+    if is_enabled() {
         log::info!("Diagnostics log: {}", display_path(&active_log_path()));
         log::info!("Config dir: {}", display_path(&entropy_config_dir()));
     }
 }
 
-pub(crate) fn set_enabled(enabled: bool) {
-    if LOGGER.enabled.load(Ordering::Relaxed) == enabled {
-        log::set_max_level(if enabled {
-            LevelFilter::Debug
-        } else {
-            LevelFilter::Info
-        });
-        return;
+impl DiagnosticsLogger {
+    fn fail(&self, slot: &mut Option<std::fs::File>) {
+        *slot = None;
+        self.enabled.store(false, Ordering::SeqCst);
+        self.failed.store(true, Ordering::SeqCst);
     }
 
-    let opened = if enabled {
-        match open_log_file() {
-            Ok(file) => Some(file),
-            Err(err) => {
-                let _ = writeln!(std::io::stderr(), "Failed to open diagnostics log: {err}");
-                None
-            }
+    fn set_enabled_with(
+        &self,
+        enabled: bool,
+        open: impl FnOnce() -> std::io::Result<std::fs::File>,
+    ) -> bool {
+        let Ok(mut slot) = self.file.lock() else {
+            self.enabled.store(false, Ordering::SeqCst);
+            self.failed.store(true, Ordering::SeqCst);
+            return false;
+        };
+        if enabled && slot.is_some() {
+            return true;
         }
-    } else {
-        None
-    };
-
-    if let Ok(mut file) = LOGGER.file.lock() {
-        *file = opened;
+        if enabled {
+            match open() {
+                Ok(file) => {
+                    *slot = Some(file);
+                    self.failed.store(false, Ordering::SeqCst);
+                    self.enabled.store(true, Ordering::SeqCst);
+                    true
+                }
+                Err(_) => {
+                    self.fail(&mut slot);
+                    false
+                }
+            }
+        } else {
+            let flushed = slot.as_mut().is_none_or(|file| file.flush().is_ok());
+            *slot = None;
+            self.enabled.store(false, Ordering::SeqCst);
+            self.failed.store(!flushed, Ordering::SeqCst);
+            flushed
+        }
     }
+}
 
-    LOGGER.enabled.store(enabled, Ordering::Relaxed);
-    log::set_max_level(if enabled {
+pub(crate) fn is_enabled() -> bool {
+    LOGGER.enabled.load(Ordering::SeqCst)
+}
+
+pub(crate) fn failed() -> bool {
+    LOGGER.failed.load(Ordering::SeqCst)
+}
+
+pub(crate) fn set_enabled(enabled: bool) -> bool {
+    let success = LOGGER.set_enabled_with(enabled, open_log_file);
+    log::set_max_level(if is_enabled() {
         LevelFilter::Debug
     } else {
         LevelFilter::Info
     });
-
-    log::info!(
-        "Diagnostics mode {}",
-        if enabled { "enabled" } else { "disabled" }
-    );
+    if success {
+        log::info!(
+            "Diagnostics mode {}",
+            if enabled { "enabled" } else { "disabled" }
+        );
+    } else {
+        let _ = writeln!(std::io::stderr(), "Diagnostics log unavailable");
+    }
+    success && (!enabled || is_enabled())
 }
 
 fn install_panic_hook() {
@@ -284,6 +319,79 @@ fn display_path(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_logger() -> DiagnosticsLogger {
+        DiagnosticsLogger {
+            enabled: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            file: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn failed_open_can_be_retried_without_reopening_an_active_log() {
+        let logger = test_logger();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("log");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+        };
+        assert!(!logger.set_enabled_with(true, open));
+        assert!(!logger.enabled.load(Ordering::SeqCst));
+        assert!(logger.failed.load(Ordering::SeqCst));
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        assert!(logger.set_enabled_with(true, open));
+        assert!(!logger.failed.load(Ordering::SeqCst));
+        assert!(logger.set_enabled_with(true, || panic!("active log reopened")));
+        assert!(logger.set_enabled_with(false, || panic!("disabled log opened")));
+    }
+
+    #[test]
+    fn concurrent_enable_opens_only_once() {
+        let logger = test_logger();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let opens = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    assert!(logger.set_enabled_with(true, || {
+                        opens.fetch_add(1, Ordering::SeqCst);
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&path)
+                    }))
+                });
+            }
+        });
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(logger.enabled.load(Ordering::SeqCst));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_failure_disables_logger_and_allows_retry() {
+        let logger = test_logger();
+        assert!(logger.set_enabled_with(true, || std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")));
+        logger.log(
+            &Record::builder()
+                .level(Level::Info)
+                .target("entropy")
+                .args(format_args!("test"))
+                .build(),
+        );
+        assert!(!logger.enabled.load(Ordering::SeqCst));
+        assert!(logger.failed.load(Ordering::SeqCst));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(logger.set_enabled_with(true, || std::fs::File::create(dir.path().join("log"))));
+        assert!(!logger.failed.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn panic_log_message_includes_payload_and_location() {

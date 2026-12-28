@@ -19,6 +19,7 @@ enum KeyOverrideRow {
     BehaviorHeading,
     SuppressedMods,
     Advanced,
+    Enabled,
     TriggerPress,
     RequiredModPress,
     BlockedModRelease,
@@ -51,10 +52,29 @@ const KEY_OVERRIDE_ADVANCED_ROWS: &[KeyOverrideRow] = &[
     KeyOverrideRow::NoResend,
 ];
 
-fn key_override_rows(advanced_open: bool) -> Vec<KeyOverrideRow> {
-    let mut rows = KEY_OVERRIDE_PRIMARY_ROWS.to_vec();
+fn key_override_rows(advanced_open: bool, ak820: bool) -> Vec<KeyOverrideRow> {
+    use KeyOverrideRow::*;
+    let mut rows = if ak820 {
+        vec![
+            Slot,
+            KeyPair,
+            Layers,
+            RequiredMods,
+            MatchAnyMod,
+            BlockedMods,
+            BehaviorHeading,
+            Enabled,
+            SuppressedMods,
+            Advanced,
+        ]
+    } else {
+        KEY_OVERRIDE_PRIMARY_ROWS.to_vec()
+    };
     if advanced_open {
         rows.extend_from_slice(KEY_OVERRIDE_ADVANCED_ROWS);
+    }
+    if ak820 {
+        rows.extend([MetadataHeading, Name, Description]);
     }
     rows
 }
@@ -330,17 +350,38 @@ impl EntropyApp {
         }
     }
 
-    pub(super) fn push_key_override_undo(&mut self) {
-        self.push_key_override_undo_with_metadata(None);
+    pub(super) fn edit_key_override_entry(&mut self, idx: usize, entry: KeyOverrideEntry) {
+        let feature = RuleMetadataFeature::KeyOverride;
+        if self.rule_edits_blocked(feature)
+            || self
+                .key_override_entries
+                .get(idx)
+                .is_none_or(|old| *old == entry)
+        {
+            return;
+        }
+        let snapshot = self.key_override_snapshot(None);
+        self.key_override_entries[idx] = entry;
+        self.write_key_override(idx);
+        self.commit_rule_edit(feature, move |app| app.save_key_override_undo(snapshot));
     }
 
-    fn push_key_override_undo_with_metadata(&mut self, metadata: Option<RuleMetadataUndo>) {
-        self.key_override_undo_stack.push((
+    #[cfg(test)]
+    fn push_key_override_undo(&mut self) {
+        self.save_key_override_undo(self.key_override_snapshot(None));
+    }
+
+    fn key_override_snapshot(&self, metadata: Option<RuleMetadataUndo>) -> KeyOverrideUndoSnapshot {
+        (
             self.key_override_entries.clone(),
             metadata,
             self.selected_key_override,
             self.key_override_visible_count,
-        ));
+        )
+    }
+
+    fn save_key_override_undo(&mut self, snapshot: KeyOverrideUndoSnapshot) {
+        self.key_override_undo_stack.push(snapshot);
         if self.key_override_undo_stack.len() > 64 {
             self.key_override_undo_stack.remove(0);
         }
@@ -387,8 +428,6 @@ impl EntropyApp {
         if self.keycode_picker.ak820_profile {
             for slot in self.key_override_pending_slots.keys() {
                 if let Some(entry) = self.key_override_entries.get_mut(*slot) {
-                    Self::normalize_key_override_entry(entry);
-                    if entry.layers == u16::MAX { entry.layers = 0x3f; }
                     if !Self::ak820_key_override_entry_valid(entry) {
                         self.key_override_dirty = true;
                         return false;
@@ -400,6 +439,11 @@ impl EntropyApp {
         if self.ak820_demo {
             self.key_override_pending_slots.clear();
             self.key_override_dirty = false;
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.keycode_picker.ak820_profile {
+            self.key_override_dirty = !self.key_override_pending_slots.is_empty();
             return true;
         }
         // Preflight the complete pending batch before the first SET. Only
@@ -447,36 +491,51 @@ impl EntropyApp {
         })
     }
 
-    fn clear_key_override_slot(&mut self, slot: usize) {
-        if self.ak820_persistent_edits_blocked() { return; }
+    pub(super) fn clear_key_override_slot(&mut self, slot: usize) {
+        if self.rule_edits_blocked(RuleMetadataFeature::KeyOverride) {
+            return;
+        }
         if !self.key_override_clear_enabled(slot) {
             return;
         }
         let feature = RuleMetadataFeature::KeyOverride;
         let undo = self.rule_metadata_undo(feature, slot, true);
-        self.push_key_override_undo_with_metadata(Some(undo));
+        let snapshot = self.key_override_snapshot(Some(undo));
         if self.key_override_entries[slot] != KeyOverrideEntry::default() {
             self.key_override_entries[slot] = KeyOverrideEntry::default();
             self.write_key_override(slot);
         }
-        self.clear_rule_metadata(feature, slot);
+        self.commit_rule_edit(feature, move |app| {
+            app.save_key_override_undo(snapshot);
+            app.clear_rule_metadata(feature, slot);
+        });
     }
 
-    fn undo_key_override_edit(&mut self) {
-        if self.ak820_persistent_edits_blocked() { return; }
-        let Some((entries, metadata, selected, visible_count)) = self.key_override_undo_stack.pop() else {
+    pub(super) fn undo_key_override_edit(&mut self) {
+        let feature = RuleMetadataFeature::KeyOverride;
+        if self.rule_edits_blocked(feature) {
+            return;
+        }
+        let Some((entries, metadata, selected, visible_count)) =
+            self.key_override_undo_stack.last().cloned()
+        else {
             return;
         };
         let changed: Vec<_> = entries.iter().enumerate()
             .filter_map(|(slot, entry)| (self.key_override_entries.get(slot) != Some(entry)).then_some(slot))
             .collect();
         self.key_override_entries = entries;
-        self.key_override_visible_count = visible_count.clamp(1, self.key_override_entries.len().max(1));
-        self.selected_key_override = selected.min(self.key_override_visible_count.saturating_sub(1));
-        self.restore_rule_metadata(RuleMetadataFeature::KeyOverride, metadata);
         if !changed.is_empty() {
             self.write_changed_key_overrides(changed, true);
         }
+        self.commit_rule_edit(feature, move |app| {
+            app.key_override_undo_stack.pop();
+            app.key_override_visible_count =
+                visible_count.clamp(1, app.key_override_entries.len().max(1));
+            app.selected_key_override =
+                selected.min(app.key_override_visible_count.saturating_sub(1));
+            app.restore_rule_metadata(feature, metadata);
+        });
     }
 
     fn check_key_override_assignments(&self, indices: impl IntoIterator<Item = usize>) -> Result<(), String> {
@@ -506,16 +565,12 @@ impl EntropyApp {
         Ok(())
     }
 
-    fn ak820_key_override_entry_valid(entry: &KeyOverrideEntry) -> bool {
+    pub(super) fn ak820_key_override_entry_valid(entry: &KeyOverrideEntry) -> bool {
         if !matches!((entry.trigger, entry.replacement),
             (crate::keyboard::KeyBinding::Vial(_), crate::keyboard::KeyBinding::Vial(_))) {
             return false;
         }
-        let mut entry = entry.clone();
-        Self::normalize_key_override_entry(&mut entry);
-        if entry.layers == u16::MAX {
-            entry.layers = 0x3f;
-        }
+        let entry = entry.clone();
         (crate::ak820_typed_storage::KeyOverride {
             trigger: entry.trigger.vial_keycode(),
             replacement: entry.replacement.vial_keycode(),
@@ -525,7 +580,7 @@ impl EntropyApp {
             suppressed: entry.suppressed_mods,
             options: entry.options.bits(),
         })
-        .encode()
+        .encode_current()
         .is_ok()
     }
 
@@ -538,7 +593,7 @@ impl EntropyApp {
             || !matches!(entry.trigger, crate::keyboard::KeyBinding::Vial(0x00E0..=0x00E7)))
     }
 
-    pub(super) fn initialize_key_override_entry(entry: &mut KeyOverrideEntry) {
+    pub(super) fn initialize_key_override_entry(entry: &mut KeyOverrideEntry, ak820: bool) {
         if !entry.trigger.is_no() || entry.native.is_some() {
             return;
         }
@@ -547,7 +602,7 @@ impl EntropyApp {
         // the same bits, so a newly picked trigger works immediately on both
         // firmware families without requiring six extra manual toggles.
         if entry.layers == 0 {
-            entry.layers = u16::MAX;
+            entry.layers = if ak820 { 0x3f } else { u16::MAX };
         }
         if !entry.options.activation_trigger_down
             && !entry.options.activation_required_mod_down
@@ -577,11 +632,8 @@ impl EntropyApp {
         let Some(entry) = self.key_override_entries.get_mut(idx) else {
             return true;
         };
-        Self::normalize_key_override_entry(entry);
-        if self.keycode_picker.ak820_profile && entry.layers == u16::MAX {
-            // The inherited editor represents "all layers" as 16 bits. AK820
-            // has exactly six layers and rejects any other layer bits.
-            entry.layers = 0x3F;
+        if !self.keycode_picker.ak820_profile {
+            Self::normalize_key_override_entry(entry);
         }
         let entry = entry.clone();
         if self.keycode_picker.ak820_profile && !Self::ak820_key_override_entry_valid(&entry) {
@@ -589,9 +641,9 @@ impl EntropyApp {
             // begin a typed transaction until the whole candidate is valid.
             self.key_override_dirty = true;
             self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
-                "Черновик Key Override: выберите исходную клавишу, слои и условие активации перед применением."
+                "Клавиатура не поддерживает эту замену. Проверьте обе клавиши."
             } else {
-                "Key Override draft: choose a trigger, active layers and an activation condition before applying."
+                "This replacement is unsupported. Check both keys."
             }.to_owned();
             return false;
         }
@@ -622,13 +674,18 @@ impl EntropyApp {
     }
 
     pub(super) fn flush_pending_key_override_writes(&mut self) {
-        if self.key_override_dirty && !self.hid_write_task_active() {
+        if !self.keycode_picker.ak820_profile
+            && self.key_override_dirty
+            && !self.hid_write_task_active()
+        {
             self.flush_key_override_batch();
         }
     }
 
     fn open_key_override_picker(&mut self, target: KeyOverridePickField) {
-        if self.ak820_persistent_edits_blocked() { return; }
+        if self.rule_edits_blocked(RuleMetadataFeature::KeyOverride) {
+            return;
+        }
         let current_value = self
             .key_override_entries
             .get(self.selected_key_override)
@@ -919,6 +976,9 @@ impl EntropyApp {
     fn draw_key_override_editor_content(
         &mut self, ui: &mut egui::Ui, guide: &GuidedSettingsView, guide_center_y: Option<f32>,
     ) {
+        if self.rule_input_pending(RuleMetadataFeature::KeyOverride) {
+            ui.disable();
+        }
         let dark = ui.visuals().dark_mode;
         if !matches!(
             self.firmware,
@@ -948,7 +1008,7 @@ impl EntropyApp {
 
         let idx = self.selected_key_override;
         let current = self.key_override_entries[idx].clone();
-        let edits_allowed = !self.ak820_persistent_edits_blocked();
+        let edits_allowed = !self.rule_edits_blocked(RuleMetadataFeature::KeyOverride);
         let mut edited = current.clone();
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
         let scale = metrics.scale;
@@ -1098,7 +1158,7 @@ impl EntropyApp {
                 let (rows, list_id) = if let Some(step) = guided_step {
                     (step.rows, Some((KEY_OVERRIDE_LIST, guide.step)))
                 } else {
-                    full_rows = key_override_rows(advanced_open);
+                    full_rows = key_override_rows(advanced_open, self.keycode_picker.ak820_profile);
                     (full_rows.as_slice(), None)
                 };
                 let footer_reserve = if guided_step.is_some() {
@@ -1334,7 +1394,7 @@ impl EntropyApp {
                                     ui, row_layout, language, feature, idx, description,
                                     Vec2::new(control_width, control_height),
                                     self.rule_metadata_value(feature, idx, description),
-                                ) {
+                                ).filter(|_| !self.rule_input_pending(feature)) {
                                     self.set_rule_metadata(feature, idx, description, value);
                                 }
                             }
@@ -1457,6 +1517,14 @@ impl EntropyApp {
                                     },
                                 );
                             }
+                            KeyOverrideRow::Enabled => key_override_editor_value_row(
+                                focused_control.then_some(list.viewport.width()), ui, row_content_width, row_height,
+                                crate::i18n::tr_catalog(self.app_settings.language, "rule_editor_metadata.enabled"),
+                                true,
+                                Some(crate::i18n::tr_catalog(self.app_settings.language, "rule_editor_metadata.enabled_hint")),
+                                switch_width,
+                                |ui| { crate::ui_style::settings_switch_sized_stable(ui, ("key_override_settings", "enabled"), &mut edited.options.enabled, switch_size); },
+                            ),
                             KeyOverrideRow::TriggerPress => crate::ui_style::settings_list_row_with_tooltip(
                                 ui,
                                 row_content_width,
@@ -1660,11 +1728,11 @@ impl EntropyApp {
         );
 
         // Disclosure, step navigation and opening a picker are read-only.
-        if edited != current && !self.ak820_persistent_edits_blocked() {
-            Self::normalize_key_override_entry(&mut edited);
-            self.push_key_override_undo();
-            self.key_override_entries[idx] = edited;
-            self.write_key_override(idx);
+        if edited != current && !self.rule_edits_blocked(RuleMetadataFeature::KeyOverride) {
+            if !self.keycode_picker.ak820_profile {
+                Self::normalize_key_override_entry(&mut edited);
+            }
+            self.edit_key_override_entry(idx, edited);
         }
     }
 }
@@ -1747,7 +1815,12 @@ mod tests {
     #[test]
     fn override_editor_keeps_conditions_visible_when_advanced_is_collapsed() {
         use KeyOverrideRow::*;
-        let main = key_override_rows(false);
+        assert!(key_override_rows(false, true).starts_with(&[
+            KeyOverrideRow::Slot,
+            KeyOverrideRow::KeyPair,
+            KeyOverrideRow::Layers,
+        ]));
+        let main = key_override_rows(false, false);
         assert_eq!(
             main,
             [
@@ -1767,7 +1840,7 @@ mod tests {
                 Advanced
             ]
         );
-        let expanded = key_override_rows(true);
+        let expanded = key_override_rows(true, false);
         assert_eq!(&expanded[..main.len()], main.as_slice());
         assert_eq!(
             &expanded[main.len()..],
@@ -2131,9 +2204,8 @@ mod tests {
     #[test]
     fn ak820_override_loan_retains_pending_until_returned_owner_is_rechecked() {
         let mut app = EntropyApp::new_inert_for_test();
-        let (hid, recorder) = crate::hid::HidDevice::test_loaded_ak820_image(
-            crate::ak820::ImageContract::Beta6,
-        );
+        let (hid, recorder) =
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         app.hid_device = Some(hid.into());
         app.keycode_picker.ak820_profile = true;
         app.key_override_entries = vec![KeyOverrideEntry::default()];
@@ -2212,7 +2284,7 @@ mod tests {
         let mut app = EntropyApp::new_ak820_demo(&creation_context);
         app.keycode_picker.ak820_profile = true;
         let mut entry = KeyOverrideEntry::default();
-        EntropyApp::initialize_key_override_entry(&mut entry);
+        EntropyApp::initialize_key_override_entry(&mut entry, true);
         entry.trigger = 4u16.into();
         entry.replacement = 0x104u16.into();
         app.key_override_entries = vec![entry];
@@ -2230,16 +2302,50 @@ mod tests {
             suppressed: entry.suppressed_mods,
             options: entry.options.bits(),
         }
-        .encode()
+        .encode_current()
         .is_ok());
         assert!(!app.key_override_dirty);
+
+        // A Vial import can have dormant layer bits. Editing a modifier must
+        // not discard them, even for the common "all layers" mask.
+        for layers in [0, 0x801f, u16::MAX] {
+            app.key_override_entries[0].layers = layers;
+            app.key_override_entries[0].trigger_mods ^= 1;
+            assert!(app.write_key_override(0));
+            assert_eq!(app.key_override_entries[0].layers, layers);
+        }
+    }
+
+    #[test]
+    fn ak820_write_preserves_disabled_partial_override() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx);
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        let entry = KeyOverrideEntry {
+            trigger: 4u16.into(),
+            replacement: 5u16.into(),
+            layers: 0x8001,
+            trigger_mods: 1,
+            ..Default::default()
+        };
+        app.key_override_entries = vec![entry.clone()];
+        assert!(app.write_key_override(0));
+        assert_eq!(app.key_override_entries[0], entry);
+        app.key_override_entries[0].options.enabled = true;
+        assert!(app.write_key_override(0));
+        let mut enabled = entry.clone();
+        enabled.options.enabled = true;
+        assert_eq!(app.key_override_entries[0], enabled);
+        app.key_override_entries[0].options.enabled = false;
+        assert!(app.write_key_override(0));
+        assert_eq!(app.key_override_entries[0], entry);
     }
 
     #[test]
     fn new_key_override_uses_vial_and_rmk_fork_defaults() {
         let mut entry = KeyOverrideEntry::default();
 
-        EntropyApp::initialize_key_override_entry(&mut entry);
+        EntropyApp::initialize_key_override_entry(&mut entry, false);
         entry.trigger = 0x002a.into();
         EntropyApp::normalize_key_override_entry(&mut entry);
 
@@ -2256,7 +2362,7 @@ mod tests {
     fn editor_defaults_do_not_enable_a_slot_without_a_trigger() {
         let mut entry = KeyOverrideEntry::default();
 
-        EntropyApp::initialize_key_override_entry(&mut entry);
+        EntropyApp::initialize_key_override_entry(&mut entry, false);
         EntropyApp::normalize_key_override_entry(&mut entry);
 
         assert!(!entry.options.enabled);
@@ -2270,7 +2376,7 @@ mod tests {
             ..Default::default()
         };
 
-        EntropyApp::initialize_key_override_entry(&mut entry);
+        EntropyApp::initialize_key_override_entry(&mut entry, false);
         EntropyApp::normalize_key_override_entry(&mut entry);
 
         assert!(!entry.options.enabled);

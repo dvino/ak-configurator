@@ -1,4 +1,4 @@
-//! In-memory settings transactions for beta.6 and historical rejection tests.
+//! In-memory settings transactions for beta.7 and historical rejection tests.
 //! No physical device or persistence across power loss is exercised.
 use super::*;
 
@@ -7,6 +7,36 @@ fn status() -> [u8; 32] {
     r[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]);
     r
 }
+
+// Independent layout for the simulated keyboard. The C52 fixtures check real replies.
+fn setting_slot(prefix: u8, id: u8) -> (usize, usize, u8) {
+    match (prefix, id) {
+        (0xfd, 22) => (17, 1, 0),
+        (0xfd, 23) => (20, 2, 0),
+        (0xfe, 1) => (5, 1, 0),
+        (0xfe, 2) => (6, 2, 0),
+        (0xfe, 3) => (16, 1, 0),
+        (0xfe, 4) => (14, 2, 0),
+        (0xfe, 5) => (22, 1, 0),
+        (0xfe, 6) => (18, 2, 0),
+        (0xfe, 7) => (8, 2, 0),
+        (0xfe, 9..=17) => (32 + 2 * usize::from(id - 9), 2, 0),
+        (0xfe, 18) => (10, 2, 0),
+        (0xfe, 19) => (12, 2, 0),
+        (0xfe, 20) => (23, 1, 0),
+        (0xfe, 21) => (29, 2, 0),
+        (0xfe, 22..=24) => (24, 1, 1 << (id - 22)),
+        (0xfe, 25) => (25, 2, 0),
+        (0xfe, 26) => (24, 1, 8),
+        (0xfe, 27) => (27, 2, 0),
+        _ => panic!("invalid selector {prefix:x} {id}"),
+    }
+}
+
+const DEFAULTS: [u8; 52] = [
+    81, 83, 4, 45, 255, 0, 40, 0, 200, 0, 0, 0, 80, 0, 175, 0, 0, 1, 136, 19, 44, 1, 5, 5, 0, 200,
+    0, 0, 0, 0, 0, 0, 10, 0, 20, 0, 8, 0, 10, 0, 30, 0, 10, 0, 80, 0, 8, 0, 40, 0, 232, 163,
+];
 
 pub(crate) fn qsid_transaction(
     initial: Vec<u8>,
@@ -25,46 +55,61 @@ pub(crate) fn qsid_transaction(
             (0xFD, 0) => {
                 let at = u16::from_be_bytes([p[2], p[3]]) as usize;
                 let n = p[4] as usize;
-                if at < 0xC700 || at + n > 0xEF00 {
+                if at < 0xD700 || at + n > 0xEF00 {
                     return Some(Err("NVM bounds".into()));
                 }
                 r[..5].copy_from_slice(&p[..5]);
-                r[5..5 + n].copy_from_slice(&nvm[at - 0xC700..at - 0xC700 + n]);
+                r[5..5 + n].copy_from_slice(&nvm[at - 0xD700..at - 0xD700 + n]);
             }
-            (0xFD | 0xFE, 11) => {
-                assert_eq!(p[0], if matches!(p[2], 22 | 23) { 0xFD } else { 0xFE });
+            (0xFE, 13) if (1..=8).contains(&p[2]) && p[3] < 8 => {
+                let (base, len) = match p[2] {
+                    1 | 2 => (0x6c4, 10),
+                    3 | 4 => (0x658, 10),
+                    5 | 6 => (0x718, 10),
+                    7 | 8 => (0x7c0, 6),
+                    _ => unreachable!(),
+                };
+                let at = base + len * usize::from(p[3]);
                 r = *p;
                 r[0] = 0;
-                let id = u16::from_le_bytes([p[2], p[3]]);
-                let value = u16::from_le_bytes([p[4], p[5]]);
-                let rec = &mut nvm[0x6A8..0x6C0];
-                if rec.iter().all(|b| *b == 0) {
-                    rec[..5].copy_from_slice(b"QS\x03\x11\xff");
-                    rec[16] = 0;
-                    rec[17] = 1;
-                    rec[20..22].copy_from_slice(&300u16.to_le_bytes());
-                    rec[6..8].copy_from_slice(&40u16.to_le_bytes());
-                    rec[14..16].copy_from_slice(&175u16.to_le_bytes());
-                    rec[8..10].copy_from_slice(&200u16.to_le_bytes());
-                    rec[10..12].copy_from_slice(&0u16.to_le_bytes());
-                    rec[12..14].copy_from_slice(&80u16.to_le_bytes());
+                if p[2] % 2 == 0 {
+                    nvm[at..at + len].copy_from_slice(&p[4..4 + len]);
+                } else {
+                    r[1..1 + len].copy_from_slice(&nvm[at..at + len]);
                 }
-                let at = match id {
-                    1 => (5, 1),
-                    2 => (6, 2),
-                    4 => (14, 2),
-                    7 => (8, 2),
-                    18 => (10, 2),
-                    19 => (12, 2),
-                    3 => (16, 1),
-                    22 => (17, 1),
-                    6 => (18, 2),
-                    23 => (20, 2),
-                    _ => return Some(Err("unexpected QSID setter".into())),
+            }
+            (0xFD, 11) if matches!(p[2], 24 | 25) => {
+                if p[2] == 24 {
+                    nvm[3] = p[4];
+                } else {
+                    nvm[5] = (nvm[5] & !4) | (p[4] << 2);
+                }
+                r = *p;
+                r[0] = 0;
+            }
+            (0xFD, 10) if matches!(p[2], 24 | 25) => {
+                r[1] = if p[2] == 24 {
+                    nvm[3]
+                } else {
+                    (nvm[5] >> 2) & 1
                 };
-                rec[at.0..at.0 + at.1].copy_from_slice(&value.to_le_bytes()[..at.1]);
+                r[2] = p[2];
+            }
+            (0xFD | 0xFE, 11) => {
+                let (at, width, mask) = setting_slot(p[0], p[2]);
+                r = *p;
+                r[0] = 0;
+                let rec = &mut nvm[0x780..0x7b4];
+                if rec.iter().all(|b| *b == 0) {
+                    rec.copy_from_slice(&DEFAULTS);
+                }
+                if mask > 0 {
+                    rec[at] = (rec[at] & !mask) | (p[4] * mask);
+                } else {
+                    rec[at..at + width].copy_from_slice(&p[4..4 + width]);
+                }
                 let mut c = 0xffffu16;
-                for &b in &rec[..22] {
+                for &b in &rec[..50] {
                     c ^= (b as u16) << 8;
                     for _ in 0..8 {
                         c = if c & 0x8000 != 0 {
@@ -74,42 +119,21 @@ pub(crate) fn qsid_transaction(
                         };
                     }
                 }
-                rec[22..24].copy_from_slice(&c.to_le_bytes());
+                rec[50..52].copy_from_slice(&c.to_le_bytes());
             }
             (0xFD | 0xFE, 10) => {
-                assert_eq!(p[0], if matches!(p[2], 22 | 23) { 0xFD } else { 0xFE });
-                r[2] = p[2];
-                let id = u16::from_le_bytes([p[2], p[3]]);
-                r[0] = 0;
-                let at = match id {
-                    1 => 0x6AD,
-                    2 => 0x6AE,
-                    4 => 0x6B6,
-                    7 => 0x6B0,
-                    18 => 0x6B2,
-                    19 => 0x6B4,
-                    3 => 0x6b8,
-                    22 => 0x6b9,
-                    6 => 0x6ba,
-                    23 => 0x6bc,
-                    _ => return Some(Err("unexpected QSID".into())),
-                };
-                let width = if matches!(id, 1 | 3 | 22) { 1 } else { 2 };
-                if nvm[0x6A8..0x6C0].iter().all(|b| *b == 0) {
-                    let v: u16 = match id {
-                        1 => 0,
-                        2 => 40,
-                        4 => 175,
-                        7 => 200,
-                        18 => 0,
-                        19 => 80,
-                        22 => 1,
-                        23 => 300,
-                        _ => 0,
-                    };
-                    r[1..1 + width].copy_from_slice(&v.to_le_bytes()[..width]);
+                let (at, width, mask) = setting_slot(p[0], p[2]);
+                let rec = &nvm[0x780..0x7b4];
+                let rec = if rec.iter().all(|b| *b == 0) {
+                    &DEFAULTS[..]
                 } else {
-                    r[1..1 + width].copy_from_slice(&nvm[at..at + width]);
+                    rec
+                };
+                r[2] = p[2];
+                if mask > 0 {
+                    r[1] = u8::from(rec[at] & mask != 0);
+                } else {
+                    r[1..1 + width].copy_from_slice(&rec[at..at + width]);
                 }
             }
             _ => return Some(Err(format!("unexpected request {p:02x?}"))),
@@ -120,15 +144,17 @@ pub(crate) fn qsid_transaction(
 }
 
 fn blank_nvm() -> Vec<u8> {
-    let mut n = vec![0; 0x2800];
+    let mut n = vec![0; 0x1800];
     n[..2].copy_from_slice(&[0xE6, 0xFE]);
-    n[37..40].copy_from_slice(&[3, 0x20, 8]);
+    n[3] = 1;
+    n[5] = 0x14;
+    n[37..40].copy_from_slice(&[4, 0x20, 8]);
     n[0x7F1..0x7F3].copy_from_slice(&16u16.to_le_bytes());
     n
 }
 
 #[test]
-fn beta6_qsid_setter_reads_back_and_preserves_neighboring_nvm_bytes() {
+fn beta7_qsid_setter_reads_back_and_preserves_neighboring_nvm_bytes() {
     let nvm = blank_nvm();
     let (hid, log) = qsid_transaction(nvm, |_, _| Ok(()));
     hid.set_qmk_setting_u16(2, 55).unwrap();
@@ -139,11 +165,37 @@ fn beta6_qsid_setter_reads_back_and_preserves_neighboring_nvm_bytes() {
 }
 
 #[test]
-fn beta6_defaults_match_getters_before_first_edit() {
-    for (prefix, id, value) in [(0xfe, 3, 0), (0xfd, 22, 1)] {
+fn beta7_defaults_match_getters_before_first_edit() {
+    for (prefix, id, value) in [(0xfe, 3, 0), (0xfd, 22, 1), (0xfd, 25, 1)] {
         let (hid, log) = qsid_transaction(blank_nvm(), |_, _| Ok(()));
         hid.usb_send(&[prefix, 11, id, 0, value]).unwrap();
         assert!(!log.requests().iter().any(|p| p[1] == 11));
+        assert!(hid.ak820_editing_ready());
+    }
+}
+
+#[test]
+fn beta7_reselecting_saved_layer_sends_one_fd24_and_checks_it() {
+    for mask in [1, 2, 4, 8, 16, 32] {
+        let mut nvm = blank_nvm();
+        nvm[3] = mask;
+        let (hid, log) = qsid_transaction(nvm, |_, _| Ok(()));
+        hid.usb_send(&[0xfd, 11, 24, 0, mask]).unwrap();
+        let requests = log.requests();
+        let edits: Vec<_> = requests
+            .iter()
+            .filter(|p| matches!(p[1], 10 | 11))
+            .map(|p| &p[..5])
+            .collect();
+        assert_eq!(edits, [[0xfd, 11, 24, 0, mask], [0xfd, 10, 24, 0, 0]]);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|p| p[..2] == [0xfd, 0])
+                .map(|p| usize::from(p[4]))
+                .sum::<usize>(),
+            2 * storage::SIZE
+        );
         assert!(hid.ak820_editing_ready());
     }
 }
@@ -154,13 +206,26 @@ fn mcp_setting_edits_use_the_exact_namespace_only_after_authorization() {
     use crate::ak820_edit::Edit;
     let cancel = std::sync::atomic::AtomicBool::new(false);
     for (id, value, prefix) in [
+        (22, 1, 0xfe),
+        (23, 1, 0xfe),
+        (21, 1023, 0xfe),
         (22, 0, 0xfd),
         (23, 1000, 0xfd),
+        (24, 16, 0xfd),
+        (25, 0, 0xfd),
         (3, 127, 0xfe),
         (2, 10_000, 0xfe),
     ] {
-        let edit = Edit::Qsid { id, value };
-        let (locked, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+        let edit = Edit::Qsid {
+            namespace: Some(if prefix == 0xfd {
+                crate::ak820_edit::Namespace::Ak820
+            } else {
+                crate::ak820_edit::Namespace::Vial
+            }),
+            id,
+            value,
+        };
+        let (locked, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta7);
         let mut other = crate::ak820_update::Source::current();
         other.code = "ee".repeat(32);
         locked.test_set_update_source(other);
@@ -202,7 +267,7 @@ fn mcp_setting_edits_use_the_exact_namespace_only_after_authorization() {
 }
 
 #[test]
-fn beta6_private_settings_never_fall_back_to_classic_vial() {
+fn beta7_private_settings_never_fall_back_to_classic_vial() {
     for (id, lo, hi) in [(22, 0, 0), (23, 0xe8, 3)] {
         for failure in [false, true] {
             let (hid, log) = qsid_transaction(blank_nvm(), move |p, reply| {
@@ -211,7 +276,7 @@ fn beta6_private_settings_never_fall_back_to_classic_vial() {
                 }
                 Ok(())
             });
-            assert!(hid.usb_send(&[0xfe, 11, id, 0, lo, hi]).is_err());
+            assert!(hid.usb_send(&[0xfe, 11, id, 0, 2, 0]).is_err());
             assert!(log.requests().is_empty());
             let result = hid.usb_send(&[0xfd, 11, id, 0, lo, hi]);
             assert_eq!(result.is_err(), failure, "ID {id}: {result:?}");
@@ -231,7 +296,7 @@ fn beta6_private_settings_never_fall_back_to_classic_vial() {
 }
 
 #[test]
-fn beta6_unchanged_effective_setting_skips_setter_and_blank_materialization() {
+fn beta7_unchanged_effective_setting_skips_setter_and_blank_materialization() {
     let nvm = blank_nvm();
     let (hid, log) = qsid_transaction(nvm, |_, _| Ok(()));
     hid.set_qmk_setting_u16(2, 40).unwrap();
@@ -240,7 +305,7 @@ fn beta6_unchanged_effective_setting_skips_setter_and_blank_materialization() {
 }
 
 #[test]
-fn beta6_typed_setting_fault_latches_without_retry() {
+fn beta7_typed_setting_fault_latches_without_retry() {
     let (hid, log) = qsid_transaction(blank_nvm(), |p, _| {
         if p[..2] == [0xFE, 11] {
             Err("scripted setter timeout".into())
@@ -283,10 +348,7 @@ fn inactive_tap_dance_and_key_override_are_rejected_before_transport() {
 #[test]
 fn active_typed_dynamic_rows_preserve_neighbor_nvm_and_verify_readback() {
     let (hid, log) = HidDevice::test_scripted_settings_transport();
-    let mut nvm = vec![0; 0x2800];
-    nvm[..2].copy_from_slice(&[0xE6, 0xFE]);
-    nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
-    nvm[0x7F1..0x7F3].copy_from_slice(&16u16.to_le_bytes());
+    let mut nvm = blank_nvm();
     // Sentinel in an unrelated, validly-preserved byte catches broad rewrites.
     nvm[0x1200] = 0xA5;
     let preserved = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -298,23 +360,27 @@ fn active_typed_dynamic_rows_preserve_neighbor_nvm_and_verify_readback() {
             (0xFD, 0) => {
                 let at = u16::from_be_bytes([p[2], p[3]]) as usize;
                 let n = p[4] as usize;
-                if at < 0xC700 || at + n > 0xEF00 {
+                if at < 0xD700 || at + n > 0xEF00 {
                     return Some(Err("NVM bounds".into()));
                 }
                 r[..5].copy_from_slice(&p[..5]);
-                r[5..5 + n].copy_from_slice(&nvm[at - 0xC700..at - 0xC700 + n]);
+                r[5..5 + n].copy_from_slice(&nvm[at - 0xD700..at - 0xD700 + n]);
             }
-            (0xFE, 13) if matches!(p[2], 1 | 2 | 5 | 6) => {
-                let td = matches!(p[2], 1 | 2);
-                let index = p[3] as usize;
-                let at = crate::ak820_typed_storage::slot_offset(td, index).unwrap();
-                if matches!(p[2], 2 | 6) {
-                    nvm[at..at + 10].copy_from_slice(&p[4..14]);
-                    r = *p;
-                    r[0] = 0;
+            (0xFE, 13) if (1..=8).contains(&p[2]) => {
+                let (base, len) = match p[2] {
+                    1 | 2 => (0x6c4, 10),
+                    3 | 4 => (0x658, 10),
+                    5 | 6 => (0x718, 10),
+                    7 | 8 => (0x7c0, 6),
+                    _ => unreachable!(),
+                };
+                let at = base + len * usize::from(p[3]);
+                r = *p;
+                r[0] = 0;
+                if p[2] % 2 == 0 {
+                    nvm[at..at + len].copy_from_slice(&p[4..4 + len]);
                 } else {
-                    r[0] = 0;
-                    r[1..11].copy_from_slice(&nvm[at..at + 10]);
+                    r[1..1 + len].copy_from_slice(&nvm[at..at + len]);
                 }
             }
             _ => {
@@ -325,7 +391,7 @@ fn active_typed_dynamic_rows_preserve_neighbor_nvm_and_verify_readback() {
         }
         if p[0] == 0xFD
             && p[1] == 0
-            && u16::from_be_bytes([p[2], p[3]]) as usize == 0xC700
+            && u16::from_be_bytes([p[2], p[3]]) as usize == 0xD700
             && nvm[0x1200] == 0xA5
         {
             *preserved_reply.lock().unwrap() = Some(nvm[0x1200]);
@@ -346,11 +412,151 @@ fn active_typed_dynamic_rows_preserve_neighbor_nvm_and_verify_readback() {
         },
     )
     .unwrap();
+    hid.set_combo(7, [4, 5, 6, 7], 8).unwrap();
+    hid.set_alt_repeat_key(7, 4, 0x0105, 0x12, 10).unwrap();
     assert_eq!(*preserved.lock().unwrap(), Some(0xA5));
     let writes = log
         .requests()
         .iter()
-        .filter(|p| p[0] == 0xFE && p[1] == 13 && matches!(p[2], 2 | 6))
+        .filter(|p| p[0] == 0xFE && p[1] == 13 && matches!(p[2], 2 | 4 | 6 | 8))
         .count();
-    assert_eq!(writes, 2);
+    assert_eq!(writes, 4);
+}
+
+#[test]
+fn beta7_shared_page_faults_stop_and_latch_both_dynamic_setters() {
+    // TD row 7 and KO row 0 overlap the same physical flash page.
+    for (setter, fault) in [(2, 0), (2, 1), (2, 2), (6, 0), (6, 1), (6, 2)] {
+        let (hid, log) = HidDevice::test_scripted_settings_transport();
+        let mut nvm = blank_nvm();
+        let mut written = false;
+        log.respond_by(move |p| {
+            let mut r = [0u8; 32];
+            match (p[0], p[1]) {
+                (0xfd, 1) => r = status(),
+                (0xfd, 0) => {
+                    let at = u16::from_be_bytes([p[2], p[3]]) as usize;
+                    let len = usize::from(p[4]);
+                    if at < 0xd700 || at + len > 0xef00 {
+                        return Some(Err("NVM bounds".into()));
+                    }
+                    r[..5].copy_from_slice(&p[..5]);
+                    r[5..5 + len].copy_from_slice(&nvm[at - 0xd700..at - 0xd700 + len]);
+                }
+                (0xfe, 13) if p[2] == setter => {
+                    written = true;
+                    let at = if setter == 2 { 0x6c4 + 7 * 10 } else { 0x718 };
+                    nvm[at..at + 10].copy_from_slice(&p[4..14]);
+                    if fault == 2 {
+                        let sibling = if setter == 2 { 0x718 } else { 0x6c4 + 7 * 10 };
+                        nvm[sibling] ^= 1;
+                    }
+                    if fault == 0 {
+                        return Some(Err("injected SET timeout".into()));
+                    }
+                    r = *p;
+                    r[0] = 0;
+                }
+                (0xfe, 13) if written && p[2] == setter - 1 => {
+                    let at = if setter == 2 { 0x6c4 + 7 * 10 } else { 0x718 };
+                    r[1..11].copy_from_slice(&nvm[at..at + 10]);
+                    if fault == 1 {
+                        r[1] ^= 1;
+                    }
+                }
+                _ => return Some(Err(format!("unexpected request {p:02x?}"))),
+            }
+            Some(Ok(r))
+        });
+        let edit = || {
+            if setter == 2 {
+                hid.set_tap_dance(7, 4, 5, 6, 7, 200)
+            } else {
+                hid.set_key_override(
+                    0,
+                    crate::hid::KeyOverrideRecord {
+                        trigger: 4,
+                        replacement: 5,
+                        layers: 1,
+                        trigger_mods: 0,
+                        negative_mod_mask: 0,
+                        suppressed_mods: 0,
+                        options: 1,
+                    },
+                )
+            }
+        };
+        assert!(edit().is_err(), "setter={setter}, fault={fault}");
+        let requests = log.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|p| p[..3] == [0xfe, 13, setter])
+                .count(),
+            1
+        );
+        if fault == 0 {
+            assert_eq!(requests.last().unwrap()[..3], [0xfe, 13, setter]);
+        } else if fault == 1 {
+            assert_eq!(requests.last().unwrap()[..3], [0xfe, 13, setter - 1]);
+        }
+        assert!(hid.ak820_failure().is_some());
+        let count = requests.len();
+        assert!(edit().is_err());
+        assert_eq!(log.requests().len(), count, "latched write sent I/O");
+    }
+}
+
+#[test]
+fn beta7_macro_exact_capacity_and_overflow_before_io() {
+    let (hid, log) = HidDevice::test_scripted_settings_transport();
+    let mut uploaded = Vec::<u8>::new();
+    log.respond_by(move |p| {
+        let mut r = [0u8; 32];
+        match (p[0], p[1]) {
+            (0xfd, 1) => r = status(),
+            (0xfe, 5) => {
+                r.fill(0xff);
+                r[..6].copy_from_slice(&[1, 0, 0, 0, 0, 5]);
+            }
+            (0x0f, _) => {
+                let offset = u16::from_be_bytes([p[1], p[2]]) as usize;
+                if offset != uploaded.len() {
+                    return Some(Err("unexpected offset".into()));
+                }
+                uploaded.extend_from_slice(&p[4..4 + usize::from(p[3])]);
+                r = *p;
+            }
+            (0xfd, 0) if p[2..5] == [0xde, 0xf0, 3] => {
+                r[..5].copy_from_slice(&p[..5]);
+                r[6..8].copy_from_slice(&(uploaded.len() as u16).to_le_bytes());
+            }
+            (0x0e, _) => {
+                let offset = u16::from_be_bytes([p[1], p[2]]) as usize;
+                let len = usize::from(p[3]);
+                r[..4].copy_from_slice(&p[..4]);
+                r[4..4 + len].copy_from_slice(&uploaded[offset..offset + len]);
+            }
+            _ => return Some(Err(format!("unexpected request {p:02x?}"))),
+        }
+        Some(Ok(r))
+    });
+    let mut exact = vec![b'a'; 4096 - 16];
+    exact.extend([0; 16]);
+    let mut oversized = exact.clone();
+    oversized.push(0);
+    assert!(hid.set_macro_buffer(&oversized).is_err());
+    assert!(log.requests().is_empty());
+    hid.set_macro_buffer(&exact).unwrap();
+    let writes: Vec<_> = log
+        .requests()
+        .into_iter()
+        .filter(|p| p[0] == 0x0f)
+        .collect();
+    assert_eq!(
+        writes.iter().map(|p| usize::from(p[3])).sum::<usize>(),
+        4096
+    );
+    assert_eq!(writes.last().unwrap()[3], 8);
+    assert!(hid.ak820_editing_ready());
 }

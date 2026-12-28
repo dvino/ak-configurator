@@ -11,7 +11,7 @@ enum TapDanceSettingsRow {
     Timing,
 }
 
-fn tap_dance_settings_rows(guided_step: Option<usize>) -> Vec<TapDanceSettingsRow> {
+fn tap_dance_settings_rows(guided_step: Option<usize>, ak820: bool) -> Vec<TapDanceSettingsRow> {
     use TapDanceSettingsRow::*;
     match guided_step {
         Some(0) => vec![Slot],
@@ -19,6 +19,17 @@ fn tap_dance_settings_rows(guided_step: Option<usize>) -> Vec<TapDanceSettingsRo
         Some(5) => vec![Timing],
         Some(6) => vec![Name, Description],
         Some(_) => unreachable!("unknown Tap Dance guide step"),
+        None if ak820 => vec![
+            Slot,
+            Action(0),
+            Action(1),
+            Action(2),
+            Action(3),
+            Timing,
+            Group("action_sections.tap_dance_metadata"),
+            Name,
+            Description,
+        ],
         None => vec![
             Slot, Group("action_sections.tap_dance_metadata"), Name, Description,
             Group("action_sections.tap_dance_actions"),
@@ -113,6 +124,7 @@ impl KeycodePicker {
     }
 
     pub(crate) fn show_tap_dance_settings_view_read_only(&mut self, ui: &mut egui::Ui, guided_step: Option<usize>, read_only: bool) {
+        let read_only = read_only || self.pending_tap_dance.is_some();
         if self.tap_dance_entries.is_empty() {
             self.tap_dance_editor_open = None;
             crate::ui_style::modal_empty_state(
@@ -137,11 +149,9 @@ impl KeycodePicker {
         let scale = metrics.scale;
         let content_width = crate::ui_style::settings_page_list_width(ui);
         let row_content_width = metrics.settings_row_content_width_for(content_width);
-        let row_height = metrics.settings_keycap_row_height();
         let control_width = metrics.settings_control_width();
         let control_height = metrics.settings_control_height();
         let control_font_size = metrics.settings_control_font_size();
-        let keycap_size = metrics.settings_keycap_size();
         let language = self.language;
         let custom_pairs = self.custom_keycode_pairs();
         let original_entry = self.tap_dance_entries[n].clone();
@@ -151,14 +161,21 @@ impl KeycodePicker {
         let mut edited_name = original_name.clone();
         let mut edited_description = original_description.clone();
         let mut picked_slot = None;
-        let mut undo_applied = false;
+        let mut undo_applied = None;
+        let term_id = egui::Id::unique(("ak820_tap_dance_term", n));
+        let mut term_draft = false;
 
-        let rows = tap_dance_settings_rows(guided_step);
+        let rows = tap_dance_settings_rows(guided_step, self.ak820_profile);
         let single_control = guided_step.is_some() && rows.len() == 1;
         let action_gap = metrics.value(8.0);
         let actions = crate::app::FeatureEditorActionBar::new(ui, metrics);
         let mut action_size = actions.size(crate::ui_style::modal_action_button_size() * scale);
         action_size.x = action_size.x.min((row_content_width - action_gap).max(0.0) / 2.0);
+        let (keycap_size, row_height) = metrics.rule_keycap_geometry(
+            ui.available_height(),
+            actions.reserve(action_size),
+            self.ak820_profile && guided_step.is_none(),
+        );
 
         crate::ui_style::modal_content(
             ui,
@@ -328,12 +345,8 @@ impl KeycodePicker {
                                     ui, single_control, content_width, row_content_width, row_height,
                                     label, (!suppress_tooltips).then_some(tooltip), keycap_size,
                                     |ui| {
-                                        let response = crate::ui_style::modern_keycap_button(
-                                            ui,
-                                            &keycap_label,
-                                            true,
-                                        );
-                                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                                        let response = crate::ui_style::modern_keycap_button_sized(ui, &keycap_label, true, keycap_size);
+                                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !read_only, label));
                                         let response = response.on_hover_text(hover_text);
                                         if response.clicked() {
                                             self.open_tap_dance_field_picker(n, field_id);
@@ -353,29 +366,44 @@ impl KeycodePicker {
                                     ),
                                     egui::vec2(metrics.value(82.0), control_height),
                                     |ui| {
-                                        let mut value =
-                                            edited_entry.tapping_term.to_string();
-                                        if crate::ui_style::modern_text_field_sized(
-                                            ui,
-                                            ui.make_persistent_id((
-                                                "tap_dance_term",
-                                                n,
-                                            )),
-                                            &mut value,
+                                        let current = edited_entry.tapping_term.to_string();
+                                        let id = if self.ak820_profile {
+                                            term_id
+                                        } else {
+                                            ui.make_persistent_id(("tap_dance_term", n))
+                                        };
+                                        let mut value = if self.ak820_profile && !read_only {
+                                            ui.ctx().data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| current.clone())
+                                        } else {
+                                            current.clone()
+                                        };
+                                        let response = crate::ui_style::modern_text_field_sized(
+                                            ui, id, &mut value,
                                             egui::vec2(metrics.value(82.0), control_height),
-                                            "",
-                                            5,
-                                            egui::Align::Center,
-                                        )
-                                        .on_hover_text(crate::i18n::tr_catalog(
-                                            language,
-                                            "tap_dance_editor.tapping_term_is_in_milliseconds",
-                                        ))
-                                        .changed()
-                                        {
+                                            "", 5, egui::Align::Center,
+                                        ).on_hover_text(crate::i18n::tr_catalog(
+                                            language, "tap_dance_editor.tapping_term_is_in_milliseconds",
+                                        ));
+                                        if self.ak820_profile {
+                                            let focused = response.has_focus();
+                                            let commit = response.lost_focus()
+                                                || (focused && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                                            term_draft = !read_only && value != current && (focused || commit);
+                                            if term_draft && commit && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                if let Ok(parsed) = value.trim().parse::<u32>() {
+                                                    edited_entry.tapping_term = parsed.min(32767) as u16;
+                                                }
+                                            }
+                                            ui.ctx().data_mut(|d| {
+                                                if term_draft && focused && !commit {
+                                                    d.insert_temp(id, value);
+                                                } else {
+                                                    d.remove::<String>(id);
+                                                }
+                                            });
+                                        } else if response.changed() {
                                             if let Ok(parsed) = value.parse::<u16>() {
-                                                edited_entry.tapping_term =
-                                                    if self.ak820_profile { parsed.min(32767) } else { parsed.clamp(10, 3000) };
+                                                edited_entry.tapping_term = parsed.clamp(10, 3000);
                                             }
                                         }
                                     },
@@ -431,7 +459,11 @@ impl KeycodePicker {
                             language,
                             "tap_dance_editor.clear_all_actions_for_this_tap_dance",
                         ));
-                        if clear_response.clicked() && can_clear {
+                        if term_draft && clear_response.is_pointer_button_down_on() {
+                            edited_entry.tapping_term = original_entry.tapping_term;
+                            ui.ctx().data_mut(|d| d.remove::<String>(term_id));
+                        }
+                        if clear_response.clicked() && can_clear && !read_only {
                             edited_entry = TapDanceEntry {
                                 tapping_term: 200,
                                 ..Default::default()
@@ -443,24 +475,36 @@ impl KeycodePicker {
                             .tap_dance_undo_stack
                             .iter()
                             .rposition(|(slot, _, _)| *slot == n);
+                        let cancelling = self.ak820_profile
+                            && ui.ctx().data_mut(|d| {
+                                d.get_temp::<bool>(term_id.with("cancel"))
+                                    .unwrap_or_default()
+                            });
                         let undo_response = crate::ui_style::modern_button_with_font(
                             ui,
                             crate::i18n::tr_catalog(language, "alt_repeat_editor.undo"),
                             action_size,
                             actions.font_size(),
-                            undo_position.is_some() && !read_only,
+                            (undo_position.is_some() || term_draft || cancelling) && !read_only,
                         )
                         .on_hover_text(crate::i18n::tr_catalog(
                             language,
                             "tap_dance_editor.undo_last_tap_dance_change",
                         ));
-                        if undo_response.clicked() {
+                        let pressed = undo_response.is_pointer_button_down_on();
+                        if cancelling || (term_draft && (pressed || undo_response.clicked())) {
+                            edited_entry.tapping_term = original_entry.tapping_term;
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(term_id.with("cancel"), pressed);
+                                d.remove::<String>(term_id);
+                            });
+                        } else if undo_response.clicked() && !read_only {
                             if let Some(position) = undo_position {
                                 let (_, previous, previous_name) =
-                                    self.tap_dance_undo_stack.remove(position);
+                                    self.tap_dance_undo_stack[position].clone();
                                 edited_entry = previous;
                                 edited_name = previous_name;
-                                undo_applied = true;
+                                undo_applied = Some(position);
                             }
                         }
                     });
@@ -472,25 +516,7 @@ impl KeycodePicker {
             if let Some(slot) = picked_slot { self.tap_dance_editor_open = Some(slot); }
             return;
         }
-        let entry_changed = edited_entry != original_entry;
-        let name_changed = edited_name != original_name;
-        if entry_changed || name_changed {
-            if !undo_applied {
-                self.tap_dance_undo_stack
-                    .push((n, original_entry, original_name));
-                if self.tap_dance_undo_stack.len() > 64 {
-                    self.tap_dance_undo_stack.remove(0);
-                }
-            }
-        }
-        if entry_changed {
-            self.tap_dance_entries[n] = edited_entry;
-            self.tap_dance_dirty = true;
-        }
-        if name_changed {
-            self.tap_dance_names[n] = edited_name;
-            self.tap_dance_metadata_dirty = true;
-        }
+        self.edit_tap_dance_slot(n, edited_entry, edited_name, undo_applied);
         // Notes are independent local metadata. Clear and the existing action/name
         // undo history intentionally leave them alone.
         if edited_description != original_description {
@@ -576,7 +602,11 @@ impl KeycodePicker {
         custom_pairs: &[crate::keyboard::CustomKeycode],
     ) -> String {
         if value.is_no() {
-            return "None".to_string();
+            return if self.ak820_profile {
+                String::new()
+            } else {
+                "None".to_string()
+            };
         }
         crate::app::key_binding_label_with_macro_names(
             value,
@@ -588,11 +618,90 @@ impl KeycodePicker {
         )
     }
 
-    pub(super) fn push_tap_dance_undo(&mut self, n: usize) {
-        self.ensure_tap_dance_name_len(n);
-        if let Some(td) = self.tap_dance_entries.get(n).cloned() {
-            let name = self.tap_dance_names.get(n).cloned().unwrap_or_default();
-            self.tap_dance_undo_stack.push((n, td, name));
+    pub(crate) fn set_ak820_tap_dance_owner(&mut self, live: bool) {
+        if live || self.defer_tap_dance {
+            self.tap_dance_undo_stack.clear();
+        }
+        self.defer_tap_dance = live;
+        self.pending_tap_dance = None;
+    }
+
+    pub(crate) fn discard_tap_dance_edit(&mut self) {
+        self.pending_tap_dance = None;
+    }
+
+    pub(crate) fn confirm_tap_dance_edit(&mut self, slot: usize) {
+        if self
+            .pending_tap_dance
+            .as_ref()
+            .is_some_and(|change| change.slot == slot)
+        {
+            if let Some(change) = self.pending_tap_dance.take() {
+                self.commit_tap_dance(change);
+            }
+        }
+    }
+
+    // Clear and Undo also affect the local name. Keep the name and history
+    // intact until the live keyboard has acknowledged the matching row.
+    pub(crate) fn edit_tap_dance_slot(
+        &mut self,
+        slot: usize,
+        entry: TapDanceEntry,
+        name: String,
+        undo_position: Option<usize>,
+    ) {
+        if self.pending_tap_dance.is_some() || slot >= self.tap_dance_entries.len() {
+            return;
+        }
+        self.ensure_tap_dance_name_len(slot);
+        let previous = self.tap_dance_entries[slot].clone();
+        let changed = entry != previous;
+        if !changed && self.tap_dance_names[slot] == name && undo_position.is_none() {
+            return;
+        }
+        let change = TapDanceCommit {
+            slot,
+            previous,
+            name,
+            undo_position,
+        };
+        if changed {
+            self.tap_dance_entries[slot] = entry;
+            self.tap_dance_dirty = true;
+            if self.defer_tap_dance {
+                self.pending_tap_dance = Some(change);
+                return;
+            }
+        }
+        self.commit_tap_dance(change);
+    }
+
+    fn commit_tap_dance(&mut self, change: TapDanceCommit) {
+        let TapDanceCommit {
+            slot,
+            previous,
+            name,
+            undo_position,
+        } = change;
+        if let Some(position) = undo_position {
+            if self
+                .tap_dance_undo_stack
+                .get(position)
+                .is_some_and(|step| step.0 == slot)
+            {
+                self.tap_dance_undo_stack.remove(position);
+            }
+        } else {
+            self.tap_dance_undo_stack
+                .push((slot, previous, self.tap_dance_names[slot].clone()));
+            if self.tap_dance_undo_stack.len() > 64 {
+                self.tap_dance_undo_stack.remove(0);
+            }
+        }
+        if self.tap_dance_names[slot] != name {
+            self.tap_dance_names[slot] = name;
+            self.tap_dance_metadata_dirty = true;
         }
     }
 }
@@ -618,17 +727,101 @@ mod tests {
     #[test]
     fn tap_dance_guide_and_full_inventory_preserve_the_action_ids() {
         use TapDanceSettingsRow::*;
-        assert_eq!(tap_dance_settings_rows(Some(0)), [Slot]);
+        assert_eq!(tap_dance_settings_rows(Some(0), false), [Slot]);
         for field in 0..4 {
-            assert_eq!(tap_dance_settings_rows(Some(field + 1)), [Action(field as u8)]);
+            assert_eq!(
+                tap_dance_settings_rows(Some(field + 1), false),
+                [Action(field as u8)]
+            );
         }
-        assert_eq!(tap_dance_settings_rows(Some(5)), [Timing]);
-        assert_eq!(tap_dance_settings_rows(Some(6)), [Name, Description]);
-        assert_eq!(tap_dance_settings_rows(None), [
-            Slot, Group("action_sections.tap_dance_metadata"), Name, Description,
-            Group("action_sections.tap_dance_actions"), Action(0), Action(1), Action(2), Action(3),
-            Group("action_sections.tap_dance_timing"), Timing,
-        ]);
+        assert_eq!(tap_dance_settings_rows(Some(5), false), [Timing]);
+        assert_eq!(tap_dance_settings_rows(Some(6), false), [Name, Description]);
+        assert!(tap_dance_settings_rows(None, true).starts_with(&[Slot, Action(0), Action(1)]));
+        assert_eq!(
+            tap_dance_settings_rows(None, false),
+            [
+                Slot,
+                Group("action_sections.tap_dance_metadata"),
+                Name,
+                Description,
+                Group("action_sections.tap_dance_actions"),
+                Action(0),
+                Action(1),
+                Action(2),
+                Action(3),
+                Group("action_sections.tap_dance_timing"),
+                Timing,
+            ]
+        );
+    }
+
+    #[test]
+    fn beta7_tap_dance_term_commits_once_after_typing_or_pasting() {
+        let ctx = egui::Context::default();
+        let mut picker = KeycodePicker {
+            ak820_profile: true,
+            tap_dance_entries: vec![TapDanceEntry {
+                tapping_term: 200,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let frame = |picker: &mut KeycodePicker, events| {
+            crate::app::discard_texture_deltas(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| picker.show_tap_dance_settings_view_read_only(ui, None, false),
+            ))
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        assert!(picker.tap_dance_field_label(0.into(), &[]).is_empty());
+        let _ = frame(&mut picker, vec![]);
+        for (history, (digits, expected)) in [
+            (vec!["3", "2", "7", "6", "7"], 32767),
+            (vec!["0"], 0),
+            (vec!["99999"], 32767),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let previous = picker.tap_dance_entries[0].tapping_term;
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("ak820_tap_dance_term", 0usize))));
+            let _ = frame(
+                &mut picker,
+                vec![key(egui::Key::A, egui::Modifiers::COMMAND)],
+            );
+            for part in digits {
+                let input = if part.len() > 1 {
+                    egui::Event::Paste(part.into())
+                } else {
+                    egui::Event::Text(part.into())
+                };
+                let _ = frame(&mut picker, vec![input]);
+                assert_eq!(picker.tap_dance_entries[0].tapping_term, previous);
+                assert_eq!(picker.tap_dance_undo_stack.len(), history);
+                assert!(!picker.tap_dance_dirty);
+            }
+            let _ = frame(
+                &mut picker,
+                vec![key(egui::Key::Enter, egui::Modifiers::NONE)],
+            );
+            assert_eq!(picker.tap_dance_entries[0].tapping_term, expected);
+            assert_eq!(picker.tap_dance_undo_stack.len(), history + 1);
+            assert!(picker.tap_dance_dirty);
+            picker.tap_dance_dirty = false;
+        }
     }
 
     #[test]

@@ -238,14 +238,22 @@ impl EntropyApp {
 
     /// Shared ownership gate for shortcuts on pages behind app modals.
     pub(super) fn modal_or_popup_open(&self, ctx: &egui::Context) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.gnome_confirmation_open {
+            return true;
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        let import_pending = self.import_pending() || self.entlayout_losses_prompt.is_some()
+        let import_pending = self.helper_notice_open()
+            || super::ak820_report_ui::is_open(ctx)
+            || self.import_pending()
+            || self.entlayout_losses_prompt.is_some()
             || self.cross_keyboard_import.is_some();
         #[cfg(target_arch = "wasm32")]
         let import_pending = false;
         self.tour_state.active
             || self.application_categories_open
             || super::ak820_help_ui::is_open(ctx)
+            || super::ak820_key_tester::is_open(ctx)
             || self.application_picker_open
             || self.text_expander_rule_editor.is_some()
             || self.keycode_picker.has_open_modal()
@@ -336,6 +344,8 @@ impl EntropyApp {
         let hid_write_task_active = false;
 
         if self.combo_term_dirty
+            && !self.ak820_demo
+            && !self.keycode_picker.ak820_profile
             && !self.keycode_picker.is_open()
             && !active_hid_is_bluetooth
             && !hid_write_task_active
@@ -390,7 +400,9 @@ impl EntropyApp {
         }
 
         // Write tap dance to device if changed
-        if !self.is_vial_locked()
+        if !self.ak820_demo
+            && !self.keycode_picker.ak820_profile
+            && !self.is_vial_locked()
             && !self.vial_unlock_polling
             && should_write_dynamic_entries(
                 self.keycode_picker.tap_dance_dirty,
@@ -411,7 +423,34 @@ impl EntropyApp {
             } else if entries_to_write.is_empty() {
                 // Names are local metadata; no device round-trip is needed.
             } else if let Some(hid) = &self.hid_device {
+                // Validate this entire pending batch before any entry can be
+                // written or marked synced. Rynk keeps its own write policy.
+                let preflight = (|| -> anyhow::Result<()> {
+                    if let Some(vial) = hid.as_vial() {
+                        for &i in &entries_to_write {
+                            let td = &self.keycode_picker.tap_dance_entries[i];
+                            for binding in [td.on_tap, td.on_hold, td.on_double_tap, td.on_tap_hold]
+                            {
+                                if binding.is_vial_native() {
+                                    vial.preflight_vial_dynamic(binding, true)?;
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = preflight {
+                    self.status_msg = crate::i18n::tr_catalog_format(
+                        self.app_settings.language,
+                        "status_messages.tap_dance_write_error",
+                        &[("error", &e.to_string())],
+                    );
+                    td_save_ok = false;
+                }
                 for i in entries_to_write {
+                    if !td_save_ok {
+                        break;
+                    }
                     let Some(td) = self.keycode_picker.tap_dance_entries.get(i).cloned() else {
                         continue;
                     };
@@ -465,8 +504,7 @@ impl EntropyApp {
             }
         }
 
-        // Start background combo I/O after synchronous dynamic-entry writes have finished
-        // using the shared HID handle for this frame.
+        // AK820 serializes all four tables on the verified background owner.
         #[cfg(not(target_arch = "wasm32"))]
         self.maybe_start_combo_write(ctx);
     }
@@ -2667,6 +2705,11 @@ impl eframe::App for EntropyApp {
         // Logic-only egui passes retain old painted input time. Preserve the
         // actual native ROOT timestamp in that same adjusted epoch instead.
         if raw_input.viewport_id == egui::ViewportId::ROOT {
+            if self.main_window_hidden_to_tray() || ctx.input(|i| i.viewport().close_requested()) {
+                super::ak820_key_tester::close(ctx);
+            } else {
+                super::ak820_key_tester::capture_raw(ctx, raw_input);
+            }
             ctx.data_mut(|data| {
                 let id = egui::Id::new("entropy.native_background_time");
                 if let Some(time) = raw_input.time {
@@ -2745,6 +2788,7 @@ impl eframe::App for EntropyApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
+        super::ak820_key_tester::capture_input(ctx);
         self.apply_ui_scale(ctx);
         self.handle_ui_scale_shortcuts(ctx);
         self.remember_main_window_size(ctx);
@@ -3279,186 +3323,14 @@ impl eframe::App for EntropyApp {
             self.alt_repeat_pick_target = None;
         }
 
+        #[cfg(target_os = "linux")]
+        if self.gnome_confirmation_open {
+            self.show_gnome_confirmation(ctx);
+        }
         self.maybe_start_onboarding_tour(ctx);
         self.draw_onboarding_tour(ctx);
 
-        let active_hid_is_bluetooth = self
-            .hid_device
-            .as_ref()
-            .map(|hid| hid.is_bluetooth_transport())
-            .unwrap_or(false);
-
-        self.flush_pending_key_override_writes();
-
-        #[cfg(not(target_arch = "wasm32"))]
-        self.maybe_start_macro_write(ctx);
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let hid_write_task_active = self.hid_write_task_active();
-        #[cfg(target_arch = "wasm32")]
-        let hid_write_task_active = false;
-
-        if self.combo_term_dirty
-            && !self.keycode_picker.is_open()
-            && !active_hid_is_bluetooth
-            && !hid_write_task_active
-        {
-            let mut term_save_ok = false;
-            if let (Some(hid), Some(value)) = (&self.hid_device, self.combo_term) {
-                match hid.set_qmk_setting_u16(2, value) {
-                    Ok(()) => term_save_ok = true,
-                    Err(e) => {
-                        self.status_msg = crate::i18n::tr_catalog_format(
-                            self.app_settings.language,
-                            "status_messages.combo_timeout_write_error",
-                            &[("error", &e.to_string())],
-                        );
-                    }
-                }
-            }
-            if term_save_ok {
-                self.combo_term_dirty = false;
-                self.status_msg = crate::i18n::tr_catalog(
-                    self.app_settings.language,
-                    "status_messages.combo_timeout_saved",
-                )
-                .into();
-            }
-        }
-
-        if self.combo_names_dirty {
-            save_combo_names(&self.combo_names, &self.current_device_name);
-            self.combo_names_dirty = false;
-        }
-
-        if self.keycode_picker.macro_metadata_dirty && !self.current_device_name.is_empty() {
-            save_macro_metadata(
-                &self.keycode_picker.macro_names,
-                &self.keycode_picker.macro_descriptions,
-                &self.current_device_name,
-            );
-            self.keycode_picker.macro_metadata_dirty = false;
-        }
-
-        self.flush_tap_dance_metadata();
-
-        if self.combo_colors_dirty {
-            save_combo_colors(&self.combo_colors, &self.current_device_name);
-            self.combo_colors_dirty = false;
-        }
-
-        if !hid_write_task_active {
-            self.flush_due_qmk_setting_writes();
-            self.flush_due_tap_hold_numeric_writes();
-        }
-
-        // Write tap dance to device if changed
-        if !self.is_vial_locked()
-            && !self.vial_unlock_polling
-            && should_write_dynamic_entries(
-                self.keycode_picker.tap_dance_dirty,
-                self.keycode_picker.is_open(),
-                active_hid_is_bluetooth,
-                hid_write_task_active,
-            )
-        {
-            let entries_to_write = tap_dance_entries_to_write(
-                &self.keycode_picker.tap_dance_entries,
-                &self.keycode_picker.tap_dance_synced_entries,
-            );
-            let admission = self.check_tap_dance_action_assignments();
-            let mut td_save_ok = true;
-            if let Err(reason) = admission {
-                self.status_msg = reason;
-                td_save_ok = false;
-            } else if entries_to_write.is_empty() {
-                // Names are local metadata; no device round-trip is needed.
-            } else if let Some(hid) = &self.hid_device {
-                // Validate this entire pending batch before any entry can be
-                // written or marked synced. Rynk keeps its own write policy.
-                let preflight = (|| -> anyhow::Result<()> {
-                    if let Some(vial) = hid.as_vial() {
-                        for &i in &entries_to_write {
-                            let td = &self.keycode_picker.tap_dance_entries[i];
-                            for binding in [td.on_tap, td.on_hold, td.on_double_tap, td.on_tap_hold]
-                            {
-                                if binding.is_vial_native() {
-                                    vial.preflight_vial_dynamic(binding, true)?;
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = preflight {
-                    self.status_msg = crate::i18n::tr_catalog_format(
-                        self.app_settings.language,
-                        "status_messages.tap_dance_write_error",
-                        &[("error", &e.to_string())],
-                    );
-                    td_save_ok = false;
-                }
-                for i in entries_to_write {
-                    if !td_save_ok {
-                        break;
-                    }
-                    let Some(td) = self.keycode_picker.tap_dance_entries.get(i).cloned() else {
-                        continue;
-                    };
-                    match hid.set_tap_dance_bindings(
-                        i as u8,
-                        [td.on_tap, td.on_hold, td.on_double_tap, td.on_tap_hold],
-                        td.tapping_term,
-                    ) {
-                        Ok(()) => {
-                            if self.keycode_picker.tap_dance_synced_entries.len() <= i {
-                                self.keycode_picker
-                                    .tap_dance_synced_entries
-                                    .resize(i + 1, Default::default());
-                            }
-                            self.keycode_picker.tap_dance_synced_entries[i] = td;
-                        }
-                        Err(e) => {
-                            self.status_msg = crate::i18n::tr_catalog_format(
-                                self.app_settings.language,
-                                "status_messages.tap_dance_write_error",
-                                &[("error", &e.to_string())],
-                            );
-                            td_save_ok = false;
-                            break;
-                        }
-                    }
-                }
-            } else {
-                self.status_msg = crate::i18n::tr_catalog_format(
-                    self.app_settings.language,
-                    "status_messages.tap_dance_write_error",
-                    &[(
-                        "error",
-                        crate::i18n::tr_catalog(
-                            self.app_settings.language,
-                            "status_messages.device_unavailable",
-                        ),
-                    )],
-                );
-                td_save_ok = false;
-            }
-            // Consume this attempt. Failed device entries remain different from the
-            // synced snapshot and retry after the next edit or picker close.
-            self.keycode_picker.tap_dance_dirty = false;
-            if td_save_ok && (self.status_msg.is_empty() || self.status_msg.starts_with("✓")) {
-                self.status_msg = crate::i18n::tr_catalog(
-                    self.app_settings.language,
-                    "status_messages.tap_dance_saved",
-                )
-                .into();
-            }
-        }
-
-        // Start background combo I/O after synchronous dynamic-entry writes have finished
-        // using the shared HID handle for this frame.
-        #[cfg(not(target_arch = "wasm32"))]
-        self.maybe_start_combo_write(ctx);
+        self.write_pending_dynamic_entries(ctx);
 
         if self.main_menu_tab != MainMenuTab::Keyboard
             || self.layout.is_none()
@@ -3505,6 +3377,11 @@ impl eframe::App for EntropyApp {
 
         // Help may be opened from another utility in this frame. Render it last
         // so its topic is immediately available above the originating window.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.show_helper_notice(ctx);
+        super::ak820_key_tester::show(ctx, self.app_settings.language);
+        #[cfg(not(target_arch = "wasm32"))]
+        super::ak820_report_ui::show(self, root_ui);
         super::ak820_help_ui::show(ctx, self.app_settings.language);
         self.pause_typing_trainer_if_inactive(std::time::Instant::now());
     }
@@ -3737,6 +3614,53 @@ mod ak820_navigation_tests {
         assert!(!crate::background_helper_requested());
         assert!(!harness.state().close_to_tray_prompt_open);
         assert!(harness.state().hid_device.is_none());
+    }
+
+    #[test]
+    fn demo_tester_reachable_and_consumes_shortcuts_without_a_device() {
+        let _config = ScopedTempConfig::new();
+        for (language, menu, title) in [
+            (crate::i18n::Language::English, "Config", "Key tester"),
+            (
+                crate::i18n::Language::Russian,
+                "Настройки",
+                "Проверка клавиш",
+            ),
+        ] {
+            let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            let mut app = EntropyApp::new_ak820_demo(&cc);
+            app.app_settings.language = language;
+            let mut harness = Harness::builder()
+                .with_context_setup(crate::install_editor_fonts)
+                .with_size(egui::vec2(800.0, 500.0))
+                .build_ui_state(
+                    |ui, app: &mut EntropyApp| {
+                        eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+                    },
+                    app,
+                );
+            harness.run();
+            harness.get_by_label(menu).hover();
+            harness.run();
+            harness.get_by_label(title).click();
+            harness.run_steps(4);
+            harness.get_by_label(title);
+            harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Q);
+            harness.run_steps(3);
+            assert!(!harness.state().force_close_requested);
+            harness.key_press(egui::Key::F1);
+            harness.run_steps(3);
+            let last = if language == crate::i18n::Language::Russian {
+                "Последняя клавиша: F1"
+            } else {
+                "Last key: F1"
+            };
+            harness.get_by_label(last);
+            harness.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+            harness.run_steps(3);
+            assert!(harness.query_by_label(title).is_none());
+            assert!(harness.state().hid_device.is_none());
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::ak820_storage as storage;
 
 #[cfg(feature = "mcp")]
 #[path = "ak820_connection/snapshot.rs"]
@@ -10,8 +11,44 @@ const EXPECTED_COLS: usize = 8;
 const EXPECTED_KEYS: usize = 83;
 const EXPECTED_ENCODERS: usize = 1;
 const EXPECTED_MACROS: u8 = 16;
-const EXPECTED_MACRO_BYTES: u16 = 8192;
+const EXPECTED_MACRO_BYTES: u16 = storage::MACRO_BYTES as u16;
 const EXPECTED_COMBOS: u8 = 8;
+
+pub(super) fn apply_tap_hold(settings: &mut TapHoldSettingsState, id: u16, value: u16) {
+    match id {
+        7 => settings.tapping_term = value,
+        18 => settings.tap_code_delay = value,
+        19 => settings.tap_hold_caps_delay = value,
+        20 => settings.tapping_toggle = value,
+        22 => settings.permissive_hold = value != 0,
+        23 => settings.hold_on_other_key_press = value != 0,
+        24 => settings.retro_tapping = value != 0,
+        25 => settings.quick_tap_term = value,
+        26 => settings.chordal_hold = value != 0,
+        27 => settings.flow_tap = value,
+        _ => return,
+    }
+    settings.supported = true;
+    settings.set_qsid_supported(id);
+    settings.set_qsid_loaded(id);
+}
+
+pub(super) fn apply_mouse(settings: &mut MouseKeysSettingsState, id: u16, value: u16) {
+    match id {
+        9 => settings.delay = value,
+        10 => settings.interval = value,
+        11 => settings.move_delta = value,
+        12 => settings.max_speed = value,
+        13 => settings.time_to_max = value,
+        14 => settings.wheel_delay = value,
+        15 => settings.wheel_interval = value,
+        16 => settings.wheel_max_speed = value,
+        17 => settings.wheel_time_to_max = value,
+        _ => return,
+    }
+    settings.supported = true;
+    settings.loaded_qsids.mark(id);
+}
 
 fn validate_ak820_layout(layout: &KeyboardLayout) -> Result<(), String> {
     if (layout.rows, layout.cols, layout.keys.len())
@@ -81,8 +118,8 @@ pub(super) fn load_verified_ak820(
     let image = dev_conn
         .ak820_image()
         .ok_or("AK820 image has not been verified")?;
-    if image != crate::ak820::ImageContract::Beta6 {
-        return Err("Unsupported AK820 build. Connect the matching beta.6 keyboard.".into());
+    if image != crate::ak820::ImageContract::Beta7 {
+        return Err("Unsupported AK820 build. Connect the matching beta.7 keyboard.".into());
     }
     progress("Reading AK820 protocol identity…")?;
     let via_protocol = dev_conn
@@ -275,7 +312,7 @@ pub(super) fn load_verified_ak820(
         last_enabled_effect: if effect == 0 { 2 } else { effect },
     };
     let saved_header = dev_conn
-        .ak820_read_rom(0xC700, 40)
+        .ak820_read_rom(storage::START, 40)
         .map_err(|e| format!("AK820 saved settings read failed: {e:#}"))?;
     if saved_header[..2] != [0xE6, 0xFE]
         || saved_header[37..40] != image.schema().to_le_bytes()[..3]
@@ -292,6 +329,9 @@ pub(super) fn load_verified_ak820(
 
     let mut tap_dance_entries = Vec::new();
     let mut key_override_entries = Vec::new();
+    let mut alt_repeat_entries = Vec::new();
+    let mut mouse_keys_settings = MouseKeysSettingsState::default();
+    let mut magic_settings = MagicSettingsState::default();
     let mut combo_term = Some(40);
     let mut auto_shift_timeout = None;
     let mut auto_shift_options = AutoShiftOptionsState::default();
@@ -304,10 +344,10 @@ pub(super) fn load_verified_ak820(
     if image.profile().is_some() {
         progress("Reading and reconciling AK820 module storage…")?;
         let nvm = dev_conn
-            .ak820_read_rom(0xC700, 0x2800)
+            .ak820_read_rom(storage::START, storage::SIZE)
             .map_err(|e| format!("Complete NVM read failed: {e:#}"))?;
         let storage = crate::ak820_settings_model::validate_nvm_structure(&nvm, image.schema())?;
-        let qs = crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])?;
+        let qs = storage::KeyboardSettings::from_nvm(&nvm)?;
         let metadata = storage.validate_macros(&nvm)?;
         if nvm[..40] != saved_header
             || nvm[0x40..0x640]
@@ -346,8 +386,8 @@ pub(super) fn load_verified_ak820(
             let keys = [
                 u16::from_le_bytes([raw[0], raw[1]]),
                 u16::from_le_bytes([raw[2], raw[3]]),
-                0,
-                0,
+                u16::from_le_bytes([raw[4], raw[5]]),
+                u16::from_le_bytes([raw[6], raw[7]]),
             ];
             let output = u16::from_le_bytes([raw[8], raw[9]]);
             if combo != &ComboEntry::from_vial(keys, output, None) {
@@ -355,14 +395,14 @@ pub(super) fn load_verified_ak820(
             }
         }
         ak820_key_behavior = Some(qs.clone());
-        let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(&nvm)?;
-        let tap_dance_extensions = extensions.tap_dance;
-        let key_override_extensions = extensions.key_overrides;
-        let query = dev_conn
-            .usb_send(&[0xfe, 9, 0, 0])
-            .map_err(|e| format!("QMK Settings query failed: {e:#}"))?;
-        if !image.matches_settings_query(&query) {
-            return Err("AK820 QMK Settings IDs differ from the image contract".into());
+        let extensions = storage::Entries::decode_nvm(&nvm)?;
+        for (request, expected) in image.settings_pages() {
+            let query = dev_conn
+                .usb_send(&request)
+                .map_err(|e| format!("QMK Settings query failed: {e:#}"))?;
+            if query != expected {
+                return Err("AK820 QMK Settings IDs differ from the image contract".into());
+            }
         }
         // Keep private IDs out of Entropy's generic tap-hold controls.
         supported_qmk_settings = image
@@ -373,15 +413,16 @@ pub(super) fn load_verified_ak820(
             .clone();
         for &id in image.qsid_ids() {
             let request = image.setting_get(id).ok_or("Unknown AK820 setting")?;
+            let label = crate::ak820_storage::storage_key(id);
             let reply = dev_conn
                 .usb_send(&request)
-                .map_err(|e| format!("QSID {id} read failed: {e:#}"))?;
+                .map_err(|e| format!("QSID {label} read failed: {e:#}"))?;
             let actual = image
                 .setting_value(id, &reply)
-                .ok_or_else(|| format!("QSID {id} reply does not match the image contract"))?;
+                .ok_or_else(|| format!("QSID {label} reply does not match the image contract"))?;
             if qs.get(id)? != actual {
                 return Err(format!(
-                    "AK820 QSID {id} getter differs from stored settings"
+                    "AK820 QSID {label} getter differs from stored settings"
                 ));
             }
             match id {
@@ -397,29 +438,37 @@ pub(super) fn load_verified_ak820(
                     auto_shift_options.loaded = true;
                 }
                 4 => auto_shift_timeout = Some(actual),
-                6 => {
-                    one_shot_settings.timeout = actual;
+                5 | 6 => {
+                    if id == 5 {
+                        one_shot_settings.tap_toggle = actual as u8;
+                    } else {
+                        one_shot_settings.timeout = actual;
+                    }
                     one_shot_settings.supported = true;
                     one_shot_settings.set_qsid_supported(id);
                 }
-                7 => tap_hold_settings.tapping_term = actual,
-                18 => tap_hold_settings.tap_code_delay = actual,
-                19 => tap_hold_settings.tap_hold_caps_delay = actual,
-                22 => caps_word_ruleset = Some(actual as u8),
-                23 => {} // Leader delay stays in the AK820 key behavior record.
+                7 | 18..=20 | 22..=27 => apply_tap_hold(&mut tap_hold_settings, id, actual),
+                9..=17 => apply_mouse(&mut mouse_keys_settings, id, actual),
+                21 => {
+                    magic_settings = MagicSettingsState {
+                        bits: actual,
+                        supported: true,
+                    }
+                }
+                storage::CAPS_WORD_LANGUAGE => caps_word_ruleset = Some(actual as u8),
+                storage::LEADER_TIMEOUT
+                | storage::ONE_SHOT_ENABLED
+                | storage::DEFAULT_LAYER_MASK => {}
                 _ => return Err("Unknown AK820 QSID".into()),
-            }
-            if matches!(id, 7 | 18 | 19) {
-                tap_hold_settings.supported = true;
-                tap_hold_settings.set_qsid_supported(id);
-                tap_hold_settings.set_qsid_loaded(id);
             }
         }
         for index in 0..dynamic.0 {
             let actual = dev_conn
                 .get_tap_dance(index)
                 .map_err(|e| format!("Tap Dance {index}: {e:#}"))?;
-            let row = tap_dance_extensions[index as usize];
+            let row = crate::ak820_typed_storage::TapDance::decode_current(
+                &extensions.tap_dance[index as usize],
+            )?;
             if actual
                 != (
                     row.outputs[0],
@@ -443,7 +492,9 @@ pub(super) fn load_verified_ak820(
             let actual = dev_conn
                 .get_key_override(index)
                 .map_err(|e| format!("Key Override {index}: {e:#}"))?;
-            let row = key_override_extensions[index as usize];
+            let row = crate::ak820_typed_storage::KeyOverride::decode_current(
+                &extensions.key_overrides[index as usize],
+            )?;
             if actual
                 != (
                     row.trigger,
@@ -470,8 +521,28 @@ pub(super) fn load_verified_ak820(
                 options: KeyOverrideOptionsState::from_bits(row.options),
             });
         }
+        for index in 0..dynamic.3 {
+            let (keycode, alt_keycode, allowed_mods, options) = dev_conn
+                .get_alt_repeat_key(index)
+                .map_err(|e| format!("Alternate Repeat {index}: {e:#}"))?;
+            let row = extensions.alt_repeat_keys[index as usize];
+            if row[..2] != keycode.to_le_bytes()
+                || row[2..4] != alt_keycode.to_le_bytes()
+                || row[4..] != [allowed_mods, options]
+            {
+                return Err(format!(
+                    "AK820 Alternate Repeat {index} getter differs from NVM"
+                ));
+            }
+            alt_repeat_entries.push(AltRepeatKeyEntry {
+                keycode,
+                alt_keycode,
+                allowed_mods,
+                options: AltRepeatKeyOptionsState::from_bits(options),
+            });
+        }
         if dev_conn
-            .ak820_read_rom(0xC700, 0x2800)
+            .ak820_read_rom(storage::START, storage::SIZE)
             .map_err(|e| format!("NVM stability read failed: {e:#}"))?
             != nvm
         {
@@ -522,10 +593,10 @@ pub(super) fn load_verified_ak820(
         tap_dance_entries: tap_dance_entries.len(),
         combo_entries: combo_entries.len(),
         key_override_entries: key_override_entries.len(),
-        alt_repeat_entries: 0,
+        alt_repeat_entries: alt_repeat_entries.len(),
         caps_word: true,
         caps_word_ruleset,
-        layer_lock: false,
+        layer_lock: true,
         qmk_settings: !supported_qmk_settings.is_empty(),
         rynk: None,
     };
@@ -556,12 +627,12 @@ pub(super) fn load_verified_ak820(
         combo_term,
         auto_shift_options,
         auto_shift_timeout,
-        mouse_keys_settings: Default::default(),
+        mouse_keys_settings,
         touchpad_settings: Default::default(),
         bluetooth_settings: Default::default(),
         module_settings: Default::default(),
         tap_hold_settings,
-        magic_settings: Default::default(),
+        magic_settings,
         one_shot_settings,
         grave_escape_settings,
         layer_led_settings: Default::default(),
@@ -569,14 +640,14 @@ pub(super) fn load_verified_ak820(
         display_settings: Default::default(),
         layout_options_value: None,
         key_override_entries,
-        alt_repeat_entries: Vec::new(),
+        alt_repeat_entries,
         vial_features: VialFeatureSupport {
             action_firmware: crate::action_support::FirmwareFamily::Qmk,
             action_evidence: Default::default(),
             universal_macros: false,
             caps_word: true,
-            layer_lock: false,
-            persistent_default_layer: false,
+            layer_lock: true,
+            persistent_default_layer: true,
             repeat_key: true,
             alt_repeat_key: true,
         },

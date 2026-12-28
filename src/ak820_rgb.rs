@@ -2,7 +2,7 @@
 //!
 //! The 82 physical LED slot addresses below are copied from
 //! `ak820-firmware/qmk-8051-ak820/keyboards/ajazz/ak820/config.h`,
-//! `AK820_RGB_SLOT_MAP`, checked against v0.6.0-beta.6 main. The encoder press key
+//! `AK820_RGB_SLOT_MAP`, checked against v0.6.0-beta.7 main. The encoder press key
 //! intentionally has no LED. Values remain an application-local preview until
 //! explicitly applied. Exact Direct v1 palette readback is separate from local
 //! RGB presets and durable settings; the RAM palette has no EEPROM persistence.
@@ -13,7 +13,7 @@ pub(crate) mod direct;
 
 pub(crate) const LED_COUNT: usize = 82;
 pub(crate) const RGB_MAX_BRIGHTNESS: u8 = 160;
-pub(crate) const MAPPING_ID: &str = "ak820-beta6-slot-map-v1";
+pub(crate) const MAPPING_ID: &str = "ak820-beta7-slot-map-v1";
 const MAX_PRESET_BYTES: usize = 16 * 1024;
 pub(crate) const SLOT_MAP: [u8; LED_COUNT] = [
     0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 114, 1, 9, 17, 25, 33, 41, 49, 57, 65, 73,

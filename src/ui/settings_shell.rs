@@ -70,6 +70,16 @@ impl EntropyApp {
 
         let combo_keycap_hovered = match self.settings_tab {
             #[cfg(not(target_arch = "wasm32"))]
+            SettingsTab::Magic
+            | SettingsTab::MouseKeys
+            | SettingsTab::TapHold
+            | SettingsTab::AutoShift
+                if self.keycode_picker.ak820_profile =>
+            {
+                super::ak820_offline_extensions::show_page(self, ui, content_rect);
+                false
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             SettingsTab::KeyBehavior => {
                 super::ak820_offline_extensions::show_page(self, ui, content_rect);
                 false

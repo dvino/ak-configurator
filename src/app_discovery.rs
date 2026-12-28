@@ -1,7 +1,9 @@
 use crate::application_layouts::DetectedApplication;
 #[cfg(target_os = "linux")]
+mod kwin_windows;
+#[cfg(target_os = "linux")]
 use std::process::Command;
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -13,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LinuxForegroundBackend {
+pub(crate) enum LinuxForegroundBackend {
     X11,
     GnomeWayland,
     KdeWayland,
@@ -85,6 +87,8 @@ struct ApplicationScan {
     available: Vec<DetectedApplication>,
     #[cfg(target_os = "linux")]
     gnome_exclusion_keys: Option<Vec<String>>,
+    #[cfg(target_os = "linux")]
+    scan_error: Option<&'static str>,
     #[cfg(target_os = "macos")]
     text_expander_names: Vec<String>,
 }
@@ -108,7 +112,8 @@ static FOREGROUND_MONITOR_STARTED: OnceLock<()> = OnceLock::new();
 
 // Subscriptions follow the native runtime, not whichever application has focus.
 // Wake only the UI; profile publication still runs through the normal owner gates.
-static FOREGROUND_REPAINTS: Mutex<Vec<(std::sync::Weak<()>, egui::Context)>> = Mutex::new(Vec::new());
+static FOREGROUND_REPAINTS: Mutex<Vec<(std::sync::Weak<()>, egui::Context)>> =
+    Mutex::new(Vec::new());
 pub(crate) struct ForegroundRepaintSubscription {
     keepalive: std::sync::Arc<()>,
 }
@@ -122,19 +127,25 @@ impl Drop for ForegroundRepaintSubscription {
 }
 pub(crate) fn subscribe_foreground_repaint(ctx: &egui::Context) -> ForegroundRepaintSubscription {
     let keepalive = std::sync::Arc::new(());
-    FOREGROUND_REPAINTS.lock().unwrap_or_else(|e| e.into_inner())
+    FOREGROUND_REPAINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .push((std::sync::Arc::downgrade(&keepalive), ctx.clone()));
     ForegroundRepaintSubscription { keepalive }
 }
 fn wake_foreground_runtime() {
     let contexts: Vec<_> = {
-        let mut listeners = FOREGROUND_REPAINTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut listeners = FOREGROUND_REPAINTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         listeners.retain(|(token, _)| token.strong_count() != 0);
         listeners.iter().map(|(_, ctx)| ctx.clone()).collect()
     };
     // An egui callback may synchronously consume discovery or drop a subscription.
     // Never call it while holding either publication or listener locks.
-    for ctx in contexts { ctx.request_repaint_of(egui::ViewportId::ROOT); }
+    for ctx in contexts {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -209,10 +220,14 @@ pub(crate) fn with_macos_foreground_lock_for_test(action: impl FnOnce()) {
 /// installed applications or expose the title to a lighting source.
 pub(crate) fn lighting_foreground() -> Option<DetectedApplication> {
     #[cfg(test)]
-    let status=TEST_DISCOVERY_SNAPSHOT.with(|slot|slot.borrow().as_ref().map(|s|s.foreground_status.clone())).unwrap_or_else(foreground_monitor_snapshot);
+    let status = TEST_DISCOVERY_SNAPSHOT
+        .with(|slot| slot.borrow().as_ref().map(|s| s.foreground_status.clone()))
+        .unwrap_or_else(foreground_monitor_snapshot);
     #[cfg(not(test))]
-    let status=foreground_monitor_snapshot();
-    let ForegroundState::Focused(mut app) = status.state else {return None;};
+    let status = foreground_monitor_snapshot();
+    let ForegroundState::Focused(mut app) = status.state else {
+        return None;
+    };
     app.window_title.clear();
     Some(app)
 }
@@ -253,18 +268,20 @@ fn foreground_monitor_snapshot() -> ForegroundStatus {
         })
 }
 
-fn publish_foreground_status(state: &'static Mutex<ForegroundStatus>, current: ForegroundStatus) {
+fn publish_foreground_status(state: &Mutex<ForegroundStatus>, current: ForegroundStatus) {
     let Ok(mut status) = state.lock() else {
         return;
     };
     if *status == current {
         return;
     }
-    log::info!(
-        "Application layouts: foreground backend={} state={:?}",
-        current.backend,
-        current.state
-    );
+    // Window titles and application identities do not belong in diagnostics.
+    if status.backend != current.backend {
+        log::info!(
+            "Application layouts: foreground backend={}",
+            current.backend
+        );
+    }
     *status = current;
     drop(status);
     wake_foreground_runtime();
@@ -278,8 +295,11 @@ pub(crate) fn test_publish_foreground_status(current: ForegroundStatus) {
 
 #[cfg(test)]
 pub(crate) fn test_foreground_status_snapshot() -> ForegroundStatus {
-    FOREGROUND_MONITOR.get_or_init(|| Mutex::new(ForegroundStatus::default()))
-        .lock().unwrap().clone()
+    FOREGROUND_MONITOR
+        .get_or_init(|| Mutex::new(ForegroundStatus::default()))
+        .lock()
+        .unwrap()
+        .clone()
 }
 
 #[cfg(test)]
@@ -291,10 +311,18 @@ mod foreground_repaint_tests {
         send_sync::<ForegroundRepaintSubscription>();
         let subscription = subscribe_foreground_repaint(&egui::Context::default());
         let identity = std::sync::Arc::downgrade(&subscription.keepalive);
-        assert!(FOREGROUND_REPAINTS.lock().unwrap().iter().any(|(token, _)| token.ptr_eq(&identity)));
+        assert!(FOREGROUND_REPAINTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(token, _)| token.ptr_eq(&identity)));
         drop(subscription);
         assert!(identity.upgrade().is_none());
-        assert!(!FOREGROUND_REPAINTS.lock().unwrap().iter().any(|(token, _)| token.ptr_eq(&identity)));
+        assert!(!FOREGROUND_REPAINTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(token, _)| token.ptr_eq(&identity)));
     }
 }
 
@@ -373,10 +401,15 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(crate) fn with_test_application_discovery<R>(snapshot: ApplicationDiscoverySnapshot, run: impl FnOnce() -> R) -> R {
+pub(crate) fn with_test_application_discovery<R>(
+    snapshot: ApplicationDiscoverySnapshot,
+    run: impl FnOnce() -> R,
+) -> R {
     struct Restore(Option<ApplicationDiscoverySnapshot>);
     impl Drop for Restore {
-        fn drop(&mut self) { TEST_DISCOVERY_SNAPSHOT.with(|slot| *slot.borrow_mut() = self.0.take()); }
+        fn drop(&mut self) {
+            TEST_DISCOVERY_SNAPSHOT.with(|slot| *slot.borrow_mut() = self.0.take());
+        }
     }
     let _restore = Restore(TEST_DISCOVERY_SNAPSHOT.with(|slot| slot.replace(Some(snapshot))));
     run()
@@ -495,25 +528,15 @@ pub(crate) fn running_application_choices(
         }
         let mut application = application.clone();
         application.window_title.clear();
-        if let Some(existing) = choices.iter_mut().find(|existing| {
-            crate::application_layouts::application_identities_match(
-                std::iter::once(existing.executable.as_str())
-                    .chain(existing.identities.iter().map(String::as_str)),
-                std::iter::once(application.executable.as_str())
-                    .chain(application.identities.iter().map(String::as_str)),
-            )
-        }) {
+        if let Some(existing) = choices
+            .iter_mut()
+            .find(|existing| strict_application_identity(existing, &application))
+        {
             if existing.display_name.trim().is_empty()
                 || existing.display_name == existing.executable
             {
                 existing.display_name = application.display_name;
             }
-            existing.identities = crate::application_layouts::normalized_identity_values(
-                std::iter::once(existing.executable.as_str())
-                    .chain(existing.identities.iter().map(String::as_str))
-                    .chain(std::iter::once(application.executable.as_str()))
-                    .chain(application.identities.iter().map(String::as_str)),
-            );
         } else {
             choices.push(application);
         }
@@ -525,6 +548,79 @@ pub(crate) fn running_application_choices(
         )
     });
     choices
+}
+
+// Aliases are useful for matching rules, but do not establish that two
+// independently enumerated windows belong to the same executable.
+fn strict_application_identity(a: &DetectedApplication, b: &DetectedApplication) -> bool {
+    let executable_matches = if cfg!(target_os = "windows") {
+        a.executable.eq_ignore_ascii_case(&b.executable)
+    } else {
+        a.executable == b.executable
+    };
+    if cfg!(target_os = "linux") && a.executable.starts_with('/') {
+        return executable_matches && a.identities == b.identities;
+    }
+    executable_matches
+        && crate::application_layouts::normalized_identity_values(
+            a.identities.iter().map(String::as_str),
+        ) == crate::application_layouts::normalized_identity_values(
+            b.identities.iter().map(String::as_str),
+        )
+}
+
+/// A single, explicitly requested scan; unlike the UI snapshot this starts no
+/// recurring refresh or foreground monitor.
+pub(crate) fn lighting_application_choices() -> Result<Vec<DetectedApplication>, &'static str> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if crate::isolated_runtime() {
+        return Err("Application discovery unavailable");
+    }
+    if BUSY
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("Application discovery unavailable");
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("mcp-app-discovery".into())
+        .spawn(move || {
+            struct Release;
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    BUSY.store(false, Ordering::Release);
+                }
+            }
+            let _release = Release;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let scan = platform_available_apps();
+            #[cfg(target_os = "linux")]
+            let result = match scan.scan_error {
+                Some(error) => Err(error),
+                None => Ok(scan.available),
+            };
+            #[cfg(target_os = "macos")]
+            let result = Ok(scan.available);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let result = Ok(platform_available_apps());
+            let result = result.map(|mut available: Vec<DetectedApplication>| {
+                available.retain(platform_application_is_user_facing);
+                running_application_choices(&available)
+            });
+            let _ = sender.send(result);
+        })
+        .is_err()
+    {
+        BUSY.store(false, Ordering::Release);
+        return Err("Application discovery unavailable");
+    }
+    match receiver.recv_timeout(Duration::from_secs(3)) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("Application discovery timed out"),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("Application discovery unavailable"),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -588,29 +684,37 @@ fn enrich_application_from_catalog(
     application: &mut DetectedApplication,
     catalog: &[DetectedApplication],
 ) {
-    let Some(best) = catalog.iter().max_by_key(|candidate| {
+    let score = |candidate: &DetectedApplication| {
         crate::application_layouts::application_identity_match_score(
             std::iter::once(application.executable.as_str())
                 .chain(application.identities.iter().map(String::as_str)),
             std::iter::once(candidate.executable.as_str())
                 .chain(candidate.identities.iter().map(String::as_str)),
         )
-    }) else {
+    };
+    let Some(best_score) = catalog.iter().map(score).max().filter(|score| *score > 0) else {
         return;
     };
-    if !crate::application_layouts::application_identities_match(
-        std::iter::once(application.executable.as_str())
-            .chain(application.identities.iter().map(String::as_str)),
-        std::iter::once(best.executable.as_str()).chain(best.identities.iter().map(String::as_str)),
-    ) {
+    let mut best = catalog
+        .iter()
+        .filter(|candidate| score(candidate) == best_score);
+    let Some(best_candidate) = best.next() else {
+        return;
+    };
+    if best.next().is_some() {
         return;
     }
-    application.identities = crate::application_layouts::normalized_identity_values(
-        std::iter::once(application.executable.as_str())
-            .chain(application.identities.iter().map(String::as_str))
-            .chain(std::iter::once(best.executable.as_str()))
-            .chain(best.identities.iter().map(String::as_str)),
-    );
+    let best = best_candidate;
+    // A launcher for a shared runtime may belong to a different window.
+    // Keep the original class and app ID for a resolved Linux process.
+    if !cfg!(target_os = "linux") || !application.executable.starts_with('/') {
+        application.identities = crate::application_layouts::normalized_identity_values(
+            std::iter::once(application.executable.as_str())
+                .chain(application.identities.iter().map(String::as_str))
+                .chain(std::iter::once(best.executable.as_str()))
+                .chain(best.identities.iter().map(String::as_str)),
+        );
+    }
     if application.display_name.trim().is_empty()
         || application.display_name == application.executable
     {
@@ -627,22 +731,12 @@ fn merge_applications(
             continue;
         }
         if let Some(existing) = applications.iter_mut().find(|existing| {
-            crate::application_layouts::application_identities_match(
-                std::iter::once(existing.executable.as_str())
-                    .chain(existing.identities.iter().map(String::as_str)),
-                std::iter::once(application.executable.as_str())
-                    .chain(application.identities.iter().map(String::as_str)),
-            ) && existing.window_title == application.window_title
+            strict_application_identity(existing, &application)
+                && existing.window_title == application.window_title
         }) {
             if existing.display_name.is_empty() {
                 existing.display_name = application.display_name;
             }
-            existing.identities = crate::application_layouts::normalized_identity_values(
-                std::iter::once(existing.executable.as_str())
-                    .chain(existing.identities.iter().map(String::as_str))
-                    .chain(std::iter::once(application.executable.as_str()))
-                    .chain(application.identities.iter().map(String::as_str)),
-            );
         } else {
             applications.push(application);
         }
@@ -723,10 +817,12 @@ fn platform_foreground_status() -> ForegroundStatus {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_foreground_backend() -> LinuxForegroundBackend {
+pub(crate) fn linux_foreground_backend() -> LinuxForegroundBackend {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP")
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("XDG_SESSION_DESKTOP").ok())
+        .unwrap_or_default();
     linux_foreground_backend_for(
         &desktop,
         std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
@@ -756,28 +852,43 @@ fn linux_foreground_backend_for(
     let wayland = explicit_session.is_some_and(|value| value.eq_ignore_ascii_case("wayland"))
         || (explicit_session.is_none() && (wayland_display || hyprland || sway));
     if wayland {
-        if hyprland {
-            return LinuxForegroundBackend::Hyprland;
+        // Login managers and nested sessions can leave sockets or signatures
+        // from the previous desktop. Never choose between two live IPC
+        // servers based on the order of environment-variable checks.
+        let has = |wanted: &str| {
+            desktop
+                .split(':')
+                .any(|name| name.trim().eq_ignore_ascii_case(wanted))
+        };
+        let kde = has("kde") || has("plasma") || has("plasmawayland");
+        let gnome = has("gnome")
+            || has("ubuntu")
+            || desktop.split(':').any(|name| {
+                name.trim()
+                    .get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("gnome-"))
+            });
+        let explicit_sway = has("sway") || has("swayfx");
+        let explicit_hyprland = has("hyprland");
+        if explicit_sway || explicit_hyprland {
+            return match (explicit_sway, explicit_hyprland, kde || gnome) {
+                (true, false, false) => LinuxForegroundBackend::Sway,
+                (false, true, false) => LinuxForegroundBackend::Hyprland,
+                _ => LinuxForegroundBackend::UnsupportedWayland,
+            };
         }
-        if sway {
-            return LinuxForegroundBackend::Sway;
-        }
-        // KDE must win over stale/secondary GNOME markers. Some Plasma
-        // sessions inherit a colon-separated desktop value from the login
-        // manager; showing the GNOME installer there cannot help KWin.
-        if desktop
-            .split(':')
-            .any(|name| name.eq_ignore_ascii_case("kde"))
-        {
+        // Some Plasma sessions also inherit a secondary GNOME marker.
+        if kde {
             return LinuxForegroundBackend::KdeWayland;
         }
-        if desktop
-            .split(':')
-            .any(|name| name.eq_ignore_ascii_case("gnome") || name.eq_ignore_ascii_case("ubuntu"))
-        {
+        if gnome {
             return LinuxForegroundBackend::GnomeWayland;
         }
-        return LinuxForegroundBackend::UnsupportedWayland;
+        return match (hyprland, sway) {
+            (true, false) => LinuxForegroundBackend::Hyprland,
+            (false, true) => LinuxForegroundBackend::Sway,
+            _ => LinuxForegroundBackend::UnsupportedWayland,
+        };
     }
 
     if x11_display {
@@ -836,6 +947,8 @@ fn linux_gnome_wayland_session_for(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) const GNOME_FOCUS_BACKEND: &str = "GNOME Wayland / Entropy Shell";
+#[cfg(target_os = "linux")]
 const GNOME_EXTENSION_UUID: &str = "entropy-foreground@ergohaven.com";
 #[cfg(target_os = "linux")]
 const GNOME_EXTENSION_BUS: &str = "org.ergohaven.Entropy.Foreground1";
@@ -850,9 +963,6 @@ const GNOME_EXTENSION_PROTOCOL_VERSION: u32 = 4;
 const GNOME_EXTENSION_PACKAGE_VERSION: u32 = 5;
 #[cfg(target_os = "linux")]
 static GNOME_SHELL_CONNECTION: OnceLock<zbus::blocking::Connection> = OnceLock::new();
-
-#[cfg(target_os = "linux")]
-const GNOME_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "linux")]
 fn gnome_shell_status_from_payload(
@@ -870,38 +980,72 @@ fn gnome_shell_status_from_payload(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_gnome_wayland_monitor_loop(state: &'static Mutex<ForegroundStatus>) -> ! {
+fn gnome_focus_unavailable(state: &Mutex<ForegroundStatus>) {
+    publish_foreground_status(
+        state,
+        ForegroundStatus {
+            backend: GNOME_FOCUS_BACKEND.to_owned(),
+            state: ForegroundState::BackendUnavailable(
+                "Install or enable the Entropy GNOME integration".to_owned(),
+            ),
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn watch_gnome_focus(
+    connection: &zbus::Connection,
+    state: &Mutex<ForegroundStatus>,
+) -> Result<(), String> {
+    use futures_lite::{future, StreamExt};
+    let proxy = zbus::Proxy::new(
+        connection,
+        GNOME_EXTENSION_BUS,
+        GNOME_EXTENSION_PATH,
+        GNOME_EXTENSION_INTERFACE,
+    )
+    .await
+    .map_err(|error| format!("Cannot connect to GNOME integration: {error}"))?;
+    let bus = zbus::fdo::DBusProxy::new(connection)
+        .await
+        .map_err(|error| format!("Cannot open the session bus: {error}"))?;
+    // Subscribe before checking ownership. Enabling or disabling the extension
+    // can happen in another process and does not send a final focus signal.
+    let mut owners = proxy
+        .receive_owner_changed()
+        .await
+        .map_err(|error| format!("Cannot subscribe to GNOME availability: {error}"))?;
     loop {
-        let result = (|| -> Result<(), String> {
-            let connection = zbus::blocking::Connection::session()
-                .map_err(|error| format!("Cannot connect to the session bus: {error}"))?;
-            let proxy = zbus::blocking::Proxy::new(
-                &connection,
-                GNOME_EXTENSION_BUS,
-                GNOME_EXTENSION_PATH,
-                GNOME_EXTENSION_INTERFACE,
-            )
-            .map_err(|error| format!("GNOME integration is not available: {error}"))?;
+        let session = async {
+            if !bus
+                .name_has_owner(proxy.destination().clone())
+                .await
+                .map_err(|error| format!("Cannot check GNOME availability: {error}"))?
+            {
+                gnome_focus_unavailable(state);
+                return std::future::pending().await;
+            }
             let protocol_version = proxy
                 .call::<_, _, u32>("GetProtocolVersion", &())
+                .await
                 .map_err(|_| "GNOME integration must be updated".to_owned())?;
             if protocol_version != GNOME_EXTENSION_PROTOCOL_VERSION {
                 return Err(format!(
                     "Unsupported GNOME integration protocol {protocol_version}"
                 ));
             }
-
-            // Subscribe before reading the initial snapshot, so a focus change
-            // between these operations cannot be lost.
+            // Subscribe before the snapshot to include changes during the call.
             let mut signals = proxy
                 .receive_signal("ActiveWindowChanged")
+                .await
                 .map_err(|error| format!("Cannot subscribe to GNOME focus events: {error}"))?;
             let initial = proxy
                 .call::<_, _, (bool, String, String, String, u32)>("GetActiveWindow", &())
+                .await
                 .map_err(|error| format!("Cannot read the focused GNOME window: {error}"))?;
             publish_foreground_status(state, gnome_shell_status_from_payload(initial));
 
-            for message in &mut signals {
+            while let Some(message) = signals.next().await {
                 let payload = message
                     .body()
                     .deserialize::<(bool, String, String, String, u32)>()
@@ -909,22 +1053,33 @@ fn linux_gnome_wayland_monitor_loop(state: &'static Mutex<ForegroundStatus>) -> 
                 publish_foreground_status(state, gnome_shell_status_from_payload(payload));
             }
             Err("GNOME focus event stream stopped".to_owned())
-        })();
+        };
+        let changed = async {
+            owners
+                .next()
+                .await
+                .map(|_| ())
+                .ok_or_else(|| "GNOME availability stream stopped".to_owned())
+        };
+        // Drop the previous owner's subscription before reading the new one.
+        future::or(changed, session).await?;
+    }
+}
 
-        let error = result
-            .err()
-            .unwrap_or_else(|| "GNOME focus monitor stopped unexpectedly".to_owned());
-        publish_foreground_status(
-            state,
-            ForegroundStatus {
-                backend: "GNOME Wayland / Entropy Shell".to_owned(),
-                state: ForegroundState::BackendUnavailable(
-                    "Install or enable the Entropy GNOME integration".to_owned(),
-                ),
-            },
-        );
-        log::debug!("Application layouts: {error}; retrying in {GNOME_RECONNECT_DELAY:?}");
-        std::thread::sleep(GNOME_RECONNECT_DELAY);
+#[cfg(target_os = "linux")]
+fn linux_gnome_wayland_monitor_loop(state: &'static Mutex<ForegroundStatus>) -> ! {
+    loop {
+        let result = futures_lite::future::block_on(async {
+            let connection = zbus::Connection::session()
+                .await
+                .map_err(|error| format!("Cannot connect to the session bus: {error}"))?;
+            watch_gnome_focus(&connection, state).await
+        });
+        gnome_focus_unavailable(state);
+        log::debug!("Application layouts: GNOME focus monitor stopped: {result:?}");
+        // Only a bus or protocol failure reaches this path. Ordinary activation
+        // and deactivation are driven by name changes without a retry timer.
+        std::thread::sleep(Duration::from_secs(3));
     }
 }
 
@@ -936,7 +1091,7 @@ fn linux_gnome_wayland_status() -> ForegroundStatus {
             Ok(connection) => GNOME_SHELL_CONNECTION.get_or_init(|| connection),
             Err(error) => {
                 return ForegroundStatus {
-                    backend: "GNOME Wayland / Entropy Shell".to_owned(),
+                    backend: GNOME_FOCUS_BACKEND.to_owned(),
                     state: ForegroundState::BackendUnavailable(format!(
                         "Cannot connect to the session bus: {error}"
                     )),
@@ -964,7 +1119,7 @@ fn linux_gnome_wayland_status() -> ForegroundStatus {
         }
     };
     ForegroundStatus {
-        backend: "GNOME Wayland / Entropy Shell".to_owned(),
+        backend: GNOME_FOCUS_BACKEND.to_owned(),
         state,
     }
 }
@@ -976,6 +1131,13 @@ fn gnome_shell_application(
     title: String,
     pid: u32,
 ) -> ForegroundState {
+    // GNOME assigns window:<number> to windows without a desktop file.
+    // These are per-window handles, not reusable application identities.
+    let app_id = if app_id.starts_with("window:") {
+        String::new()
+    } else {
+        app_id
+    };
     let mut application = (pid != 0)
         .then(|| linux_app_from_pid(pid, &title))
         .flatten()
@@ -985,7 +1147,7 @@ fn gnome_shell_application(
             } else {
                 app_id.trim()
             };
-            (!executable.is_empty()).then(|| DetectedApplication {
+            linux_window_id(executable).then(|| DetectedApplication {
                 executable: executable.to_owned(),
                 identities: Vec::new(),
                 display_name: if wm_class.trim().is_empty() {
@@ -999,11 +1161,7 @@ fn gnome_shell_application(
     let Some(application) = application.as_mut() else {
         return ForegroundState::UnidentifiedWindow(title);
     };
-    application.identities = crate::application_layouts::normalized_identity_values(
-        std::iter::once(application.executable.as_str())
-            .chain(application.identities.iter().map(String::as_str))
-            .chain([app_id.as_str(), wm_class.as_str()]),
-    );
+    add_window_identities(application, [app_id.as_str(), wm_class.as_str()]);
     ForegroundState::Focused(application.clone())
 }
 
@@ -1011,9 +1169,12 @@ fn gnome_shell_application(
 type GnomeWindow = (String, String, String, u32);
 
 #[cfg(target_os = "linux")]
-fn linux_gnome_wayland_windows() -> (Vec<GnomeWindow>, Option<Vec<String>>) {
-    let Ok(connection) = zbus::blocking::Connection::session() else {
-        return (Vec::new(), None);
+fn linux_gnome_wayland_windows() -> Result<(Vec<GnomeWindow>, Option<Vec<String>>), &'static str> {
+    let Ok(connection) = kwin_connection(
+        zbus::blocking::connection::Builder::session(),
+        Duration::from_secs(1),
+    ) else {
+        return Err("Application discovery unavailable");
     };
     let Ok(proxy) = zbus::blocking::Proxy::new(
         &connection,
@@ -1021,12 +1182,11 @@ fn linux_gnome_wayland_windows() -> (Vec<GnomeWindow>, Option<Vec<String>>) {
         GNOME_EXTENSION_PATH,
         GNOME_EXTENSION_INTERFACE,
     ) else {
-        return (Vec::new(), None);
+        return Err("Application discovery unavailable");
     };
-    match proxy.call::<_, _, Vec<(String, String, String, u32, String)>>(
-        "GetOpenWindowsWithKeys",
-        &(),
-    ) {
+    match proxy
+        .call::<_, _, Vec<(String, String, String, u32, String)>>("GetOpenWindowsWithKeys", &())
+    {
         Ok(rows) => {
             let mut keys: Vec<_> = rows
                 .iter()
@@ -1039,16 +1199,19 @@ fn linux_gnome_wayland_windows() -> (Vec<GnomeWindow>, Option<Vec<String>>) {
                 .into_iter()
                 .map(|(id, class, title, pid, _)| (id, class, title, pid))
                 .collect();
-            (windows, Some(keys))
+            Ok((windows, Some(keys)))
         }
         Err(zbus::Error::MethodError(name, _, _))
             if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" =>
         {
             // Older integrations can still supply the Autolayer list. Do not
             // reconstruct Text Expander keys from the old payload.
-            (proxy.call("GetOpenWindows", &()).unwrap_or_default(), None)
+            proxy
+                .call("GetOpenWindows", &())
+                .map(|windows| (windows, None))
+                .map_err(|_| "Application discovery unavailable")
         }
-        Err(_) => (Vec::new(), None),
+        Err(_) => Err("Application discovery unavailable"),
     }
 }
 
@@ -1111,9 +1274,6 @@ pub(crate) fn start_gnome_shell_integration_install() -> Result<GnomeIntegration
         .name("gnome-integration-install".to_owned())
         .spawn(move || {
             let result = install_gnome_shell_integration_detailed();
-            if result.as_ref().is_ok_and(|report| report.active) {
-                refresh_foreground_monitor_now();
-            }
             let _ = sender.send(result);
         })
         .map_err(|error| format!("Cannot start GNOME integration installer: {error}"))?;
@@ -1131,20 +1291,43 @@ fn gnome_shell_integration_is_not_needed_outside_linux() {
     assert!(!gnome_shell_integration_needed());
 }
 
-#[cfg(all(test, target_os = "linux"))]
-pub(crate) fn install_gnome_shell_integration() -> Result<String, String> {
-    if crate::isolated_runtime() {
-        return Err("GNOME integration installation is disabled in isolated runtime".to_owned());
+/// A control request runs on the existing MCP worker. Never expose the
+/// foreground identity, extension paths, settings output or desktop errors.
+#[cfg(all(feature = "mcp", target_os = "linux"))]
+pub(crate) fn gnome_focus_for_mcp(install: bool) -> Result<Option<(bool, bool)>, String> {
+    if crate::isolated_runtime() || !gnome_shell_integration_needed() {
+        return Ok(None);
     }
-    install_gnome_shell_integration_detailed().map(|report| report.message)
+    if install {
+        let report = install_gnome_shell_integration_detailed().map_err(|error| {
+            if error == GNOME_FILES_CONFLICT || error == GNOME_EXTENSIONS_DISABLED {
+                error
+            } else {
+                "Could not enable window detection. Check GNOME Extensions.".to_string()
+            }
+        })?;
+        Ok(Some((report.enabled, report.active)))
+    } else {
+        let enabled = gnome_extension_is_enabled()
+            .map_err(|_| "Cannot read GNOME extension settings".to_string())?;
+        Ok(Some((enabled, gnome_extension_protocol_available())))
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn install_gnome_shell_integration_detailed() -> Result<GnomeIntegrationInstallReport, String> {
+    // A login cannot override this switch. Leave the user's shell settings and
+    // extension directory untouched when the session disallows user extensions.
+    if !gnome_user_extensions_allowed()? {
+        return Err(GNOME_EXTENSIONS_DISABLED.to_owned());
+    }
     let shell_version = Command::new("gnome-shell")
         .arg("--version")
         .output()
         .map_err(|error| format!("Cannot query GNOME Shell version: {error}"))?;
+    if !shell_version.status.success() {
+        return Err("Cannot query GNOME Shell version".to_owned());
+    }
     let version_text = String::from_utf8_lossy(&shell_version.stdout);
     let major = version_text
         .split_whitespace()
@@ -1157,31 +1340,7 @@ fn install_gnome_shell_integration_detailed() -> Result<GnomeIntegrationInstallR
     let directory = data_home
         .join("gnome-shell/extensions")
         .join(GNOME_EXTENSION_UUID);
-    // Updating an enabled extension in place leaves the previous JavaScript
-    // object alive. Disable it first so re-enabling can load the new bridge.
-    let _ = Command::new("gnome-extensions")
-        .args(["disable", GNOME_EXTENSION_UUID])
-        .output();
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("Cannot create GNOME integration directory: {error}"))?;
-    let extension_entry = if major >= 45 {
-        include_str!("../assets/gnome-shell-extension/extension-modern.js")
-    } else {
-        include_str!("../assets/gnome-shell-extension/extension-legacy.js")
-    };
-    let application_key = include_str!("../assets/gnome-shell-extension/application-key.js");
-    let extension = format!("{extension_entry}\n{application_key}");
-    std::fs::write(directory.join("extension.js"), extension)
-        .map_err(|error| format!("Cannot install GNOME integration: {error}"))?;
-    let metadata = gnome_extension_metadata(major);
-    let metadata = serde_json::to_vec_pretty(&metadata)
-        .map_err(|error| format!("Cannot build GNOME integration metadata: {error}"))?;
-    std::fs::write(directory.join("metadata.json"), metadata)
-        .map_err(|error| format!("Cannot install GNOME integration metadata: {error}"))?;
-
-    // Validate the installed package before enabling and check the actual
-    // D-Bus methods below; GNOME may still have the older code cached.
-    verify_gnome_integration_files(&directory)?;
+    prepare_gnome_integration_files(&directory, major)?;
 
     let enabled_by_command = Command::new("gnome-extensions")
         .args(["enable", GNOME_EXTENSION_UUID])
@@ -1225,57 +1384,153 @@ fn gnome_extension_metadata(major: u32) -> serde_json::Value {
 }
 
 #[cfg(target_os = "linux")]
-fn verify_gnome_integration_files(directory: &Path) -> Result<(), String> {
-    let extension = directory.join("extension.js");
-    let metadata = directory.join("metadata.json");
-    if !extension.is_file() {
-        return Err(format!(
-            "GNOME integration file was not created: {}",
-            extension.display()
-        ));
+pub(crate) const GNOME_FILES_CONFLICT: &str =
+    "A different GNOME extension is already installed. Check it in Extensions.";
+
+#[cfg(target_os = "linux")]
+fn prepare_gnome_integration_files(directory: &Path, major: u32) -> Result<(), String> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    let entry = if major >= 45 {
+        include_str!("../assets/gnome-shell-extension/extension-modern.js")
+    } else {
+        include_str!("../assets/gnome-shell-extension/extension-legacy.js")
+    };
+    let key = include_str!("../assets/gnome-shell-extension/application-key.js");
+    let script = format!("{entry}\n{key}");
+    let metadata = serde_json::to_vec_pretty(&gnome_extension_metadata(major))
+        .map_err(|error| format!("Cannot build GNOME integration metadata: {error}"))?;
+    let files = [
+        ("extension.js", script.as_bytes()),
+        ("metadata.json", metadata.as_slice()),
+    ];
+    let io = |error| format!("Could not prepare the GNOME extension: {error}");
+
+    // Entropy and AK Configurator share this UUID. Never disable a working
+    // extension or overwrite another installation, including a symlink.
+    match fs::symlink_metadata(directory) {
+        Ok(info) if !info.is_dir() => return Err(GNOME_FILES_CONFLICT.to_string()),
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let parent = directory
+                .parent()
+                .ok_or("Missing GNOME extensions directory")?;
+            fs::create_dir_all(parent).map_err(io)?;
+            let stage = tempfile::tempdir_in(parent).map_err(io)?;
+            for (file, contents) in files {
+                fs::write(stage.path().join(file), contents).map_err(io)?;
+            }
+            // Publish the two complete files together. A concurrent non-empty
+            // installation causes rename to fail without replacing its files.
+            fs::rename(stage.path(), directory).map_err(io)?;
+        }
+        Err(error) => return Err(io(error)),
     }
-    let metadata_bytes = std::fs::read(&metadata).map_err(|error| {
-        format!(
-            "Cannot verify GNOME integration metadata {}: {error}",
-            metadata.display()
-        )
-    })?;
-    let metadata_json: serde_json::Value = serde_json::from_slice(&metadata_bytes)
-        .map_err(|error| format!("Invalid GNOME integration metadata: {error}"))?;
-    if metadata_json
-        .get("uuid")
-        .and_then(serde_json::Value::as_str)
-        != Some(GNOME_EXTENSION_UUID)
-    {
-        return Err("Installed GNOME integration has the wrong UUID".to_owned());
+    // Only migrate metadata emitted by this package for an older Shell.
+    // The program must still match exactly, including the legacy/modern split.
+    let script_path = directory.join("extension.js");
+    let metadata_path = directory.join("metadata.json");
+    let matches_file = |path: &Path, expected: &[u8]| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|info| info.is_file() && info.len() == expected.len() as u64)
+            && fs::read(path).is_ok_and(|bytes| bytes == expected)
+    };
+    if !matches_file(&script_path, script.as_bytes()) {
+        return Err(GNOME_FILES_CONFLICT.into());
     }
-    if metadata_json
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        != Some(u64::from(GNOME_EXTENSION_PACKAGE_VERSION))
+    if matches_file(&metadata_path, &metadata) {
+        return Ok(());
+    }
+    if !fs::symlink_metadata(&metadata_path).is_ok_and(|info| info.is_file() && info.len() <= 4096)
     {
-        return Err("Installed GNOME integration has the wrong package version".to_owned());
+        return Err(GNOME_FILES_CONFLICT.into());
+    }
+    let previous = fs::read(&metadata_path).map_err(io)?;
+    let older = serde_json::from_slice::<serde_json::Value>(&previous)
+        .ok()
+        .and_then(|object| object["shell-version"][0].as_str()?.parse::<u32>().ok())
+        .filter(|&version| version > 0 && version < major && (version >= 45) == (major >= 45))
+        .ok_or(GNOME_FILES_CONFLICT)?;
+    if serde_json::to_vec_pretty(&gnome_extension_metadata(older))
+        .ok()
+        .as_deref()
+        != Some(previous.as_slice())
+    {
+        return Err(GNOME_FILES_CONFLICT.into());
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(directory).map_err(io)?;
+    std::io::Write::write_all(&mut staged, &metadata).map_err(io)?;
+    staged.as_file().sync_all().map_err(io)?;
+    if !matches_file(&script_path, script.as_bytes()) || !matches_file(&metadata_path, &previous) {
+        return Err(GNOME_FILES_CONFLICT.into());
+    }
+    staged
+        .persist(&metadata_path)
+        .map_err(|error| io(error.error))?;
+    if !matches_file(&script_path, script.as_bytes()) || !matches_file(&metadata_path, &metadata) {
+        return Err(GNOME_FILES_CONFLICT.into());
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn gnome_extension_is_enabled() -> Result<bool, String> {
-    let current = Command::new("gsettings")
-        .args(["get", "org.gnome.shell", "enabled-extensions"])
-        .output()
-        .map_err(|error| format!("Cannot read enabled GNOME extensions: {error}"))?;
-    if !current.status.success() {
-        return Err(format!(
-            "Cannot read enabled GNOME extensions: {}",
-            String::from_utf8_lossy(&current.stderr).trim()
-        ));
+fn with_gnome_integration_enabled(current: &str) -> Result<Option<String>, String> {
+    // Preserve the serialized GVariant values. Rebuilding the list with a
+    // partial quote parser can discard unrelated extensions.
+    let raw = current.trim();
+    let values = raw
+        .strip_prefix("@as ")
+        .unwrap_or(raw)
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or("Cannot read enabled GNOME extensions")?
+        .trim();
+    if parse_gsettings_string_array(raw)
+        .iter()
+        .any(|id| id == GNOME_EXTENSION_UUID)
+    {
+        return Ok(None);
     }
-    Ok(
-        parse_gsettings_string_array(&String::from_utf8_lossy(&current.stdout))
+    let comma = if values.is_empty() { "" } else { ", " };
+    Ok(Some(format!("[{values}{comma}'{GNOME_EXTENSION_UUID}']")))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const GNOME_EXTENSIONS_DISABLED: &str =
+    "User extensions are turned off. Check GNOME Extensions.";
+
+#[cfg(target_os = "linux")]
+fn gnome_shell_setting(key: &str) -> Result<String, String> {
+    let output = Command::new("gsettings")
+        .args(["get", "org.gnome.shell", key])
+        .output()
+        .map_err(|_| "Cannot read GNOME extension settings")?;
+    if !output.status.success() {
+        return Err("Cannot read GNOME extension settings".into());
+    }
+    String::from_utf8(output.stdout).map_err(|_| "Invalid GNOME extension settings".into())
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_user_extensions_allowed() -> Result<bool, String> {
+    match gnome_shell_setting("disable-user-extensions")?.trim() {
+        "true" => Ok(false),
+        "false" => Ok(true),
+        _ => Err("Invalid GNOME extension switch".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_extension_is_enabled() -> Result<bool, String> {
+    let listed = |key| -> Result<bool, String> {
+        Ok(parse_gsettings_string_array(&gnome_shell_setting(key)?)
             .iter()
-            .any(|extension| extension == GNOME_EXTENSION_UUID),
-    )
+            .any(|id| id == GNOME_EXTENSION_UUID))
+    };
+    Ok(gnome_user_extensions_allowed()?
+        && listed("enabled-extensions")?
+        && !listed("disabled-extensions")?)
 }
 
 #[cfg(target_os = "linux")]
@@ -1294,42 +1549,17 @@ fn gnome_extension_protocol_available() -> bool {
     proxy
         .call::<_, _, u32>("GetProtocolVersion", &())
         .is_ok_and(|version| version == GNOME_EXTENSION_PROTOCOL_VERSION)
-        && proxy.call::<_, _, String>("GetActiveApplicationKey", &()).is_ok()
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn refresh_foreground_monitor_now() {
-    if crate::isolated_runtime() {
-        return;
-    }
-    let Some(state) = FOREGROUND_MONITOR.get() else {
-        return;
-    };
-    publish_foreground_status(state, platform_foreground_status());
+        && proxy
+            .call::<_, _, String>("GetActiveApplicationKey", &())
+            .is_ok()
 }
 
 #[cfg(target_os = "linux")]
 fn enable_gnome_extension_after_login() -> Result<(), String> {
-    let current = Command::new("gsettings")
-        .args(["get", "org.gnome.shell", "enabled-extensions"])
-        .output()
-        .map_err(|error| format!("Cannot read enabled GNOME extensions: {error}"))?;
-    if !current.status.success() {
-        return Err("Cannot read enabled GNOME extensions".to_owned());
-    }
-    let current = String::from_utf8_lossy(&current.stdout);
-    let mut extensions = parse_gsettings_string_array(&current);
-    if !extensions.iter().any(|value| value == GNOME_EXTENSION_UUID) {
-        extensions.push(GNOME_EXTENSION_UUID.to_owned());
-    }
-    let value = format!(
-        "[{}]",
-        extensions
-            .iter()
-            .map(|extension| format!("'{}'", extension.replace('\'', "\\'")))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let current = gnome_shell_setting("enabled-extensions")?;
+    let Some(value) = with_gnome_integration_enabled(&current)? else {
+        return Ok(());
+    };
     let status = Command::new("gsettings")
         .args([
             "set",
@@ -1349,21 +1579,21 @@ fn enable_gnome_extension_after_login() -> Result<(), String> {
 fn parse_gsettings_string_array(value: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut current = String::new();
-    let mut quoted = false;
+    let mut quote = None;
     let mut escaped = false;
     for character in value.chars() {
         if escaped {
             current.push(character);
             escaped = false;
-        } else if quoted && character == '\\' {
+        } else if quote.is_some() && character == '\\' {
             escaped = true;
-        } else if character == '\'' {
-            if quoted {
-                values.push(std::mem::take(&mut current));
-            }
-            quoted = !quoted;
-        } else if quoted {
+        } else if quote == Some(character) {
+            values.push(std::mem::take(&mut current));
+            quote = None;
+        } else if quote.is_some() {
             current.push(character);
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
         }
     }
     values
@@ -1377,39 +1607,103 @@ fn platform_available_apps() -> ApplicationScan {
     // control panels and helper launchers to the user.
     let mut applications = Vec::new();
     let mut gnome_exclusion_keys = None;
+    let mut scan_error = None;
     // Each window-list tool only answers inside its own session. Running the
     // others on every scan just spawns processes that fail.
-    match linux_foreground_backend() {
-        LinuxForegroundBackend::GnomeWayland => {
-            let (windows, keys) = linux_gnome_wayland_windows();
-            gnome_exclusion_keys = keys;
-            merge_applications(&mut applications, gnome_shell_applications_from_payload(windows));
-        }
-        LinuxForegroundBackend::Hyprland => {
-            if let Some(output) = command_stdout("hyprctl", &["-j", "clients"]) {
-                merge_applications(&mut applications, parse_hyprland_clients(&output));
+    let backend = linux_foreground_backend();
+    match backend {
+        LinuxForegroundBackend::GnomeWayland => match linux_gnome_wayland_windows() {
+            Ok((windows, keys)) => {
+                gnome_exclusion_keys = keys;
+                merge_applications(
+                    &mut applications,
+                    gnome_shell_applications_from_payload(windows),
+                );
             }
-        }
+            Err(error) => scan_error = Some(error),
+        },
+        LinuxForegroundBackend::Hyprland => match command_stdout("hyprctl", &["-j", "clients"]) {
+            Ok(output) => match parse_hyprland_clients(&output) {
+                Ok(windows) => merge_applications(&mut applications, windows),
+                Err(error) => scan_error = Some(error),
+            },
+            Err(error) => scan_error = Some(error),
+        },
         LinuxForegroundBackend::Sway => {
-            if let Some(output) = command_stdout("swaymsg", &["-t", "get_tree", "-r"]) {
-                merge_applications(&mut applications, parse_sway_apps(&output));
+            match command_stdout("swaymsg", &["-t", "get_tree", "-r"]) {
+                Ok(output) => match parse_sway_apps(&output) {
+                    Ok(windows) => merge_applications(&mut applications, windows),
+                    Err(error) => scan_error = Some(error),
+                },
+                Err(error) => scan_error = Some(error),
             }
         }
-        LinuxForegroundBackend::X11 => {
-            if let Some(output) = command_stdout("wmctrl", &["-lp"]) {
-                merge_applications(&mut applications, parse_wmctrl_apps(&output));
-            }
+        LinuxForegroundBackend::X11 => match command_stdout("wmctrl", &["-lp"]) {
+            Ok(output) => merge_applications(&mut applications, parse_wmctrl_apps(&output)),
+            Err(error) => scan_error = Some(error),
+        },
+        LinuxForegroundBackend::KdeWayland => match kwin_windows::scan() {
+            Ok(output) => merge_applications(&mut applications, output),
+            Err(error) => scan_error = Some(error),
+        },
+        LinuxForegroundBackend::UnsupportedWayland | LinuxForegroundBackend::Unavailable => {
+            scan_error = Some("Application discovery unavailable");
         }
-        LinuxForegroundBackend::KdeWayland
-        | LinuxForegroundBackend::UnsupportedWayland
-        | LinuxForegroundBackend::Unavailable => {}
     }
-    merge_applications(&mut applications, linux_x11_applications());
+    // Xlib is a complete fallback on X11, including when wmctrl is absent.
+    // On Wayland retain XWayland windows as well as native clients.
+    if let Some(reader) = LinuxX11Applications::open() {
+        let windows = reader.applications();
+        if backend == LinuxForegroundBackend::X11 {
+            scan_error = None;
+        }
+        merge_x11_windows(
+            &mut applications,
+            windows,
+            backend == LinuxForegroundBackend::X11,
+        );
+    }
     let catalog = linux_installed_apps();
     for application in &mut applications {
         enrich_application_from_catalog(application, &catalog);
     }
-    ApplicationScan { available: applications, gnome_exclusion_keys }
+    ApplicationScan {
+        available: applications,
+        gnome_exclusion_keys,
+        scan_error,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn merge_x11_windows(
+    primary: &mut Vec<DetectedApplication>,
+    mut windows: Vec<DetectedApplication>,
+    native_x11: bool,
+) {
+    if native_x11 {
+        // wmctrl -lp has no WM_CLASS. Prefer the Xlib record.
+        primary.retain(|entry| {
+            !windows
+                .iter()
+                .any(|window| window.executable == entry.executable)
+        });
+    } else {
+        // Prefer the same identity the compositor reports on focus. An
+        // XWayland client is also visible to Xlib, sometimes without a PID
+        // or with only a subset of the compositor's identifiers.
+        windows.retain(|window| {
+            let class = &window.display_name;
+            !primary.iter().any(|entry| {
+                strict_application_identity(entry, window)
+                    || (!class.is_empty()
+                        && (entry.executable == *class
+                            || ((entry.executable == window.executable
+                                || window.executable == *class)
+                                && entry.identities.contains(class))))
+            })
+        });
+    }
+    merge_applications(primary, windows);
 }
 
 #[cfg(target_os = "linux")]
@@ -1438,12 +1732,17 @@ fn linux_application_is_user_facing_with_catalog(
     catalog: &LinuxApplicationCatalog,
 ) -> bool {
     let matches = |candidate: &DetectedApplication| {
-        crate::application_layouts::application_identities_match(
-            std::iter::once(application.executable.as_str())
-                .chain(application.identities.iter().map(String::as_str)),
-            std::iter::once(candidate.executable.as_str())
-                .chain(candidate.identities.iter().map(String::as_str)),
-        )
+        let running = application.executable.as_str();
+        let launcher = candidate.executable.as_str();
+        // Exec= often uses a bare command while /proc supplies an absolute
+        // path. Never reduce two different installation paths to basenames.
+        running == launcher
+            || (!launcher.contains('/')
+                && running.starts_with('/')
+                && running.rsplit('/').next() == Some(launcher))
+            || (!running.contains('/')
+                && launcher.starts_with('/')
+                && launcher.rsplit('/').next() == Some(running))
     };
 
     // A visible launcher wins over a hidden helper entry from the same package.
@@ -1977,30 +2276,12 @@ impl LinuxX11Applications {
             .property_text(window, "_NET_WM_NAME")
             .or_else(|| self.property_text(window, "WM_NAME"))
             .unwrap_or_default();
-        let classes = self.window_classes(window);
-        let class = classes.first().cloned().unwrap_or_default();
-        let mut application = self
+        let process = self
             .property_u32(window, "_NET_WM_PID")
             .first()
             .copied()
-            .and_then(|pid| linux_app_from_pid(pid, &title))
-            .or_else(|| {
-                (!class.is_empty()).then(|| DetectedApplication {
-                    executable: class.clone(),
-                    identities: classes.clone(),
-                    display_name: class.clone(),
-                    window_title: title.clone(),
-                })
-            })?;
-        if !class.is_empty() {
-            application.display_name = class;
-        }
-        application.identities = crate::application_layouts::normalized_identity_values(
-            std::iter::once(application.executable.as_str())
-                .chain(application.identities.iter().map(String::as_str))
-                .chain(classes.iter().map(String::as_str)),
-        );
-        Some(application)
+            .and_then(|pid| linux_app_from_pid(pid, &title));
+        x11_application(process, &self.window_classes(window), title)
     }
 
     fn active_status(&self) -> ForegroundState {
@@ -2121,13 +2402,6 @@ impl Drop for LinuxX11Applications {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_x11_applications() -> Vec<DetectedApplication> {
-    LinuxX11Applications::open()
-        .map(|reader| reader.applications())
-        .unwrap_or_default()
-}
-
-#[cfg(target_os = "linux")]
 const KDOTOOL_FOREGROUND_BACKEND: &str = "KDE Wayland / KWin";
 #[cfg(target_os = "linux")]
 const KWIN_FOREGROUND_BACKEND: &str = "KDE Wayland / KWin (events)";
@@ -2172,7 +2446,7 @@ fn kwin_window_status(backend: &str, title: &str, class: &str, pid: u32) -> Fore
     let title = title.trim().to_owned();
     let class = class.trim().to_owned();
     let application = linux_app_from_pid(pid, title.clone()).or_else(|| {
-        (!class.is_empty()).then(|| DetectedApplication {
+        linux_window_id(&class).then(|| DetectedApplication {
             executable: class.clone(),
             identities: vec![class.clone()],
             display_name: class.clone(),
@@ -2186,11 +2460,7 @@ fn kwin_window_status(backend: &str, title: &str, class: &str, pid: u32) -> Fore
         };
     };
     if !class.is_empty() {
-        application.identities = crate::application_layouts::normalized_identity_values(
-            std::iter::once(application.executable.as_str())
-                .chain(application.identities.iter().map(String::as_str))
-                .chain(std::iter::once(class.as_str())),
-        );
+        add_window_identities(&mut application, [class.as_str()]);
     }
     ForegroundStatus {
         backend: backend.to_owned(),
@@ -2539,28 +2809,16 @@ pub(crate) fn unload_kwin_foreground_script() {
 #[cfg(target_os = "linux")]
 fn linux_hyprland_status() -> ForegroundStatus {
     let backend = "Hyprland IPC";
-    let output = match Command::new("hyprctl")
-        .args(["-j", "activewindow"])
-        .output()
-    {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
+    let output = match command_stdout("hyprctl", &["-j", "activewindow"]) {
+        Ok(output) => output,
+        Err(reason) => {
             return ForegroundStatus {
                 backend: backend.to_owned(),
-                state: ForegroundState::BackendUnavailable(format!(
-                    "hyprctl exited with status {}",
-                    output.status
-                )),
-            };
-        }
-        Err(error) => {
-            return ForegroundStatus {
-                backend: backend.to_owned(),
-                state: ForegroundState::BackendUnavailable(format!("cannot run hyprctl: {error}")),
+                state: ForegroundState::BackendUnavailable(reason.to_owned()),
             };
         }
     };
-    let value = match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+    let value = match serde_json::from_str::<serde_json::Value>(&output) {
         Ok(value) => value,
         Err(error) => {
             return ForegroundStatus {
@@ -2593,28 +2851,16 @@ fn linux_hyprland_status() -> ForegroundStatus {
 #[cfg(target_os = "linux")]
 fn linux_sway_status() -> ForegroundStatus {
     let backend = "Sway IPC";
-    let output = match Command::new("swaymsg")
-        .args(["-t", "get_tree", "-r"])
-        .output()
-    {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
+    let output = match command_stdout("swaymsg", &["-t", "get_tree", "-r"]) {
+        Ok(output) => output,
+        Err(reason) => {
             return ForegroundStatus {
                 backend: backend.to_owned(),
-                state: ForegroundState::BackendUnavailable(format!(
-                    "swaymsg exited with status {}",
-                    output.status
-                )),
-            };
-        }
-        Err(error) => {
-            return ForegroundStatus {
-                backend: backend.to_owned(),
-                state: ForegroundState::BackendUnavailable(format!("cannot run swaymsg: {error}")),
+                state: ForegroundState::BackendUnavailable(reason.to_owned()),
             };
         }
     };
-    let value = match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+    let value = match serde_json::from_str::<serde_json::Value>(&output) {
         Ok(value) => value,
         Err(error) => {
             return ForegroundStatus {
@@ -2635,33 +2881,81 @@ fn linux_sway_status() -> ForegroundStatus {
     }
 }
 
+/// Preserve process-independent identifiers verbatim for a shared runtime.
+/// Launcher matching can derive aliases later, but it cannot reconstruct a
+/// compositor ID once its punctuation or non-ASCII characters have been lost.
+#[cfg(target_os = "linux")]
+fn add_window_identities<'a>(
+    app: &mut DetectedApplication,
+    ids: impl IntoIterator<Item = &'a str>,
+) {
+    app.identities.extend(
+        ids.into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
+    if app.executable.starts_with('/') {
+        app.identities.sort();
+        app.identities.dedup();
+    } else {
+        app.identities = crate::application_layouts::normalized_identity_values(
+            std::iter::once(app.executable.as_str())
+                .chain(app.identities.iter().map(String::as_str)),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_window_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('/') && !id.chars().any(char::is_control)
+}
+
+#[cfg(target_os = "linux")]
+fn x11_application(
+    process: Option<DetectedApplication>,
+    classes: &[String],
+    title: String,
+) -> Option<DetectedApplication> {
+    // WM_CLASS supplies a class and an instance name. Sway, KWin and
+    // Hyprland identify this window by class. The instance can vary per
+    // launch, so use it only if the class is absent.
+    let class = classes
+        .iter()
+        .map(|value| value.trim())
+        .find(|s| !s.is_empty());
+    let mut application = process.or_else(|| {
+        Some(DetectedApplication {
+            executable: class.filter(|id| linux_window_id(id))?.to_owned(),
+            window_title: title,
+            ..Default::default()
+        })
+    })?;
+    if let Some(class) = class {
+        application.display_name = class.to_owned();
+        add_window_identities(&mut application, [class]);
+    }
+    Some(application)
+}
+
 #[cfg(target_os = "linux")]
 fn linux_app_from_pid(pid: u32, title: impl Into<String>) -> Option<DetectedApplication> {
-    let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()
-        .and_then(|path| {
-            path.file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .or_else(|| {
-            std::fs::read(format!("/proc/{pid}/cmdline"))
-                .ok()
-                .and_then(|bytes| {
-                    let command = bytes.split(|byte| *byte == 0).next()?;
-                    let command = String::from_utf8_lossy(command);
-                    Path::new(command.as_ref())
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-        })
-        .or_else(|| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm"))
-                .ok()
-                .map(|value| value.trim().to_owned())
-        })?;
+    // Only the kernel link can establish an executable path. In particular
+    // argv[0], comm and compositor window labels may name a different file.
+    // Fall back to the window ID at the call site when the link is unavailable.
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let executable = path.to_str()?.to_owned();
+    if !path.is_absolute() {
+        return None;
+    }
+    let name = Path::new(&executable)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(&executable)
+        .to_owned();
     (!executable.is_empty()).then(|| DetectedApplication {
-        display_name: executable.clone(),
-        identities: vec![executable.clone()],
+        display_name: name.clone(),
+        identities: vec![name],
         executable,
         window_title: title.into().trim().to_owned(),
     })
@@ -2680,11 +2974,7 @@ fn parse_hyprland_window(value: &serde_json::Value) -> Option<DetectedApplicatio
         .and_then(|pid| linux_app_from_pid(pid, title))
     {
         if let Some(class) = value.get("class").and_then(serde_json::Value::as_str) {
-            application.identities = crate::application_layouts::normalized_identity_values(
-                std::iter::once(application.executable.as_str())
-                    .chain(application.identities.iter().map(String::as_str))
-                    .chain(std::iter::once(class)),
-            );
+            add_window_identities(&mut application, [class]);
         }
         return Some(application);
     }
@@ -2692,7 +2982,7 @@ fn parse_hyprland_window(value: &serde_json::Value) -> Option<DetectedApplicatio
         .get("class")
         .and_then(serde_json::Value::as_str)?
         .trim();
-    (!executable.is_empty()).then(|| DetectedApplication {
+    linux_window_id(executable).then(|| DetectedApplication {
         executable: executable.to_owned(),
         identities: vec![executable.to_owned()],
         display_name: executable.to_owned(),
@@ -2701,14 +2991,22 @@ fn parse_hyprland_window(value: &serde_json::Value) -> Option<DetectedApplicatio
 }
 
 #[cfg(target_os = "linux")]
-fn parse_hyprland_clients(output: &str) -> Vec<DetectedApplication> {
-    serde_json::from_str::<serde_json::Value>(output)
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(parse_hyprland_window)
-        .collect()
+fn parse_hyprland_clients(output: &str) -> Result<Vec<DetectedApplication>, &'static str> {
+    let value: serde_json::Value =
+        serde_json::from_str(output).map_err(|_| "Invalid Hyprland application list")?;
+    let clients = value
+        .as_array()
+        .ok_or("Invalid Hyprland application list")?;
+    if clients.iter().any(|client| {
+        !client.is_object()
+            || !client
+                .get("class")
+                .is_some_and(serde_json::Value::is_string)
+            || !client.get("pid").is_some_and(serde_json::Value::is_u64)
+    }) {
+        return Err("Invalid Hyprland application list");
+    }
+    Ok(clients.iter().filter_map(parse_hyprland_window).collect())
 }
 
 #[cfg(target_os = "linux")]
@@ -2733,41 +3031,29 @@ fn parse_sway_node(value: &serde_json::Value) -> Option<DetectedApplication> {
         .get("name")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
+    let app_id = [
+        value.get("app_id"),
+        value.pointer("/window_properties/class"),
+        value.pointer("/window_properties/instance"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .map(str::trim)
+    .find(|id| !id.is_empty());
     if let Some(mut application) = value
         .get("pid")
         .and_then(serde_json::Value::as_u64)
         .and_then(|pid| u32::try_from(pid).ok())
         .and_then(|pid| linux_app_from_pid(pid, title))
     {
-        if let Some(app_id) = value
-            .get("app_id")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| {
-                value
-                    .get("window_properties")
-                    .and_then(|properties| properties.get("class"))
-                    .and_then(serde_json::Value::as_str)
-            })
-        {
-            application.identities = crate::application_layouts::normalized_identity_values(
-                std::iter::once(application.executable.as_str())
-                    .chain(application.identities.iter().map(String::as_str))
-                    .chain(std::iter::once(app_id)),
-            );
+        if let Some(app_id) = app_id {
+            add_window_identities(&mut application, [app_id]);
         }
         return Some(application);
     }
-    let executable = value
-        .get("app_id")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| {
-            value
-                .get("window_properties")
-                .and_then(|properties| properties.get("class"))
-                .and_then(serde_json::Value::as_str)
-        })?
-        .trim();
-    (!executable.is_empty()).then(|| DetectedApplication {
+    let executable = app_id.filter(|id| linux_window_id(id))?;
+    Some(DetectedApplication {
         executable: executable.to_owned(),
         identities: vec![executable.to_owned()],
         display_name: executable.to_owned(),
@@ -2790,13 +3076,64 @@ fn collect_sway_apps(value: &serde_json::Value, applications: &mut Vec<DetectedA
 }
 
 #[cfg(target_os = "linux")]
-fn parse_sway_apps(output: &str) -> Vec<DetectedApplication> {
-    let Some(value) = serde_json::from_str::<serde_json::Value>(output).ok() else {
-        return Vec::new();
-    };
+fn parse_sway_apps(output: &str) -> Result<Vec<DetectedApplication>, &'static str> {
+    fn valid_tree(value: &serde_json::Value) -> bool {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        let nullable_string = |value: &serde_json::Value| value.is_null() || value.is_string();
+        if !["name", "app_id"]
+            .into_iter()
+            .all(|key| object.get(key).is_none_or(nullable_string))
+            || !object.get("type").is_none_or(serde_json::Value::is_string)
+            || !object.get("pid").is_none_or(|pid| {
+                pid.is_null() || pid.as_u64().is_some_and(|pid| u32::try_from(pid).is_ok())
+            })
+            || !object.get("window_properties").is_none_or(|properties| {
+                properties.is_null()
+                    || properties.as_object().is_some_and(|fields| {
+                        fields.get("class").is_none_or(nullable_string)
+                            && fields.get("instance").is_none_or(nullable_string)
+                    })
+            })
+        {
+            return false;
+        }
+        let has_identifier =
+            |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+        // A container always has nodes, even if it is currently empty.
+        // Window-only replies may omit them and identify a client directly.
+        if !object.contains_key("nodes")
+            && !object.get("app_id").is_some_and(has_identifier)
+            && !value
+                .pointer("/window_properties/class")
+                .is_some_and(has_identifier)
+            && !value
+                .pointer("/window_properties/instance")
+                .is_some_and(has_identifier)
+            && !object
+                .get("pid")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|pid| pid != 0)
+        {
+            return false;
+        }
+        ["nodes", "floating_nodes"].into_iter().all(|key| {
+            object.get(key).is_none_or(|nodes| {
+                nodes
+                    .as_array()
+                    .is_some_and(|nodes| nodes.iter().all(valid_tree))
+            })
+        })
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(output).map_err(|_| "Invalid Sway application tree")?;
+    if !value.get("nodes").is_some_and(serde_json::Value::is_array) || !valid_tree(&value) {
+        return Err("Invalid Sway application tree");
+    }
     let mut applications = Vec::new();
     collect_sway_apps(&value, &mut applications);
-    applications
+    Ok(applications)
 }
 
 #[cfg(target_os = "linux")]
@@ -3362,12 +3699,69 @@ fn platform_available_apps() -> Vec<DetectedApplication> {
 }
 
 #[cfg(target_os = "linux")]
-fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+fn command_stdout(program: &str, args: &[&str]) -> Result<String, &'static str> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    const LIMIT: usize = 1024 * 1024;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|_| "Application discovery unavailable")?;
+    let mut output = child.stdout.take().expect("piped stdout");
+    let fd = output.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.wait();
+        return Err("Application discovery unavailable");
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    let result = loop {
+        if Instant::now() >= deadline {
+            break Err("Application discovery timed out");
+        }
+        match output.read(&mut buf) {
+            Ok(0) => match child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() {
+                        String::from_utf8(bytes).map_err(|_| "Application discovery unavailable")
+                    } else {
+                        Err("Application discovery unavailable")
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return Err("Application discovery unavailable"),
+            },
+            Ok(n) => {
+                if bytes.len() + n > LIMIT {
+                    break Err("Application discovery output too large");
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break Err("Application discovery unavailable"),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    // A descendant can outlive the leader while holding stdout. Reap only
+    // after EOF or after stopping the group, so its ID cannot be reused.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.wait();
+    result
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3399,11 +3793,9 @@ mod macos_tests {
 
     #[test]
     fn native_process_name_is_available_for_current_pid() {
-        assert!(
-            !macos_process_name(std::process::id() as i32)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(!macos_process_name(std::process::id() as i32)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -3431,12 +3823,10 @@ mod tests {
             panic!("expected a focused application: {:?}", status.state);
         };
         assert_eq!(application.window_title, "Draft");
-        assert!(
-            application
-                .identities
-                .iter()
-                .any(|identity| identity.contains("kate"))
-        );
+        assert!(application
+            .identities
+            .iter()
+            .any(|identity| identity.contains("kate")));
     }
 
     #[test]
@@ -3622,18 +4012,14 @@ mod tests {
         else {
             panic!("expected a focused application");
         };
-        assert!(
-            application
-                .identities
-                .iter()
-                .any(|identity| identity.contains("kwrite"))
-        );
-        assert!(
-            !application
-                .identities
-                .iter()
-                .any(|identity| identity.contains("kate"))
-        );
+        assert!(application
+            .identities
+            .iter()
+            .any(|identity| identity.contains("kwrite")));
+        assert!(!application
+            .identities
+            .iter()
+            .any(|identity| identity.contains("kate")));
         assert_eq!(reports("caption"), [window("Notes", "org.kde.kwrite")]);
         assert_eq!(reports("focus"), [window("Docs", "firefox")]);
         // A window that lost the focus no longer reports its changes.
@@ -3855,21 +4241,20 @@ mod tests {
             !matches!(status.state, ForegroundState::BackendUnavailable(_)),
             "{status:?}"
         );
-        assert!(
-            !kwin_foreground_script_dir()
-                .join(format!(
-                    "{}.js",
-                    kwin_foreground_script_name(std::process::id())
-                ))
-                .exists()
-        );
+        assert!(!kwin_foreground_script_dir()
+            .join(format!(
+                "{}.js",
+                kwin_foreground_script_name(std::process::id())
+            ))
+            .exists());
     }
 
     #[test]
     fn parses_hyprland_clients() {
         let applications = parse_hyprland_clients(
             r#"[{"pid":0,"class":"com.figma.Desktop","title":"Draft — Figma"}]"#,
-        );
+        )
+        .unwrap();
         assert_eq!(applications[0].executable, "com.figma.Desktop");
         assert_eq!(applications[0].window_title, "Draft — Figma");
     }
@@ -3878,12 +4263,11 @@ mod tests {
     fn parses_nested_sway_applications() {
         let applications = parse_sway_apps(
             r#"{"nodes":[{"nodes":[{"pid":0,"app_id":"code","name":"main.rs"}]}]}"#,
-        );
-        assert!(
-            applications
-                .iter()
-                .any(|application| application.executable == "code")
-        );
+        )
+        .unwrap();
+        assert!(applications
+            .iter()
+            .any(|application| application.executable == "code"));
     }
 
     #[test]
@@ -3933,12 +4317,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            application
-                .identities
-                .iter()
-                .any(|value| value == "examplepaint")
-        );
+        assert!(application
+            .identities
+            .iter()
+            .any(|value| value == "examplepaint"));
         assert!(crate::application_layouts::application_identities_match(
             std::iter::once(application.executable.as_str())
                 .chain(application.identities.iter().map(String::as_str)),
@@ -3999,8 +4381,8 @@ mod tests {
                 window_title: "General".to_owned(),
             },
             DetectedApplication {
-                executable: "org.telegram.desktop".to_owned(),
-                identities: vec!["telegram-desktop".to_owned()],
+                executable: "telegram-desktop".to_owned(),
+                identities: vec!["org.telegram.desktop".to_owned()],
                 display_name: "Telegram".to_owned(),
                 window_title: "Ergohaven".to_owned(),
             },
@@ -4015,11 +4397,151 @@ mod tests {
         assert_eq!(choices.len(), 2);
         assert_eq!(choices[0].display_name, "Blender");
         assert_eq!(choices[1].display_name, "Telegram");
-        assert!(
-            choices
-                .iter()
-                .all(|application| application.window_title.is_empty())
-        );
+        assert!(choices
+            .iter()
+            .all(|application| application.window_title.is_empty()));
+    }
+
+    #[test]
+    fn strict_choices_keep_overlapping_executables_and_aliases() {
+        let app = |executable: &str, alias: &str, title: &str| DetectedApplication {
+            executable: executable.to_owned(),
+            identities: vec![alias.to_owned()],
+            display_name: executable.to_owned(),
+            window_title: title.to_owned(),
+        };
+        let entries = vec![
+            app("/one/editor", "shared", "one"),
+            app("/two/editor", "shared", "two"),
+            app("/one/editor", "shared", "another"),
+            app("/one/editor", "different", "another"),
+        ];
+        let mut merged = Vec::new();
+        merge_applications(&mut merged, entries);
+        let choices = running_application_choices(&merged);
+        assert_eq!(choices.len(), 3);
+        assert!(choices.iter().any(|a| a.executable == "/two/editor"));
+        assert!(choices
+            .iter()
+            .filter(|a| a.executable == "/one/editor")
+            .all(|a| a.identities.len() == 1));
+    }
+
+    #[test]
+    fn shared_runtimes_keep_their_own_window_ids_after_catalog_lookup() {
+        let mut writer = DetectedApplication {
+            executable: "/usr/bin/electron".into(),
+            identities: vec!["electron".into()],
+            ..Default::default()
+        };
+        let mut editor = writer.clone();
+        add_window_identities(&mut writer, ["org.Writer-2", "electron", "Writer"]);
+        add_window_identities(&mut editor, ["org.Writer2", "electron", "Writer"]);
+        let original = writer.clone();
+        enrich_application_from_catalog(&mut writer, &[editor.clone()]);
+        assert_eq!(writer.identities, original.identities);
+        assert!(!strict_application_identity(&writer, &editor));
+        assert_eq!(running_application_choices(&[writer, editor]).len(), 2);
+    }
+
+    #[test]
+    fn window_labels_cannot_supply_a_missing_executable_path() {
+        let path = "/usr/bin/editor";
+        assert!(linux_app_from_pid(0, "private").is_none());
+        assert!(parse_sway_node(&serde_json::json!({"pid":0,"app_id":path})).is_none());
+        assert!(parse_hyprland_window(&serde_json::json!({"pid":0,"class":path})).is_none());
+        assert!(x11_application(None, &[path.into()], String::new()).is_none());
+        assert!(matches!(
+            kwin_window_status("kwin", "", path, 0).state,
+            ForegroundState::UnidentifiedWindow(_)
+        ));
+        assert!(matches!(
+            gnome_shell_application(path.into(), "editor".into(), String::new(), 0),
+            ForegroundState::UnidentifiedWindow(_)
+        ));
+        let window = parse_sway_node(&serde_json::json!({"pid":0,"app_id":"editor"})).unwrap();
+        assert_eq!(window.executable, "editor");
+    }
+
+    #[test]
+    fn xwayland_window_class_matches_sway_without_the_instance_or_title() {
+        use crate::ak820_rgb_apps::{Look, Rules, Target};
+        let process = linux_app_from_pid(std::process::id(), "private").unwrap();
+        let x11 = x11_application(
+            Some(process.clone()),
+            &["org.test.Writer".into(), "private-instance".into()],
+            "private".into(),
+        )
+        .unwrap();
+        let sway = |class: &str| {
+            parse_sway_node(&serde_json::json!({
+                "pid":std::process::id(), "name":"private",
+                "app_id":null, "window_properties":{"class":class,"instance":"private-instance"}
+            }))
+            .unwrap()
+        };
+        let writer = sway("org.test.Writer");
+        let editor = sway("org.test.Editor");
+        assert!(strict_application_identity(&x11, &writer));
+        assert!(!strict_application_identity(&x11, &editor));
+        let mut scan = vec![writer.clone(), editor.clone()];
+        merge_x11_windows(&mut scan, vec![x11.clone()], false);
+        assert_eq!(scan.len(), 2);
+        let mut xorg = vec![process];
+        merge_x11_windows(&mut xorg, vec![x11.clone()], true);
+        assert_eq!(xorg.len(), 1);
+        assert_eq!(xorg[0].identities, writer.identities);
+        let choices = Target::choices(&running_application_choices(&scan));
+        assert_eq!(choices.len(), 2);
+        let mut rules = Rules::default();
+        for target in &choices {
+            assert!(!target.display_label().contains("private"));
+            rules
+                .bind(target.clone(), Some(Look::Game), &Look::Aurora.scene())
+                .unwrap();
+        }
+        let playback = rules.compile().unwrap();
+        let active = playback.resolve(Some(&writer));
+        assert!(active.is_some());
+        assert_eq!(playback.resolve(Some(&x11)), active);
+        assert_ne!(playback.resolve(Some(&editor)), active);
+        let mut gnome = writer;
+        add_window_identities(&mut gnome, ["org.test.Writer.desktop"]);
+        let mut windows = vec![gnome.clone()];
+        merge_x11_windows(&mut windows, vec![x11], false);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].identities, gnome.identities);
+    }
+
+    #[test]
+    fn rejects_invalid_compositor_application_lists() {
+        assert!(parse_hyprland_clients("[]").unwrap().is_empty());
+        assert!(parse_sway_apps(r#"{"nodes":[]}"#).unwrap().is_empty());
+        let windows = parse_sway_apps(
+            r#"{"nodes":[{"type":"workspace","name":null,"nodes":[],"floating_nodes":[{"app_id":null,"window_properties":{"class":"editor"},"pid":null}]}]}"#,
+        ).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].executable, "editor");
+        for input in ["not json", "{}", "[1]"] {
+            assert!(parse_hyprland_clients(input).is_err());
+        }
+        for input in [
+            "not json",
+            "[]",
+            "{}",
+            r#"{"nodes":[1]}"#,
+            r#"{"nodes":[{}]}"#,
+            r#"{"nodes":[{"nodes":[],"floating_nodes":[{}]}]}"#,
+            r#"{"nodes":[{"app_id":3,"nodes":[]}]}"#,
+            r#"{"nodes":[{"app_id":"ok","pid":"not-a-pid"}]}"#,
+            r#"{"nodes":[{"pid":4294967296,"nodes":[]}]}"#,
+            r#"{"nodes":[{"pid":0,"window_properties":"wrong"}]}"#,
+            r#"{"nodes":[{"window_properties":{"class":[]}}]}"#,
+            r#"{"nodes":[{"app_id":null,"name":"empty"}]}"#,
+            r#"{"nodes":[],"floating_nodes":{}}"#,
+        ] {
+            assert!(parse_sway_apps(input).is_err());
+        }
     }
 
     #[test]
@@ -4066,6 +4588,31 @@ mod tests {
             window_title: "Document".to_owned(),
         };
 
+        let mut resolved = running.clone();
+        resolved.executable = "/usr/bin/example-app".into();
+        let mut catalog = LinuxApplicationCatalog {
+            hidden: vec![helper.clone()],
+            ..Default::default()
+        };
+        assert!(!linux_application_is_user_facing_with_catalog(
+            &resolved, &catalog
+        ));
+        catalog.visible.push(visible.clone());
+        assert!(linux_application_is_user_facing_with_catalog(
+            &resolved, &catalog
+        ));
+        catalog.visible.clear();
+        catalog.hidden[0].executable = "/opt/tools/example-app".into();
+        assert!(linux_application_is_user_facing_with_catalog(
+            &resolved, &catalog
+        ));
+        assert!(!linux_application_is_user_facing_with_catalog(
+            &running, &catalog
+        ));
+        catalog.hidden[0].executable = "Example-App".into();
+        assert!(linux_application_is_user_facing_with_catalog(
+            &resolved, &catalog
+        ));
         assert!(!linux_application_is_user_facing_with_catalog(
             &running,
             &LinuxApplicationCatalog {
@@ -4200,6 +4747,44 @@ mod tests {
     }
 
     #[test]
+    fn session_identity_wins_over_stale_compositor_sockets() {
+        use LinuxForegroundBackend::*;
+        for (desktop, expected) in [
+            ("sway", Sway),
+            ("Hyprland", Hyprland),
+            ("KDE", KdeWayland),
+            ("ubuntu:GNOME", GnomeWayland),
+            ("GNOME-Classic", GnomeWayland),
+            ("sway:Hyprland", UnsupportedWayland),
+            ("", UnsupportedWayland),
+        ] {
+            assert_eq!(
+                linux_foreground_backend_for(desktop, true, true, true, true, Some("wayland")),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn gnome_window_handles_are_never_saved_as_application_ids() {
+        let focused = |id: &str| {
+            gnome_shell_application(
+                id.into(),
+                "org.test.Editor".into(),
+                "private".into(),
+                std::process::id(),
+            )
+        };
+        let one = focused("window:1");
+        let two = focused("window:999");
+        let (ForegroundState::Focused(a), ForegroundState::Focused(b)) = (one, two) else {
+            panic!("expected both windows to be identified")
+        };
+        assert!(strict_application_identity(&a, &b));
+        assert!(a.identities.iter().all(|id| !id.starts_with("window:")));
+    }
+
+    #[test]
     fn selects_compositor_adapter_only_inside_wayland_session() {
         assert_eq!(
             linux_foreground_backend_for("", true, false, true, false, Some("wayland")),
@@ -4268,6 +4853,96 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    struct FocusService(&'static str);
+
+    #[zbus::interface(name = "org.ergohaven.Entropy.Foreground1")]
+    impl FocusService {
+        fn get_protocol_version(&self) -> u32 {
+            GNOME_EXTENSION_PROTOCOL_VERSION
+        }
+
+        fn get_active_window(&self) -> (bool, String, String, String, u32) {
+            (true, "app".into(), "app".into(), self.0.into(), 0)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires scripts/test_ak820_layout_dbus.py and an isolated session bus"]
+    fn gnome_focus_follows_activation_loss_and_a_new_owner() {
+        use std::{sync::Arc, thread};
+        use zbus::blocking::connection::Builder;
+        let socket = std::env::var("AK820_PRIVATE_LAYOUT_BUS").unwrap();
+        assert!(socket.starts_with("/tmp/ak820-layout-") && socket.ends_with("/bus"));
+        let address = format!("unix:path={socket}");
+        let client = Builder::address(address.as_str()).unwrap().build().unwrap();
+        let state = Arc::new(Mutex::new(ForegroundStatus::default()));
+        let (stop, stopped) = async_channel::bounded::<()>(1);
+        let monitor = thread::spawn({
+            let state = state.clone();
+            move || {
+                futures_lite::future::block_on(futures_lite::future::or(
+                    async {
+                        let _ = stopped.recv().await;
+                        Ok(())
+                    },
+                    watch_gnome_focus(client.inner(), &state),
+                ))
+            }
+        });
+        let wait_for = |expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let snapshot = state.lock().unwrap().clone();
+                let actual = match &snapshot.state {
+                    ForegroundState::Focused(app) => app.window_title.as_str(),
+                    ForegroundState::NoFocusedWindow => "desktop",
+                    ForegroundState::BackendUnavailable(_)
+                        if snapshot.backend == GNOME_FOCUS_BACKEND =>
+                    {
+                        "absent"
+                    }
+                    _ => "starting",
+                };
+                if actual == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Expected {expected}, got {snapshot:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for("absent");
+        for title in ["first", "replacement"] {
+            let shell = Builder::address(address.as_str())
+                .unwrap()
+                .serve_at(GNOME_EXTENSION_PATH, FocusService(title))
+                .unwrap()
+                .build()
+                .unwrap();
+            shell.request_name(GNOME_EXTENSION_BUS).unwrap();
+            wait_for(title);
+            for (focused, name) in [(false, "desktop"), (true, "second window")] {
+                shell
+                    .emit_signal(
+                        None::<&str>,
+                        GNOME_EXTENSION_PATH,
+                        GNOME_EXTENSION_INTERFACE,
+                        "ActiveWindowChanged",
+                        &(focused, "app", "app", name, 0u32),
+                    )
+                    .unwrap();
+                wait_for(name);
+            }
+            // GNOME drops the bus name without emitting an empty focus event.
+            assert!(shell.release_name(GNOME_EXTENSION_BUS).unwrap());
+            wait_for("absent");
+        }
+        drop(stop);
+        monitor.join().unwrap().unwrap();
+    }
+
     #[test]
     fn gnome_shell_bridge_preserves_stable_window_identities() {
         let state = gnome_shell_application(
@@ -4350,40 +5025,176 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "installs the per-user GNOME Shell integration"]
-    fn live_install_gnome_shell_integration() {
-        eprintln!(
-            "{}",
-            install_gnome_shell_integration().expect("GNOME integration install failed")
+    fn gnome_setup_is_blocked_in_isolated_processes() {
+        assert!(start_gnome_shell_integration_install().is_err());
+    }
+
+    #[test]
+    fn gnome_upgrade_only_refreshes_an_unmodified_compatible_package() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("extension");
+        prepare_gnome_integration_files(&directory, 47).unwrap();
+        let script = directory.join("extension.js");
+        let metadata = directory.join("metadata.json");
+        let original = fs::read(&script).unwrap();
+        let old = fs::read(&metadata).unwrap();
+        let reject = |version| {
+            assert_eq!(
+                prepare_gnome_integration_files(&directory, version).unwrap_err(),
+                GNOME_FILES_CONFLICT,
+            )
+        };
+        fs::write(&script, "modified").unwrap();
+        reject(48);
+        assert_eq!(fs::read(&metadata).unwrap(), old);
+        fs::write(&script, &original).unwrap();
+        let custom = [old.as_slice(), b"\n"].concat();
+        fs::write(&metadata, &custom).unwrap();
+        reject(48);
+        assert_eq!(fs::read(&metadata).unwrap(), custom);
+        let other = temp.path().join("original.json");
+        fs::write(&other, &old).unwrap();
+        fs::remove_file(&metadata).unwrap();
+        symlink(&other, &metadata).unwrap();
+        reject(48);
+        assert_eq!(fs::read(&other).unwrap(), old);
+        fs::remove_file(&metadata).unwrap();
+        fs::write(&metadata, &old).unwrap();
+        prepare_gnome_integration_files(&directory, 48).unwrap();
+        assert_eq!(fs::read(&script).unwrap(), original);
+        let expected = serde_json::to_vec_pretty(&gnome_extension_metadata(48)).unwrap();
+        assert_eq!(fs::read(&metadata).unwrap(), expected);
+        reject(47);
+        assert_eq!(fs::read(&metadata).unwrap(), expected);
+        let legacy = temp.path().join("legacy");
+        prepare_gnome_integration_files(&legacy, 44).unwrap();
+        assert_eq!(
+            prepare_gnome_integration_files(&legacy, 45).unwrap_err(),
+            GNOME_FILES_CONFLICT
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gnome_setup_preserves_files_and_existing_shell_preferences() {
+        use std::{fs, os::unix::fs::symlink};
+        let temp = tempfile::tempdir().unwrap();
+        let extension = temp.path().join("extensions").join(GNOME_EXTENSION_UUID);
+        prepare_gnome_integration_files(&extension, 48).unwrap();
+        prepare_gnome_integration_files(&extension, 48).unwrap();
+        let script = extension.join("extension.js");
+        let metadata = extension.join("metadata.json");
+        let original = fs::read(&script).unwrap();
+        assert!(original.starts_with(include_bytes!(
+            "../assets/gnome-shell-extension/extension-modern.js"
+        )));
+        let before = fs::read(&metadata).unwrap();
+        assert_eq!(
+            prepare_gnome_integration_files(&extension, 44).unwrap_err(),
+            GNOME_FILES_CONFLICT
+        );
+        assert_eq!(fs::read(&script).unwrap(), original);
+        assert_eq!(fs::read(&metadata).unwrap(), before);
+        fs::write(&script, "local edits").unwrap();
+        assert_eq!(
+            prepare_gnome_integration_files(&extension, 48).unwrap_err(),
+            GNOME_FILES_CONFLICT
+        );
+        assert_eq!(fs::read(&script).unwrap(), b"local edits");
+        fs::remove_file(&script).unwrap();
+        let other = temp.path().join("other.js");
+        fs::write(&other, &original).unwrap();
+        symlink(&other, &script).unwrap();
+        assert_eq!(
+            prepare_gnome_integration_files(&extension, 48).unwrap_err(),
+            GNOME_FILES_CONFLICT
+        );
+        assert_eq!(fs::read(other).unwrap(), original);
+        let alias = temp.path().join("alias");
+        symlink(&extension, &alias).unwrap();
+        assert_eq!(
+            prepare_gnome_integration_files(&alias, 48).unwrap_err(),
+            GNOME_FILES_CONFLICT
+        );
+
+        let one = format!("['{GNOME_EXTENSION_UUID}']");
+        assert_eq!(
+            with_gnome_integration_enabled("@as []\n").unwrap(),
+            Some(one.clone())
+        );
+        assert!(with_gnome_integration_enabled(&one).unwrap().is_none());
+        let installed = r#"'first@example.com', "user's@other.com""#;
+        assert_eq!(
+            with_gnome_integration_enabled(&format!("[{installed}]\n")).unwrap(),
+            Some(format!("[{installed}, '{GNOME_EXTENSION_UUID}']"))
+        );
+        assert!(with_gnome_integration_enabled("unavailable").is_err());
     }
 
     #[test]
     #[ignore = "isolated Xvfb with two disposable application windows"]
-    fn lighting_follows_x11_focus_and_returns_to_the_same_desktop_scene(){
-        use crate::ak820_rgb_apps::{Look,Rules,Target};
+    fn lighting_follows_x11_focus_and_returns_to_the_same_desktop_scene() {
+        use crate::ak820_rgb_apps::{Look, Rules, Target};
         use crate::ak820_rgb_source::Input;
-        let reader=LinuxX11Applications::open().expect("display");
-        let game=std::env::var("AK820_XVFB_GAME").unwrap();
-        let other=std::env::var("AK820_XVFB_EDITOR").unwrap();
-        let desktop=Look::Aurora.scene();
-        let mut rules=Rules::default();
-        rules.bind(Target::named("GameExample").unwrap(),Some(Look::Game),&desktop).unwrap();
-        let mut source=Input::Applications{rules:rules.compile().unwrap(),demo:false,active:None};
-        for (elapsed,window,in_game) in [(0,&other,false),(100,&game,true),(200,&other,false),(300,&game,true),(400,&other,false)]{
-            assert!(Command::new("xdotool").args(["windowfocus",window]).status().unwrap().success());
-            let state=reader.active_status();
-            let ForegroundState::Focused(app)=&state else{panic!("no focused application")};
-            assert_eq!(app.executable,if in_game{"GameExample"}else{"DeskExample"});
-            assert!(!app.window_title.is_empty());
-            let snapshot=ApplicationDiscoverySnapshot{
-                foreground_status:ForegroundStatus{backend:"X11".into(),state},..Default::default()
+        let reader = LinuxX11Applications::open().expect("display");
+        let game = std::env::var("AK820_XVFB_GAME").unwrap();
+        let other = std::env::var("AK820_XVFB_EDITOR").unwrap();
+        let desktop = Look::Aurora.scene();
+        let mut rules = Rules::default();
+        rules
+            .bind(
+                Target::named("GameExample").unwrap(),
+                Some(Look::Game),
+                &desktop,
+            )
+            .unwrap();
+        let mut source = Input::Applications {
+            rules: rules.compile().unwrap(),
+            demo: false,
+            active: None,
+        };
+        for (elapsed, window, in_game) in [
+            (0, &other, false),
+            (100, &game, true),
+            (200, &other, false),
+            (300, &game, true),
+            (400, &other, false),
+        ] {
+            assert!(Command::new("xdotool")
+                .args(["windowfocus", window])
+                .status()
+                .unwrap()
+                .success());
+            let state = reader.active_status();
+            let ForegroundState::Focused(app) = &state else {
+                panic!("no focused application")
             };
-            with_test_application_discovery(snapshot,||{
+            assert_eq!(
+                app.executable,
+                if in_game {
+                    "GameExample"
+                } else {
+                    "DeskExample"
+                }
+            );
+            assert!(!app.window_title.is_empty());
+            let snapshot = ApplicationDiscoverySnapshot {
+                foreground_status: ForegroundStatus {
+                    backend: "X11".into(),
+                    state,
+                },
+                ..Default::default()
+            };
+            with_test_application_discovery(snapshot, || {
                 assert!(lighting_foreground().unwrap().window_title.is_empty());
-                let frame=source.frame(&desktop,elapsed,600).unwrap().unwrap();
-                let expected=if in_game{Look::Game.scene()}else{desktop.clone()};
-                assert_eq!(frame,expected.render(elapsed,600).unwrap());
+                let frame = source.frame(&desktop, elapsed, 600).unwrap().unwrap();
+                let expected = if in_game {
+                    Look::Game.scene()
+                } else {
+                    desktop.clone()
+                };
+                assert_eq!(frame, expected.render(elapsed, 600).unwrap());
             });
         }
     }
@@ -4441,11 +5252,9 @@ mod tests {
             (writer.xlib.XFlush)(writer.display);
         }
 
-        assert!(
-            reader
-                .wait_for_foreground_event(1_000)
-                .expect("X11 event wait failed")
-        );
+        assert!(reader
+            .wait_for_foreground_event(1_000)
+            .expect("X11 event wait failed"));
         unsafe {
             (writer.xlib.XDeleteProperty)(writer.display, root, property);
             (writer.xlib.XFlush)(writer.display);
@@ -4625,4 +5434,30 @@ fn scan_installed_builtin_presets() -> Result<std::collections::BTreeSet<String>
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn scan_installed_builtin_presets() -> Result<std::collections::BTreeSet<String>, String> {
     Err("System application catalog unsupported on this platform".to_owned())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod bounded_discovery_tests {
+    use super::*;
+
+    #[test]
+    fn commands_bound_time_and_inherited_stdout() {
+        let started = Instant::now();
+        let result = command_stdout("sh", &["-c", "sleep 30 & exit 0"]);
+        assert_eq!(result.unwrap_err(), "Application discovery timed out");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn commands_bound_output_and_report_failure() {
+        assert_eq!(
+            command_stdout("sh", &["-c", "head -c 1100000 /dev/zero"]).unwrap_err(),
+            "Application discovery output too large"
+        );
+        assert_eq!(
+            command_stdout("sh", &["-c", "exit 1"]).unwrap_err(),
+            "Application discovery unavailable"
+        );
+        assert_eq!(command_stdout("sh", &["-c", "printf ok"]).unwrap(), "ok");
+    }
 }

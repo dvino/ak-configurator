@@ -14,7 +14,7 @@ import threading
 import time
 
 VERSIONS = ("2025-11-25", "2026-07-28")
-TOOLS = {"ak820_devices", "ak820_session", "ak820_project", "ak820_keycodes", "ak820_preferences", "ak820_startup", "ak820_application", "ak820_lighting", "ak820_keyboard", "ak820_backup", "ak820_restore", "ak820_reset", "ak820_update", "ak820_help", "ak820_read", "ak820_tests", "ak820_trace", "ak820_operation"}
+TOOLS = {"ak820_devices", "ak820_session", "ak820_project", "ak820_annotations", "ak820_keycodes", "ak820_preferences", "ak820_startup", "ak820_application", "ak820_lighting", "ak820_keyboard", "ak820_backup", "ak820_restore", "ak820_reset", "ak820_update", "ak820_help", "ak820_read", "ak820_tests", "ak820_trace", "ak820_operation"}
 
 
 class Client:
@@ -152,7 +152,7 @@ class Client:
         assert value in texts, "Text fallback disagrees with structuredContent"
         assert value.get("format") == "ak820-mcp-result-1"
         assert value.get("backend") == self.backend
-        if name == "ak820_application" and arguments["action"] == "about" and not error:
+        if name == "ak820_application" and arguments["action"] in ("about", "report") and not error:
             assert value.get("evidence") == "local_application"
         elif name == "ak820_help" and not error:
             assert value.get("evidence") == "local_help"
@@ -210,7 +210,7 @@ def assert_denials(client):
             client.tool(name, arguments, "authorization_denied")
 
 def assert_catalog(catalog):
-    assert catalog["release"] == "v0.6.0-beta.6", catalog
+    assert catalog["release"] == "v0.6.0-beta.7", catalog
     assert catalog["status"] == "beta" and catalog["profile"] == "main", catalog
     assert catalog["release_approved"] and catalog["flashing_authorized"]
     assert catalog["authorization_scope"] == "published_target"
@@ -218,23 +218,28 @@ def assert_catalog(catalog):
         "requires_exact_session": True, "settings": True, "backup": True,
         "restore": True, "factory_reset": True, "restore_and_reset_require_hold": True}
     assert catalog["update_requires_check"] and catalog["update_requires_physical_confirmation"]
-    settings = {s["qsid"]: s for s in catalog["settings"]}
-    assert catalog["runtime_qmk_settings_ids"] == [1, 2, 3, 4, 6, 7, 18, 19]
-    assert catalog["runtime_ak820_settings_ids"] == [22, 23]
-    assert sorted(settings) == catalog["runtime_qmk_settings_ids"] + catalog["runtime_ak820_settings_ids"]
-    assert {i for i, s in settings.items() if s["namespace"] == "ak820"} == {22, 23}
-    assert {i for i, s in settings.items() if s["namespace"] == "vial"} == {1, 2, 3, 4, 6, 7, 18, 19}
-    assert {i: (s["min"], s["max"]) for i, s in settings.items()} == {
-        1: (0, 15), 2: (0, 10000), 3: (0, 127), 4: (0, 1000), 6: (0, 60000),
-        7: (0, 10000), 18: (0, 1000), 19: (0, 1000), 22: (0, 1), 23: (1, 1000)}
-    assert {i: s["default"] for i, s in settings.items()} == {
-        1: 0, 2: 40, 3: 0, 4: 175, 6: 0, 7: 200, 18: 0, 19: 80, 22: 1, 23: 300}
+    from test_mcp_editors import BOARD, VIAL
+    assert catalog["settings_record_version"] == 4
+    assert catalog["limits"]["macro_bytes"] == 4096
+    assert catalog["limits"]["combo_keys"] == 4
+    assert catalog["limits"]["alt_repeat_keys"] == 8
+    assert len(catalog["settings"]) == 30
+    assert catalog["runtime_qmk_settings_ids"] == list(VIAL)
+    assert catalog["runtime_ak820_settings_ids"] == list(BOARD)
+    for namespace, expected in (("ak820", BOARD), ("vial", VIAL)):
+        settings = {s["qsid"]: s for s in catalog["settings"] if s["namespace"] == namespace}
+        assert {k: (s["min"], s["max"], s["default"]) for k, s in settings.items()} == expected
+    settings = {s["qsid"]: s for s in catalog["settings"] if s["namespace"] == "vial"}
+    assert settings[21]["wire_width_bytes"] == 4
+    assert sum(settings[21]["bits"].values()) == 1023
     assert settings[3]["bits"] == {"enabled": 1, "allow_modifiers": 2, "exclude_letters": 16,
                                     "exclude_numbers": 8, "exclude_special_keys": 4, "repeat": 32,
                                     "no_auto_repeat": 64}
+    settings = {s["qsid"]: s for s in catalog["settings"] if s["namespace"] == "ak820"}
+    assert settings[24]["choices"] == {f"layer_{i}": 1 << i for i in range(6)}
     assert settings[22]["choices"] == {"en": 0, "ru": 1}
     assert settings[23]["min"] == 1 and settings[23]["max"] == 1000 and settings[23]["unit"] == "ms"
-    assert catalog["led_mapping"] == "ak820-beta6-slot-map-v1"
+    assert catalog["led_mapping"] == "ak820-beta7-slot-map-v1"
     modules = catalog["modules"]
     assert len(modules) == 17 and len(set(modules)) == 17
     assert all(isinstance(module, str) and module for module in modules)
@@ -257,6 +262,16 @@ def exercise(binary, version):
         assert client.tool("ak820_keycodes", {"query": "Fn"})["data"]["entries"][0]["keycode"] == 0x5221
         assert client.tool("ak820_keycodes", {"query": "AS_OFF"})["data"]["entries"][0]["keycode"] == 0x7c14
         assert not client.tool("ak820_keycodes", {"target": "combo_input", "query": "KC_VOLU"})["data"]["entries"]
+        for code in range(0x5700, 0x5708):
+            result = client.tool("ak820_keycodes", {"target": "encoder", "keycode": code})
+            assert [e["keycode"] for e in result["data"]["entries"]] == [code]
+            assert not client.tool("ak820_keycodes", {"target": "macro_tap", "keycode": code})["data"]["entries"]
+        for target in ("combo_output", "tap_dance"):
+            for code in range(0xcd, 0xe0):
+                result = client.tool("ak820_keycodes", {"target": target, "keycode": code})
+                assert [e["keycode"] for e in result["data"]["entries"]] == [code]
+            for code in (0x01cd, 0x01df):
+                assert not client.tool("ak820_keycodes", {"target": target, "keycode": code})["data"]["entries"]
         assert not client.tool("ak820_keycodes", {"keycode": 0x7c00})["data"]["entries"]
         client.tool("ak820_keycodes", {"limit": 49}, "INVALID_ARGUMENT")
         client.tool("ak820_keycodes", {"raw": True}, "INVALID_ARGUMENT")
@@ -350,6 +365,14 @@ def exercise_hid_metadata(binary, version, default=False):
         assert server["backend"] == "hid" and server["access"] == "read-only", server
         info = client.tool("ak820_application", {"action": "about"})["data"]
         assert info["version"] and not info["network_accessed"] and not info["synthetic"]
+        assert not info["key_tester"]["input_exposed"] and info["key_tester"]["demo"]
+        report = client.tool("ak820_application", {"action": "report"})["data"]
+        assert report["application"] == info["version"] and report["format"] == "ak820-support-1"
+        assert not report["checks"]["device_session"] and not report["checks"]["physical_behavior_verified"]
+        assert report["verified_firmware"] is None and report["operation"] is None
+        assert report["issue_url"] == "https://github.com/dvino/ak-configurator/issues/new"
+        for field in ("path", "operation_id"):
+            client.tool("ak820_application", {"action": "report", field: "private"}, "INVALID_ARGUMENT")
         client.tool("ak820_application", {"action": "check"}, "authorization_denied")
         client.tool("ak820_startup", {"action": "clear_device", "revision": "0"}, "authorization_denied")
         assert_catalog(client.resource("ak820://catalog"))

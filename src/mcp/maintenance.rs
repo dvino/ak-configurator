@@ -130,6 +130,9 @@ pub(crate) enum Restore {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Help {
     language: Language,
+    /// Include the same ordered walkthrough as the native editor.
+    #[serde(default)]
+    tour: bool,
     #[serde(default)]
     query: String,
 }
@@ -282,7 +285,14 @@ impl Backend {
                 json!({"id":topic.id,"title":topic.title,"text":topic.body})
             })
             .collect::<Vec<_>>();
-        let mut reply = self.result(json!({"topics":matches}));
+        let mut data = json!({"topics":matches});
+        if request.tour {
+            data["tour"] = crate::app::ak820_tour_steps(lang)
+                .into_iter()
+                .map(|(title, text)| json!({"title":title,"text":text}))
+                .collect();
+        }
+        let mut reply = self.result(data);
         reply["evidence"] = json!("local_help");
         reply
     }
@@ -422,6 +432,19 @@ fn check_cancel(s: &Shared) -> Result<(), Error> {
     }
 }
 
+/// The same lock guards ak820_operation.cancel. After this point a standalone
+/// backup must finish publication and validation, even if the client leaves.
+pub(super) fn begin_backup_publication(s: &Shared) -> Result<(), Error> {
+    let mut cache = s.cached.lock().unwrap();
+    check_cancel(s)?;
+    let (_, op) = cache.operations.last_mut().ok_or(UNAVAILABLE)?;
+    if op["state"] != "running" || op["stage"] != "backing_up" || op["cancellable_now"] != true {
+        return Err(UNAVAILABLE);
+    }
+    op["cancellable_now"] = json!(false);
+    Ok(())
+}
+
 /// This is the only bridge from a read-only check to a start. A new
 /// negative answer always clears the old offer, including on network errors.
 pub(super) fn publish_update(
@@ -443,6 +466,8 @@ pub(super) fn publish_update(
             answer["message_ru"] = json!(offer.effect.message(true));
             answer["offline"] = json!(offer.offline);
             answer["target_editor_supported"] = json!(offer.target_editable());
+            answer["target_update_source_supported"] =
+                json!(offer.target_update_source_supported());
             *slot = Some(offer);
         }
         Err(issue) => {
@@ -750,6 +775,7 @@ impl Engine {
             self.stop_session(s);
             return Err(STOPPED);
         }
+        self.clear_edit_history();
         if let Some(session) = &mut s.cached.lock().unwrap().session {
             session["settings_ready"] = json!(true);
             session["allowed_operations"] = json!(self.read_sections());
@@ -791,7 +817,7 @@ impl Engine {
                 ));
             }
         }
-        let image = ImageContract::Beta6;
+        let image = ImageContract::Beta7;
         if !s.mock
             && !self.hid.as_ref().is_some_and(|hid| {
                 hid.ak820_image() == Some(image)
@@ -842,6 +868,7 @@ impl Engine {
                     "combos",
                     "tap_dance",
                     "key_overrides",
+                    "alt_repeat",
                     "settings",
                     "saved_lighting"
                 ]);
@@ -925,12 +952,14 @@ impl Engine {
                 self.stop_session(s);
                 return Err(STOPPED);
             }
+            self.clear_edit_history();
             return Ok(
                 json!({"changed":true,"settings":"verified","session":"ready",
                 "safety_backup_id": operation.safety_id(),"factory_reset":resetting}),
             );
         }
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+        begin_backup_publication(s)?;
         let archive = files::publish_validated_archive(
             &root.join(format!("ak820-{stamp}")),
             capture.profile(),

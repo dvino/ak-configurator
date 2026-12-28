@@ -419,6 +419,23 @@ impl ResponsiveMetrics {
             .max(self.settings_keycap_size().y + self.value(8.0))
     }
 
+    /// Keep a slot and its two primary actions together on short pages.
+    /// Use the regular keycap as soon as three full rows fit.
+    pub(crate) fn rule_keycap_geometry(
+        self,
+        height: f32,
+        reserve: f32,
+        compact: bool,
+    ) -> (Vec2, f32) {
+        let normal = self.settings_keycap_row_height();
+        if !compact {
+            return (self.settings_keycap_size(), normal);
+        }
+        let usable = height - reserve - self.value(6.0);
+        let row = (usable / 3.0).floor().clamp(self.value(44.0), normal);
+        (Vec2::splat(row - self.value(8.0)), row)
+    }
+
     pub fn settings_control_width(self) -> f32 {
         self.value(168.0)
     }
@@ -482,6 +499,15 @@ pub(crate) fn paint_modern_keycap_frame(
 /// and the picker grids have their own geometry.
 pub fn modern_keycap_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
     let size = ResponsiveMetrics::from_ctx(ui.ctx()).settings_keycap_size();
+    modern_keycap_button_sized(ui, label, enabled, size)
+}
+
+pub(crate) fn modern_keycap_button_sized(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    size: Vec2,
+) -> egui::Response {
     let enabled = enabled && ui.is_enabled();
     let dark = ui.visuals().dark_mode;
     let sense = if enabled {
@@ -570,6 +596,19 @@ fn paint_settings_keycap_legend(ui: &Ui, rect: Rect, label: &str, text_color: Co
 
 #[allow(dead_code)]
 pub fn settings_segmented_control(
+    ui: &mut Ui,
+    id_source: impl egui::AsIdSalt,
+    labels: &[String],
+    selected: usize,
+    size: Vec2,
+) -> Option<usize> {
+    settings_segmented_click(ui, id_source, labels, selected, size)
+        .filter(|&idx| idx != selected.min(labels.len().saturating_sub(1)))
+}
+
+/// Return an explicit click even on the selected item. A saved layer can
+/// differ from the live layer after a temporary DF action.
+pub(crate) fn settings_segmented_click(
     ui: &mut Ui,
     id_source: impl egui::AsIdSalt,
     labels: &[String],
@@ -675,7 +714,7 @@ pub fn settings_segmented_control(
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.clicked() && !is_selected {
+        if resp.clicked() {
             picked = Some(idx);
         }
     }
@@ -2311,6 +2350,33 @@ pub fn settings_list_row_with_tooltip(
     control_width: f32,
     add_control: impl FnOnce(&mut Ui),
 ) {
+    settings_list_row_with_info(
+        ui,
+        content_width,
+        row_height,
+        label,
+        label_enabled,
+        tooltip,
+        None,
+        control_width,
+        add_control,
+    );
+}
+
+/// Optional inline help keeps the same control and row geometry as standard
+/// settings. The caller chooses the article to open when the icon is activated.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settings_list_row_with_info(
+    ui: &mut Ui,
+    content_width: f32,
+    row_height: f32,
+    label: &str,
+    label_enabled: bool,
+    tooltip: Option<&str>,
+    help_label: Option<&str>,
+    control_width: f32,
+    add_control: impl FnOnce(&mut Ui),
+) -> bool {
     let size = egui::vec2(content_width, row_height);
     let dark = ui.visuals().dark_mode;
     let (row_rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -2328,7 +2394,9 @@ pub fn settings_list_row_with_tooltip(
     };
     // Keep label ink inside its own column. Long localized labels can wrap
     // over two lines, but must never paint beneath an interactive control.
-    let label_width = (content_width - control_width - 20.0).max(0.0);
+    let gap = if help_label.is_some() { 25.0 } else { 20.0 };
+    let label_width = (content_width - control_width - gap).max(0.0);
+    let mut ink_width = 0.0;
     let label_rect = egui::Rect::from_min_size(
         egui::pos2(row_rect.left() + 2.0, row_rect.top()),
         egui::vec2(label_width, row_height),
@@ -2338,14 +2406,18 @@ pub fn settings_list_row_with_tooltip(
         let mut job = egui::text::LayoutJob::simple(label.to_owned(), font.clone(), label_color, label_width);
         job.wrap.max_rows = if row_height >= font.size * 2.6 { 2 } else { 1 };
         let galley = ui.painter().layout_job(job);
+        ink_width = galley.size().x;
         let position = egui::pos2(label_rect.left(), row_rect.center().y - galley.size().y / 2.0);
         ui.painter().with_clip_rect(ui.clip_rect().intersect(label_rect))
             .galley(position, galley, label_color);
     }
 
     if let Some(tooltip) = tooltip {
-        let text_width = (label.chars().count() as f32 * 7.4 * label_scale + 8.0)
-            .min((content_width - control_width - 20.0).max(0.0));
+        let text_width = if help_label.is_some() {
+            ink_width
+        } else {
+            (label.chars().count() as f32 * 7.4 * label_scale + 8.0).min(label_width)
+        };
         let label_rect = egui::Rect::from_center_size(
             egui::pos2(
                 row_rect.left() + 2.0 + text_width / 2.0,
@@ -2365,6 +2437,57 @@ pub fn settings_list_row_with_tooltip(
         label_resp.on_hover_text(tooltip);
     }
 
+    let mut help_clicked = false;
+    if let (Some(name), Some(tip)) = (help_label, tooltip) {
+        let control_left = row_rect.right() - control_width;
+        let x = (label_rect.left() + ink_width + 13.0).min(control_left - 11.0);
+        let hit = egui::Rect::from_center_size(
+            egui::pos2(x, row_rect.center().y),
+            egui::vec2(20.0, row_height.min(28.0)),
+        );
+        let info = ui.interact(
+            hit,
+            ui.scope_id().with(("setting_help", name)),
+            egui::Sense::click(),
+        );
+        info.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+        let active = info.hovered() || info.has_focus();
+        let color = if active {
+            ui.visuals().text_color()
+        } else {
+            muted_text(dark)
+        };
+        let center = hit.center();
+        let radius = (6.4 * label_scale).clamp(5.5, 8.0);
+        if active {
+            ui.painter()
+                .circle_filled(center, radius + 2.5, ui.visuals().widgets.hovered.bg_fill);
+        }
+        ui.painter().circle_stroke(
+            center,
+            radius,
+            Stroke::new(if active { 1.6 } else { 1.0 }, color),
+        );
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            "i",
+            egui::FontId::proportional(radius * 1.72),
+            color,
+        );
+        help_clicked = info.clicked();
+        if !help_clicked {
+            if info.has_focus() {
+                egui::Tooltip::for_widget(&info).show(|ui| {
+                    ui.label(tip);
+                });
+            } else {
+                info.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(tip);
+            }
+        }
+    }
+
     let control_rect = egui::Rect::from_min_size(
         egui::pos2(row_rect.right() - control_width, row_rect.top()),
         egui::vec2(control_width, row_height),
@@ -2376,6 +2499,7 @@ pub fn settings_list_row_with_tooltip(
             add_control,
         );
     });
+    help_clicked
 }
 
 /// Value-column width for an ordered settings sequence. Keep a readable type

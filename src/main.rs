@@ -7,6 +7,7 @@ mod ak820_actions;
 mod ak820_backup_capture;
 mod ak820_backup_files;
 mod ak820_current;
+mod ak820_storage;
 #[cfg(feature = "mcp")]
 mod ak820_edit;
 mod ak820_diagnostics;
@@ -26,6 +27,8 @@ mod ak820_os_indicator;
 mod ak820_qs_nvm_migration_offline;
 mod ak820_qs_versioned_offline;
 mod ak820_release;
+#[cfg(not(target_arch = "wasm32"))]
+mod ak820_report;
 mod ak820_restore_plan;
 mod ak820_rgb;
 #[cfg(not(target_arch = "wasm32"))]
@@ -428,9 +431,16 @@ fn initial_window_size() -> [f32; 2] {
 fn main() -> eframe::Result<()> {
     startup::mark_process_entry();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(error) = runtime_safety::initialize(std::env::args_os()) {
-        eprintln!("{error}");
-        std::process::exit(2);
+    let _isolated_storage = match runtime_safety::initialize(std::env::args_os()) {
+        Ok(storage) => storage,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(language) = runtime_safety::tester_language() {
+        return app::run_key_tester(language);
     }
     // Packaging probes must return before proxy/device discovery, preferences,
     // single-instance signalling, platform HID initialization or GUI startup.
@@ -543,6 +553,7 @@ fn main() -> eframe::Result<()> {
             });
             println!("{}", report);
             if report["status"] != "passed" {
+                drop(_isolated_storage);
                 std::process::exit(1);
             }
             return Ok(());

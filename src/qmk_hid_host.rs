@@ -820,10 +820,19 @@ fn platform_layout_check() -> FeatureCheck {
             hint: "Uses the active GNOME keyboard layout on Wayland and X11",
         }
     } else if wayland_layout_session() {
-        FeatureCheck {
-            ok: false,
-            label: "unsupported Wayland session",
-            hint: "Wayland Layout Sync is currently available on GNOME and KDE Plasma",
+        if let Some(source) = compositor_layout::Source::from_session() {
+            FeatureCheck {
+                ok: source.current_layout_index().is_some(),
+                label: source.label(),
+                hint:
+                    "Uses the active English or Russian keyboard layout reported by the compositor",
+            }
+        } else {
+            FeatureCheck {
+                ok: false,
+                label: "unsupported Wayland session",
+                hint: "Layout Sync supports GNOME, KDE Plasma, Sway and Hyprland on Wayland",
+            }
         }
     } else if std::env::var_os("DISPLAY").is_some() && x11_dl::xlib::Xlib::open().is_ok() {
         FeatureCheck {
@@ -835,22 +844,42 @@ fn platform_layout_check() -> FeatureCheck {
         FeatureCheck {
             ok: false,
             label: "missing X11 / XKB",
-            hint: "Layout Sync needs GNOME, KDE Plasma or an X11 session",
+            hint: "Layout Sync needs a supported Wayland or X11 session",
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn use_kde_layout_service() -> bool {
+    if wayland_layout_session() {
+        crate::app_discovery::linux_foreground_backend()
+            == crate::app_discovery::LinuxForegroundBackend::KdeWayland
+    } else {
+        kde_desktop_session()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn use_gnome_layout_service() -> bool {
+    if wayland_layout_session() {
+        crate::app_discovery::linux_foreground_backend()
+            == crate::app_discovery::LinuxForegroundBackend::GnomeWayland
+    } else {
+        gnome_desktop_session()
     }
 }
 
 #[cfg(target_os = "linux")]
 fn kde_layout_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| KdeLayoutTracker::new().is_some())
+    use_kde_layout_service() && *AVAILABLE.get_or_init(|| KdeLayoutTracker::new().is_some())
 }
 
 #[cfg(target_os = "linux")]
 fn gnome_ibus_layout_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        if !gnome_desktop_session() {
+        if !use_gnome_layout_service() {
             return false;
         }
         IbusLayoutTracker::new()
@@ -3983,7 +4012,11 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
+mod compositor_layout;
+
+#[cfg(target_os = "linux")]
 enum NativeLayoutTracker {
+    Compositor(compositor_layout::Source),
     Kde(KdeLayoutTracker),
     Ibus,
     X11(X11LayoutTracker),
@@ -4003,9 +4036,12 @@ struct LayoutTracker {
 impl LayoutTracker {
     fn new() -> Option<Self> {
         let mut ibus = IbusLayoutTracker::new();
-        let native = if let Some(tracker) = KdeLayoutTracker::new() {
+        let kde = use_kde_layout_service()
+            .then(KdeLayoutTracker::new)
+            .flatten();
+        let native = if let Some(tracker) = kde {
             Some(NativeLayoutTracker::Kde(tracker))
-        } else if gnome_desktop_session()
+        } else if use_gnome_layout_service()
             && ibus
                 .as_mut()
                 .and_then(IbusLayoutTracker::current_engine_state)
@@ -4015,7 +4051,7 @@ impl LayoutTracker {
             // indicator does not map. Keep listening for the next switch.
             Some(NativeLayoutTracker::Ibus)
         } else if wayland_layout_session() {
-            None
+            compositor_layout::Source::from_session().map(NativeLayoutTracker::Compositor)
         } else {
             X11LayoutTracker::new().map(NativeLayoutTracker::X11)
         };
@@ -4036,6 +4072,7 @@ impl LayoutTracker {
         }
 
         match self.native.as_mut()? {
+            NativeLayoutTracker::Compositor(source) => source.current_layout_index(),
             NativeLayoutTracker::Kde(tracker) => tracker.current_layout_index(),
             NativeLayoutTracker::Ibus => ibus_state.and_then(|state| state.layout),
             NativeLayoutTracker::X11(tracker) => tracker.current_layout_index(),

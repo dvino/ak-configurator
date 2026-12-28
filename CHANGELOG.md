@@ -5,10 +5,16 @@ is retained below. [Изменения на русском языке](docs/ru/C
 
 ## In development · desktop beta.2
 
-- Connect a wired [AK820 with beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) to edit the keyboard settings. All ten key behavior fields are editable. Built-in lighting has a separate **Save to keyboard** action.
-- The app finds [keyboard updates](docs/KEYBOARD-UPDATE.md) automatically. All ten beta.5 variants can move to the single beta.6 build. The **Update** action shows the version and warns that settings will reset because beta.6 has no backward compatibility.
+- The editor supports the single wired AK820 beta.7 build. It exposes 30 settings, including the saved base layer, and eight Alternate Repeat rules. Built-in lighting has a separate **Save to keyboard** action.
+- Turn the knob one or two steps to trigger Tap Dance. Combo and Tap Dance can send unmodified Mouse Keys actions. The 16 macro slots share 4096 bytes.
+- The app finds [keyboard updates](docs/KEYBOARD-UPDATE.md) automatically. All ten beta.5 variants and the single beta.6 build can update to beta.7. The **Update** action shows the version and warns that settings will reset because there is no backward compatibility.
 - **Layout → Backups and reset** saves and restores settings and resets the keyboard to factory settings. The app saves a verified safety copy before changes. A separate command clears only the disabled macros after an interrupted upload.
-- [MCP](docs/MCP.md) uses the same controls. An update, reset, restore or interrupted macro clear needs a fresh three-second Esc and left Ctrl hold.
+- On GNOME Wayland, **Config → RGB → Apps** now offers the optional window focus extension for automatic scene switching.
+- **Config** includes a key tester. A local technical report can be reviewed and saved without including keystrokes or personal paths.
+- The input language helper adds Sway and Hyprland. Linux apps sharing an executable can use separate lighting scenes by app ID.
+- The interactive tour now covers AK820. Transfer editor preferences and lighting in an `.entsettings` file. MCP can also show the tour steps and open the file dialog.
+- MCP adds undo and redo, editing of local labels and per-app scenes, live music adjustments and backup folder selection through a local dialog.
+- [MCP](docs/MCP.md) uses the same keyboard controls. An update, reset, restore or interrupted macro clear needs a fresh three-second Esc and left Ctrl hold.
 - Planned for the beta channel on Windows, Linux and macOS. Physical keyboard testing is pending.
 
 ## 0.1.0-beta.1 · first desktop beta

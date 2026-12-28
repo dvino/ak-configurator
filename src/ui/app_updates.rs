@@ -37,6 +37,17 @@ fn relation(version: &str) -> Option<VersionRelation> {
 }
 
 impl Runtime {
+    pub(super) fn report_operation(&self) -> Option<crate::ak820_report::Operation> {
+        use crate::ak820_report::Operation;
+        if self.busy() {
+            Some(Operation::running("application_update"))
+        } else {
+            self.error
+                .as_ref()
+                .map(|_| Operation::failed("application_update", "operation_failed"))
+        }
+    }
+
     pub(crate) fn busy(&self) -> bool {
         self.check.is_some() || self.download.is_some()
     }
@@ -271,6 +282,11 @@ impl Runtime {
                     "Не удалось завершить операцию.",
                     "Could not complete the operation.",
                 ),
+            );
+            super::ak820_report_ui::link(
+                ui,
+                lang == Language::Russian,
+                crate::ak820_report::Operation::failed("application_update", "operation_failed"),
             );
             ui.collapsing(
                 label(lang, "Подробности ошибки", "Error details"),

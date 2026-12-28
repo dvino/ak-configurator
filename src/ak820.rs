@@ -56,7 +56,10 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
         return Err(ManifestError::Reserved);
     }
     let schema = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
-    if !matches!(schema, 0x0008_2002 | 0x0008_2003) {
+    if !matches!(
+        schema,
+        0x0008_2002 | 0x0008_2003 | crate::ak820_storage::SCHEMA
+    ) {
         return Err(ManifestError::Schema);
     }
     Ok(Manifest {
@@ -79,7 +82,7 @@ pub fn recognize_image(manifest: &[u8], computed_code_hash: &[u8; 32]) -> bool {
 /// complete installed CODE range and compare it with the manifest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImageContract {
-    Beta6,
+    Beta7,
     #[cfg(test)]
     Alpha3,
     #[cfg(test)]
@@ -99,7 +102,7 @@ impl ImageContract {
         #[cfg(test)]
         use crate::app::ak820_profile as beta;
         match self {
-            Self::Beta6 => Some(crate::ak820_current::matrix()),
+            Self::Beta7 => Some(crate::ak820_current::matrix()),
             #[cfg(test)]
             Self::Alpha3 => None,
             #[cfg(test)]
@@ -119,7 +122,7 @@ impl ImageContract {
         }
     }
     pub(crate) fn backup_authorized(self) -> bool {
-        self == Self::Beta6 && crate::ak820_update::bundled_identity().is_ok()
+        self == Self::Beta7 && crate::ak820_update::bundled_identity().is_ok()
     }
 
     pub(crate) fn valid_combo_record(self, record: &[u8]) -> bool {
@@ -130,8 +133,14 @@ impl ImageContract {
         self.valid_combo([word(0), word(1), word(2), word(3)], word(4))
     }
     pub(crate) fn valid_combo(self, keys: [u16; 4], output: u16) -> bool {
+        if self == Self::Beta7 {
+            // Vial persists intermediate rows as each of four fields is edited.
+            let unique = keys.iter().enumerate().all(|(i, &key)| {
+                key == 0 || ((4..=0xa4).contains(&key) && !keys[..i].contains(&key))
+            });
+            return unique && crate::ak820_storage::generated_output(output);
+        }
         valid_combo(keys, output)
-            || (self == Self::Beta6 && (0xa8..=0xc2).contains(&output) && valid_combo(keys, 4))
             || (output == 0x7c73
                 && self
                     .matrix_profile()
@@ -141,7 +150,7 @@ impl ImageContract {
     }
     /// Temporary VialRGB control is independent of permission to save.
     pub(crate) fn volatile_rgb(self) -> bool {
-        self == Self::Beta6
+        self == Self::Beta7
             && self.direct_protocol() == Some(1)
             && self.has_feature("vialrgb-direct")
             && self.rgb_modes().contains(&1)
@@ -160,13 +169,15 @@ impl ImageContract {
         match self {
             #[cfg(test)]
             Self::Alpha3 => 0x082002,
+            Self::Beta7 => crate::ak820_storage::SCHEMA,
+            #[cfg(test)]
             _ => 0x082003,
         }
     }
 
     pub(crate) fn profile(self) -> Option<crate::app::ak820_profile::ProfileId> {
         match self {
-            Self::Beta6 => Some(crate::app::ak820_profile::ProfileId::Main),
+            Self::Beta7 => Some(crate::app::ak820_profile::ProfileId::Main),
             #[cfg(test)]
             Self::Alpha3 => None,
             #[cfg(test)]
@@ -179,7 +190,7 @@ impl ImageContract {
 
     pub(crate) fn label(self) -> String {
         match self {
-            Self::Beta6 => crate::ak820_current::RELEASE.into(),
+            Self::Beta7 => crate::ak820_current::RELEASE.into(),
             #[cfg(test)]
             Self::Alpha3 => "v0.6.0-alpha.3 / full".into(),
             #[cfg(test)]
@@ -219,7 +230,7 @@ impl ImageContract {
     /// All editor settings, including those outside the classic Vial form.
     pub(crate) fn qsid_ids(self) -> &'static [u16] {
         match self {
-            Self::Beta6 => crate::ak820_current::SETTING_IDS,
+            Self::Beta7 => crate::ak820_current::SETTING_IDS,
             #[cfg(test)]
             Self::Alpha3 => &[],
             #[cfg(test)]
@@ -233,57 +244,60 @@ impl ImageContract {
         }
     }
 
-    /// The same numeric IDs have different meanings in stock Vial. Never try
-    /// the other namespace after a rejected or missing reply.
-    pub(crate) fn setting_prefix(self, id: u16) -> Option<u8> {
-        let capabilities = &self.matrix_profile()?.capabilities;
-        if capabilities.runtime_qmk_settings_ids.contains(&id) {
-            Some(0xfe)
-        } else if self == Self::Beta6 && capabilities.runtime_ak820_settings_ids.contains(&id) {
-            Some(0xfd)
-        } else {
-            None
+    /// Internal IDs are resolved in both directions. Never reinterpret a
+    /// rejected, out-of-range or unknown selector in another namespace.
+    pub(crate) fn setting_address(self, key: u16) -> Option<(u8, u16)> {
+        if self == Self::Beta7 {
+            return crate::ak820_storage::selector(key);
         }
+        self.qsid_ids().contains(&key).then_some((0xfe, key))
     }
 
-    pub(crate) fn setting_get(self, id: u16) -> Option<[u8; 4]> {
+    pub(crate) fn setting_key(self, prefix: u8, id: u16) -> Option<u16> {
+        if self == Self::Beta7 {
+            return crate::ak820_storage::setting_key(prefix, id);
+        }
+        (prefix == 0xfe && self.qsid_ids().contains(&id)).then_some(id)
+    }
+
+    pub(crate) fn setting_get(self, key: u16) -> Option<[u8; 4]> {
+        let (prefix, id) = self.setting_address(key)?;
         let [lo, hi] = id.to_le_bytes();
-        Some([self.setting_prefix(id)?, 10, lo, hi])
+        Some([prefix, 10, lo, hi])
     }
 
-    /// Format only. The session separately checks image policy, write
-    /// permission, storage and readback before reporting a successful edit.
-    pub(crate) fn setting_set(self, id: u16, value: u16) -> Option<[u8; 6]> {
-        if self == Self::Beta6 {
-            let (lo, hi) = crate::ak820_qs_versioned_offline::SettingsRecord::bounds(id)?;
-            if !(lo..=hi).contains(&value) {
-                return None;
-            }
+    /// The 32-byte transport zero-pads the two high bytes of the four-byte
+    /// Magic field. The device accepts only ten bits of that field.
+    pub(crate) fn setting_set(self, key: u16, value: u16) -> Option<[u8; 6]> {
+        if self == Self::Beta7 && !crate::ak820_storage::KeyboardSettings::valid(key, value) {
+            return None;
         }
+        let (prefix, id) = self.setting_address(key)?;
         let [lo, hi] = id.to_le_bytes();
         let [a, b] = value.to_le_bytes();
-        Some([self.setting_prefix(id)?, 11, lo, hi, a, b])
+        Some([prefix, 11, lo, hi, a, b])
     }
 
-    /// The raw handler overwrites the status and the value in place. A byte
-    /// value leaves the request ID in byte 2. Equal settings can otherwise
-    /// make a stale reply from a different one-byte getter appear valid.
-    pub(crate) fn setting_value(self, id: u16, reply: &[u8; REPORT_SIZE]) -> Option<u16> {
-        self.setting_prefix(id)?;
+    pub(crate) fn setting_value(self, key: u16, reply: &[u8; REPORT_SIZE]) -> Option<u16> {
+        let (_, id) = self.setting_address(key)?;
         if reply[0] != 0 {
             return None;
         }
-        let byte = matches!(id, 1 | 3 | 22);
+        let byte = if self == Self::Beta7 {
+            crate::ak820_storage::wire_width(key)? == 1
+        } else {
+            matches!(id, 1 | 3 | 22)
+        };
         let value = if byte {
             u16::from(reply[1])
         } else {
             u16::from_le_bytes([reply[1], reply[2]])
         };
-        if self == Self::Beta6 {
-            let (min, max) = crate::ak820_qs_versioned_offline::SettingsRecord::bounds(id)?;
+        if self == Self::Beta7 {
+            // The one-byte getter leaves the low wire ID at offset 2.
             if (byte && u16::from(reply[2]) != id)
                 || reply[3..].iter().any(|&b| b != 0)
-                || !(min..=max).contains(&value)
+                || !crate::ak820_storage::KeyboardSettings::valid(key, value)
             {
                 return None;
             }
@@ -291,22 +305,22 @@ impl ImageContract {
         Some(value)
     }
 
-    /// The wired AK820 returns exactly one page with an FF-filled tail.
-    /// Sorting or deduplicating would hide a stale page or a namespace mix-up.
-    pub(crate) fn matches_settings_query(self, reply: &[u8; 32]) -> bool {
-        let Some(row) = self.matrix_profile() else {
-            return false;
-        };
-        let ids = &row.capabilities.runtime_qmk_settings_ids;
-        ids.len() < 16
-            && reply
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .enumerate()
-                .all(|(i, bytes)| {
-                    u16::from_le_bytes(*bytes) == ids.get(i).copied().unwrap_or(u16::MAX)
-                })
+    /// FE09 uses an exclusive cursor, sixteen little-endian IDs per page
+    /// and FF padding. Exact matching also rejects stale or reordered pages.
+    pub(crate) fn settings_pages(self) -> impl Iterator<Item = ([u8; 4], [u8; 32])> {
+        let ids = self.matrix_profile().map_or(&[][..], |row| {
+            row.capabilities.runtime_qmk_settings_ids.as_slice()
+        });
+        (0..=ids.len() / 16).map(move |page| {
+            let start = page * 16;
+            let cursor = if start == 0 { 0 } else { ids[start - 1] };
+            let [lo, hi] = cursor.to_le_bytes();
+            let mut expected = [0xff; 32];
+            for (dst, id) in expected.chunks_exact_mut(2).zip(&ids[start..]) {
+                dst.copy_from_slice(&id.to_le_bytes());
+            }
+            ([0xfe, 9, lo, hi], expected)
+        })
     }
 
     pub(crate) fn saved_rgb_mode(self, saved: u8) -> Option<u8> {
@@ -332,7 +346,17 @@ impl ImageContract {
             Self::Alpha3 => (0, 8, 0, 0, 1),
             _ => {
                 let counts = &self.matrix_profile().unwrap().capabilities.dynamic_entries;
-                (counts.tap_dance, counts.combos, counts.key_overrides, 0, 1)
+                (
+                    counts.tap_dance,
+                    counts.combos,
+                    counts.key_overrides,
+                    if self == Self::Beta7 {
+                        crate::ak820_storage::ALT_REPEAT_COUNT as u8
+                    } else {
+                        0
+                    },
+                    if self == Self::Beta7 { 3 } else { 1 },
+                )
             }
         }
     }
@@ -363,9 +387,9 @@ impl ImageContract {
 }
 
 pub(crate) fn contract_for_hash(schema: u32, code_hash: &str) -> Option<ImageContract> {
-    (schema == crate::ak820_typed_storage::SCHEMA
+    (schema == crate::ak820_storage::SCHEMA
         && Some(code_hash) == crate::ak820_current::PACKED_CODE_SHA256)
-        .then_some(ImageContract::Beta6)
+        .then_some(ImageContract::Beta7)
 }
 
 pub(crate) fn identify_image(
@@ -517,7 +541,7 @@ mod tests {
         let mut b = [0; 64];
         b[..8].copy_from_slice(MAGIC);
         b[8] = 1;
-        b[12..16].copy_from_slice(&0x082003u32.to_le_bytes());
+        b[12..16].copy_from_slice(&crate::ak820_storage::SCHEMA.to_le_bytes());
         b[16..48].copy_from_slice(&decode(crate::ak820_current::PACKED_CODE_SHA256.unwrap()));
         b
     }

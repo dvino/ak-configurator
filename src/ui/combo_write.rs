@@ -37,6 +37,43 @@ pub(super) fn next_combo_write(
         .unwrap_or(ComboWritePlan::Clean)
 }
 
+pub(super) fn next_ak820_combo_write(
+    entries: &[ComboEntry],
+    synced: &[ComboEntry],
+) -> ComboWritePlan {
+    entries
+        .iter()
+        .enumerate()
+        .find(|(index, entry)| synced.get(*index) != Some(*entry))
+        .map(|(index, entry)| ComboWritePlan::Write {
+            index,
+            entry: entry.clone(),
+        })
+        .unwrap_or(ComboWritePlan::Clean)
+}
+
+pub(super) fn validate_ak820_combo_revision(
+    image: crate::ak820::ImageContract,
+    entries: &[ComboEntry],
+    synced: &[ComboEntry],
+) -> anyhow::Result<()> {
+    for (index, entry) in entries.iter().enumerate() {
+        if synced.get(index) == Some(entry) {
+            continue;
+        }
+        anyhow::ensure!(index < 8, "Invalid Combo slot");
+        let keys = crate::rynk::dynamic::vial_combo_keys(entry)?;
+        let crate::keyboard::KeyBinding::Vial(output) = entry.output else {
+            anyhow::bail!("Invalid AK820 Combo output");
+        };
+        anyhow::ensure!(
+            image.valid_combo(keys, output),
+            "Invalid AK820 Combo entry {index}"
+        );
+    }
+    Ok(())
+}
+
 fn record_combo_write_success(
     entries: &[ComboEntry],
     synced_entries: &mut Vec<ComboEntry>,
@@ -110,6 +147,14 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn maybe_start_combo_write(&mut self, ctx: &egui::Context) {
+        // Demo edits belong to the local model, even if a device was injected.
+        if self.ak820_demo {
+            return;
+        }
+        if self.keycode_picker.ak820_profile {
+            self.start_ak820_table_write(ctx);
+            return;
+        }
         if self.hid_write_task_active()
             || self.combo_attempted_revision == Some(self.combo_edit_revision)
         {
@@ -165,8 +210,14 @@ impl EntropyApp {
                 // Snapshot the whole pending revision, not just the selected
                 // slot. Every worker revalidates its own snapshot, so a newer
                 // edit while the handle is borrowed cannot reuse stale approval.
-                let pending_entries: Vec<_> = self.combo_entries.iter().enumerate()
-                    .filter(|(i, entry)| self.combo_synced_entries.get(*i) != Some(*entry) && combo_entry_is_writable(entry))
+                let pending_entries: Vec<_> = self
+                    .combo_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, entry)| {
+                        self.combo_synced_entries.get(*i) != Some(*entry)
+                            && combo_entry_is_writable(entry)
+                    })
                     .map(|(index, entry)| (index, entry.clone()))
                     .collect();
                 let supports_rmk_combo_layers = self.supports_rmk_combo_layers;
@@ -238,8 +289,11 @@ impl EntropyApp {
                     .expect("combo write task checked above");
                 self.hid_device = None;
                 self.combo_dirty = self.combo_entries != self.combo_synced_entries;
-                self.combo_attempted_revision =
-                    (self.combo_edit_revision == task.revision).then_some(task.revision);
+                self.combo_attempted_revision = if self.keycode_picker.ak820_profile {
+                    Some(self.combo_edit_revision)
+                } else {
+                    (self.combo_edit_revision == task.revision).then_some(task.revision)
+                };
                 self.status_msg = crate::i18n::tr_catalog_format(
                     self.app_settings.language,
                     "status_messages.combo_write_error",
@@ -280,8 +334,11 @@ impl EntropyApp {
             }
             Err(error) => {
                 self.combo_dirty = self.combo_entries != self.combo_synced_entries;
-                self.combo_attempted_revision =
-                    (self.combo_edit_revision == result.revision).then_some(result.revision);
+                self.combo_attempted_revision = if self.keycode_picker.ak820_profile {
+                    Some(self.combo_edit_revision)
+                } else {
+                    (self.combo_edit_revision == result.revision).then_some(result.revision)
+                };
                 self.status_msg = crate::i18n::tr_catalog_format(
                     self.app_settings.language,
                     "status_messages.combo_write_error",
@@ -314,6 +371,61 @@ mod tests {
             next_combo_write(&entries, &synced),
             ComboWritePlan::Incomplete { index: 0 }
         );
+    }
+
+    #[test]
+    fn beta7_partial_rows_are_scheduled_and_validated_as_storage() {
+        let image = crate::ak820::ImageContract::Beta7;
+        for entry in [
+            combo([4, 0, 0, 0], 5),
+            combo([4, 5, 0, 0], 0),
+            combo([0; 4], 5),
+        ] {
+            assert_eq!(
+                next_ak820_combo_write(std::slice::from_ref(&entry), &[ComboEntry::default()]),
+                ComboWritePlan::Write {
+                    index: 0,
+                    entry: entry.clone()
+                }
+            );
+            assert!(
+                validate_ak820_combo_revision(image, &[entry], &[ComboEntry::default()]).is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn beta7_preflight_checks_every_changed_row_including_partial_rows() {
+        let image = crate::ak820::ImageContract::Beta7;
+        let good = combo([4, 5, 0, 0], 6);
+        let duplicate = combo([7, 7, 0, 0], 0);
+        let invalid_trigger = combo([0x0104, 0, 0, 0], 0);
+        for invalid in [duplicate, invalid_trigger] {
+            assert!(validate_ak820_combo_revision(
+                image,
+                &[good.clone(), invalid],
+                &[ComboEntry::default(), ComboEntry::default()]
+            )
+            .is_err());
+        }
+        assert!(image.valid_combo([4, 5, 6, 7], 8));
+        assert!(!image.valid_combo([4, 5, 5, 0], 8));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn demo_combo_never_starts_injected_device_io() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        let (device, recorder) = crate::hid::HidDevice::test_device();
+        app.hid_device = Some(device.into());
+        app.combo_entries = vec![combo([4, 0, 0, 0], 5)];
+        app.combo_synced_entries = vec![ComboEntry::default()];
+        app.mark_combo_dirty();
+        app.maybe_start_combo_write(&ctx);
+        assert!(app.combo_write_task.is_none());
+        assert!(recorder.requests().is_empty());
     }
 
     #[test]

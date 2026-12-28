@@ -2,6 +2,31 @@ use super::*;
 
 impl EntropyApp {
     pub(super) fn apply_picker_results(&mut self, ctx: &egui::Context) {
+        // A pending clear or undo can change both the selected slot and
+        // its history. Do not apply a late picker result to that new state.
+        if self.keycode_picker.result.is_some()
+            && ((self.combo_pick_target.is_some()
+                && self.rule_input_pending(RuleMetadataFeature::Combo))
+                || (self.key_override_pick_target.is_some()
+                    && self.rule_input_pending(RuleMetadataFeature::KeyOverride))
+                || (self.alt_repeat_pick_target.is_some()
+                    && self.rule_input_pending(RuleMetadataFeature::AltRepeat)))
+        {
+            self.keycode_picker.result = None;
+            self.combo_pick_target = None;
+            self.key_override_pick_target = None;
+            self.alt_repeat_pick_target = None;
+            self.status_msg = match self.app_settings.language {
+                crate::i18n::Language::Russian => {
+                    "Дождитесь сохранения правила и выберите действие ещё раз."
+                }
+                crate::i18n::Language::English => {
+                    "Wait for the rule to be saved, then choose the action again."
+                }
+            }
+            .into();
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.defer_picker_during_indicator() || self.hid_user_action_busy() {
             return;
@@ -31,15 +56,24 @@ impl EntropyApp {
                 };
                 match field {
                     ComboPickField::Trigger(key) => {
-                        let count = if self.keycode_picker.ak820_profile { 2 } else { entry.keys.len() };
+                        let count = entry.keys.len();
                         if key >= count {
                             self.combo_pick_target = None;
                             return;
                         }
-                        if self.keycode_picker.ak820_profile && kc_value != 0 && entry.keys[1 - key] == kc_value.into() {
+                        if self.keycode_picker.ak820_profile
+                            && kc_value != 0
+                            && entry.keys.iter().enumerate().any(|(i, k)| {
+                                i != key && *k == crate::keyboard::KeyBinding::Vial(kc_value)
+                            })
+                        {
                             self.status_msg = match self.app_settings.language {
-                                crate::i18n::Language::Russian => "Выберите две разные клавиши".into(),
-                                crate::i18n::Language::English => "Choose two different keys".into(),
+                                crate::i18n::Language::Russian => {
+                                    "Эта клавиша уже есть в комбинации".into()
+                                }
+                                crate::i18n::Language::English => {
+                                    "This key is already in the combo".into()
+                                }
                             };
                             self.combo_pick_target = None;
                             return;
@@ -65,7 +99,19 @@ impl EntropyApp {
                 let index = self.selected_key_override.min(self.key_override_entries.len().saturating_sub(1));
                 if let Some(entry) = self.key_override_entries.get(index) {
                     let mut proposed = entry.clone();
-                    Self::initialize_key_override_entry(&mut proposed);
+                    // Only a pristine slot gets defaults. Either key may be
+                    // picked first. An empty trigger still cannot match.
+                    if !self.keycode_picker.ak820_profile
+                        || (*entry == KeyOverrideEntry::default() && !binding.is_no())
+                    {
+                        Self::initialize_key_override_entry(
+                            &mut proposed,
+                            self.keycode_picker.ak820_profile,
+                        );
+                        if self.keycode_picker.ak820_profile {
+                            proposed.options.enabled = true;
+                        }
+                    }
                     if self.hid_device.as_ref().is_some_and(|device| device.is_rynk()) && proposed.native.is_none() {
                         match crate::rynk::dynamic::fork(entry) {
                             Ok(source) => proposed.native = Some(source),
@@ -76,13 +122,9 @@ impl EntropyApp {
                         KeyOverridePickField::Trigger => proposed.trigger = binding,
                         KeyOverridePickField::Replacement => proposed.replacement = binding,
                     }
-                    if self.keycode_picker.ak820_profile
-                        && matches!(field, KeyOverridePickField::Trigger)
-                        && binding == crate::keyboard::KeyBinding::Vial(0)
-                    {
-                        proposed = KeyOverrideEntry::default();
+                    if !self.keycode_picker.ak820_profile {
+                        Self::normalize_key_override_entry(&mut proposed);
                     }
-                    Self::normalize_key_override_entry(&mut proposed);
                     if let Some(device) = self.hid_device.as_ref() {
                         if let Err(error) = device.preflight_key_override(index as u8, &proposed) {
                             self.status_msg = format!("Action assignment refused: {error}");
@@ -135,16 +177,12 @@ impl EntropyApp {
                         }
                     }
                     if &combo != previous {
-                        self.push_combo_undo();
-                        self.combo_entries[combo_idx] = combo;
-                        self.mark_combo_dirty();
+                        self.edit_combo_entry(combo_idx, |entry| *entry = combo);
                     }
                 }
             } else if self.key_override_pick_target.take().is_some() {
                 if let Some((idx, proposed)) = proposed_override {
-                    self.push_key_override_undo();
-                    self.key_override_entries[idx] = proposed;
-                    self.write_key_override(idx);
+                    self.edit_key_override_entry(idx, proposed);
                 }
             } else if let Some(field) = self.alt_repeat_pick_target.take() {
                 let idx = self
@@ -154,13 +192,19 @@ impl EntropyApp {
                     AltRepeatPickField::LastKey => entry.keycode != kc_value,
                     AltRepeatPickField::AltKey => entry.alt_keycode != kc_value,
                 }) {
-                    self.push_alt_repeat_undo();
-                    let entry = &mut self.alt_repeat_entries[idx];
+                    let current = self.alt_repeat_entries[idx].clone();
+                    let mut entry = current.clone();
+                    if self.keycode_picker.ak820_profile
+                        && entry == AltRepeatKeyEntry::default()
+                        && kc_value != 0
+                    {
+                        entry.options.enabled = true;
+                    }
                     match field {
                         AltRepeatPickField::LastKey => entry.keycode = kc_value,
                         AltRepeatPickField::AltKey => entry.alt_keycode = kc_value,
                     }
-                    self.write_alt_repeat_entry(idx);
+                    self.apply_alt_repeat_controls(idx, current, entry);
                 }
             } else if let Some((layer, encoder_visual_idx)) = self.selected_encoder {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -1255,7 +1299,15 @@ mod tests {
         let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
         app.app_settings.language = crate::i18n::Language::English;
         app.combo_entries = vec![ComboEntry::from_vial([4, 5, 0, 0], 6, None)];
-        for (index, key, value) in [(0, 0, 5u16), (0, 1, 4), (0, 2, 7), (0, usize::MAX, 7), (1, 0, 7)] {
+        for (index, key, value) in [
+            (0, 0, 5u16),
+            (0, 1, 4),
+            (0, 2, 4),
+            (0, 3, 5),
+            (0, 4, 7),
+            (0, usize::MAX, 7),
+            (1, 0, 7),
+        ] {
             app.combo_pick_target = Some((index, ComboPickField::Trigger(key)));
             app.keycode_picker.result = Some(value.into());
             app.apply_picker_results(&ctx);
@@ -1263,11 +1315,17 @@ mod tests {
             assert!(!app.combo_dirty);
             assert!(app.combo_pick_target.is_none());
         }
-        assert_eq!(app.status_msg, "Choose two different keys");
+        assert_eq!(app.status_msg, "This key is already in the combo");
         app.combo_pick_target = Some((0, ComboPickField::Trigger(1)));
         app.keycode_picker.result = Some(7u16.into());
         app.apply_picker_results(&ctx);
         assert_eq!(app.combo_entries[0].keys, [4u16, 7, 0, 0].map(Into::into));
+        for (index, value) in [(2, 8u16), (3, 9)] {
+            app.combo_pick_target = Some((0, ComboPickField::Trigger(index)));
+            app.keycode_picker.result = Some(value.into());
+            app.apply_picker_results(&ctx);
+        }
+        assert_eq!(app.combo_entries[0].keys, [4u16, 7, 8, 9].map(Into::into));
         assert!(app.hid_device.is_none());
     }
 
@@ -1319,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn ak820_clearing_override_trigger_writes_a_completely_empty_record() {
+    fn ak820_clearing_override_trigger_preserves_other_fields() {
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new_ak820_demo(&creation_context);
@@ -1328,21 +1386,24 @@ mod tests {
         app.keycode_picker.ak820_profile = true;
         app.keycode_picker.ak820_key_overrides_supported = true;
         let mut entry = KeyOverrideEntry::default();
-        EntropyApp::initialize_key_override_entry(&mut entry);
+        EntropyApp::initialize_key_override_entry(&mut entry, true);
         entry.trigger = 4u16.into();
         entry.replacement = 0x104u16.into();
+        entry.options.enabled = true;
+        let mut expected = entry.clone();
+        expected.trigger = 0u16.into();
         app.key_override_entries = vec![entry];
         app.key_override_pick_target = Some(KeyOverridePickField::Trigger);
         app.keycode_picker.result = Some(0u16.into());
 
         app.apply_picker_results(&ctx);
 
-        assert_eq!(app.key_override_entries[0], KeyOverrideEntry::default());
+        assert_eq!(app.key_override_entries[0], expected);
         assert!(recorder.requests().is_empty());
     }
 
     #[test]
-    fn ak820_replacement_first_override_draft_stays_local_until_trigger_is_chosen() {
+    fn ak820_replacement_first_override_is_ready_when_the_trigger_is_picked() {
         let ctx = egui::Context::default();
         let creation_context = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = EntropyApp::new_ak820_demo(&creation_context);
@@ -1363,12 +1424,17 @@ mod tests {
 
         assert!(recorder.requests().is_empty());
         assert_eq!(app.key_override_entries[0].replacement, 0x104u16.into());
-        assert!(app.key_override_dirty);
+        assert!(!app.key_override_dirty);
+        assert!(app.key_override_entries[0].trigger.is_no());
+        assert_eq!(app.key_override_entries[0].layers, 0x3f);
+        assert_eq!(app.key_override_entries[0].options.bits(), 0x87);
         app.key_override_pick_target = Some(KeyOverridePickField::Trigger);
         app.keycode_picker.result = Some(4u16.into());
         app.apply_picker_results(&ctx);
         assert!(recorder.requests().is_empty());
+        assert_eq!(app.key_override_entries[0].trigger, 4u16.into());
         assert_eq!(app.key_override_entries[0].layers, 0x3f);
+        assert_eq!(app.key_override_entries[0].options.bits(), 0x87);
         assert!(!app.key_override_dirty);
     }
 

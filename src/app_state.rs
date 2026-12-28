@@ -1381,7 +1381,7 @@ impl DeferredDeviceLoadState {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ConnectResult {
     /// Matched against both saved storage and each live getter during connect.
-    pub(crate) ak820_key_behavior: Option<crate::ak820_qs_versioned_offline::SettingsRecord>,
+    pub(crate) ak820_key_behavior: Option<crate::ak820_storage::KeyboardSettings>,
     pub(crate) device_name: String,
     /// Stable Vial keyboard definition id used for per-keyboard local settings.
     pub(crate) keyboard_id: u64,
@@ -1675,6 +1675,8 @@ pub(crate) struct Ak820OfflineProfileProject {
     pub(crate) tap_dance_descriptions: Vec<String>,
     pub(crate) key_override_names: Vec<String>,
     pub(crate) key_override_descriptions: Vec<String>,
+    pub(crate) alt_repeat_names: Vec<String>,
+    pub(crate) alt_repeat_descriptions: Vec<String>,
     pub(crate) layer_names: Vec<String>,
     pub(crate) rgb_settings: RgbSettingsState,
     pub(crate) extensions: Option<crate::app::ak820_offline_extensions::OfflineExtensions>,
@@ -1703,6 +1705,26 @@ pub(crate) struct RuleMetadataUndo {
     pub(crate) slot: usize,
     pub(crate) name: String,
     pub(crate) description: Option<String>,
+}
+
+pub(crate) type AltRepeatUndoSnapshot = (Vec<AltRepeatKeyEntry>, Option<RuleMetadataUndo>, usize);
+pub(crate) type KeyOverrideUndoSnapshot = (
+    Vec<KeyOverrideEntry>,
+    Option<RuleMetadataUndo>,
+    usize,
+    usize,
+);
+
+#[derive(Clone, Debug)]
+pub(crate) enum ComboUndoStep {
+    Rule(ComboUndoSnapshot),
+    Interval(u16),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ComboIntervalEdit {
+    Set,
+    Undo,
 }
 
 #[derive(Clone, Debug)]
@@ -5971,6 +5993,8 @@ pub struct EntropyApp {
     /// Display only. The session itself authorizes every device operation.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) ak820_connected_image: Option<super::ak820_status::ConnectedImage>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) ak820_dynamic: super::ak820_dynamic_write::Runtime,
     pub(crate) ak820_demo: bool,
     pub(crate) ak820_demo_profile: Option<super::ak820_profile::ProfileId>,
     pub(crate) ak820_offline_import_undo: Option<Ak820OfflineProfileProject>,
@@ -6172,6 +6196,8 @@ pub struct EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) application_discovery: crate::app_discovery::ApplicationDiscoverySnapshot,
     #[cfg(target_os = "linux")]
+    pub(crate) gnome_confirmation_open: bool,
+    #[cfg(target_os = "linux")]
     pub(crate) gnome_integration_install_task:
         Option<crate::app_discovery::GnomeIntegrationInstallTask>,
     #[cfg(target_os = "linux")]
@@ -6353,7 +6379,7 @@ pub struct EntropyApp {
     pub(crate) alt_repeat_entries: Vec<AltRepeatKeyEntry>,
     pub(crate) alt_repeat_names: Vec<String>,
     pub(crate) alt_repeat_descriptions: Vec<String>,
-    pub(crate) alt_repeat_undo_stack: Vec<(Vec<AltRepeatKeyEntry>, Option<RuleMetadataUndo>, usize)>,
+    pub(crate) alt_repeat_undo_stack: Vec<AltRepeatUndoSnapshot>,
     pub(crate) selected_alt_repeat: usize,
     pub(crate) alt_repeat_visible_count: usize,
     pub(crate) alt_repeat_pick_target: Option<AltRepeatPickField>,
@@ -6364,7 +6390,7 @@ pub struct EntropyApp {
     pub(crate) encoder_visibility: Vec<bool>,
     pub(crate) combo_term_dirty: bool,
     pub(crate) combo_visible_count: usize,
-    pub(crate) combo_undo_stack: Vec<ComboUndoSnapshot>,
+    pub(crate) combo_undo_stack: Vec<ComboUndoStep>,
     pub(crate) combo_pick_target: Option<(usize, ComboPickField)>,
     pub(crate) key_override_entries: Vec<KeyOverrideEntry>,
     pub(crate) key_override_names: Vec<String>,
@@ -6374,7 +6400,7 @@ pub struct EntropyApp {
     /// Pending Override slots and whether each is an exact Undo recovery.
     pub(crate) key_override_pending_slots: std::collections::BTreeMap<usize, bool>,
     pub(crate) key_override_visible_count: usize,
-    pub(crate) key_override_undo_stack: Vec<(Vec<KeyOverrideEntry>, Option<RuleMetadataUndo>, usize, usize)>,
+    pub(crate) key_override_undo_stack: Vec<KeyOverrideUndoSnapshot>,
     pub(crate) text_expander_deleted_rules: Vec<(usize, crate::text_expander::TextExpansionRule)>,
     pub(crate) text_expander_rule_editor: Option<(usize, TextExpanderRuleField)>,
     pub(crate) text_expander_rule_editor_focus_pending: bool,

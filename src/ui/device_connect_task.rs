@@ -811,6 +811,11 @@ impl EntropyApp {
             self.keycode_picker.macro_actions.clear();
             self.keycode_picker.mark_macros_clean();
             self.key_override_entries.clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.ak820_dynamic = Default::default();
+                self.keycode_picker.set_ak820_tap_dance_owner(false);
+            }
             self.key_override_pending_slots.clear();
             self.key_override_dirty = false;
             self.key_override_names.clear();
@@ -910,7 +915,7 @@ impl EntropyApp {
                             })?;
                         if dev_conn
                             .ak820_update_source()
-                            .is_some_and(|s| !s.editor_compatible)
+                            .is_some_and(|s| !s.supports_editor())
                             || dev_conn
                                 .ak820_probe_interrupted_macros()
                                 .map_err(|e| format!("Macro status check failed: {e:#}"))?

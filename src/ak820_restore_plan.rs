@@ -6,6 +6,7 @@ use crate::ak820_settings_backup::{
     translate_rgb, BackupResult, ImageIdentity, ValidatedArchive,
 };
 use crate::ak820_settings_model::{settings_from_nvm, validate_nvm};
+use crate::ak820_storage as storage;
 use crate::ak820_typed_storage::{slot_offset, Extensions, QmkSettings, SCHEMA};
 #[cfg(test)]
 use crate::app::ak820_profile::matrix_profile;
@@ -25,6 +26,7 @@ pub(crate) enum SettingsSection {
     Settings,
     TapDance,
     KeyOverrides,
+    AltRepeat,
     Lighting,
     LightingPreview,
 }
@@ -166,10 +168,11 @@ impl RestorePlan {
                 "set_combo" => Combos,
                 "set_extension" if step.arguments[0] == "tap_dance" => TapDance,
                 "set_extension" if step.arguments[0] == "key_overrides" => KeyOverrides,
+                "set_extension" if step.arguments[0] == "alt_repeat_keys" => AltRepeat,
                 "set_rgb_mode" if !saves_rgb => LightingPreview,
                 "set_rgb_mode" | "save_rgb" => Lighting,
                 "reset_keymap" => {
-                    sections.extend([Keys, Encoder, Combos, TapDance, KeyOverrides]);
+                    sections.extend([Keys, Encoder, Combos, TapDance, KeyOverrides, AltRepeat]);
                     Settings
                 }
                 _ => Settings,
@@ -215,7 +218,7 @@ fn target_contract(
     let image = crate::ak820::contract_for_hash(id.schema, &id.code_sha256)
         .ok_or("Unknown exact target image")?;
     require(
-        image == crate::ak820::ImageContract::Beta6 && profile == ProfileId::Main,
+        image == crate::ak820::ImageContract::Beta7 && profile == ProfileId::Main,
         "Expected the current AK820 image",
     )?;
     let row = image
@@ -286,48 +289,59 @@ pub(crate) fn plan_for_capture(
 }
 
 fn current_settings(nvm: &[u8]) -> BackupResult<Value> {
-    use crate::ak820::ImageContract::Beta6;
-    crate::ak820_settings_model::validate_nvm_structure(nvm, SCHEMA)?;
+    use crate::ak820::ImageContract::Beta7;
+    crate::ak820_settings_model::validate_nvm_structure(nvm, storage::SCHEMA)?;
     crate::ak820_settings_model::settings_from_nvm_for_contract(
         nvm,
         &rgb_wire(&nvm[24..32], false)?,
         true,
-        Some(Beta6),
+        Some(Beta7),
     )
 }
 
 fn current_extensions(plan: &mut RestorePlan, source: &[u8]) -> BackupResult<()> {
-    use crate::ak820_typed_storage::NonQsExtensions;
-    let desired = crate::ak820_current::decode_settings(&source[0x6a8..0x6c0])?;
-    let mut current = crate::ak820_current::decode_settings(&plan.before[0x6a8..0x6c0])?;
-    for &id in crate::ak820::ImageContract::Beta6.qsid_ids() {
+    let desired = storage::KeyboardSettings::from_nvm(source)?;
+    let mut current = storage::KeyboardSettings::from_nvm(&plan.before)?;
+    for &id in crate::ak820::ImageContract::Beta7.qsid_ids() {
         let value = desired.get(id)?;
         if current.get(id)? != value {
             current.set(id, value)?;
+            let (offset, bytes) = current.patch(id, &plan.expected)?;
             plan.persist(
                 "set_setting",
                 json!([id, value]),
-                0x6a8,
-                &current.encode(),
+                offset,
+                &bytes,
                 Some(("get_setting", json!([id]), json!(value))),
             );
         }
     }
     require(current == desired, "Unexposed settings differ")?;
-    let extensions = NonQsExtensions::decode_nvm(source)?;
-    for (td, kind) in [(true, "tap_dance"), (false, "key_overrides")] {
-        for i in 0..8 {
-            let data = if td {
-                extensions.tap_dance[i].encode()?
-            } else {
-                extensions.key_overrides[i].encode()?
-            };
+    let extensions = storage::Entries::decode_nvm(source)?;
+    for i in 0..8 {
+        for (kind, at, data) in [
+            (
+                "tap_dance",
+                storage::slot_offset(true, i)?,
+                extensions.tap_dance[i].as_slice(),
+            ),
+            (
+                "key_overrides",
+                storage::slot_offset(false, i)?,
+                extensions.key_overrides[i].as_slice(),
+            ),
+            (
+                "alt_repeat_keys",
+                storage::alt_offset(i)?,
+                extensions.alt_repeat_keys[i].as_slice(),
+            ),
+        ] {
             plan.persist(
                 "set_extension",
-                json!([kind, i, data.as_slice()]),
-                slot_offset(td, i)?,
-                &data,
-                Some(("get_extension", json!([kind, i]), json!(data.as_slice()))),
+                json!([kind, i, data]),
+                at,
+                data,
+                Some(("get_extension", json!([kind, i]), json!(data))),
             );
         }
     }
@@ -346,7 +360,7 @@ fn reset_macros(plan: &mut RestorePlan, before: &[u8]) {
             json!([]),
             0x7f0,
             &cleared,
-            Some(("macros", json!([]), json!(vec![0u8; 8192]))),
+            Some(("macros", json!([]), json!(vec![0u8; storage::MACRO_BYTES]))),
         );
     }
 }
@@ -359,10 +373,10 @@ pub(crate) fn plan_interrupted_macros(
     before: &[u8],
 ) -> BackupResult<RestorePlan> {
     let row = target_contract(ProfileId::Main, target)?;
-    crate::ak820_settings_model::validate_nvm_structure(before, SCHEMA)?;
+    crate::ak820_settings_model::validate_nvm_structure(before, storage::SCHEMA)?;
     let length = u16::from_le_bytes([before[0x7f1], before[0x7f2]]);
     require(
-        before[0x7f0] == 1 && (16..=8192).contains(&length),
+        before[0x7f0] == 1 && (16..=storage::MACRO_BYTES).contains(&usize::from(length)),
         "No interrupted macro upload with a valid previous length",
     )?;
     let mut plan = initial_plan(
@@ -379,11 +393,8 @@ pub(crate) fn plan_interrupted_macros(
     Ok(plan)
 }
 
-/// VIA 06 resets the keymap and all v3 modules, but not macros, VIA layout
-/// options or VialRGB. It is not Vial FE 0C (classic settings only). The
-/// board rewrites the complete six-layer map, emits marked empty combos and
-/// a 200 ms term for empty dances. It preserves unused slot gaps and does
-/// not materialize an already-default, blank settings record.
+/// VIA 06 resets all six layers, encoders, Combo, the v4 settings and
+/// dynamic entries. Macros, layout options and lighting have separate commands.
 pub(crate) fn plan_factory_reset(
     profile: ProfileId,
     target: &ImageIdentity,
@@ -404,28 +415,34 @@ pub(crate) fn plan_factory_reset(
     );
     let mut core = before.to_vec();
     core[0x40..0x658].copy_from_slice(&defaults[0x40..0x658]);
-    let user_qs = crate::ak820_current::decode_settings(&before[0x6a8..0x6c0])?;
-    if user_qs != crate::ak820_current::decode_settings(&defaults[0x6a8..0x6c0])? {
-        core[0x6a8..0x6c0].copy_from_slice(&defaults[0x6a8..0x6c0]);
+    // VIA 06 resets the primary layer and One Shot, retaining unrelated flags.
+    let reset = storage::KeyboardSettings::from_nvm(defaults)?;
+    for key in storage::HEADER_IDS {
+        reset.apply_to(key, &mut core)?;
     }
-    let mut changed = core != before;
+    let user_qs = crate::ak820_current::decode_settings(&before[storage::QS])?;
+    if user_qs != crate::ak820_current::decode_settings(&defaults[storage::QS])? {
+        core[storage::QS].copy_from_slice(&defaults[storage::QS]);
+    }
+    core[storage::ALT_REPEAT].fill(0);
     for i in 0..8 {
         let c = 0x658 + 10 * i;
-        let td = slot_offset(true, i)?;
-        let ko = slot_offset(false, i)?;
-        core[c..c + 10].copy_from_slice(&[0, 0, 0, 0, 0x20, 8, 1, 0, 0, 0]);
+        let td = storage::slot_offset(true, i)?;
+        let ko = storage::slot_offset(false, i)?;
+        core[c..c + 10].fill(0);
         core[td..td + 10].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 200, 0]);
         core[ko..ko + 10].fill(0);
-        // Installation uses zeros for unused records. Avoid a multi-page
-        // reset just to change the representation of those empty slots.
-        for at in [c, td, ko] {
-            let old = &before[at..at + 10];
-            changed |= old != [0; 10] && old != &core[at..at + 10];
-        }
     }
-    if changed {
-        plan.persist("reset_keymap", json!([]), 0, &core, None);
-    }
+    // VIA 06 also clears temporary layers, reapplies the saved base layer
+    // and resets session controls such as Auto Shift. NVM alone cannot tell
+    // whether those controls are already at their factory values.
+    plan.expected = core;
+    plan.steps.push(RestoreStep {
+        preconditions: plan.preconditions.clone(),
+        command: "reset_keymap",
+        arguments: json!([]),
+        expectations: vec![plan.final_readback()],
+    });
     reset_macros(&mut plan, before);
     plan.persist(
         "set_layout_options",
@@ -504,11 +521,11 @@ fn plan_with_registry(
     let target_row = contract?;
     require(
         transition_allowed(&archive.source, target, pairs, trusted),
-        "Unknown image, unreviewed exact transition, or schema03 downgrade",
+        "Unknown image or unsupported settings transition",
     )?;
     require(
-        matches!(archive.source.schema, 0x082002 | SCHEMA)
-            && matches!(target.schema, 0x082002 | SCHEMA),
+        matches!(archive.source.schema, 0x082002 | SCHEMA | storage::SCHEMA)
+            && matches!(target.schema, 0x082002 | SCHEMA | storage::SCHEMA),
         "Schema01 migration semantic gate is unavailable",
     )?;
     if current {
@@ -538,8 +555,17 @@ fn plan_with_registry(
         "Source settings differ from validated archive",
     )?;
     let mut blockers = Vec::new();
+    // Only the two documented setters can change bytes in the header.
+    // Reproduce their exact effects so adjacent flags still block a lossy restore.
+    let mut writable = before.to_vec();
+    if current {
+        let desired = storage::KeyboardSettings::from_nvm(source_nvm)?;
+        for key in storage::HEADER_IDS {
+            desired.apply_to(key, &mut writable)?;
+        }
+    }
     for (start, end) in [(2, 24), (32, 37)] {
-        if source_nvm[start..end] != before[start..end] {
+        if source_nvm[start..end] != writable[start..end] {
             blockers.push(format!(
                 "Core NVM {start}..{} has no restore setter",
                 end - 1
@@ -747,7 +773,7 @@ fn plan_with_registry(
         plan.expected[0x7f0] = 0;
         plan.expected[0x7f1..0x7f3].copy_from_slice(&(stream.len() as u16).to_le_bytes());
         let mut published = stream.clone();
-        published.resize(8192, 0);
+        published.resize(plan.expected.len() - 0x800, 0);
         let step = plan.steps.last_mut().unwrap();
         step.expectations.push(ReadExpectation::Getter {
             command: "macros",
@@ -774,7 +800,9 @@ fn plan_with_registry(
                 continue;
             }
             let mut stored = data.clone();
-            stored[4..8].copy_from_slice(&[0x20, 8, 1, 0]);
+            if !current {
+                stored[4..8].copy_from_slice(&[0x20, 8, 1, 0]);
+            }
             plan.persist(
                 "set_combo",
                 json!([i, data]),
@@ -963,17 +991,17 @@ mod tests {
                 assert!(plan_factory_reset(p, &id, &raw).is_err());
                 let mut a = current_archive(&raw);
                 a.source = id;
-                assert!(plan_restore(&a, &raw, ProfileId::Main, &id_for(Beta6), &raw).is_err());
+                assert!(plan_restore(&a, &raw, ProfileId::Main, &id_for(Beta7), &raw).is_err());
             }
         }
-        let mut unknown = id_for(Beta6);
+        let mut unknown = id_for(Beta7);
         unknown.code_sha256 = "ee".repeat(32);
         assert!(plan_factory_reset(ProfileId::Main, &unknown, &raw).is_err());
     }
 
     #[test]
     fn interrupted_upload_requires_one_busy_marker_and_otherwise_healthy_storage() {
-        let identity = id_for(crate::ak820::ImageContract::Beta6);
+        let identity = id_for(crate::ak820::ImageContract::Beta7);
         let mut raw = crate::ak820_update::current_defaults().unwrap().to_vec();
         let check = |bytes: &[u8]| plan_interrupted_macros(&identity, bytes);
         assert!(check(&raw).is_err());
@@ -985,8 +1013,15 @@ mod tests {
         assert_eq!(plan.changed_sections(), [SettingsSection::Macros]);
         assert_eq!(plan.expected_nvm()[0x810..], raw[0x810..]);
         assert_eq!(plan.expected_nvm()[..0x7f0], raw[..0x7f0]);
-        for (index, bad) in [(0, 0), (37, 0), (0x7f0, 2), (0x7f0, 255), (0x7f1, 15),
-                             (0x7f2, 33), (0x6a8, 0)] {
+        for (index, bad) in [
+            (0, 0),
+            (37, 0),
+            (0x7f0, 2),
+            (0x7f0, 255),
+            (0x7f1, 15),
+            (0x7f2, 17),
+            (storage::QS.start, 0),
+        ] {
             let mut damaged = raw.clone();
             damaged[index] = bad;
             assert!(check(&damaged).is_err(), "accepted invalid byte at {index:x}");
@@ -996,13 +1031,18 @@ mod tests {
 
     #[test]
     fn current_factory_defaults_reset_all_sections_and_keep_unused_neighbors() {
-        let id = id_for(crate::ak820::ImageContract::Beta6);
+        let id = id_for(crate::ak820::ImageContract::Beta7);
         let defaults = crate::ak820_update::current_defaults().unwrap();
         let initial = plan_factory_reset(ProfileId::Main, &id, defaults).unwrap();
-        assert!(initial.steps().is_empty());
+        assert_eq!(initial.steps().len(), 1);
+        assert_eq!(initial.steps()[0].command(), "reset_keymap");
+        assert_eq!(
+            initial.steps()[0].expectations(),
+            &[initial.final_readback()]
+        );
         let preview = initial.with_lighting_preview(true).unwrap();
-        assert_eq!(preview.steps().len(), 1);
-        assert_eq!(preview.steps()[0].command(), "set_rgb_mode");
+        assert_eq!(preview.steps().len(), 2);
+        assert_eq!(preview.steps()[1].command(), "set_rgb_mode");
         assert_eq!(preview.before_nvm(), preview.expected_nvm());
         let mut raw = defaults.to_vec();
         raw[0x40..0x42].copy_from_slice(&5_u16.to_be_bytes());
@@ -1034,10 +1074,17 @@ mod tests {
         assert_eq!(restored[0x82b], 0x77);
         assert_eq!(&restored[24..32], &defaults[24..32]);
         assert_eq!(restored[40], defaults[40]);
-        assert!(plan_factory_reset(ProfileId::Main, &id, restored)
-            .unwrap()
-            .steps()
-            .is_empty());
+        let again = plan_factory_reset(ProfileId::Main, &id, restored).unwrap();
+        assert_eq!(again.steps().len(), 1);
+        assert_eq!(again.steps()[0].command(), "reset_keymap");
+        assert_eq!(again.expected_nvm(), restored);
+        for fill in [0, 0xff] {
+            let mut blank = restored.to_vec();
+            blank[storage::QS].fill(fill);
+            let plan = plan_factory_reset(ProfileId::Main, &id, &blank).unwrap();
+            assert_eq!(plan.expected_nvm(), blank);
+            assert_eq!(plan.steps().len(), 1);
+        }
     }
     fn id_for(image: crate::ak820::ImageContract) -> ImageIdentity {
         let row = image
@@ -1054,13 +1101,15 @@ mod tests {
         }
     }
     fn current_nvm() -> Vec<u8> {
-        let mut bytes = nvm(SCHEMA);
-        let qs = crate::ak820_current::decode_settings(&[0xff; 24]).unwrap();
-        bytes[0x6a8..0x6c0].copy_from_slice(&qs.encode());
+        let mut bytes = nvm(storage::SCHEMA);
+        bytes[3] = 1;
+        bytes[5] = 0x14;
+        let qs = crate::ak820_current::decode_settings(&[0xff; 52]).unwrap();
+        bytes[storage::QS].copy_from_slice(&qs.encode());
         bytes
     }
     pub(crate) fn current_archive(raw: &[u8]) -> ValidatedArchive {
-        let source = id_for(crate::ak820::ImageContract::Beta6);
+        let source = id_for(crate::ak820::ImageContract::Beta7);
         let mut settings = current_settings(raw).unwrap();
         crate::ak820_settings_model::apply_image_limitations(&mut settings, &source);
         ValidatedArchive {
@@ -1079,12 +1128,22 @@ mod tests {
         }
     }
     fn nvm(schema: u32) -> Vec<u8> {
-        let mut raw = vec![0; 0x2800];
+        let mut raw = vec![
+            0;
+            if schema == storage::SCHEMA {
+                storage::SIZE
+            } else {
+                0x2800
+            }
+        ];
         raw[..2].copy_from_slice(&[0xe6, 0xfe]);
         raw[37..40].copy_from_slice(&schema.to_le_bytes()[..3]);
         raw[24] = 5;
         raw[27] = 80;
         raw[0x7f1] = 16;
+        if schema == storage::SCHEMA {
+            return raw;
+        }
         for i in 0..8 {
             raw[0x658 + i * 10 + 4..0x658 + i * 10 + 8].copy_from_slice(&[0x20, 8, 1, 0]);
         }
@@ -1130,17 +1189,17 @@ mod tests {
         )
     }
     #[test]
-    fn current_v3_model_preserves_direction_and_neighbors_with_all_extensions() {
+    fn current_v4_model_preserves_direction_and_neighbors_with_all_extensions() {
         let mut before = current_nvm();
         before[0x6c0] = 77;
         let mut raw = before.clone();
-        let mut settings = crate::ak820_current::decode_settings(&raw[0x6a8..0x6c0]).unwrap();
+        let mut settings = crate::ak820_current::decode_settings(&raw[storage::QS]).unwrap();
         settings.set(3, 29).unwrap();
-        settings.set(22, 0).unwrap();
-        settings.set(23, 512).unwrap();
-        raw[0x6a8..0x6c0].copy_from_slice(&settings.encode());
+        settings.set(storage::CAPS_WORD_LANGUAGE, 0).unwrap();
+        settings.set(storage::LEADER_TIMEOUT, 512).unwrap();
+        raw[storage::QS].copy_from_slice(&settings.encode());
         raw[0x640..0x644].copy_from_slice(&[0, 4, 0, 5]);
-        let at = slot_offset(true, 7).unwrap();
+        let at = storage::slot_offset(true, 7).unwrap();
         raw[at..at + 10].copy_from_slice(
             &crate::ak820_typed_storage::TapDance {
                 outputs: [4, 0, 0, 0],
@@ -1159,9 +1218,39 @@ mod tests {
             .collect();
         assert_eq!(directions, vec![json!([0, 0, 5]), json!([0, 1, 4])]);
         assert_eq!(model.expected_nvm(), raw);
-        assert!(model.steps.iter().any(|s| s.arguments == json!([23, 512])));
+        assert!(model
+            .steps
+            .iter()
+            .any(|s| s.arguments == json!([storage::LEADER_TIMEOUT, 512])));
         assert_eq!(model.final_getters(), &source.settings);
         assert!(plan_restore(&source, &raw, ProfileId::Game, &source.source, &before).is_err());
+    }
+    #[test]
+    fn header_restore_only_changes_primary_layer_and_one_shot() {
+        let mut before = current_nvm();
+        before[5] |= 0x82;
+        let mut raw = before.clone();
+        raw[3] = 32;
+        raw[5] &= !4;
+        let archive = current_archive(&raw);
+        let restore =
+            |data: &[u8]| plan_restore(&archive, &raw, ProfileId::Main, &archive.source, data);
+        let model = restore(&before).unwrap();
+        assert_eq!(model.expected_nvm(), raw);
+        assert_eq!(model.steps.len(), 2);
+        assert_eq!(
+            model.steps[0].arguments,
+            json!([storage::DEFAULT_LAYER_MASK, 32])
+        );
+        assert_eq!(
+            model.steps[1].arguments,
+            json!([storage::ONE_SHOT_ENABLED, 0])
+        );
+        for bit in [1, 2, 8, 16, 32, 64, 128] {
+            let mut other = before.clone();
+            other[5] ^= bit;
+            assert!(restore(&other).unwrap_err().contains("no restore setter"));
+        }
     }
     #[test]
     fn current_model_rejects_old_qs_and_does_not_materialize_unchanged_blank_settings() {
@@ -1169,13 +1258,14 @@ mod tests {
         let mut raw = before.clone();
         let archive = current_archive(&raw);
         for b in [0x00, 0xff] {
-            before[0x6a8..0x6c0].fill(b);
+            before[storage::QS].fill(b);
             let plan =
                 plan_restore(&archive, &raw, ProfileId::Main, &archive.source, &before).unwrap();
             assert!(plan.steps().is_empty());
             assert_eq!(plan.expected_nvm(), before);
         }
-        raw[0x6a8..0x6c0].copy_from_slice(&QmkSettings::default().encode());
+        raw[storage::QS.start..storage::QS.start + 24]
+            .copy_from_slice(&QmkSettings::default().encode());
         assert!(current_settings(&raw).is_err());
         assert!(plan_restore(&archive, &raw, ProfileId::Main, &archive.source, &raw).is_err());
     }

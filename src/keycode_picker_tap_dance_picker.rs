@@ -59,17 +59,16 @@ impl KeycodePicker {
         if !self.binding_support(value, BindingTarget::TapDance).is_supported() {
             return;
         }
-        self.push_tap_dance_undo(n);
-        if let Some(td) = self.tap_dance_entries.get_mut(n) {
-            match field {
-                0 => td.on_tap = value,
-                1 => td.on_hold = value,
-                2 => td.on_double_tap = value,
-                3 => td.on_tap_hold = value,
-                _ => {}
-            }
+        let mut entry = self.tap_dance_entries[n].clone();
+        match field {
+            0 => entry.on_tap = value,
+            1 => entry.on_hold = value,
+            2 => entry.on_double_tap = value,
+            3 => entry.on_tap_hold = value,
+            _ => return,
         }
-        self.tap_dance_dirty = true;
+        let name = self.tap_dance_names.get(n).cloned().unwrap_or_default();
+        self.edit_tap_dance_slot(n, entry, name, None);
     }
 }
 
@@ -81,18 +80,20 @@ mod tests {
     fn ak820_tap_dance_picker_rejects_non_output_actions_without_mutating_entry() {
         let mut picker = KeycodePicker {
             ak820_profile: true,
-            ak820_image: Some(crate::ak820::ImageContract::Beta6),
+            ak820_image: Some(crate::ak820::ImageContract::Beta7),
             supports_tap_dance: true,
             tap_dance_entries: vec![TapDanceEntry::default()],
             ..Default::default()
         };
-        for value in [4, 0x104, 0xe1, 0x1fe7] {
+        for value in [
+            4, 0x104, 0xe1, 0x1fe7, 0xa9, 0x7c73, 0x5000, 0x50bf, 0x5221, 0x5265,
+        ] {
             picker.set_tap_dance_field(0, 0, value);
             assert_eq!(picker.tap_dance_entries[0].on_tap, value.into());
         }
         let original = picker.tap_dance_entries[0].clone();
         let undo_count = picker.tap_dance_undo_stack.len();
-        for value in [1, 0xa5, 0x2004, 0x4104, 0x5221, 0x7700] {
+        for value in [1, 0xa5, 0x2004, 0x4104, 0x5226, 0x5280, 0x50c0, 0x7700] {
             picker.set_tap_dance_field(0, 0, value);
             assert_eq!(picker.tap_dance_entries[0], original);
             assert_eq!(picker.tap_dance_undo_stack.len(), undo_count);

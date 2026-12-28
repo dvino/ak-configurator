@@ -37,6 +37,40 @@ pub(super) fn is_open(ctx: &egui::Context) -> bool {
     })
 }
 
+/// A short hint on hover or keyboard focus, and the full local article
+/// on click, Space or Enter. Opening help must not change the setting.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn setting_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    label: &str,
+    enabled: bool,
+    tip: &str,
+    language: Language,
+    topic: &str,
+    control_width: f32,
+    add_control: impl FnOnce(&mut egui::Ui),
+) {
+    let help = match language {
+        Language::English => "Help",
+        Language::Russian => "Справка",
+    };
+    if crate::ui_style::settings_list_row_with_info(
+        ui,
+        width,
+        height,
+        label,
+        enabled,
+        Some(tip),
+        Some(&format!("{help} · {label}")),
+        control_width,
+        add_control,
+    ) {
+        open_section(ui.ctx(), topic);
+    }
+}
+
 pub(super) fn open_section(ctx: &egui::Context, section: &str) {
     ctx.data_mut(|data| {
         let mut state = data.get_temp::<HelpState>(state_id()).unwrap_or_default();

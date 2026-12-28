@@ -91,8 +91,11 @@ impl EntropyApp {
             firmware: FirmwareProtocol::Vial,
         }]);
         app.selected_device = Some(0);
-        app.keycode_picker.supports_layer_lock = false;
-        app.keycode_picker.supports_persistent_default_layer = false;
+        app.keycode_picker.supports_layer_lock = true;
+        app.keycode_picker.supports_persistent_default_layer = true;
+        app.keycode_picker.supports_caps_word = true;
+        app.keycode_picker.supports_repeat_key = true;
+        app.keycode_picker.magic_keycodes = crate::keycode::QMK_MAGIC_KEYCODE_ALL_MASK;
         app.encoder_visibility = vec![true];
         app.configure_ak820_offline_profile(crate::app::ak820_profile::ProfileId::Main);
         app
@@ -174,7 +177,7 @@ impl EntropyApp {
             .settings_identity
             .as_ref()
             .is_some_and(|i| i.combo_actions.iter().any(|a| a == "caps-word-toggle"));
-        self.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::Beta6);
+        self.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::Beta7);
         self.keycode_picker.ak820_contract_revision = self
             .keycode_picker
             .ak820_contract_revision
@@ -212,7 +215,7 @@ impl EntropyApp {
         let mut app_settings = load_app_settings();
         crate::startup::mark("preferences_loaded");
         app_settings.ui_scale = clamp_ui_scale(app_settings.ui_scale);
-        crate::diagnostics::set_enabled(app_settings.diagnostics_enabled);
+        app_settings.diagnostics_enabled = crate::diagnostics::is_enabled();
         ctx.set_zoom_factor(app_settings.ui_scale);
         crate::ui_style::set_accent(app_settings.accent_color.color());
         crate::smart_input::set_text_expander_config(
@@ -260,8 +263,8 @@ impl EntropyApp {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn new_headless() -> Self {
         let import_backup_namespace = capture_import_backup_namespace();
-        let app_settings = load_app_settings();
-        crate::diagnostics::set_enabled(app_settings.diagnostics_enabled);
+        let mut app_settings = load_app_settings();
+        app_settings.diagnostics_enabled = crate::diagnostics::is_enabled();
         let mut app = Self::from_bootstrap(AppBootstrap {
             #[cfg(not(target_arch = "wasm32"))]
             import_backup_namespace,
@@ -390,6 +393,8 @@ impl EntropyApp {
             #[cfg(not(target_arch = "wasm32"))]
             application_discovery: Default::default(),
             #[cfg(target_os = "linux")]
+            gnome_confirmation_open: false,
+            #[cfg(target_os = "linux")]
             gnome_integration_install_task: None,
             #[cfg(target_os = "linux")]
             gnome_integration_install_result: None,
@@ -441,6 +446,8 @@ impl EntropyApp {
             headless: false,
             #[cfg(not(target_arch = "wasm32"))]
             ak820_connected_image: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            ak820_dynamic: Default::default(),
             ak820_demo: false,
             ak820_demo_profile: None,
             ak820_offline_import_undo: None,
@@ -791,8 +798,7 @@ pub(crate) fn ak820_local_project_template() -> Result<Ak820OfflineProfileProjec
     let blank = || vec![String::new(); 8];
     let layer_names: Vec<_> = (0..limits.layers).map(|i| i.to_string()).collect();
     layout.layer_names = layer_names.clone();
-    let extensions = empty_schema03_offline_extensions(crate::ak820_typed_storage::SCHEMA)
-        .ok_or("Invalid default AK820 settings")?;
+    let extensions = empty_ak820_offline_extensions().ok_or("Invalid default AK820 settings")?;
     Ok(Ak820OfflineProfileProject {
         profile: crate::app::ak820_profile::ProfileId::Main,
         layout,
@@ -809,6 +815,8 @@ pub(crate) fn ak820_local_project_template() -> Result<Ak820OfflineProfileProjec
         tap_dance_descriptions: blank(),
         key_override_names: blank(),
         key_override_descriptions: blank(),
+        alt_repeat_names: blank(),
+        alt_repeat_descriptions: blank(),
         layer_names,
         rgb_settings: RgbSettingsState {
             loaded: true,
@@ -827,22 +835,10 @@ pub(crate) fn ak820_local_project_template() -> Result<Ak820OfflineProfileProjec
     })
 }
 
-fn empty_schema03_offline_extensions(
-    settings_schema: u32,
+fn empty_ak820_offline_extensions(
 ) -> Option<crate::app::ak820_offline_extensions::OfflineExtensions> {
-    if settings_schema != crate::ak820_typed_storage::SCHEMA {
-        return None;
-    }
-    let mut nvm = vec![0xA5; 0x2800];
-    nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
-    nvm[0x6A8..0x6A8 + 24].fill(0);
-    for index in 0..8 {
-        for tap_dance in [true, false] {
-            let offset = crate::ak820_typed_storage::slot_offset(tap_dance, index)
-                .expect("curated schema03 slot is in range");
-            nvm[offset..offset + 10].fill(0);
-        }
-    }
+    use crate::ak820_storage as storage;
+    let nvm = storage::fresh_settings();
     crate::app::ak820_offline_extensions::OfflineExtensions::from_nvm(&nvm).ok()
 }
 

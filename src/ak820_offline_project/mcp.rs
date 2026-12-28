@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 const CHUNK: usize = 16 * 1024;
 const FRAME: usize = 64 * 1024;
+const HISTORY_LIMIT: usize = 64;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -65,7 +66,7 @@ pub(crate) enum Request {
     SetCombo {
         revision: u64,
         index: usize,
-        keys: [u16; 2],
+        keys: [u16; 4],
         output: u16,
         name: String,
         description: String,
@@ -73,6 +74,7 @@ pub(crate) enum Request {
     },
     SetQsid {
         revision: u64,
+        namespace: Option<crate::ak820_edit::Namespace>,
         qsid: u16,
         value: u16,
     },
@@ -84,6 +86,16 @@ pub(crate) enum Request {
         name: String,
         description: String,
     },
+    SetAltRepeat {
+        revision: u64,
+        index: usize,
+        keycode: u16,
+        alt_keycode: u16,
+        allowed_mods: u8,
+        options: u8,
+        name: String,
+        description: String,
+    },
     SetKeyOverride {
         revision: u64,
         index: usize,
@@ -92,6 +104,9 @@ pub(crate) enum Request {
         description: String,
     },
     Undo {
+        revision: u64,
+    },
+    Redo {
         revision: u64,
     },
 }
@@ -110,6 +125,7 @@ pub(crate) enum Section {
     Settings,
     TapDances,
     KeyOverrides,
+    AltRepeat,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(
@@ -151,7 +167,8 @@ pub(crate) struct OverrideEdit {
 pub(crate) struct Editor {
     project: Option<Project>,
     revision: u64,
-    undo: Option<Project>,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
     upload: Option<Vec<u8>>,
 }
 fn positions(p: &Project) -> Vec<Value> {
@@ -188,15 +205,39 @@ impl Editor {
         let canonical = export_project(&native).map_err(|_| "Project validation failed")?;
         let candidate = parse(&canonical).map_err(|_| "Project validation failed")?;
         let revision = self.revision.checked_add(1).ok_or("Revision exhausted")?;
-        self.undo = self.project.replace(candidate);
+        if let Some(previous) = self.project.replace(candidate) {
+            if self.undo.len() == HISTORY_LIMIT {
+                self.undo.remove(0);
+            }
+            self.undo.push(previous);
+        }
+        self.redo.clear();
         self.revision = revision;
         self.upload = None;
         Ok(json!({"revision": self.revision}))
     }
+    // Only canonical, validated projects enter either stack. Moving an entry
+    // consumes its revision and discards any upload based on the old project.
+    fn history(&mut self, revision: u64, redo: bool) -> Result<Value> {
+        self.check(revision)?;
+        let next = self.revision.checked_add(1).ok_or("Revision exhausted")?;
+        let (source, destination) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        let current = self.project.as_mut().ok_or("No project loaded")?;
+        let candidate = source.pop().ok_or("No project edit in this direction")?;
+        destination.push(std::mem::replace(current, candidate));
+        self.revision = next;
+        self.upload = None;
+        Ok(json!({"revision":next}))
+    }
+
     pub(crate) fn call(&mut self, request: Request) -> Result<Value> {
         match request {
             Request::Status {} => Ok(
-                json!({"revision": self.revision, "loaded": self.project.is_some(), "undoAvailable": self.undo.is_some(), "uploadBytes": self.upload.as_ref().map(Vec::len)}),
+                json!({"revision": self.revision, "loaded": self.project.is_some(), "undoAvailable": !self.undo.is_empty(), "redoAvailable": !self.redo.is_empty(), "undoDepth": self.undo.len(), "redoDepth": self.redo.len(), "uploadBytes": self.upload.as_ref().map(Vec::len)}),
             ),
             Request::New { revision } => {
                 self.check(revision)?;
@@ -221,9 +262,10 @@ impl Editor {
                     Section::Macros => p.macros.iter().map(|x| json!({"name":x.name,"description":x.description,"actions":x.actions})).collect(),
                     Section::Combos => p.combos.iter().enumerate().map(|(i,x)| json!({"keys":x.keys,"output":x.output,"name":x.name,"description":p.combo_descriptions[i],"color":x.color})).collect(),
                     Section::Rgb => vec![json!(p.rgb)],
-                    Section::Settings => { let s = settings(&records.settings)?; [1,2,3,4,6,7,18,19,22,23].iter().map(|id| Ok(json!({"qsid":id,"value":s.get(*id)?}))).collect::<Result<Vec<_>>>()? },
-                    Section::TapDances => records.tap_dance.iter().enumerate().map(|(i,x)| { let t = TapDance::decode(x)?; Ok(json!({"outputs":t.outputs,"term":t.term,"name":p.tap_dance_names[i],"description":p.tap_dance_descriptions[i]})) }).collect::<Result<Vec<_>>>()?,
-                    Section::KeyOverrides => records.key_overrides.iter().enumerate().map(|(i,x)| { let k = KeyOverride::decode(x)?; Ok(json!({"trigger":k.trigger,"replacement":k.replacement,"layers":k.layers,"mods":k.mods,"negative":k.negative,"suppressed":k.suppressed,"options":k.options,"name":p.key_override_names[i],"description":p.key_override_descriptions[i]})) }).collect::<Result<Vec<_>>>()?,
+                    Section::Settings => { let s = records.keyboard_settings()?; storage::SETTING_IDS.iter().map(|&id| Ok(json!({"namespace":storage::namespace(id),"qsid":storage::selector(id).ok_or("Unknown setting")?.1,"value":s.get(id)?}))).collect::<Result<Vec<_>>>()? },
+                    Section::TapDances => records.tap_dance.iter().enumerate().map(|(i,x)| { let t = TapDance::decode_current(x)?; Ok(json!({"outputs":t.outputs,"term":t.term,"name":p.tap_dance_names[i],"description":p.tap_dance_descriptions[i]})) }).collect::<Result<Vec<_>>>()?,
+                    Section::AltRepeat => records.alt_repeat_keys.iter().enumerate().map(|(i,x)| { let [a,b,c,d,allowed_mods,options] = storage::alt_repeat(x)?; Ok(json!({"keycode":u16::from_le_bytes([a,b]), "alt_keycode":u16::from_le_bytes([c,d]), "allowed_mods":allowed_mods,"options":options,"name":p.alt_repeat_names[i],"description":p.alt_repeat_descriptions[i]})) }).collect::<Result<Vec<_>>>()?,
+                    Section::KeyOverrides => records.key_overrides.iter().enumerate().map(|(i,x)| { let k = KeyOverride::decode_current(x)?; Ok(json!({"trigger":k.trigger,"replacement":k.replacement,"layers":k.layers,"mods":k.mods,"negative":k.negative,"suppressed":k.suppressed,"options":k.options,"name":p.key_override_names[i],"description":p.key_override_descriptions[i]})) }).collect::<Result<Vec<_>>>()?,
                 };
                 require(offset <= entries.len(), "Invalid page offset")?;
                 let end = offset.saturating_add(limit).min(entries.len());
@@ -276,11 +318,8 @@ impl Editor {
                 let p = parse(raw).map_err(|_| "Invalid project")?;
                 self.next(p)
             }
-            Request::Undo { revision } => {
-                self.check(revision)?;
-                let p = self.undo.clone().ok_or("Nothing to undo")?;
-                self.next(p)
-            }
+            Request::Undo { revision } => self.history(revision, false),
+            Request::Redo { revision } => self.history(revision, true),
             other => {
                 let revision = match &other {
                     Request::SetKey { revision, .. }
@@ -289,6 +328,7 @@ impl Editor {
                     | Request::SetMacro { revision, .. }
                     | Request::SetRgb { revision, .. }
                     | Request::SetCombo { revision, .. }
+                    | Request::SetAltRepeat { revision, .. }
                     | Request::SetQsid { revision, .. }
                     | Request::SetTapDance { revision, .. }
                     | Request::SetKeyOverride { revision, .. } => *revision,
@@ -342,7 +382,10 @@ impl Editor {
                         let mut stream = Vec::new();
                         for a in &actions {
                             stream.extend(a.bytes()?);
-                            require(stream.len() <= 8192, "Macro exceeds capacity")?;
+                            require(
+                                stream.len() <= crate::ak820_storage::MACRO_BYTES,
+                                "Macro exceeds capacity",
+                            )?;
                         }
                         *p.macros.get_mut(index).ok_or("Invalid macro index")? = Macro {
                             stream,
@@ -371,7 +414,7 @@ impl Editor {
                         ..
                     } => {
                         *p.combos.get_mut(index).ok_or("Invalid combo index")? = Combo {
-                            keys: [keys[0], keys[1], 0, 0],
+                            keys,
                             output,
                             layer: None,
                             name,
@@ -379,11 +422,43 @@ impl Editor {
                         };
                         p.combo_descriptions[index] = description;
                     }
-                    Request::SetQsid { qsid, value, .. } => {
+                    Request::SetAltRepeat {
+                        index,
+                        keycode,
+                        alt_keycode,
+                        allowed_mods,
+                        options,
+                        name,
+                        description,
+                        ..
+                    } => {
                         let r = p.extensions.as_mut().ok_or("Missing records")?;
-                        let mut s = settings(&r.settings)?;
+                        *r.alt_repeat_keys
+                            .get_mut(index)
+                            .ok_or("Invalid alternate repeat index")? =
+                            crate::ak820_edit::alt_entry(
+                                keycode,
+                                alt_keycode,
+                                allowed_mods,
+                                options,
+                            )?
+                            .to_vec();
+                        p.alt_repeat_names[index] = name;
+                        p.alt_repeat_descriptions[index] = description;
+                    }
+                    Request::SetQsid {
+                        namespace,
+                        qsid,
+                        value,
+                        ..
+                    } => {
+                        let qsid = crate::ak820_edit::resolve_setting(namespace, qsid)?;
+                        let r = p.extensions.as_mut().ok_or("Missing records")?;
+                        let mut s = r.keyboard_settings()?;
                         s.set(qsid, value)?;
-                        r.settings = s.encode().to_vec();
+                        r.settings = s.record.encode().to_vec();
+                        r.default_layer_mask = s.get(storage::DEFAULT_LAYER_MASK)? as u8;
+                        r.one_shot_enabled = s.get(storage::ONE_SHOT_ENABLED)? != 0;
                         if qsid == 2 {
                             p.combo_term = Some(value);
                         }
@@ -400,7 +475,7 @@ impl Editor {
                         *r.tap_dance
                             .get_mut(index)
                             .ok_or("Invalid tap dance index")? =
-                            TapDance { outputs, term }.encode()?.to_vec();
+                            TapDance { outputs, term }.encode_current()?.to_vec();
                         p.tap_dance_names[index] = name;
                         p.tap_dance_descriptions[index] = description;
                     }
@@ -423,7 +498,7 @@ impl Editor {
                             suppressed: entry.suppressed,
                             options: entry.options,
                         }
-                        .encode()?
+                        .encode_current()?
                         .to_vec();
                         p.key_override_names[index] = name;
                         p.key_override_descriptions[index] = description;
@@ -439,6 +514,86 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_is_bounded_revision_checked_and_branches_after_an_edit() {
+        let mut editor = Editor::default();
+        editor.call(Request::New { revision: 0 }).unwrap();
+        for n in 1..=HISTORY_LIMIT + 2 {
+            editor
+                .call(Request::SetLayerName {
+                    revision: editor.revision,
+                    layer: 0,
+                    name: n.to_string(),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            editor.call(Request::Status {}).unwrap()["undoDepth"],
+            HISTORY_LIMIT
+        );
+        editor
+            .call(Request::ImportStart {
+                revision: editor.revision,
+            })
+            .unwrap();
+        assert!(editor.call(Request::Undo { revision: 1 }).is_err());
+        assert!(editor.upload.is_some());
+        for _ in 0..HISTORY_LIMIT {
+            editor
+                .call(Request::Undo {
+                    revision: editor.revision,
+                })
+                .unwrap();
+        }
+        assert!(editor.upload.is_none());
+        assert!(editor
+            .call(Request::Undo {
+                revision: editor.revision
+            })
+            .is_err());
+        assert_eq!(editor.current().unwrap().layer_names[0], "2");
+        assert_eq!(
+            editor.call(Request::Status {}).unwrap()["redoDepth"],
+            HISTORY_LIMIT
+        );
+        for n in 3..=4 {
+            editor
+                .call(Request::Redo {
+                    revision: editor.revision,
+                })
+                .unwrap();
+            assert_eq!(editor.current().unwrap().layer_names[0], n.to_string());
+        }
+        let rev = editor.revision;
+        assert!(editor
+            .call(Request::SetLayerName {
+                revision: rev,
+                layer: 99,
+                name: "invalid".into()
+            })
+            .is_err());
+        assert_eq!(editor.revision, rev);
+        assert!(editor.call(Request::Redo { revision: rev - 1 }).is_err());
+        assert_eq!(editor.redo.len(), HISTORY_LIMIT - 2);
+        editor
+            .call(Request::SetLayerName {
+                revision: rev,
+                layer: 0,
+                name: "branch".into(),
+            })
+            .unwrap();
+        assert!(editor
+            .call(Request::Redo {
+                revision: editor.revision
+            })
+            .is_err());
+        assert_eq!(
+            editor.call(Request::Status {}).unwrap()["redoAvailable"],
+            false
+        );
+        assert_eq!(editor.current().unwrap().layer_names[0], "branch");
+    }
+
     #[test]
     fn revisions_validation_undo_and_transfer() {
         let mut editor = Editor::default();
@@ -501,6 +656,70 @@ mod tests {
         assert!(serde_json::from_value::<Request>(json!({"action":"set_macro", "revision":0,"index":0,"name":"","description":"","actions":[{"kind":"raw","value":[1]}]})).is_err());
     }
     #[test]
+    fn separates_vial_tapping_from_ak820_and_roundtrips_alternate_repeat() {
+        let mut e = Editor::default();
+        e.call(Request::New { revision: 0 }).unwrap();
+        assert!(e
+            .call(Request::SetQsid {
+                revision: 1,
+                namespace: None,
+                qsid: 23,
+                value: 1
+            })
+            .is_err());
+        for (i, (namespace, value)) in [
+            (crate::ak820_edit::Namespace::Vial, 1),
+            (crate::ak820_edit::Namespace::Ak820, 850),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            e.call(Request::SetQsid {
+                revision: 1 + i as u64,
+                namespace: Some(namespace),
+                qsid: 23,
+                value,
+            })
+            .unwrap();
+        }
+        let settings = e
+            .call(Request::Read {
+                section: Section::Settings,
+                offset: 16,
+                limit: 16,
+            })
+            .unwrap();
+        for (namespace, value) in [("vial", 1), ("ak820", 850)] {
+            assert!(settings["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["namespace"] == namespace && r["qsid"] == 23 && r["value"] == value));
+        }
+        e.call(Request::SetAltRepeat {
+            revision: 3,
+            index: 7,
+            keycode: 4,
+            alt_keycode: 5,
+            allowed_mods: 2,
+            options: 10,
+            name: "Last".into(),
+            description: "Undo".into(),
+        })
+        .unwrap();
+        let data = e
+            .call(Request::Read {
+                section: Section::AltRepeat,
+                offset: 7,
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(
+            data["items"][0],
+            json!({"keycode":4,"alt_keycode":5,"allowed_mods":2,"options":10,"name":"Last","description":"Undo"})
+        );
+    }
+    #[test]
     fn edits_and_large_transfer() {
         let mut e = Editor::default();
         e.call(Request::New { revision: 0 }).unwrap();
@@ -523,13 +742,13 @@ mod tests {
             index: 0,
             name: "macro".into(),
             description: "note".into(),
-            actions: vec![MacroEdit::Text("\u{2}".repeat(8000))],
+            actions: vec![MacroEdit::Text("\u{2}".repeat(4000))],
         })
         .unwrap();
         e.call(Request::SetCombo {
             revision: 4,
             index: 0,
-            keys: [4, 5],
+            keys: [4, 5, 6, 7],
             output: 6,
             name: "combo".into(),
             description: "note".into(),
@@ -538,6 +757,7 @@ mod tests {
         .unwrap();
         e.call(Request::SetQsid {
             revision: 5,
+            namespace: None,
             qsid: 2,
             value: 42,
         })

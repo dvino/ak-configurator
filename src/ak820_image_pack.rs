@@ -21,7 +21,7 @@ pub(crate) const SOURCE_REVISION: &str = "bef20f89d3da01d770767919bc7c8fc3c3a1a8
 pub(crate) const APP_START: usize = 0x2800;
 pub(crate) const APP_END: usize = 0xefc0;
 const CODE_START: usize = 0x3027;
-const CODE_END: usize = 0xc700;
+const CODE_END: usize = crate::ak820_storage::START;
 const LOW_START: usize = 0x28a0;
 const LOW_END: usize = 0x3000;
 const NVM_END: usize = 0xef00;
@@ -51,6 +51,7 @@ pub(crate) fn read_symbols(text: &str) -> BackupResult<Symbols> {
             "_keymaps"
                 | "_encoder_map"
                 | "_ak820_leader_default_marker"
+                | "_ak820_settings_default_record"
                 | "_ak820_default_classes"
                 | "_ak820_default_offsets"
                 | "_ak820_default_payload"
@@ -155,14 +156,33 @@ pub(crate) fn factory_keymaps(data: &Code, symbols: &Symbols) -> BackupResult<Ve
 /// Explicit factory settings for the selected compiled image. These are public
 /// defaults, never a migration of the user's current settings or OEM macros.
 pub(crate) fn default_nvm(ihx: &str, symbols: &Symbols) -> BackupResult<Vec<u8>> {
+    let mut nvm = crate::ak820_storage::fresh_settings();
+    populate_factory_layout(&mut nvm, ihx, symbols)?;
+    validate_nvm(&nvm, crate::ak820_storage::SCHEMA)?;
+    Ok(nvm)
+}
+
+/// Archived packer vectors predate both the header flags and the new Tap
+/// Dance offsets. Start from their own blank layout, never a resized v4 image.
+#[cfg(test)]
+pub(crate) fn archived_default_nvm(ihx: &str, symbols: &Symbols) -> BackupResult<Vec<u8>> {
+    let mut nvm = vec![0; 0x2800];
+    nvm[3] = 1;
+    nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
+    populate_factory_layout(&mut nvm, ihx, symbols)?;
+    for pair in nvm[0x640..0x648].as_chunks_mut::<4>().0 {
+        pair.rotate_left(2);
+    }
+    validate_nvm(&nvm, crate::ak820_typed_storage::SCHEMA)?;
+    Ok(nvm)
+}
+
+fn populate_factory_layout(nvm: &mut [u8], ihx: &str, symbols: &Symbols) -> BackupResult<()> {
     let data = read_ihex(ihx)?;
     let keys = factory_keymaps(&data, symbols)?;
     let encoders = bytes(&data, symbol(symbols, "_encoder_map")?, 8)?;
-    let mut nvm = vec![0; 0x2800];
     nvm[..2].copy_from_slice(&[0xe6, 0xfe]);
-    nvm[3] = 1;
     nvm[24..32].copy_from_slice(&[5, 0, 255, 80, 96, 255, 0, 0]);
-    nvm[37..40].copy_from_slice(&[3, 0x20, 8]);
     for key in nvm[0x40..0x658].as_chunks_mut::<2>().0 {
         key.copy_from_slice(&[0, 1]);
     }
@@ -185,8 +205,7 @@ pub(crate) fn default_nvm(ihx: &str, symbols: &Symbols) -> BackupResult<Vec<u8>>
         target.copy_from_slice(&[value[1], value[0]]);
     }
     nvm[0x7f1..0x7f3].copy_from_slice(&16u16.to_le_bytes());
-    validate_nvm(&nvm, 0x082003)?;
-    Ok(nvm)
+    Ok(())
 }
 fn need(ok: bool, message: &str) -> BackupResult<()> {
     if ok {
@@ -467,7 +486,7 @@ pub(crate) fn pack_candidate_from_project_for_image(
     )
 }
 
-/// The current wired protocol supports permanent AKV1 packages and schema 03.
+/// The wired protocol supports permanent AKV1 packages with known storage layouts.
 /// Reading the source header is separate from interpreting its user settings.
 /// An incompatible source is never decoded as the new editor profile.
 pub(crate) fn verify_update_source(rom: &[u8], code: &str) -> BackupResult<()> {
@@ -482,9 +501,16 @@ pub(crate) fn verify_update_source(rom: &[u8], code: &str) -> BackupResult<()> {
     )?;
     let manifest = crate::ak820::parse_manifest(&rom[MANIFEST..APP_END])
         .map_err(|_| "Invalid permanent application manifest")?;
-    let measured = Sha256::digest(&rom[APP_START..CODE_END]);
+    let source_end =
+        crate::ak820_storage::nvm_start(manifest.schema).ok_or("Unknown storage layout")?;
+    let expected_schema = if crate::ak820_update::Source::is_previous(code) {
+        crate::ak820_typed_storage::SCHEMA
+    } else {
+        crate::ak820_storage::SCHEMA
+    };
+    let measured = Sha256::digest(&rom[APP_START..source_end]);
     need(
-        manifest.schema == crate::ak820_typed_storage::SCHEMA
+        manifest.schema == expected_schema
             && manifest.code_sha256[..] == measured[..]
             && format!("{measured:x}") == code,
         "Installed image differs from the release",
@@ -493,14 +519,96 @@ pub(crate) fn verify_update_source(rom: &[u8], code: &str) -> BackupResult<()> {
         rom[0xef40..MANIFEST].iter().all(|&b| b == 0),
         "Pending storage journal",
     )?;
-    let nvm = &rom[CODE_END..NVM_END];
+    let nvm = &rom[source_end..NVM_END];
     crate::ak820_settings_model::validate_nvm_structure(nvm, manifest.schema)?
         .validate_macros(nvm)?;
     Ok(())
 }
 
+/// Use the target image's defaults, including values that may change without
+/// changing the v4 storage layout. Earlier maps keep the 50-byte table local.
+fn linked_settings_defaults(
+    code: &Code,
+    symbols: &Symbols,
+    leader_ms: u16,
+) -> BackupResult<crate::ak820_storage::SettingsRecord> {
+    use crate::ak820_storage::QS_BYTES;
+    let address = if let Some(&address) = symbols.get("_ak820_settings_default_record") {
+        address
+    } else {
+        let header = b"QS\x04\x2d\xff";
+        let mut matches = code.iter().filter_map(|(&start, &value)| {
+            (value == header[0]
+                && header
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| code.get(&(start + i)) == Some(b)))
+            .then_some(start)
+        });
+        let start = matches.next().ok_or("Missing linked settings defaults")?;
+        need(
+            matches.next().is_none(),
+            "Ambiguous linked settings defaults",
+        )?;
+        start
+    };
+    decode_linked_settings(bytes(code, address, QS_BYTES - 2)?, leader_ms)
+}
+
+/// A later installed v4 image can have implicit settings without being
+/// editable by this app. Read only the CODE window authenticated by the
+/// caller, never the settings area, protected data or the target program.
+/// There is no installed MAP. Both linked signatures must be unambiguous.
+pub(crate) fn installed_settings_defaults(
+    code: &[u8],
+    leader_ms: u16,
+) -> BackupResult<crate::ak820_storage::SettingsRecord> {
+    use crate::ak820_storage::QS_BYTES;
+    need(
+        code.len() == CODE_END - APP_START,
+        "Unexpected installed CODE size",
+    )?;
+    let unique = |signature: &[u8]| -> BackupResult<usize> {
+        let mut matches = code
+            .windows(signature.len())
+            .enumerate()
+            .filter_map(|(i, v)| (v == signature).then_some(i));
+        let offset = matches.next().ok_or("Missing installed settings data")?;
+        need(
+            matches.next().is_none(),
+            "Ambiguous installed settings data",
+        )?;
+        Ok(offset)
+    };
+    let marker = unique(b"AKL\x01")?;
+    let table = unique(b"QS\x04\x2d\xff")?;
+    let end = table + QS_BYTES - 2;
+    need(
+        end <= code.len()
+            && (end <= marker || marker + 6 <= table)
+            && code.get(marker + 4..marker + 6) == Some(leader_ms.to_le_bytes().as_slice()),
+        "Invalid installed settings table or Leader default",
+    )?;
+    decode_linked_settings(code[table..end].to_vec(), leader_ms)
+}
+
+fn decode_linked_settings(
+    mut defaults: Vec<u8>,
+    leader_ms: u16,
+) -> BackupResult<crate::ak820_storage::SettingsRecord> {
+    use crate::ak820_storage::SettingsRecord;
+    need(
+        defaults[20..22] == [0, 0],
+        "Unexpected linked Leader placeholder",
+    )?;
+    defaults[20..22].copy_from_slice(&leader_ms.to_le_bytes());
+    let checksum = crate::ak820_typed_storage::crc(&defaults);
+    defaults.extend_from_slice(&checksum.to_le_bytes());
+    SettingsRecord::decode(&defaults)
+}
+
 /// Materialize the linked keymap and encoders. A blank keymap is not a usable
-/// factory layout. The v3 Leader delay must agree with the linked marker.
+/// factory layout. The v4 Leader delay must agree with the linked marker.
 pub(crate) fn update_defaults(
     ihx: &str,
     symbols: &Symbols,
@@ -518,10 +626,9 @@ pub(crate) fn update_defaults(
         "Leader default differs from the linked image",
     )?;
     let mut nvm = default_nvm(ihx, symbols)?;
-    let mut settings = crate::ak820_current::decode_settings(&[0; 24])?;
-    settings.set(23, leader_ms)?;
-    nvm[0x6a8..0x6c0].copy_from_slice(&settings.encode());
-    validate_nvm_for_image(&nvm, crate::ak820::ImageContract::Beta6)?;
+    let settings = linked_settings_defaults(&code, symbols, leader_ms)?;
+    nvm[crate::ak820_storage::QS].copy_from_slice(&settings.encode());
+    validate_nvm_for_image(&nvm, crate::ak820::ImageContract::Beta7)?;
     Ok(nvm)
 }
 
@@ -542,18 +649,23 @@ pub(crate) fn pack_update(
         &source[0x2830..0x2887],
         nvm,
         EntryMode::Permanent,
-        crate::ak820_typed_storage::SCHEMA,
+        crate::ak820_storage::SCHEMA,
     )?;
     verify_update_payload(&payload, target_code)?;
     Ok(payload)
 }
 
 pub(crate) fn verify_update_payload(payload: &[u8], code: &str) -> BackupResult<()> {
+    use crate::ak820_storage as storage;
     let mode = verify_payload_for_image(
         payload,
-        crate::ak820_typed_storage::SCHEMA,
-        Some(crate::ak820::ImageContract::Beta6),
+        crate::ak820_storage::SCHEMA,
+        Some(crate::ak820::ImageContract::Beta7),
     )?;
+    // Installed devices may still rely on implicit defaults. Every newly
+    // prepared image must carry an explicit, checksummed v4 record.
+    let nvm = &payload[storage::START - APP_START..storage::END - APP_START];
+    storage::SettingsRecord::decode(&nvm[storage::QS])?;
     need(
         mode == EntryMode::Permanent
             && payload[MANIFEST - APP_START + 10..MANIFEST - APP_START + 12] == [0, 0]
@@ -627,7 +739,11 @@ pub(crate) fn validate_catalog_payload_for_image(
     )?;
     need(
         mode == EntryMode::Permanent
-            && sha256(&payload[..CODE_END - APP_START]) == exact.code_sha256,
+            && sha256(
+                &payload[..crate::ak820_storage::nvm_start(exact.nvm_schema)
+                    .ok_or("Unknown storage layout")?
+                    - APP_START],
+            ) == exact.code_sha256,
         "Payload differs from catalog permanent packed CODE policy",
     )?;
     Ok(mode)
@@ -637,11 +753,8 @@ fn validate_nvm_for_image(nvm: &[u8], image: crate::ak820::ImageContract) -> Bac
         .matrix_profile()
         .and_then(|row| row.settings_identity.as_ref())
         .ok_or("Image lacks qualified packed identity")?;
-    if image == crate::ak820::ImageContract::Beta6 {
-        let layout = crate::ak820_settings_model::validate_nvm_structure(nvm, exact.nvm_schema)?;
-        layout.validate_macros(nvm)?;
-        crate::ak820_typed_storage::NonQsExtensions::decode_nvm(nvm)?;
-        crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])?;
+    if image == crate::ak820::ImageContract::Beta7 {
+        validate_nvm(nvm, exact.nvm_schema)?;
         return Ok(());
     }
     #[cfg(test)]
@@ -674,6 +787,7 @@ fn verify_payload_for_image(
     schema: u32,
     image: Option<crate::ak820::ImageContract>,
 ) -> BackupResult<EntryMode> {
+    let code_end = crate::ak820_storage::nvm_start(schema).ok_or("Unknown storage layout")?;
     need(
         payload.len() == APP_END - APP_START,
         "Wrong update image length; full ROM forbidden",
@@ -687,10 +801,10 @@ fn verify_payload_for_image(
         "Unknown application manifest",
     )?;
     need(
-        Sha256::digest(&payload[..CODE_END - APP_START])[..] == m[16..48],
+        Sha256::digest(&payload[..code_end - APP_START])[..] == m[16..48],
         "Application checksum mismatch",
     )?;
-    let nvm = &payload[CODE_END - APP_START..NVM_END - APP_START];
+    let nvm = &payload[code_end - APP_START..NVM_END - APP_START];
     need(
         Sha256::digest(nvm)[..16] == m[48..64],
         "Initial configuration checksum mismatch",
@@ -723,8 +837,9 @@ fn pack_core(
     mode: EntryMode,
     schema: u32,
 ) -> BackupResult<Vec<u8>> {
+    let code_end = crate::ak820_storage::nvm_start(schema).ok_or("Unknown storage layout")?;
     need(
-        stock.len() == 65536 && routine.len() == 0x57 && nvm.len() == NVM_END - CODE_END,
+        stock.len() == 65536 && routine.len() == 0x57 && nvm.len() == NVM_END - code_end,
         "Incorrect settings/reference size",
     )?;
     for name in [
@@ -794,13 +909,13 @@ fn pack_core(
     }
     for (&address, &value) in data {
         need(
-            (CODE_START..CODE_END).contains(&address) || (LOW_START..LOW_END).contains(&address),
+            (CODE_START..code_end).contains(&address) || (LOW_START..LOW_END).contains(&address),
             "Code outside application window",
         )?;
         full[address] = value;
     }
-    full[CODE_END..NVM_END].copy_from_slice(nvm);
-    let code_hash = Sha256::digest(&full[APP_START..CODE_END]);
+    full[code_end..NVM_END].copy_from_slice(nvm);
+    let code_hash = Sha256::digest(&full[APP_START..code_end]);
     let config_hash = Sha256::digest(nvm);
     let mut manifest = b"AKV1PKG\0".to_vec();
     manifest.extend([1, u8::from(mode == EntryMode::Trial), 0, 0]);
@@ -816,18 +931,18 @@ fn pack_core(
 }
 
 #[test]
-#[ignore = "requires the isolated beta.6 build and models from scripts/test_ak820_private_model.py"]
+#[ignore = "requires the isolated beta.7 build and models from scripts/test_ak820_private_model.py"]
 fn private_current_packer_agrees_with_reference() {
-    use crate::ak820::ImageContract::Beta6;
+    use crate::ak820::ImageContract::Beta7;
     let read = |key| {
         std::fs::read(std::env::var_os(key).expect("missing isolated model input"))
             .expect("unreadable isolated model input")
     };
-    let payload = read("AK820_BETA6_PERMANENT_PATH");
-    let model = read("AK820_BETA6_MODEL_ROM");
-    let native = read("AK820_BETA6_NATIVE");
-    let ihx = String::from_utf8(read("AK820_BETA6_IHX")).expect("IHX text");
-    let map = String::from_utf8(read("AK820_BETA6_MAP")).expect("map text");
+    let payload = read("AK820_BETA7_PERMANENT_PATH");
+    let model = read("AK820_BETA7_MODEL_ROM");
+    let native = read("AK820_BETA7_NATIVE");
+    let ihx = String::from_utf8(read("AK820_BETA7_IHX")).expect("IHX text");
+    let map = String::from_utf8(read("AK820_BETA7_MAP")).expect("map text");
     assert_eq!(
         sha256(map.as_bytes()),
         crate::ak820_current::matrix().identity.map_sha256
@@ -852,10 +967,10 @@ fn private_current_packer_agrees_with_reference() {
             );
         }
     }
-    assert_eq!(identify_catalog_payload(&payload).unwrap(), Beta6);
+    assert_eq!(identify_catalog_payload(&payload).unwrap(), Beta7);
     let nvm = &payload[CODE_END - APP_START..NVM_END - APP_START];
     let packed =
-        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Permanent, Beta6)
+        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Permanent, Beta7)
             .expect("pack native model");
     assert!(
         packed.bytes() == payload,
@@ -867,7 +982,7 @@ fn private_current_packer_agrees_with_reference() {
         &model,
         nvm,
         EntryMode::Permanent,
-        Beta6,
+        Beta7,
     )
     .expect("repack project model");
     assert!(
@@ -875,7 +990,7 @@ fn private_current_packer_agrees_with_reference() {
         "repacked model differs from reference"
     );
     // Match a self-consistent manifest with invalid persisted settings.
-    for offset in [0x6a8 + 2, 0x6a8 + 22] {
+    for offset in [0x780 + 2, 0x780 + 50] {
         let mut bad = payload.clone();
         bad[CODE_END - APP_START + offset] ^= 1;
         let digest = Sha256::digest(&bad[CODE_END - APP_START..NVM_END - APP_START]);
@@ -883,13 +998,91 @@ fn private_current_packer_agrees_with_reference() {
         assert!(identify_catalog_payload(&bad).is_err());
     }
     assert!(
-        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Trial, Beta6).is_err()
+        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Trial, Beta7).is_err()
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_future_settings_require_one_complete_table_and_matching_leader() {
+        use crate::ak820_storage::{LEADER_TIMEOUT, QS_BYTES};
+        let mut code = vec![0xff; CODE_END - APP_START];
+        let mut row = crate::ak820_current::decode_settings(&[0; QS_BYTES])
+            .unwrap()
+            .encode();
+        row[6..8].copy_from_slice(&41u16.to_le_bytes());
+        row[20..22].fill(0);
+        let table = CODE_START - APP_START;
+        let marker = table + QS_BYTES - 2;
+        code[table..marker].copy_from_slice(&row[..QS_BYTES - 2]);
+        let read = |bytes: &[u8]| installed_settings_defaults(bytes, 375);
+        assert!(read(&code).is_err());
+        code[marker..marker + 4].copy_from_slice(b"AKL\x01");
+        code[marker + 4..marker + 6].copy_from_slice(&375u16.to_le_bytes());
+        let verified = read(&code).unwrap();
+        assert_eq!(verified.get(2), Ok(41));
+        assert_eq!(verified.get(LEADER_TIMEOUT), Ok(375));
+        assert!(installed_settings_defaults(&code, 300).is_err());
+        assert!(read(&code[1..]).is_err());
+        for offset in [table, table + 20, table + 31, marker, marker + 5] {
+            let mut bad = code.clone();
+            bad[offset] ^= 1;
+            assert!(read(&bad).is_err());
+        }
+        for signature in [&code[table..table + 5], &code[marker..marker + 4]] {
+            let mut bad = code.clone();
+            let at = bad.len() - signature.len();
+            bad[at..].copy_from_slice(signature);
+            assert!(read(&bad).is_err());
+            bad[if signature.len() == 5 { table } else { marker }] = 0;
+            assert!(read(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn linked_settings_come_from_the_target_even_when_its_schema_is_unchanged() {
+        use crate::ak820_storage::{LEADER_TIMEOUT, QS_BYTES};
+        let mut row = crate::ak820_current::decode_settings(&[0; QS_BYTES])
+            .unwrap()
+            .encode();
+        row[20..22].fill(0);
+        // Change Mouse Keys Delay in a future, otherwise equivalent, release.
+        row[32..34].copy_from_slice(&119u16.to_le_bytes());
+        let addr = CODE_START + 64;
+        let mut code: Code = row[..50]
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, b)| (addr + i, b))
+            .collect();
+        let mut symbols = Symbols::new();
+        let read = |code: &Code, symbols: &Symbols| linked_settings_defaults(code, symbols, 375);
+        let settings = read(&code, &symbols).unwrap();
+        assert_eq!(settings.get(9), Ok(119));
+        assert_eq!(settings.get(LEADER_TIMEOUT), Ok(375));
+        let other = addr + 100;
+        code.extend(
+            row[..50]
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, b)| (other + i, b)),
+        );
+        assert!(read(&code, &symbols).is_err());
+        symbols.insert("_ak820_settings_default_record".into(), addr);
+        assert_eq!(read(&code, &symbols).unwrap(), settings);
+        code.insert(addr + 20, 1);
+        assert!(read(&code, &symbols).is_err());
+        code.insert(addr + 20, 0);
+        code.insert(addr + 31, 1);
+        assert!(read(&code, &symbols).is_err());
+        code.remove(&(addr + 31));
+        assert!(read(&code, &symbols).is_err());
+        assert!(read(&Code::new(), &Symbols::new()).is_err());
+    }
 
     #[test]
     fn local_package_rejects_wrong_lengths_and_unrecognized_code_before_selecting_a_profile() {
@@ -1176,7 +1369,7 @@ mod tests {
             vec![valid.clone(), eof.clone(), valid.clone()],
             vec![valid.clone(), record(0x3028, 0, &[9]), eof.clone()],
             vec![record(0x3026, 0, &[0]), valid.clone(), eof.clone()],
-            vec![record(0xc6ff, 0, &[0, 0]), valid.clone(), eof.clone()],
+            vec![record(0xd6ff, 0, &[0, 0]), valid.clone(), eof.clone()],
             vec![record(0x2fff, 0, &[0, 0]), valid.clone(), eof.clone()],
             vec![record(0, 4, &[0, 1]), valid.clone(), eof.clone()],
             vec![valid.clone(), record(1, 1, &[])],

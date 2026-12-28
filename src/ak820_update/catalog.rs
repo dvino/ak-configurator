@@ -4,6 +4,7 @@
 use super::{Issue, SettingsEffect};
 use crate::ak820_current as current;
 use crate::ak820_settings_backup::{parse_json, sha256};
+use crate::ak820_storage::{self as storage, SettingsRecord};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,11 +13,14 @@ use std::sync::OnceLock;
 
 pub(super) const UPDATE_PROTOCOL: &str = "ak820-wired-1";
 pub(super) const BASE_TAG: &str = current::RELEASE;
+const BETA6_CODE: &str = "2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00";
+const BETA6_IHX: &str = "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a";
+const BETA6_CATALOG: &str = "0e37842b92d6b09868824395505d824d652899e622e0acda6d604ae2477e9eef";
 const PREVIOUS: &str = "v0.6.0-beta.5";
 pub(super) const BASE_CATALOG: &str =
-    "0e37842b92d6b09868824395505d824d652899e622e0acda6d604ae2477e9eef";
+    "3d1ea0708a040d203256c000006446a9e08b38bf96ae5267be9ba23da1fd85bc";
 pub(super) const BASE_BUNDLE: &str =
-    "8b5dac4fca3b94c680a011cc39ce51f112f2a124290c190323df114dd9888193";
+    "f1fc98596deeb942c621a84b7494b386f4fc4fa71849c8443d009f7752a2386e";
 const PREVIOUS_CATALOG: &str = "9a033d944db3282120df5b68c0c0c2a3c3a370d103e9482b95c66d673a43882d";
 // Packed CODE and matching IHX of the ten published starting images.
 // No profile names, old catalog parser or old editor enter the live path.
@@ -67,7 +71,7 @@ pub(super) const MATRIX: &str = "firmware-matrix.json";
 pub(super) const CAPS: &str = "capability-catalog.json";
 pub(super) const CATALOG: &str = "release-catalog.json";
 pub(super) const BUNDLE: &str = "firmware-bundle.zip";
-pub(super) const SCHEMA: u32 = crate::ak820_typed_storage::SCHEMA;
+pub(super) const SCHEMA: u32 = crate::ak820_storage::SCHEMA;
 
 pub(super) fn digest(value: &str) -> bool {
     value.len() == 64
@@ -100,7 +104,12 @@ pub(crate) struct Source {
     // Catalog identity excluding the publication label only. Asset pins,
     // installation policy, linked identity and transfer rules still count.
     pub(super) build: String,
-    pub(crate) editor_compatible: bool,
+    // A compatible record layout can permit transfer under a directed
+    // release pair. It does not identify this app's editor or defaults.
+    pub(crate) settings_compatible: bool,
+    // All 28 QS values are bound to this release by the capability catalog.
+    // Older reset-only sources do not have a v4 record.
+    defaults: Option<SettingsRecord>,
 }
 
 pub(super) fn first_previous() -> Source {
@@ -118,13 +127,46 @@ fn build_id(bytes: &[u8]) -> Result<String, Issue> {
 }
 
 impl Source {
+    pub(super) fn defaults(&self) -> Result<&SettingsRecord, String> {
+        self.defaults
+            .as_ref()
+            .ok_or_else(|| "Missing verified settings defaults".into())
+    }
+
+    pub(crate) fn supports_editor(&self) -> bool {
+        self == &Self::current()
+    }
+
     pub(super) fn same_build(&self, other: &Self) -> bool {
         self.code == other.code && self.ihx == other.ihx && self.build == other.build
+    }
+
+    pub(crate) fn schema(&self) -> u32 {
+        if Self::is_previous(&self.code) {
+            crate::ak820_typed_storage::SCHEMA
+        } else {
+            SCHEMA
+        }
+    }
+
+    pub(crate) fn is_previous(code: &str) -> bool {
+        code == BETA6_CODE || PREVIOUS_IMAGES.iter().any(|(packed, _)| *packed == code)
     }
 
     pub(crate) fn pinned(code: &str) -> Option<Self> {
         if Some(code) == current::PACKED_CODE_SHA256 {
             return Some(Self::current());
+        }
+        if code == BETA6_CODE {
+            return Some(Self {
+                tag: "v0.6.0-beta.6".into(),
+                code: code.into(),
+                ihx: BETA6_IHX.into(),
+                catalog: BETA6_CATALOG.into(),
+                build: BETA6_CATALOG.into(),
+                settings_compatible: false,
+                defaults: None,
+            });
         }
         let (_, ihx) = PREVIOUS_IMAGES.iter().find(|(packed, _)| *packed == code)?;
         Some(Self {
@@ -133,7 +175,8 @@ impl Source {
             ihx: (*ihx).into(),
             catalog: PREVIOUS_CATALOG.into(),
             build: PREVIOUS_CATALOG.into(),
-            editor_compatible: false,
+            settings_compatible: false,
+            defaults: None,
         })
     }
 
@@ -147,12 +190,15 @@ impl Source {
             build: ID
                 .get_or_init(|| {
                     build_id(include_bytes!(
-                        "../../assets/ak820/beta6-release-catalog.json"
+                        "../../assets/ak820/beta7-release-catalog.json"
                     ))
                     .expect("pinned release catalog")
                 })
                 .clone(),
-            editor_compatible: true,
+            settings_compatible: true,
+            defaults: Some(
+                current::decode_settings(&[0; storage::QS_BYTES]).expect("pinned settings"),
+            ),
         }
     }
 }
@@ -193,16 +239,16 @@ pub(super) fn base_pin() -> &'static str {
     PIN.get_or_init(|| {
         release_pin(
             File::measured(include_bytes!(
-                "../../assets/ak820/beta6-release-catalog.json"
+                "../../assets/ak820/beta7-release-catalog.json"
             )),
             File::measured(include_bytes!(
-                "../../assets/ak820/beta6-firmware-matrix.json"
+                "../../assets/ak820/beta7-firmware-matrix.json"
             )),
             File::measured(include_bytes!(
-                "../../assets/ak820/beta6-capability-catalog.json"
+                "../../assets/ak820/beta7-capability-catalog.json"
             )),
             File::measured(include_bytes!(
-                "../../assets/ak820/beta6-firmware-bundle.zip"
+                "../../assets/ak820/beta7-firmware-bundle.zip"
             )),
         )
     })
@@ -331,7 +377,6 @@ pub(super) struct Published {
     pub files: BTreeMap<String, File>,
     pub map: String,
     pub definition: String,
-    pub leader_ms: u16,
     transfers: BTreeMap<String, bool>,
     policy: Policy,
     current_image_only: bool,
@@ -365,7 +410,7 @@ fn reference_capabilities() -> &'static Value {
     static REFERENCE: OnceLock<Value> = OnceLock::new();
     REFERENCE.get_or_init(|| {
         let catalog = parse_json(include_bytes!(
-            "../../assets/ak820/beta6-capability-catalog.json"
+            "../../assets/ak820/beta7-capability-catalog.json"
         ))
         .expect("pinned capability catalog");
         main_row(&catalog, "images")
@@ -397,6 +442,7 @@ fn supports_defaults(cap: &Value) -> bool {
         && [
             "tap_dance",
             "key_overrides",
+            "alt_repeat_keys",
             "qmk_settings",
             "ak820_settings",
         ]
@@ -420,18 +466,81 @@ fn supports_defaults(cap: &Value) -> bool {
         })
 }
 
-fn same_editor_contract(row: &Value, cap: &Value) -> bool {
+// Match by wire namespace and selector. Reordering the field list or
+// translating a label changes neither the storage format nor the defaults.
+// Keep all other properties, including unknown restrictions, significant.
+fn declared_defaults(modules: &mut Value, leader_ms: u16) -> Result<SettingsRecord, Issue> {
+    let known = &reference_capabilities()["module_storage"]["modules"];
+    let mut record =
+        current::decode_settings(&[0; storage::QS_BYTES]).map_err(|_| Issue::Invalid)?;
+    for (module, selector, prefix) in [
+        ("qmk_settings", "qsid", 0xfe),
+        ("ak820_settings", "selector", 0xfd),
+        ("ak820_header", "selector", 0xfd),
+    ] {
+        let expected = known[module]["fields"].as_array().expect("pinned fields");
+        let fields = modules
+            .get_mut(module)
+            .and_then(|m| m.get_mut("fields"))
+            .and_then(Value::as_array_mut)
+            .filter(|f| f.len() == expected.len())
+            .ok_or(Issue::NewApp)?;
+        // The pinned IDs are unique. Equal lengths plus complete coverage
+        // reject both duplicate and missing selectors.
+        for template in expected {
+            let field = fields
+                .iter_mut()
+                .find(|f| f[selector] == template[selector])
+                .ok_or(Issue::NewApp)?;
+            let key = template[selector]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .and_then(|id| storage::setting_key(prefix, id))
+                .ok_or(Issue::Invalid)?;
+            // Header defaults come from the fixed v4 header packer.
+            if !storage::HEADER_IDS.contains(&key) {
+                let value = field["default"]
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .ok_or(Issue::Invalid)?;
+                record.set(key, value).map_err(|_| Issue::Invalid)?;
+                field["default"] = template["default"].clone();
+            }
+            let properties = field.as_object_mut().ok_or(Issue::Invalid)?;
+            for text in ["name", "label", "description", "help"] {
+                if properties.remove(text).is_some_and(|v| !v.is_string()) {
+                    return Err(Issue::Invalid);
+                }
+            }
+            field["name"] = template["name"].clone();
+            if field != template {
+                return Err(Issue::NewApp);
+            }
+        }
+        // Compare the remaining transfer rules independently of field order.
+        fields.clone_from(expected);
+    }
+    if record.get(storage::LEADER_TIMEOUT) != Ok(leader_ms) {
+        return Err(Issue::Invalid);
+    }
+    Ok(record)
+}
+
+fn same_settings_contract(row: &Value, cap: &Value, modules: &Value) -> bool {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     let known = CONTRACT.get_or_init(|| {
-        parse_json(include_bytes!("../../assets/ak820/beta6-main.json"))
+        parse_json(include_bytes!("../../assets/ak820/beta7-main.json"))
             .expect("pinned editor contract")
     });
     let mut settings = row["settings_identity"].clone();
     settings["code_sha256"] = known["settings_identity"]["code_sha256"].clone();
     settings["ihx_sha256"] = known["settings_identity"]["ihx_sha256"].clone();
+    // Independently checked against both catalogs and the linked marker.
+    settings["leader_default"]["milliseconds"] =
+        known["settings_identity"]["leader_default"]["milliseconds"].clone();
     let reference = reference_capabilities();
     settings == known["settings_identity"]
-        && cap["module_storage"]["modules"] == reference["module_storage"]["modules"]
+        && modules == &reference["module_storage"]["modules"]
         && cap["module_storage"]["limits"] == reference["module_storage"]["limits"]
         && cap["features"] == reference["features"]
         && [
@@ -515,7 +624,8 @@ impl Published {
             || id["nvm_schema"] != SCHEMA
             || settings["nvm_schema"] != SCHEMA
             || cap["settings_schema"] != SCHEMA
-            || settings["settings_record_version"] != 3
+            || settings["settings_record_version"] != 4
+            || settings["combos_version"] != 2
             || settings["leader_default"]["format"] != "ak820-leader-default-1"
         {
             return Err(Issue::NewApp);
@@ -524,6 +634,8 @@ impl Published {
             .as_u64()
             .and_then(|v| u16::try_from(v).ok())
             .ok_or(Issue::Invalid)?;
+        let mut modules = cap["module_storage"]["modules"].clone();
+        let defaults = declared_defaults(&mut modules, leader_ms)?;
         let mut transfers = BTreeMap::new();
         if let Some(rows) = matrix.get("settings_transitions") {
             for pair in rows.as_array().ok_or(Issue::Invalid)? {
@@ -570,7 +682,8 @@ impl Published {
             ihx: candidate.ihx_sha256.clone(),
             catalog: sha256(bytes),
             build: build_id(bytes)?,
-            editor_compatible: !needs_new_app && same_editor_contract(row, cap),
+            settings_compatible: !needs_new_app && same_settings_contract(row, cap, &modules),
+            defaults: Some(defaults),
         };
         if tag == BASE_TAG && image != Source::current() {
             return Err(Issue::Invalid);
@@ -580,7 +693,6 @@ impl Published {
             files: c.assets,
             transfers,
             policy: c.update_policy,
-            leader_ms,
             current_image_only,
             needs_new_app,
             map: id["map_sha256"].as_str().ok_or(Issue::Invalid)?.into(),
@@ -606,9 +718,9 @@ impl Published {
     pub(super) fn bundled() -> Result<Self, Issue> {
         Self::verified(
             BASE_TAG,
-            include_bytes!("../../assets/ak820/beta6-release-catalog.json"),
-            include_bytes!("../../assets/ak820/beta6-firmware-matrix.json"),
-            include_bytes!("../../assets/ak820/beta6-capability-catalog.json"),
+            include_bytes!("../../assets/ak820/beta7-release-catalog.json"),
+            include_bytes!("../../assets/ak820/beta7-firmware-matrix.json"),
+            include_bytes!("../../assets/ak820/beta7-capability-catalog.json"),
         )
     }
 
@@ -642,11 +754,14 @@ impl Published {
         if self.needs_new_app {
             return Err(Issue::NewApp);
         }
-        if self.current_image_only || self.policy.settings_backward_compatible == Some(false) {
+        if source.schema() != SCHEMA
+            || self.current_image_only
+            || self.policy.settings_backward_compatible == Some(false)
+        {
             return Ok(SettingsEffect::Reset);
         }
         if let Some(&unconditional) = self.transfers.get(&source.ihx) {
-            if unconditional && source.editor_compatible && self.image.editor_compatible {
+            if unconditional && source.settings_compatible && self.image.settings_compatible {
                 return Ok(SettingsEffect::Preserve);
             }
             return Ok(SettingsEffect::UnsupportedTransfer);

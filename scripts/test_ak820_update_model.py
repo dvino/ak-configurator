@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compare the update worker with both tagged packers in a device-free sandbox.
+"""Compare the update worker with the tagged packers in a device-free sandbox.
 
 Linux only. Supply trusted release sources and a local native reference. No
 private model, source snapshot, name, or digest is printed or stored on disk.
 """
 import argparse
+import binascii
 import hashlib
 import io
 import json
@@ -31,7 +32,7 @@ def packer(root):
 
 
 def previous_images(previous, native, fd):
-    # Use a separate interpreter to avoid sharing Python modules with beta.6.
+    # Use a separate interpreter to avoid sharing Python modules with beta.7.
     pack = packer(previous)
     pack.validate_native(native)
     catalog = json.loads((ASSETS / "beta5-release-catalog.json").read_bytes())
@@ -57,16 +58,47 @@ def previous_images(previous, native, fd):
         require(os.write(fd, rom) == 65536, "Incomplete anonymous source")
 
 
+def previous_main(source, native, fd):
+    # The beta.6 package is an update source only, never an editor profile.
+    pack = packer(source)
+    pack.validate_native(native)
+    catalog = json.loads((ASSETS / "beta6-release-catalog.json").read_bytes())
+    image, = catalog["flashing_authorized_images"]
+    archive = (ASSETS / "beta6-firmware-bundle.zip").read_bytes()
+    require(pack.digest(archive) ==
+            "8b5dac4fca3b94c680a011cc39ce51f112f2a124290c190323df114dd9888193",
+            "Unexpected beta.6 bundle")
+    with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+        ihx = bundle.read("profiles/main/firmware/application.ihx")
+        link_map = bundle.read("profiles/main/firmware/application.map")
+    require(pack.digest(ihx) == image["ihx_sha256"], "Unexpected beta.6 build")
+    code = pack.parse_ihex_bytes(ihx)
+    symbols = pack.parse_symbols_bytes(link_map)
+    old = pack.empty_nvm()
+    old[3] = 1
+    old[24:32] = bytes([5, 65, 160, 96, 42, 255, 0, 0])
+    old[0x40:0x42] = bytes([0, 4])
+    old, _ = pack.nvm_for_target(old, pack.BUILD_ID, target_build_id=pack.EXTENSION_BUILD_ID,
+                                 code=code, map_bytes=link_map)
+    payload = pack.pack(code, symbols, native, old, False, target_build_id=pack.EXTENSION_BUILD_ID)
+    pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
+    require(pack.digest(payload[:pack.CODE_END - pack.APP_START]) == image["code_sha256"],
+            "Unexpected beta.6 packed identity")
+    rom = bytearray(native)
+    rom[pack.APP_START:pack.APP_END] = payload
+    require(os.write(fd, rom) == 65536, "Incomplete anonymous source")
+
+
 def expected(current, build, native):
     pack = packer(current)
     pack.validate_native(native)
     code = pack.read_ihex(build / "ajazz_ak820_vial.ihx")
     link_map = (build / "ajazz_ak820_vial.map").read_bytes()
     symbols = pack.parse_symbols_bytes(link_map)
-    with zipfile.ZipFile(ASSETS / "beta6-firmware-bundle.zip") as archive:
+    with zipfile.ZipFile(ASSETS / "beta7-firmware-bundle.zip") as archive:
         require(link_map == archive.read("profiles/main/firmware/application.map")
                 and (build / "ajazz_ak820_vial.ihx").read_bytes() ==
-                archive.read("profiles/main/firmware/application.ihx"), "Unexpected beta.6 build")
+                archive.read("profiles/main/firmware/application.ihx"), "Unexpected beta.7 build")
     defaults = factory_nvm(pack, code, symbols, link_map)
     payload = pack.pack(code, symbols, native, defaults, False, target_build_id=pack.EXTENSION_BUILD_ID)
     pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
@@ -81,24 +113,45 @@ def factory_nvm(pack, code, symbols, link_map):
     encoder = struct.unpack("<4H", pack.code_bytes(code, symbols["_encoder_map"], 8))
     struct.pack_into(">256H", clean, 0x40, *keys)
     struct.pack_into(">4H", clean, 0x640, *encoder)
-    defaults, _ = pack.nvm_for_target(clean, pack.BUILD_ID, target_build_id=pack.EXTENSION_BUILD_ID,
+    defaults, _ = pack.initial_nvm_for_target(clean, target_build_id=pack.EXTENSION_BUILD_ID,
                                       code=code, map_bytes=link_map)
     return defaults
 
 
-def synthetic_successor(pack, code, symbols, native, defaults):
+def synthetic_successor(pack, code, symbols, native, defaults, *, prior_ihx=None):
     """Model a later release entirely in memory. Never publish or execute it."""
-    # The new packed CODE must differ from beta.6 to exercise the forward path.
-    # A tag in unused padding leaves all linked instructions and defaults alone.
-    require(0xC6FF not in code, "Test padding is no longer free")
-    record = bytes.fromhex("01 C6 FF 00 A5")
-    marker = b":" + (record + bytes([-sum(record) % 256])).hex().upper().encode() + b"\n"
-    code = {**code, 0xC6FF: 0xA5}
+    # Change a real stored default in the anonymous model. A transfer from
+    # a blank record must retain the old effective value, a reset the new one.
+    record = defaults[0x780:0x7b4]
+    table = record[:20] + bytes(2) + record[22:50]
+    matches = [pos for pos, byte in code.items() if byte == table[0] and
+               all(code.get(pos + i) == val for i, val in enumerate(table))]
+    require(len(matches) == 1, "Missing or ambiguous linked default table")
+    start = matches[0]
+    require(symbols.get("_ak820_settings_default_record", start) == start,
+            "Linked default symbol points to another table")
+    # Two distinct future images exercise a transfer where neither is the
+    # embedded editor image. Each pair is declared separately.
+    interval = 41 if prior_ihx is None else 42
+    base_code = code
+    address = start + 6
+    require(record[6:8] == bytes((40, 0)), "Unexpected Combo default")
+    code = {**code, address: interval}
+    reset = bytearray(defaults)
+    reset[0x786] = interval
+    struct.pack_into("<H", reset, 0x7b2, binascii.crc_hqx(reset[0x780:0x7b2], 0xffff))
+
     personal = bytearray(defaults)
     personal[0x40:0x42] = b"\x00\x04"
     require(personal != defaults, "Model lacks a user change")
+    expected = {"kept": personal, "reset": reset}
+    if prior_ihx is not None:
+        implicit = bytearray(personal)
+        implicit[0x786] = 41
+        struct.pack_into("<H", implicit, 0x7b2, binascii.crc_hqx(implicit[0x780:0x7b2], 0xffff))
+        expected["implicit"] = implicit
     result = {}
-    for name, nvm in (("kept", personal), ("reset", defaults)):
+    for name, nvm in expected.items():
         payload = pack.pack(code, symbols, native, nvm, False, target_build_id=pack.EXTENSION_BUILD_ID)
         pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
         result[name] = payload
@@ -117,7 +170,7 @@ def synthetic_successor(pack, code, symbols, native, defaults):
         return buf.getvalue()
 
     prefix = "profiles/main/"
-    with zipfile.ZipFile(ASSETS / "beta6-firmware-bundle.zip") as original:
+    with zipfile.ZipFile(ASSETS / "beta7-firmware-bundle.zip") as original:
         members = {prefix + name: original.read(prefix + name) for name in
                    ("firmware/application.ihx", "firmware/application.map", "reference/vial.json")}
         installer = json.loads(original.read(prefix + "installer-release.json"))
@@ -129,7 +182,16 @@ def synthetic_successor(pack, code, symbols, native, defaults):
         policy = json.loads(original.read(prefix + policy_path))
         attestation = json.loads(original.read(prefix + attestation_path))
     ihx = "firmware/application.ihx"
-    members[prefix + ihx] = marker + members[prefix + ihx]
+    lines = members[prefix + ihx].splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        raw = bytearray.fromhex(line[1:].decode("ascii"))
+        offset = address - int.from_bytes(raw[1:3], "big")
+        if raw[3] == 0 and 0 <= offset < raw[0]:
+            raw[4 + offset] = code[address]
+            raw[-1] = -sum(raw[:-1]) % 256
+            lines[index] = b":" + raw.hex().upper().encode("ascii") + b"\n"
+    members[prefix + ihx] = b"".join(lines)
+    require(pack.parse_ihex_bytes(members[prefix + ihx]) == code, "Modeled default change differs")
     installer["files"][ihx] = metadata(members[prefix + ihx])
     # Pin the modeled change to the same USB protocol inputs as the base.
     policy["program"]["ihx_sha256"] = installer["files"][ihx]["sha256"]
@@ -152,19 +214,30 @@ def synthetic_successor(pack, code, symbols, native, defaults):
     result["firmware-bundle.zip"] = archive(members)
 
     def read(name):
-        return json.loads((ASSETS / ("beta6-" + name)).read_bytes())
+        return json.loads((ASSETS / ("beta7-" + name)).read_bytes())
 
     catalog = read("release-catalog.json")
     caps = read("capability-catalog.json")
     matrix = read("firmware-matrix.json")
-    # Only the synthetic successor declares a transition from beta.6.
+    # Never infer a transfer from compatibility with a different predecessor.
     del caps["images"][0]["module_storage"]["migration"]["scope"]
+    fields = caps["images"][0]["module_storage"]["modules"]["qmk_settings"]["fields"]
+    combo, = (field for field in fields if field["qsid"] == 2)
+    require(combo["default"] == 40, "Unexpected catalog Combo default")
+    combo["default"] = interval
+    if prior_ihx is not None:
+        # Selector IDs and storage offsets, not the order of the field list
+        # or its display text, define the wire and NVM mapping.
+        for module in ("qmk_settings", "ak820_settings", "ak820_header"):
+            rows = caps["images"][0]["module_storage"]["modules"][module]["fields"]
+            rows.reverse()
+            rows[0]["description"] = "Example display text"
     del matrix["compatibility_scope"]
     identity = catalog["flashing_authorized_images"][0]
-    old = identity["ihx_sha256"]
+    old = prior_ihx or identity["ihx_sha256"]
     identity["ihx_sha256"] = installer["files"][ihx]["sha256"]
     identity["code_sha256"] = pack.digest(result["kept"][:pack.CODE_END - pack.APP_START])
-    catalog["tag"] = "v0.6.0-beta.7"
+    catalog["tag"] = "v0.6.0-beta.8" if prior_ihx is None else "v0.6.0-beta.9"
     caps["images"][0]["build_identity"]["ihx_sha256"] = identity["ihx_sha256"]
     matrix["profiles"][0]["identity"]["ihx_sha256"] = identity["ihx_sha256"]
     matrix["profiles"][0]["settings_identity"].update(identity)
@@ -175,14 +248,18 @@ def synthetic_successor(pack, code, symbols, native, defaults):
         if name in catalog["assets"]:
             catalog["assets"][name] = metadata(data)
     result["release-catalog.json"] = encode(catalog)
+    if prior_ihx is None:
+        result["next"] = synthetic_successor(pack, base_code, symbols, native, defaults,
+                                             prior_ihx=identity["ihx_sha256"])
     return archive(result)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("runner", "previous", "current", "build", "native-reference"):
+    for name in ("runner", "previous", "beta6", "current", "build", "native-reference"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--sources-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--main-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     require(hasattr(os, "memfd_create") and not Path("/sys/class/hidraw").exists(),
             "Use the Linux device-free test sandbox")
@@ -190,11 +267,16 @@ def main():
     if args.sources_fd is not None:
         previous_images(args.previous, native, args.sources_fd)
         return
+    if args.main_fd is not None:
+        previous_main(args.beta6, native, args.main_fd)
+        return
     sources = os.memfd_create("update-sources")
     target = os.memfd_create("update-target")
     future = os.memfd_create("update-model")
     try:
         subprocess.run([sys.executable, *sys.argv, "--sources-fd", str(sources)],
+                       pass_fds=(sources,), check=True, timeout=60)
+        subprocess.run([sys.executable, *sys.argv, "--main-fd", str(sources)],
                        pass_fds=(sources,), check=True, timeout=60)
         payload, model = expected(args.current, args.build, native)
         require(os.write(future, model) == len(model), "Incomplete anonymous successor")
@@ -208,8 +290,8 @@ def main():
                                 stderr=subprocess.STDOUT, text=True, timeout=120, check=False)
         require(result.returncode == 0 and "test result: ok. 1 passed;" in result.stdout,
                 "Update model failed or test was missing")
-        print("PASS 10 published beta.5 sources and the exact beta.6 reset package")
-        print("PASS modeled successor with independent settings preservation and reset bytes")
+        print("PASS 10 beta.5 sources and beta.6 Main against the exact beta.7 reset package")
+        print("PASS two modeled successors with explicit and implicit settings, direct transfers and reset bytes")
     finally:
         os.close(sources)
         os.close(target)

@@ -75,7 +75,7 @@ from unittest.mock import patch
 from test_mcp_desktop import Client, VERSIONS, call
 
 with tempfile.TemporaryDirectory() as home:
-    with patch.dict(os.environ, {"HOME": home, "XDG_DATA_HOME": home, "XDG_CONFIG_HOME": home,
+    with patch.dict(os.environ, {"HOME": home, "TMPDIR": home, "XDG_DATA_HOME": home, "XDG_CONFIG_HOME": home,
                                 "XDG_CACHE_HOME": home, "XDG_RUNTIME_DIR": home,
                                 "XDG_STATE_HOME": home, "XDG_SESSION_TYPE": "x11",
                                 "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent-ak820-test-bus",
@@ -105,6 +105,63 @@ with tempfile.TemporaryDirectory() as home:
         finally:
             client.close()
             x11.XCloseDisplay(display)
+        # Verify the separate tester on this session only. The client can
+        # start and stop the window but never receives input from it.
+        import time
+        os.environ.pop("WAYLAND_DISPLAY", None)
+        os.environ["WINIT_UNIX_BACKEND"] = "x11"
+        subprocess.run(["setxkbmap", "-layout", "us"], check=True)
+        for version, language in zip(VERSIONS, ("english", "russian"), strict=True):
+            client = Client(Path(sys.argv[1]).resolve(strict=True), version, backend="hid", access="control")
+            try:
+                def action(name, error=None, **values):
+                    operation = call(client, "ak820_application", name, **values)["operation_id"]
+                    end = time.monotonic() + 25
+                    while time.monotonic() < end:
+                        status = call(client, "ak820_operation", "status", operation_id=operation)
+                        if status["state"] == "running":
+                            time.sleep(0.025)
+                            continue
+                        report = call(client, "ak820_application", "report", operation_id=operation)
+                        assert report["operation"]["stage"] == "key_tester"
+                        assert operation not in str(report) and "AK_Test_" not in str(report)
+                        result = status["result"]
+                        assert result["evidence"] == "local_application"
+                        assert result["verification"]["setters_sent"] == 0
+                        if error:
+                            assert result["error"]["code"] == error, result
+                            return
+                        assert status["state"] == "completed", result
+                        assert result["data"] == {"window_open": name == "open_key_tester",
+                                                  "synthetic": False, "input_exposed": False}
+                        return
+                    raise AssertionError("Tester did not finish in time")
+
+                action("open_key_tester", confirm_open_window=True, language=language)
+                window = subprocess.check_output(["xdotool", "search", "--onlyvisible", "--sync",
+                                                  "--name", "^AK820"], timeout=8, text=True).splitlines()
+                assert len(window) == 1
+                window_id = window[0]
+                before = call(client, "ak820_application", "report")
+                subprocess.run(["xdotool", "windowfocus", "--sync", window_id, "key", "--window",
+                                window_id, "ctrl+q", "F1", "a"], check=True, timeout=5)
+                assert call(client, "ak820_application", "report") == before
+                action("open_key_tester", "OPERATION_BUSY", confirm_open_window=True)
+                roots = list(Path(home).glob("ak820-test-window-*"))
+                assert len(roots) == 1 and len(list(roots[0].glob("ak-configurator-offline-*"))) == 1
+                action("close_key_tester")
+                assert not roots[0].exists()
+                assert subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^AK820"],
+                                      capture_output=True, timeout=4).returncode == 1
+                action("open_key_tester", confirm_open_window=True, language=language)
+                assert len(list(Path(home).glob("ak820-test-window-*"))) == 1
+            finally:
+                client.close()
+            assert not list(Path(home).glob("ak820-test-window-*"))
+            assert not list(Path(home).glob("ak-configurator-offline-*"))
+            assert subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^AK820"],
+                                  capture_output=True, timeout=4).returncode == 1
+            print("Isolated MCP key tester, redacted report, explicit close and EOF passed", version)
 print("MCP XKB input language passed on the disposable X server")
 PY
 fi

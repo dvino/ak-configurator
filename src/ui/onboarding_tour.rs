@@ -4,6 +4,44 @@ use crate::keyboard::KeyBinding;
 const PRACTICE_ACTION: u16 = 0x0029; // Esc
 const PRACTICE_ORIGINAL: u16 = 0x0039; // Caps Lock
 
+fn ak820_step(lang: crate::i18n::Language, step: TourStep) -> (&'static str, &'static str) {
+    let (title, body) = match step {
+        TourStep::Device => (
+            "onboarding_tour.ak_device_title",
+            "onboarding_tour.ak_device_body",
+        ),
+        TourStep::Practice => (
+            "onboarding_tour.ak_practice_title",
+            "onboarding_tour.ak_practice_body",
+        ),
+        TourStep::Layers => (
+            "onboarding_tour.ak_layers_title",
+            "onboarding_tour.ak_layers_body",
+        ),
+        #[cfg(not(target_arch = "wasm32"))]
+        TourStep::Backup => (
+            "onboarding_tour.ak_backup_title",
+            "onboarding_tour.ak_backup_body",
+        ),
+        TourStep::Explore => (
+            "onboarding_tour.ak_explore_title",
+            "onboarding_tour.ak_explore_body",
+        ),
+    };
+    (
+        crate::i18n::tr_catalog(lang, title),
+        crate::i18n::tr_catalog(lang, body),
+    )
+}
+
+#[cfg(any(test, feature = "mcp"))]
+pub(crate) fn ak820_tour_steps(lang: crate::i18n::Language) -> Vec<(&'static str, &'static str)> {
+    ONBOARDING_TOUR_STEPS
+        .iter()
+        .map(|&step| ak820_step(lang, step))
+        .collect()
+}
+
 impl EntropyApp {
     pub(super) fn start_onboarding_tour(&mut self, ctx: &egui::Context) {
         self.close_top_dropdowns(ctx);
@@ -51,6 +89,7 @@ impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn tour_previews_layout_export(&self) -> bool {
         self.tour_state.active
+            && !self.uses_ak820_interface()
             && !self.unlock_open
             && !self.vial_unlock_polling
             && ONBOARDING_TOUR_STEPS.get(self.tour_state.step) == Some(&TourStep::Backup)
@@ -82,6 +121,11 @@ impl EntropyApp {
         // EntropyApp::apply_picker_results, even with a real device selected.
         let mut picker = KeycodePicker::default();
         picker.language = self.app_settings.language;
+        if self.uses_ak820_interface() {
+            picker.ak820_profile = true;
+            picker.ak820_image = Some(crate::ak820::ImageContract::Beta7);
+            picker.set_ak820_source(crate::keycode_picker::Ak820KeycodeSource::Matrix);
+        }
         picker.open_regular_key_picker_with_mod_key(false);
         self.tour_state.practice_picker = Some(Box::new(picker));
     }
@@ -154,6 +198,13 @@ impl EntropyApp {
                 "onboarding_tour.explore_body",
             ),
         };
+        let ak820 = self.uses_ak820_interface();
+        #[cfg(not(target_arch = "wasm32"))]
+        let target = if ak820 && matches!(step, TourStep::Backup | TourStep::Explore) {
+            None
+        } else {
+            target
+        };
         let target = target.and_then(|target| {
             self.tour_target_rects
                 .iter()
@@ -171,22 +222,32 @@ impl EntropyApp {
             ],
         );
         use super::layout_device_dropdown::about_device_label;
-        let description = match step {
-            TourStep::Device => fmt(body, &[("about_entry", about_device_label(lang))]),
-            #[cfg(not(target_arch = "wasm32"))]
-            TourStep::Backup => {
-                use super::layout_device_dropdown::{
-                    entlayout_export_label, entlayout_import_label,
-                };
-                fmt(
-                    body,
-                    &[
-                        ("export_entry", entlayout_export_label(lang)),
-                        ("import_entry", entlayout_import_label(lang)),
-                    ],
-                )
+        let (display_title, ak_description) = if ak820 {
+            let (title, body) = ak820_step(lang, step);
+            (title, Some(body))
+        } else {
+            (tr(title), None)
+        };
+        let description = if let Some(body) = ak_description {
+            body.to_owned()
+        } else {
+            match step {
+                TourStep::Device => fmt(body, &[("about_entry", about_device_label(lang))]),
+                #[cfg(not(target_arch = "wasm32"))]
+                TourStep::Backup => {
+                    use super::layout_device_dropdown::{
+                        entlayout_export_label, entlayout_import_label,
+                    };
+                    fmt(
+                        body,
+                        &[
+                            ("export_entry", entlayout_export_label(lang)),
+                            ("import_entry", entlayout_import_label(lang)),
+                        ],
+                    )
+                }
+                _ => tr(body).to_owned(),
             }
-            _ => tr(body).to_owned(),
         };
         let can_go_back = self.tour_state.step > 0;
         let mut action = if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -208,7 +269,9 @@ impl EntropyApp {
         tour_overlay(ctx, target, false, |ui, _| {
             let dark = ui.visuals().dark_mode;
             let desired_height = match step {
+                TourStep::Practice if ak820 => 238.0,
                 TourStep::Practice => 270.0,
+                TourStep::Explore if ak820 => 200.0,
                 TourStep::Explore => 296.0,
                 _ => 200.0,
             };
@@ -238,15 +301,16 @@ impl EntropyApp {
                             .color(app_muted_text(dark)),
                     );
                     ui.add_space(5.0);
-                    ui.label(RichText::new(tr(title)).size(20.0).strong());
+                    ui.label(RichText::new(display_title).size(20.0).strong());
                     ui.label(RichText::new(&description).size(13.5));
                     match step {
                         TourStep::Practice => {
                             let assigned = self.tour_state.practice_assigned;
-                            let note = if assigned {
-                                "onboarding_tour.practice_success"
-                            } else {
-                                "onboarding_tour.practice_demo"
+                            let note = match (ak820, assigned) {
+                                (true, true) => "onboarding_tour.ak_practice_success",
+                                (true, false) => "onboarding_tour.ak_practice_demo",
+                                (false, true) => "onboarding_tour.practice_success",
+                                (false, false) => "onboarding_tour.practice_demo",
                             };
                             ui.add_space(5.0);
                             ui.horizontal(|ui| {
@@ -269,7 +333,7 @@ impl EntropyApp {
                                 );
                             });
                         }
-                        TourStep::Explore => {
+                        TourStep::Explore if !ak820 => {
                             ui.add_space(5.0);
                             let mut available = false;
                             for (feature, key) in [
@@ -312,8 +376,15 @@ impl EntropyApp {
                         ((footer.width() - 2.0 * gap) / 3.0).min(106.0),
                         footer.height(),
                     );
-                    if crate::ui_style::modern_button(ui, tr("onboarding_tour.skip"), size, true)
-                        .clicked()
+                    if ak820 && last {
+                        ui.allocate_space(size);
+                    } else if crate::ui_style::modern_button(
+                        ui,
+                        tr("onboarding_tour.skip"),
+                        size,
+                        true,
+                    )
+                    .clicked()
                     {
                         action = TourAction::Close;
                     }
@@ -448,4 +519,28 @@ fn tour_card_rect(
         centered
     };
     egui::Rect::from_min_size(min, size)
+}
+
+#[cfg(test)]
+mod ak820_tour_tests {
+    use super::*;
+
+    #[test]
+    fn localized_tour_has_complete_safe_practice_and_no_legacy_lessons() {
+        for lang in [
+            crate::i18n::Language::English,
+            crate::i18n::Language::Russian,
+        ] {
+            let steps = ak820_tour_steps(lang);
+            assert_eq!(steps.len(), 5);
+            for (title, body) in &steps {
+                assert!(!title.is_empty() && !body.is_empty());
+                assert!(!title.contains('{') && !body.contains('{'));
+                assert!(!body.contains(".entlayout"));
+                assert!(!body.contains("onboarding_tour."));
+            }
+            assert!(steps[1].1.contains("Esc"));
+            assert!(steps[3].1.contains(".ak820project.json"));
+        }
+    }
 }

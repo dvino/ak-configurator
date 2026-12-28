@@ -9,10 +9,13 @@ pub(crate) fn check_stability(
     repeated_nvm: &[u8],
     repeated_manifest: &[u8],
 ) -> BackupResult<()> {
-    if rom.len() != 65536 || repeated_nvm.len() != 0x2800 || repeated_manifest.len() != 64 {
+    if rom.len() != 65536
+        || repeated_nvm.len() != crate::ak820_storage::SIZE
+        || repeated_manifest.len() != 64
+    {
         return Err("Incomplete repeated capture".into());
     }
-    if rom[0xc700..0xef00] != *repeated_nvm {
+    if rom[crate::ak820_storage::RANGE] != *repeated_nvm {
         return Err("Settings changed during backup capture".into());
     }
     if rom[0xef80..0xefc0] != *repeated_manifest {
@@ -41,7 +44,7 @@ impl CapturedBackup {
             schema: 0,
         };
         let mut files = BTreeMap::new();
-        files.insert("saved-nvm.bin".into(), vec![0; 0x2800]);
+        files.insert("saved-nvm.bin".into(), vec![0; crate::ak820_storage::SIZE]);
         Self {
             profile,
             image: crate::ak820::ImageContract::Beta4(profile),
@@ -78,7 +81,7 @@ impl CapturedBackup {
             crate::ak820::parse_manifest(manifest).map_err(|_| "Invalid capture manifest")?;
         let image = crate::ak820::contract_for_hash(
             parsed.schema,
-            &crate::ak820_settings_backup::sha256(&rom[0x2800..0xc700]),
+            &crate::ak820_settings_backup::sha256(&rom[0x2800..crate::ak820_storage::START]),
         )
         .ok_or("Unknown exact capture image")?;
         if image.profile() != Some(profile) {
@@ -99,7 +102,7 @@ impl CapturedBackup {
         if rom.len() != 65536 {
             return Err("Incomplete capture ROM".into());
         }
-        let nvm = rom[0xc700..0xef00].to_vec();
+        let nvm = rom[crate::ak820_storage::RANGE].to_vec();
         let settings = crate::ak820_settings_model::decode_trusted_rom_for_image(
             &rom, &nvm, &identity, image,
         )?;
@@ -129,12 +132,12 @@ mod tests {
     #[test]
     fn capture_stability_checks_exact_ranges_without_granting_trust() {
         let rom = vec![0; 65536];
-        let mut nvm = vec![0; 0x2800];
+        let mut nvm = vec![0; crate::ak820_storage::SIZE];
         let mut manifest = vec![0; 64];
         assert!(check_stability(&rom, &nvm, &manifest).is_ok());
-        nvm[0x27ff] = 1;
+        nvm[crate::ak820_storage::SIZE - 1] = 1;
         assert!(check_stability(&rom, &nvm, &manifest).is_err());
-        nvm[0x27ff] = 0;
+        nvm[crate::ak820_storage::SIZE - 1] = 0;
         manifest[63] = 1;
         assert!(check_stability(&rom, &nvm, &manifest).is_err());
         assert!(check_stability(&rom[..65535], &nvm, &manifest).is_err());

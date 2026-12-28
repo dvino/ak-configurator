@@ -1,4 +1,5 @@
-"""Enforce the single AK820 beta.6 build policy across the runtime and package."""
+"""Enforce the single AK820 beta.7 build policy across the runtime and package."""
+import binascii
 import hashlib
 import json
 from pathlib import Path
@@ -10,14 +11,15 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import ak820_package_metadata as package
 from capture_ak820_settings import verify_inputs
+from stage_ak820_cpu_profile import release_report, stage
 
 
 class CandidateTest(unittest.TestCase):
     def test_only_the_current_contract_is_distributed(self):
         inputs = package.public_inputs()
-        self.assertEqual(list(inputs), ['offline/beta6-main.json'])
+        self.assertEqual(list(inputs), ['offline/beta7-main.json'])
         row = json.loads(next(iter(inputs.values())))
-        self.assertEqual(package.RELEASE, 'v0.6.0-beta.6')
+        self.assertEqual(package.RELEASE, 'v0.6.0-beta.7')
         self.assertEqual(row['profile'], 'main')
         self.assertEqual(row['identity']['profile'], row['profile'])
         self.assertFalse(row['installable'])
@@ -42,15 +44,58 @@ class CandidateTest(unittest.TestCase):
         # These are published installer declarations. The desktop session
         # and its separate Vial access rules are exercised by the Rust tests.
         assets = ROOT / 'assets/ak820'
-        release = json.loads((assets / 'beta6-release-catalog.json').read_bytes())
-        capabilities = json.loads((assets / 'beta6-capability-catalog.json').read_bytes())
+        release = json.loads((assets / 'beta7-release-catalog.json').read_bytes())
+        capabilities = json.loads((assets / 'beta7-capability-catalog.json').read_bytes())
         self.assertEqual(len(capabilities['images']), 1)
-        for item in (release, capabilities, capabilities['images'][0]):
+        self.assertEqual(release['update_policy']['update_protocol'], 'ak820-wired-1')
+        image = capabilities['images'][0]
+        # The release step promotes the catalog and this one exact image.
+        # A development catalog cannot authorize an installation.
+        for item in (release, capabilities, image):
+            self.assertIs(item['release_approved'], True)
+            self.assertIs(item['flashing_authorized'], True)
             self.assertIs(item['settings_writes_authorized'], False)
+            self.assertIs(item['hardware_validated'], False)
+        self.assertEqual(release['installable_profiles'], ['main'])
+        self.assertEqual(release['flashing_authorized_images'], [{
+            'profile': 'main',
+            'ihx_sha256': row['identity']['ihx_sha256'],
+            'code_sha256': row['settings_identity']['code_sha256'],
+        }])
+        self.assertEqual(image['profile'], 'main')
+        self.assertEqual(image['build_identity'], row['identity'])
+        matrix = json.loads((assets / 'beta7-firmware-matrix.json').read_bytes())
+        self.assertEqual(len(matrix['profiles']), 1)
+        target = matrix['profiles'][0]
+        for field in ('identity', 'profile', 'configuration', 'settings_identity'):
+            self.assertEqual(target[field], row[field], field)
+        self.assertIs(target['installable'], True)
+        self.assertIs(target['release_approved'], True)
+        self.assertEqual(image['code_identity']['ranges'], [
+            {'start': 0x28a0, 'end_exclusive': 0x3000},
+            {'start': 0x3027, 'end_exclusive': 0xd700},
+        ])
+        self.assertEqual(image['module_storage']['schema'], 0x082004)
+        self.assertIn('mouse-keys', image['module_storage']['limits']['tap_dance']['special_action_outputs'])
+        modules = image['module_storage']['modules']
+        self.assertEqual(modules['ak820_settings']['enabled_selectors'], [22, 23])
+        self.assertEqual(modules['ak820_header']['enabled_selectors'], [24, 25])
+        qmk = modules['qmk_settings']
+        self.assertEqual(qmk['enabled_qsids'], [*range(1, 8), *range(9, 28)])
+        self.assertEqual((qmk['record_offset'], qmk['record_version'], qmk['stored_record_bytes']),
+                         (0x780, 4, 52))
+        for name, start in [('tap_dance', 0x6c4), ('key_overrides', 0x718)]:
+            entry = modules[name]
+            self.assertEqual((entry['enabled_entries'], entry['stored_entries'], entry['entry_bytes']),
+                             (8, 8, 10))
+            self.assertEqual(entry['entry_offsets'], list(range(start, start + 80, 10)))
+        alt = modules['alt_repeat_keys']
+        self.assertEqual((alt['enabled_entries'], alt['stored_entries'], alt['entry_bytes']), (8, 8, 6))
+        self.assertEqual(alt['entry_offsets'], list(range(0x7c0, 0x7f0, 6)))
 
     def test_editor_matches_the_published_keyboard_receipt(self):
-        receipt = json.loads((ROOT / 'docs/session-evidence/BETA1-KEYBOARD.json').read_bytes())
-        raw = package.public_inputs()['offline/beta6-main.json']
+        receipt = json.loads((ROOT / 'docs/session-evidence/BETA2-KEYBOARD.json').read_bytes())
+        raw = package.public_inputs()['offline/beta7-main.json']
         row = json.loads(raw)
         settings = row['settings_identity']
         self.assertEqual(receipt['tag'], package.RELEASE)
@@ -64,11 +109,13 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(receipt['vial'], row['configuration']['runtime_qmk_settings'])
         self.assertEqual(receipt['ak820'], row['configuration']['runtime_ak820_settings'])
         self.assertIs(receipt['settings_writes_authorized'], False)
-        self.assertIs(receipt['installable_by_configurator'], False)
+        self.assertIs(receipt['editor_grants_installation'], False)
+        self.assertIs(receipt['release_approved'], True)
+        self.assertIs(receipt['flashing_authorized'], True)
         self.assertIs(receipt['physical_check'], False)
 
     def test_one_complete_editor(self):
-        row = json.loads(package.public_inputs()['offline/beta6-main.json'])
+        row = json.loads(package.public_inputs()['offline/beta7-main.json'])
         modules = row['capabilities']['optional_modules']
         self.assertEqual(len(modules), 17)
         self.assertEqual(list(map(len, row['default_layers'])), [128, 128])
@@ -76,27 +123,31 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(row['default_layers'][1][114], 0x7820)
         self.assertEqual(row['default_layers'][1][88], 0xa9)
         self.assertEqual(modules, dict.fromkeys(row['optional_features'], True))
-        for family, ids in [('qmk', [1, 2, 3, 4, 6, 7, 18, 19]), ('ak820', [22, 23])]:
+        for family, ids in [('qmk', [*range(1, 8), *range(9, 28)]), ('ak820', [22, 23, 24, 25])]:
             self.assertEqual(row['capabilities'][f'runtime_{family}_settings_ids'], ids)
             self.assertEqual(row['configuration'][f'runtime_{family}_settings'], ids)
         self.assertEqual(row['fixed_limits'], {
-            'layers': 6, 'encoders': 1, 'macros': 16, 'macro_bytes': 8192, 'combos': 8,
+            'layers': 6, 'encoders': 1, 'macros': 16, 'macro_bytes': 4096, 'combos': 8,
             'tap_dance': 8, 'key_overrides': 8, 'rgb_leds': 82, 'rgb_maximum_brightness': 160,
         })
         settings = row['settings_identity']
         self.assertEqual(settings['profile'], 'main')
         self.assertEqual(settings['ihx_sha256'], row['identity']['ihx_sha256'])
-        self.assertEqual(settings['nvm_schema'], 0x082003)
-        self.assertEqual(settings['settings_record_version'], 3)
+        self.assertEqual(row['capabilities']['dynamic_entries'], {'combos': 8, 'tap_dance': 8, 'key_overrides': 8})
+        self.assertEqual(settings['nvm_schema'], 0x082004)
+        self.assertEqual(settings['settings_record_version'], 4)
         self.assertEqual(settings['leader_default']['milliseconds'], 300)
-        self.assertEqual(bytes(row['settings_defaults']),
-                         bytes.fromhex('51530311ff002800c80000005000af00000100002c011a4b'))
+        defaults = bytes(row['settings_defaults'])
+        self.assertEqual(len(defaults), 52)
+        self.assertEqual(defaults[:5], bytes.fromhex('5153042dff'))
+        self.assertEqual(int.from_bytes(defaults[20:22], 'little'), settings['leader_default']['milliseconds'])
+        self.assertEqual(int.from_bytes(defaults[50:], 'little'), binascii.crc_hqx(defaults[:50], 0xffff))
         self.assertEqual(settings['direct_protocol'], 1)
-        self.assertEqual(settings['compact_controls_version'], 3)
+        self.assertEqual(settings['compact_controls_version'], 4)
         self.assertTrue(settings['combo_media'])
-        self.assertIn('caps-word-toggle', settings['combo_actions'])
+        self.assertEqual(settings['combo_actions'], ['caps-word-toggle', 'mouse-keys'])
         codes = settings['supported_keycodes']
-        self.assertEqual(len(codes), 15408)
+        self.assertEqual(len(codes), 15866)
         self.assertEqual(codes, sorted(set(codes)))
 
 
@@ -129,6 +180,30 @@ class ModelInputTest(unittest.TestCase):
         data = json.dumps({"artifacts": self.entries}).encode()
         self.report.write_bytes(data)
         self.identity["build_report_sha256"] = hashlib.sha256(data).hexdigest()
+
+    def test_public_report_is_bound_to_the_editor(self):
+        model = json.loads(package.public_inputs()["offline/beta7-main.json"])
+        self.assertEqual(package.sha256(release_report()), model["identity"]["build_report_sha256"])
+
+    def test_staged_profile_uses_the_published_report_and_preserves_local_inputs(self):
+        report = self.report.read_bytes()
+        local = report + b" "
+        self.report.write_bytes(local)
+        with tempfile.TemporaryDirectory() as output:
+            profile = stage(self.build, Path(output), self.model, report)
+            verify_inputs(profile, self.model)
+            self.assertEqual((profile / "build-report.json").read_bytes(), report)
+            self.assertEqual(self.report.read_bytes(), local)
+            self.assertEqual(self.first.read_bytes(), (profile / "dce/a/common.rst").read_bytes())
+            with self.assertRaises(ValueError):
+                stage(self.build, self.build, self.model, report)
+            with self.assertRaises(ValueError):
+                stage(self.build, Path(output), self.model, local)
+            self.second.write_bytes(b"modified listing")
+            with self.assertRaises(ValueError):
+                stage(self.build, Path(output), self.model, report)
+            self.assertEqual(list(Path(output).iterdir()), [profile])
+            verify_inputs(profile, self.model)
 
     def test_build_paths_and_hashes_match(self):
         verify_inputs(self.build, self.model)

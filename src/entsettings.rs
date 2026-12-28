@@ -66,6 +66,27 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn write_entsettings_export(&mut self, path: &Path) {
+        if self.uses_ak820_interface() {
+            let lang = self.app_settings.language;
+            match ak820_portable_preferences::Portable::from_settings(&self.app_settings)
+                .and_then(|settings| settings.save(path))
+            {
+                Ok(()) => {
+                    self.import_report_title =
+                        crate::i18n::tr_catalog(lang, "ui.export_app_settings").into();
+                    self.import_report_body = crate::i18n::tr_catalog_format(
+                        lang,
+                        "entsettings.exported_app_settings",
+                        &[("path", &path.display().to_string())],
+                    );
+                    self.import_report_open = true;
+                }
+                Err(error) => {
+                    self.report_import_failure("ui.export_app_settings", error.message(lang).into())
+                }
+            }
+            return;
+        }
         let bundle = self.entsettings_snapshot();
         match write_entsettings_file(path, &bundle, self.app_settings.language) {
             Ok(()) => {
@@ -117,18 +138,24 @@ impl EntropyApp {
         path: &Path,
     ) -> Result<String> {
         let lang = self.app_settings.language;
-        let data =
-            std::fs::read_to_string(path).with_context(|| entsettings_read_error(lang, path))?;
-        let bundle: EntSettingsFile = serde_json::from_str(&data).with_context(|| {
-            crate::i18n::tr_catalog_format(
-                lang,
-                "entsettings.failed_to_parse",
-                &[("path", &path.display().to_string())],
-            )
-        })?;
-        validate_entsettings_file(&bundle, lang)?;
-        let backup_path = write_entsettings_auto_backup(&self.entsettings_snapshot(), lang)?;
-        self.apply_entsettings(ctx, bundle)?;
+        let backup_path = if self.uses_ak820_interface() {
+            self.import_ak820_preferences(ctx, path)
+                .map_err(|error| anyhow::anyhow!(error.message(lang)))?
+        } else {
+            let data = std::fs::read_to_string(path)
+                .with_context(|| entsettings_read_error(lang, path))?;
+            let bundle: EntSettingsFile = serde_json::from_str(&data).with_context(|| {
+                crate::i18n::tr_catalog_format(
+                    lang,
+                    "entsettings.failed_to_parse",
+                    &[("path", &path.display().to_string())],
+                )
+            })?;
+            validate_entsettings_file(&bundle, lang)?;
+            let backup_path = write_entsettings_auto_backup(&self.entsettings_snapshot(), lang)?;
+            self.apply_entsettings(ctx, bundle)?;
+            backup_path
+        };
         Ok(crate::i18n::tr_catalog_format(
             lang,
             "entsettings.import_complete_report",

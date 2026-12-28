@@ -7,7 +7,9 @@ impl EntropyApp {
             (MainMenuTab::Advanced, SettingsTab::Combo) => TutorialFeature::Combo,
             (MainMenuTab::Advanced, SettingsTab::Macros) => TutorialFeature::Macro,
             (MainMenuTab::Advanced, SettingsTab::TapDance) => TutorialFeature::TapDance,
-            (MainMenuTab::Settings, SettingsTab::AltRepeat) => TutorialFeature::AltRepeat,
+            (MainMenuTab::Settings | MainMenuTab::Advanced, SettingsTab::AltRepeat) => {
+                TutorialFeature::AltRepeat
+            }
             (MainMenuTab::Advanced, SettingsTab::ApplicationLayouts) => TutorialFeature::Autolayer,
             (MainMenuTab::Advanced, SettingsTab::TextExpander) => TutorialFeature::TextExpander,
             _ => return None,

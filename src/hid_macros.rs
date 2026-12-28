@@ -33,8 +33,11 @@ impl HidDevice {
     /// Read macro buffer (all macros as null-separated strings).
     pub fn get_macro_buffer(&self, size: u16, count: u8) -> Result<Vec<u8>> {
         let ak820_length = if self.is_ak820_session() {
-            anyhow::ensure!(size == 8192 && count == 16, "AK820 macro capacity differs");
-            let meta = self.ak820_read_rom(0xCEF0, 3)?;
+            anyhow::ensure!(
+                usize::from(size) == crate::ak820_storage::MACRO_BYTES && count == 16,
+                "AK820 macro capacity differs"
+            );
+            let meta = self.ak820_read_rom(crate::ak820_storage::START + 0x7f0, 3)?;
             anyhow::ensure!(
                 meta[0] == 0,
                 "AK820 has an incomplete macro upload; editing is stopped"
@@ -106,7 +109,7 @@ impl HidDevice {
         let size = self.get_macro_buffer_size()?;
         let buffer = if self.is_ak820_session() {
             anyhow::ensure!(
-                macros.len() == 16 && size == 8192,
+                macros.len() == 16 && usize::from(size) == crate::ak820_storage::MACRO_BYTES,
                 "AK820 needs exactly 16 macro slots"
             );
             let length = macros
@@ -115,7 +118,7 @@ impl HidDevice {
                 .context("Macro size overflow")?;
             anyhow::ensure!(
                 length <= size as usize,
-                "AK820 macros exceed 8192 bytes; nothing was written"
+                "AK820 macros exceed 4096 bytes; nothing was written"
             );
             let mut buffer = Vec::with_capacity(length);
             for entry in macros {

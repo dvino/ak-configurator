@@ -22,7 +22,7 @@ fn fail<T>(message: &str) -> CodecResult<T> {
 fn word(raw: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([raw[at], raw[at + 1]])
 }
-fn crc(raw: &[u8]) -> u16 {
+pub(crate) fn crc(raw: &[u8]) -> u16 {
     let mut value = 0xffffu16;
     for &byte in raw {
         value ^= (byte as u16) << 8;
@@ -115,7 +115,13 @@ pub(crate) struct TapDance {
 }
 impl TapDance {
     pub(crate) fn encode(self) -> CodecResult<[u8; 10]> {
-        if !self.outputs.iter().all(|&v| output_valid(v, true)) || self.term > 32767 {
+        self.checked_bytes(|v| output_valid(v, true))
+    }
+    pub(crate) fn encode_current(self) -> CodecResult<[u8; 10]> {
+        self.checked_bytes(crate::ak820_storage::generated_output)
+    }
+    fn checked_bytes(self, allowed: impl Fn(u16) -> bool) -> CodecResult<[u8; 10]> {
+        if !self.outputs.into_iter().all(allowed) || self.term > 32767 {
             return fail("Invalid Tap Dance output or term");
         }
         let mut raw = [0; 10];
@@ -125,6 +131,12 @@ impl TapDance {
         Ok(raw)
     }
     pub(crate) fn decode(raw: &[u8]) -> CodecResult<Self> {
+        Self::decoded(raw, Self::encode)
+    }
+    pub(crate) fn decode_current(raw: &[u8]) -> CodecResult<Self> {
+        Self::decoded(raw, Self::encode_current)
+    }
+    fn decoded(raw: &[u8], check: fn(Self) -> CodecResult<[u8; 10]>) -> CodecResult<Self> {
         if raw.len() != 10 {
             return fail("Tap Dance entry requires ten bytes");
         }
@@ -132,7 +144,7 @@ impl TapDance {
             outputs: std::array::from_fn(|i| word(raw, i * 2)),
             term: word(raw, 8),
         };
-        result.encode()?;
+        check(result)?;
         Ok(result)
     }
 }
@@ -157,6 +169,12 @@ impl KeyOverride {
         {
             return fail("Invalid Key Override entry");
         }
+        Ok(self.bytes())
+    }
+    pub(crate) fn encode_current(self) -> CodecResult<[u8; 10]> {
+        crate::ak820_storage::key_override(&self.bytes())
+    }
+    fn bytes(self) -> [u8; 10] {
         let mut raw = [0; 10];
         for (i, v) in [self.trigger, self.replacement, self.layers]
             .into_iter()
@@ -165,13 +183,22 @@ impl KeyOverride {
             raw[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
         }
         raw[6..].copy_from_slice(&[self.mods, self.negative, self.suppressed, self.options]);
-        Ok(raw)
+        raw
+    }
+    pub(crate) fn decode_current(raw: &[u8]) -> CodecResult<Self> {
+        crate::ak820_storage::key_override(raw)?;
+        Self::fields(raw)
     }
     pub(crate) fn decode(raw: &[u8]) -> CodecResult<Self> {
+        let result = Self::fields(raw)?;
+        result.encode()?;
+        Ok(result)
+    }
+    fn fields(raw: &[u8]) -> CodecResult<Self> {
         if raw.len() != 10 {
             return fail("Key Override entry requires ten bytes");
         }
-        let result = Self {
+        Ok(Self {
             trigger: word(raw, 0),
             replacement: word(raw, 2),
             layers: word(raw, 4),
@@ -179,9 +206,7 @@ impl KeyOverride {
             negative: raw[7],
             suppressed: raw[8],
             options: raw[9],
-        };
-        result.encode()?;
-        Ok(result)
+        })
     }
 }
 pub(crate) fn slot_offset(tap_dance: bool, index: usize) -> CodecResult<usize> {

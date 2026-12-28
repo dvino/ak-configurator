@@ -109,6 +109,13 @@ pub struct TapDanceEntry {
     pub tapping_term: u16,
 }
 
+struct TapDanceCommit {
+    slot: usize,
+    previous: TapDanceEntry,
+    name: String,
+    undo_position: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeferredPickerDataState {
     Ready,
@@ -231,6 +238,8 @@ pub struct KeycodePicker {
     pub(crate) tap_dance_descriptions: Vec<String>,
     pub(crate) tap_dance_metadata_dirty: bool,
     pub tap_dance_undo_stack: Vec<(usize, TapDanceEntry, String)>,
+    defer_tap_dance: bool,
+    pending_tap_dance: Option<TapDanceCommit>,
     pub tap_dance_editor_open: Option<u8>,
     pub tap_dance_dirty: bool,
     pub tap_dance_synced_entries: Vec<TapDanceEntry>,
@@ -540,8 +549,8 @@ mod tests {
         }
     }
     #[test]
-    fn beta6_compact_control_aliases_and_tooltips_do_not_leak_generic_meanings() {
-        let mut picker = exact_ak820_picker(crate::ak820::ImageContract::Beta6);
+    fn beta7_compact_control_aliases_and_tooltips_do_not_leak_generic_meanings() {
+        let mut picker = exact_ak820_picker(crate::ak820::ImageContract::Beta7);
         picker.supports_auto_shift = true;
         for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
             picker.language = language;
@@ -561,16 +570,43 @@ mod tests {
     }
 
     #[test]
-    fn beta6_picker_projects_exact_source_and_destination_contracts() {
-        let mut picker = exact_ak820_picker(crate::ak820::ImageContract::Beta6);
+    fn beta7_picker_projects_exact_source_and_destination_contracts() {
+        let mut picker = exact_ak820_picker(crate::ak820::ImageContract::Beta7);
         picker.supports_tap_dance = true;
         picker.supports_macro_ext_keycodes = true;
         picker.tap_dance_entries = vec![TapDanceEntry::default(); 8];
         let matrix = Ak820KeycodeSource::Matrix;
         let encoder = Ak820KeycodeSource::Encoder;
-        for code in [0x7c50u16, 0x7c51, 0x7c52, 0x7e00, 0x7e01, 0x7e02, 0x5700, 0x5707, 0x40f0, 0x45ff] {
-            assert!(picker.ak820_binding_support(code.into(), BindingTarget::Key, matrix).is_supported(), "matrix {code:04x}");
-            assert!(!picker.ak820_binding_support(code.into(), BindingTarget::Encoder, encoder).is_supported(), "encoder {code:04x}");
+        for code in [
+            0x7c50u16, 0x7c51, 0x7c52, 0x7e00, 0x7e01, 0x7e02, 0x40f0, 0x45ff,
+        ] {
+            assert!(
+                picker
+                    .ak820_binding_support(code.into(), BindingTarget::Key, matrix)
+                    .is_supported(),
+                "matrix {code:04x}"
+            );
+            assert!(
+                !picker
+                    .ak820_binding_support(code.into(), BindingTarget::Encoder, encoder)
+                    .is_supported(),
+                "encoder {code:04x}"
+            );
+        }
+        for code in 0x5700u16..=0x5707 {
+            assert!(picker
+                .ak820_binding_support(code.into(), BindingTarget::Key, matrix)
+                .is_supported());
+            assert!(picker
+                .ak820_binding_support(code.into(), BindingTarget::Encoder, encoder)
+                .is_supported());
+            for source in [
+                Ak820KeycodeSource::MacroTap,
+                Ak820KeycodeSource::MacroDown,
+                Ak820KeycodeSource::MacroUp,
+            ] {
+                assert!(!crate::ak820_current::supports_keycode(code, source));
+            }
         }
         for code in [0xa8u16, 0xc2, 0x7c73] {
             assert!(picker.ak820_binding_support(code.into(), BindingTarget::ComboOutput, matrix).is_supported(), "combo {code:04x}");
@@ -611,7 +647,7 @@ mod tests {
     #[test]
     fn real_special_macro_popup_assigns_all_current_layer_macro_pairs() {
         use egui_kittest::kittest::Queryable;
-        let template = exact_ak820_picker(crate::ak820::ImageContract::Beta6);
+        let template = exact_ak820_picker(crate::ak820::ImageContract::Beta7);
         for layer in 0..6u16 {
             for slot in 0..16u16 {
                 let picker = KeycodePicker {
@@ -1568,6 +1604,36 @@ mod tests {
     }
 
     #[test]
+    fn beta7_generated_outputs_match_the_editor_for_every_keycode() {
+        let mut picker = exact_ak820_picker(crate::ak820::ImageContract::Beta7);
+        picker.supports_tap_dance = true;
+        picker.tap_dance_entries.push(Default::default());
+        let source = Ak820KeycodeSource::Matrix;
+        for target in [BindingTarget::ComboOutput, BindingTarget::TapDance] {
+            for code in 0..=u16::MAX {
+                assert_eq!(
+                    picker
+                        .ak820_binding_support(code.into(), target, source)
+                        .is_supported(),
+                    crate::ak820_storage::generated_output(code),
+                    "{target:?} {code:#06x}",
+                );
+            }
+            for code in 0xcdu16..=0xdf {
+                assert!(picker
+                    .ak820_binding_support(code.into(), target, source)
+                    .is_supported());
+                assert!(!picker
+                    .ak820_binding_support((code | 0x100).into(), target, source)
+                    .is_supported());
+                assert!(!picker
+                    .ak820_binding_support(code.into(), BindingTarget::ComboTrigger, source)
+                    .is_supported());
+            }
+        }
+    }
+
+    #[test]
     fn ak820_override_admission_requires_feature_and_destination_grammar() {
         let mut picker = exact_ak820_picker(crate::ak820::ImageContract::Beta3(
             crate::app::ak820_profile::ProfileId::Main,
@@ -1912,6 +1978,8 @@ impl Default for KeycodePicker {
             tap_dance_descriptions: vec![],
             tap_dance_metadata_dirty: false,
             tap_dance_undo_stack: vec![],
+            defer_tap_dance: false,
+            pending_tap_dance: None,
             tap_dance_editor_open: None,
             tap_dance_dirty: false,
             tap_dance_synced_entries: vec![],
@@ -1981,7 +2049,7 @@ impl KeycodePicker {
     }
 
     pub(crate) fn ak820_control(&self, value: u16) -> Option<&'static crate::ak820_actions::Control> {
-        if self.ak820_profile && self.ak820_image == Some(crate::ak820::ImageContract::Beta6) {
+        if self.ak820_profile && self.ak820_image == Some(crate::ak820::ImageContract::Beta7) {
             crate::ak820_actions::control(value)
         } else {
             None
@@ -2206,6 +2274,7 @@ impl KeycodePicker {
         self.advanced_macro_layer = None;
         self.tap_dance_editor_open = None;
         self.tap_dance_undo_stack.clear();
+        self.set_ak820_tap_dance_owner(false);
         self.row_cache = RowCache::default();
         self.search.reset();
         self.popup_state = PopupState::default();

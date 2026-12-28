@@ -1,6 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::vial_hid_task::VialHidTaskStart;
 use super::*;
+use crate::app::application_layout_runtime::app_layout_text;
 
 fn about_entropy_label(lang: crate::i18n::Language) -> &'static str {
     match lang {
@@ -110,14 +111,31 @@ impl EntropyApp {
             let show_live_features_item = self.live_features_available_for_selected_device();
             let show_magic_item =
                 self.magic_settings.supported || self.supported_qmk_settings.contains(&21);
-            let show_tap_hold_item = !self.keycode_picker.ak820_profile
-                && (self.tap_hold_settings.supported
-                || self.one_shot_settings.supported
-                || [5u16, 6, 7, 18, 19, 20, 22, 23, 24, 25, 26, 27]
-                    .iter()
-                    .any(|qsid| self.supported_qmk_settings.contains(qsid)));
+            let mouse_shortcut = self.keycode_picker.ak820_profile;
+            let (input_label, magic_label) = if mouse_shortcut {
+                (
+                    app_layout_text(lang, "Клавиши мыши", "Mouse keys"),
+                    app_layout_text(lang, "Замены клавиш и NKRO", "Key swaps and NKRO"),
+                )
+            } else {
+                (
+                    crate::i18n::tr(lang, TrKey::TapHoldOneShotTitle),
+                    crate::i18n::tr(lang, TrKey::MagicTitle),
+                )
+            };
+            let show_input_item = if mouse_shortcut {
+                self.mouse_keys_settings.supported
+            } else {
+                self.tap_hold_settings.supported
+                    || self.one_shot_settings.supported
+                    || [5u16, 6, 7, 18, 19, 20, 22, 23, 24, 25, 26, 27]
+                        .iter()
+                        .any(|qsid| self.supported_qmk_settings.contains(qsid))
+            };
             let show_update_indicator = crate::app::update_available(&self.update_check);
             let show_matrix_item = layout.is_some() && self.has_keyboard_lock();
+            let show_key_tester = cfg!(not(target_arch = "wasm32")) && layout.is_some();
+            let key_tester_label = super::ak820_key_tester::title(lang);
             let is_unlocked = self.vial_unlocked == Some(true);
             #[cfg(not(target_arch = "wasm32"))]
             let vial_hid_idle = vial_lock_control_idle(
@@ -139,6 +157,7 @@ impl EntropyApp {
             let app_rows = 3 + usize::from(cfg!(not(target_arch = "wasm32")));
             let settings_item_count = app_rows
                 + show_matrix_item as usize
+                + show_key_tester as usize
                 + show_rgb_item as usize
                 + show_display_item as usize
                 + show_layer_leds_item as usize
@@ -149,7 +168,7 @@ impl EntropyApp {
                 + show_bluetooth_item as usize
                 + show_live_features_item as usize
                 + show_magic_item as usize
-                + show_tap_hold_item as usize
+                + show_input_item as usize
                 + show_lock_item as usize;
             // Visible rows per group, in drawing order: lighting and display,
             // input and connectivity, key behavior, service, app.
@@ -163,8 +182,8 @@ impl EntropyApp {
                     + show_modules_item as usize
                     + show_bluetooth_item as usize
                     + show_live_features_item as usize,
-                show_tap_hold_item as usize + show_magic_item as usize,
-                show_matrix_item as usize + show_lock_item as usize,
+                show_input_item as usize + show_magic_item as usize,
+                show_matrix_item as usize + show_key_tester as usize + show_lock_item as usize,
                 app_rows,
             ]);
             let divider_count = dividers.iter().filter(|shown| **shown).count();
@@ -175,6 +194,9 @@ impl EntropyApp {
             let language_label = crate::i18n::tr_catalog(lang, "app_sections.input_language");
             settings_menu_labels.push(language_label);
             settings_menu_labels.push(help_label);
+            if show_key_tester {
+                settings_menu_labels.push(key_tester_label);
+            }
             if show_matrix_item {
                 settings_menu_labels.push(crate::i18n::tr(lang, TrKey::MatrixTesterTitle));
             }
@@ -210,10 +232,10 @@ impl EntropyApp {
                 settings_menu_labels.push(crate::i18n::tr(lang, TrKey::LiveFeaturesTitle));
             }
             if show_magic_item {
-                settings_menu_labels.push(crate::i18n::tr(lang, TrKey::MagicTitle));
+                settings_menu_labels.push(magic_label);
             }
-            if show_tap_hold_item {
-                settings_menu_labels.push(crate::i18n::tr(lang, TrKey::TapHoldOneShotTitle));
+            if show_input_item {
+                settings_menu_labels.push(input_label);
             }
             if show_lock_item {
                 settings_menu_labels.push(default_lock_label);
@@ -259,7 +281,7 @@ impl EntropyApp {
                     bluetooth_hovered,
                     live_features_hovered,
                     magic_hovered,
-                    tap_hold_hovered,
+                    input_hovered,
                     lock_hovered,
                     about_entropy_hovered,
                     settings_clicked,
@@ -374,15 +396,24 @@ impl EntropyApp {
                         if dividers[1] {
                             top_dropdown_divider(ui, item_width);
                         }
-                        let tap_hold_resp = show_tap_hold_item.then(|| {
+                        let input_resp = show_input_item.then(|| {
                             top_dropdown_icon_item(
                                 ui,
                                 item_width,
-                                TopMenuIcon::TapHold,
-                                crate::i18n::tr(lang, TrKey::TapHoldOneShotTitle),
+                                if mouse_shortcut {
+                                    TopMenuIcon::MouseKeys
+                                } else {
+                                    TopMenuIcon::TapHold
+                                },
+                                input_label,
                                 true,
                                 self.main_menu_tab == MainMenuTab::Settings
-                                    && self.settings_tab == SettingsTab::TapHold,
+                                    && self.settings_tab
+                                        == if mouse_shortcut {
+                                            SettingsTab::MouseKeys
+                                        } else {
+                                            SettingsTab::TapHold
+                                        },
                             )
                         });
                         let magic_resp = show_magic_item.then(|| {
@@ -390,7 +421,7 @@ impl EntropyApp {
                                 ui,
                                 item_width,
                                 TopMenuIcon::Magic,
-                                crate::i18n::tr(lang, TrKey::MagicTitle),
+                                magic_label,
                                 true,
                                 self.main_menu_tab == MainMenuTab::Settings
                                     && self.settings_tab == SettingsTab::Magic,
@@ -398,6 +429,20 @@ impl EntropyApp {
                         });
                         if dividers[2] {
                             top_dropdown_divider(ui, item_width);
+                        }
+                        let key_tester_resp = show_key_tester.then(|| {
+                            top_dropdown_icon_item(
+                                ui,
+                                item_width,
+                                TopMenuIcon::MatrixTester,
+                                key_tester_label,
+                                true,
+                                false,
+                            )
+                        });
+                        if key_tester_resp.as_ref().is_some_and(|r| r.clicked()) {
+                            self.close_top_dropdowns(ui.ctx());
+                            super::ak820_key_tester::open(ui.ctx());
                         }
                         let matrix_resp = show_matrix_item.then(|| {
                             top_dropdown_icon_item(
@@ -443,8 +488,13 @@ impl EntropyApp {
                         #[cfg(not(target_arch = "wasm32"))]
                         let (language_hovered, language_clicked) = {
                             let resp = top_dropdown_icon_item_with_indicator(
-                                ui, item_width, TopMenuIcon::KeyLegendOrder, language_label, true,
-                                self.main_menu_tab == MainMenuTab::Settings && self.settings_tab == SettingsTab::OsIndicator,
+                                ui,
+                                item_width,
+                                TopMenuIcon::KeyLegendOrder,
+                                language_label,
+                                true,
+                                self.main_menu_tab == MainMenuTab::Settings
+                                    && self.settings_tab == SettingsTab::OsIndicator,
                                 self.indicator_needs_attention(),
                             );
                             if resp.clicked() {
@@ -559,9 +609,13 @@ impl EntropyApp {
                             self.close_top_dropdowns(ui.ctx());
                             self.open_magic_settings_page();
                         }
-                        if tap_hold_resp.as_ref().map(|r| r.clicked()).unwrap_or(false) {
+                        if input_resp.as_ref().map(|r| r.clicked()).unwrap_or(false) {
                             self.close_top_dropdowns(ui.ctx());
-                            self.open_tap_hold_settings_page();
+                            if mouse_shortcut {
+                                self.open_mouse_keys_settings_page();
+                            } else {
+                                self.open_tap_hold_settings_page();
+                            }
                         }
                         if lock_resp.as_ref().map(|r| r.clicked()).unwrap_or(false) {
                             self.close_top_dropdowns(ui.ctx());
@@ -590,7 +644,8 @@ impl EntropyApp {
                         }
                         (
                             app_resp.hovered() || language_hovered || help_resp.hovered(),
-                            matrix_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
+                            matrix_resp.as_ref().is_some_and(|r| r.hovered())
+                                || key_tester_resp.as_ref().is_some_and(|r| r.hovered()),
                             rgb_resp
                                 .as_ref()
                                 .map(|resp| resp.hovered())
@@ -619,12 +674,13 @@ impl EntropyApp {
                                 .map(|r| r.hovered())
                                 .unwrap_or(false),
                             magic_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
-                            tap_hold_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
+                            input_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
                             lock_resp.as_ref().map(|r| r.hovered()).unwrap_or(false),
                             about_entropy_resp.hovered(),
                             app_resp.clicked()
                                 || language_clicked
                                 || help_resp.clicked()
+                                || key_tester_resp.as_ref().is_some_and(|r| r.clicked())
                                 || matrix_resp.as_ref().map(|r| r.clicked()).unwrap_or(false)
                                 || rgb_resp
                                     .as_ref()
@@ -654,7 +710,7 @@ impl EntropyApp {
                                     .map(|r| r.clicked())
                                     .unwrap_or(false)
                                 || magic_resp.as_ref().map(|r| r.clicked()).unwrap_or(false)
-                                || tap_hold_resp.as_ref().map(|r| r.clicked()).unwrap_or(false)
+                                || input_resp.as_ref().map(|r| r.clicked()).unwrap_or(false)
                                 || lock_resp.as_ref().map(|r| r.clicked()).unwrap_or(false)
                                 || about_entropy_resp.clicked(),
                         )
@@ -678,7 +734,7 @@ impl EntropyApp {
                                 || bluetooth_hovered
                                 || live_features_hovered
                                 || magic_hovered
-                                || tap_hold_hovered
+                                || input_hovered
                                 || lock_hovered
                                 || about_entropy_hovered
                                 || pointer_over_bridge),

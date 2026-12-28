@@ -413,6 +413,19 @@ impl Controls {
     }
 }
 impl EntropyApp {
+    fn ak820_music_preferences_id(&self) -> egui::Id {
+        egui::Id::unique(("ak820_rgb_input_controls", self.ak820_demo))
+    }
+
+    pub(super) fn ak820_music_preferences_busy(&self, ctx: &egui::Context) -> bool {
+        ctx.data(|d| d.get_temp::<Controls>(self.ak820_music_preferences_id()))
+            .is_some_and(|controls| controls.dirty || controls.save_error)
+    }
+
+    pub(super) fn reload_ak820_music_preferences(&self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.remove::<Controls>(self.ak820_music_preferences_id()));
+    }
+
     pub(super) fn draw_ak820_rgb_inputs(
         &mut self,
         ui: &mut egui::Ui,
@@ -420,7 +433,7 @@ impl EntropyApp {
         section: RgbInputSection,
     ) {
         let ru = self.app_settings.language == crate::i18n::Language::Russian;
-        let id = egui::Id::unique(("ak820_rgb_input_controls", self.ak820_demo));
+        let id = self.ak820_music_preferences_id();
         let mut controls = ui
             .ctx()
             .data(|d| d.get_temp::<Controls>(id))

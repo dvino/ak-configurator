@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture settings replies from a trusted linked beta.6 build in uCsim.
+"""Capture settings replies from a trusted linked beta.7 build in uCsim.
 
 Only synthetic settings are supplied. No native reference, physical keyboard,
 network, writes to the source checkout or calls to storage setters are needed.
@@ -12,16 +12,18 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = ROOT / "assets/ak820/beta6-main.json"
-VIAL = (1, 2, 3, 4, 6, 7, 18, 19)
-PRIVATE = (22, 23)
-VECTORS = {
-    "default": dict(caps_word_language=1),
-    "minimum": dict(combo=0, tapping_term=0, caps_delay=0, autoshift=0, leader=1),
-    "maximum": dict(grave=15, combo=10000, tapping_term=10000, tap_delay=1000,
-                    caps_delay=1000, autoshift=1000, autoshift_flags=127,
-                    caps_word_language=1, oneshot_timeout=60000, leader=1000),
-}
+MODEL = ROOT / "assets/ak820/beta7-main.json"
+VIAL = (*range(1, 8), *range(9, 28))
+PRIVATE = (22, 23, 24, 25)
+
+
+def records(codec, leader):
+    defaults = codec.settings_record(version=4, default_leader=leader)
+    yield "default", list(defaults)
+    for name, pos in (("minimum", 2), ("maximum", 3)):
+        fields = {key: field[pos] for key, field in codec.V4_FIELDS.items()}
+        fields.update({key: int(name == "maximum") for key in codec.V4_BITS})
+        yield name, list(codec.settings_record(fields, version=4))
 
 
 def verify_inputs(build, model):
@@ -65,16 +67,21 @@ def verify_inputs(build, model):
             raise ValueError(f"Relocated listing differs from the build report: {name}")
 
 
-def capture(linked, firmware, name, values):
-    record = linked.record(**values)
-    trace = linked.setup(firmware, "ak-configurator-" + name, **values)
+def capture(linked, firmware, name, record):
+    trace = linked.tapping.Trace(firmware, "ak-configurator-" + name)
+    trace.commands += [linked.emitted.memory("rom", 0xD700 + 0x780, record)]
+    layer = 32 if name == "maximum" else 1
+    enabled = int(name != "minimum")
+    trace.commands += [linked.emitted.memory("rom", 0xD703, [layer, 0, 0x10 | (enabled << 2)])]
+    trace.commands += firmware.call("_ak820_settings_init")
+    trace.commands += firmware.call("_ak820_oneshot_init")
     address = firmware.address("_raw_buffer")
-    commands = [(0xfe, 9, 0)]
+    commands = [(0xfe, 9, i) for i in (0, VIAL[15], VIAL[-1])]
     commands += [(0xfe, 10, i) for i in VIAL]
     commands += [(0xfd, 10, i) for i in PRIVATE]
     # The classic Vial form and the keyboard-specific getters must stay separate.
-    commands += [(0xfe, 10, i) for i in PRIVATE]
-    commands += [(0xfd, 10, i) for i in VIAL]
+    commands += [(0xfe, 10, i) for i in (0, 8, 28)]
+    commands += [(0xfd, 10, i) for i in VIAL if i not in PRIVATE]
     for index, (prefix, opcode, setting) in enumerate(commands):
         packet = [prefix, opcode, setting, 0] + [0] * 28
         trace.commands += firmware.write("_raw_buffer", packet)
@@ -86,12 +93,16 @@ def capture(linked, firmware, name, values):
     for index, (prefix, opcode, setting) in enumerate(commands):
         raw = bytes(firmware.extract(log, f"reply-{index}", address, 32))
         if opcode == 9:
-            if raw != b"".join(i.to_bytes(2, "little") for i in VIAL).ljust(32, b"\xff"):
+            if raw != b"".join(i.to_bytes(2, "little") for i in VIAL if i > setting)[:32].ljust(32, b"\xff"):
                 raise ValueError("Unexpected query page")
         else:
             allowed = (prefix == 0xfe and setting in VIAL) or (prefix == 0xfd and setting in PRIVATE)
             if raw[0] != (0 if allowed else 255):
                 raise ValueError(f"Unexpected reply status for {prefix:02x} {setting}")
+        if prefix == 0xfd and setting in (24, 25):
+            expected = bytes((0, layer if setting == 24 else enabled, setting)).ljust(32, b"\0")
+            if raw != expected:
+                raise ValueError(f"Unexpected header getter for {setting}")
         replies.append([prefix, opcode, setting, list(raw)])
     return {"name": name, "record": record, "replies": replies}
 
@@ -107,10 +118,12 @@ def main():
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(args.source.resolve(strict=True) / "qmk-8051-ak820/tests/ak820_settings"))
     import linked
+    import ak820_extension_settings as codec
 
     with tempfile.TemporaryDirectory() as work:
         fw = linked.emitted.Firmware(build, args.s51.resolve(strict=True), Path(work))
-        cases = [capture(linked, fw, name, values) for name, values in VECTORS.items()]
+        cases = [capture(linked, fw, name, record) for name, record in
+                 records(codec, model["settings_identity"]["leader_default"]["milliseconds"])]
     if cases[0]["record"] != model["settings_defaults"]:
         raise ValueError("Default settings differ from the editor model")
     verify_inputs(build, model)

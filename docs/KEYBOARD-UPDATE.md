@@ -2,9 +2,9 @@
 
 # Keyboard updates
 
-Use [AK Configurator 0.1.0-beta.2](INSTALL.md). Keyboard firmware and the desktop app have separate version numbers. The app checks for keyboard releases on connection and once a day. Installation always needs your confirmation.
+This guide covers the upcoming [desktop beta.2](INSTALL.md). The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
 
-1. Connect the wired AK820. The update page opens automatically on beta.5. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
+1. Connect the wired AK820. The update page opens automatically on beta.5 and beta.6. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
 2. Click **Update**. The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.
 3. At the prompt, hold **Esc and left Ctrl for three seconds**. Releasing either key early restarts the countdown. Keep the keyboard connected until you see the result.
 
@@ -12,13 +12,15 @@ Use [AK Configurator 0.1.0-beta.2](INSTALL.md). Keyboard firmware and the deskto
 
 | Situation | Result |
 | --- | --- |
-| [Beta.5](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.5) → [beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) or an explicit transfer restriction | **No backward compatibility. Keyboard settings will be reset.** |
+| [Beta.5](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.5) or [beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) → beta.7 or an explicit transfer restriction | **No backward compatibility. Keyboard settings will be reset.** |
 | The release permits transfer between these exact builds and the app supports both formats | Your keyboard settings will be kept. |
 | Compatibility is unknown | You can install the release. A warning says compatibility is unconfirmed and keyboard settings will be reset. |
 | Transfer is permitted but the app lacks support for these settings | A separate warning explains why the settings will be reset. |
 | The app offered to keep settings but a data check failed | The update stops before writing. |
 
 A reset applies the new release defaults, including key and knob assignments, macros and lighting. Local projects, app preferences and input language indicator settings stay on the computer.
+
+When transfer is allowed and the key behavior record is blank, the app preserves the defaults in effect on the installed build. If the app cannot verify them, the update stops before writing. A reset always uses the new build’s defaults.
 
 The app reads back the full backup before asking for confirmation. It may contain private data. Keep `ak820-install-before-<timestamp>/before-full-rom.bin` in its folder. By default this is under `ak-configurator/backups` in the user's configuration directory. The desktop and [MCP](MCP.md) share the folder selected in **Layout → Backups and reset**. The dated entry **Before update** identifies a memory copy. It cannot restore incompatible settings.
 
@@ -28,8 +30,8 @@ The app checks [public AK820 releases](https://github.com/dvino/ak820/releases) 
 
 - Selection uses semantic version order, including public prereleases. For example, beta.10 follows beta.9. A release candidate follows the betas and precedes the stable release with the same three numbers. A newer beta in the next series is also eligible.
 - You can skip releases. Keeping settings requires a direct match between the installed and target builds. A chain through intermediate releases cannot establish compatibility.
-- The ten published beta.5 images allow updates only. There is no profile picker. The editor supports beta.6 and later approved builds with the same capabilities and data format.
-- Offline, beta.5 can use the bundled beta.6 unless a withdrawal or replacement is known. The app identifies the source on screen. After installation the running app remembers the verified image. On a fresh launch, versions newer than the bundle require access to the release index.
+- The ten published beta.5 images and the single beta.6 build allow updates only. There is no profile picker. The editor supports the exact beta.7 main build. When a new version requires a newer app, **Editor** means you’ll need it to edit settings. **Editor and later updates** means you’ll also need it to install the next firmware release. Both notices appear before you install.
+- Offline, beta.5 and beta.6 can use the bundled beta.7 unless a withdrawal or replacement is known. The app identifies the source on screen. After installation the running app remembers the verified image and whether it can be used for later updates. On a fresh launch, versions newer than the bundle require access to the release index.
 - If a release candidate becomes stable without any change to the build or the update rules, the same image is already installed. No rewrite is offered. A later update can still be installed.
 - A conflict, withdrawal, changed file or incomplete target release stops installation. Conflicting records for the same program also stop installation. The app never silently substitutes another version. If a newer configurator is required, open **About the app**. Updating the app leaves the keyboard unchanged.
 
@@ -45,19 +47,21 @@ Lack of space for a backup, a read error, a device change, a timeout or a verifi
 
 The app checks `release-catalog.json`, `firmware-matrix.json`, `capability-catalog.json` and `firmware-bundle.zip`. Sizes and SHA-256 digests are checked against GitHub and release metadata. The `main` build needs installation approval, a matching model and an exact packed CODE hash. Archive scripts never run.
 
+In `capability-catalog.json`, each `default` must give the value applied when the record is blank. This covers the 26 `qmk_settings` fields and both `ak820_settings` fields. Values can change between builds. The command family and selector identify each field. List order and descriptive text can change. Offsets, widths and constraints must match v4. The app checks the values against the linked table and the Leader timeout against its marker and `settings_identity.leader_default`. The two header settings are separate. A contradiction stops preparation before any write.
+
 A directed pair of IHX hashes in the target release's `settings_transitions` specifies a transfer. The restriction `module_storage.migration.scope = exact-current-image-only` rules out transfers from other builds. A shared schema number alone is insufficient.
 
 A transfer pair in the current format has only `source` and `target`. Extra conditions may require a converter. In that case the app warns of a reset. Repeating the same pair is a release error.
 
 Use canonical tags such as `v0.6.0-rc.1` and `v0.6.0` without build metadata. Each packed CODE hash must identify a single build and linked IHX. Reusing an image under a new label requires identical catalog contents except for `tag` and `status`. A conflict with any known label of that build applies to all its labels.
 
-The release catalog can optionally include `update_policy`. Beta.6 has no such field. The app recognizes `blocked_sources` with exact tags or CODE and IHX hashes, `minimum_configurator` with a minimum application version and `settings_backward_compatible: false` to rule out transfer. Setting it to `true` alone does not permit transfer.
+The release catalog can optionally include `update_policy`. The app recognizes `blocked_sources` with exact tags or CODE and IHX hashes, `minimum_configurator` with a minimum application version and `settings_backward_compatible: false` to rule out transfer. Setting it to `true` alone does not permit transfer.
 
 A release that maintains the wired update protocol can declare `update_policy.update_protocol = "ak820-wired-1"`. This covers FD00 reads, FD01 v1 storage and lock status, VIA 9, Vial 6 with the AK820 UID, a fresh three-second Esc and left Ctrl hold and the protected 0x0B handoff. An explicitly different protocol requires a newer app.
 
-Without the declaration, the app verifies the program policy, build report and attestation against the approved installer manifest and catalog. The records must refer to the exact IHX, map and source inputs. The app compares the build configuration, toolchain, generated files, sources and compiled objects with beta.6. This covers the matrix scan, debounce, interrupt handling, timer, USB, VIA, Vial and bootloader entry.
+Without this declaration, the app checks the program policy, build report and attestation against the release. It verifies the exact IHX, MAP and listed source hashes, the AK820 main build with Vial, the storage schema, code addresses and USB and timer interrupt handlers.
 
-Only the two standalone units for color conversion and brightness tables can change under this check. The board renderer also saves settings, so its inputs remain covered along with shared lighting code and USB commands. When other build inputs change but the protocol stays the same, declare it in the new catalog. No configurator release is needed for that declaration. Matching computer utilities alone cannot establish compatibility.
+The report must include the sources and object files for bootloader entry, USB, VIA and Vial. Their contents can change between releases. Missing or conflicting evidence stops installation. A complete report can qualify the package for installation from a supported build. It cannot confirm what the new firmware does with the unlock and bootloader commands. The app needs the protocol declaration or explicit support for that build before it can use those commands for another update. These checks do not replace testing on a keyboard.
 
 The protocol is checked again on the device. A reported unlock without a preceding wait or before three seconds never starts installation.
 

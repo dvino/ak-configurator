@@ -276,6 +276,8 @@ impl EntropyApp {
             self.retire_selected_qmk_hid_host_bridges();
             self.retire_connect_worker();
             self.connection_generation = self.connection_generation.wrapping_add(1);
+            self.ak820_dynamic = Default::default();
+            self.keycode_picker.set_ak820_tap_dance_owner(false);
         }
         self.layout = None;
         self.selected_key = None;
@@ -428,16 +430,36 @@ impl EntropyApp {
                                 .wrap(),
                             );
                         });
-                    if ui
-                        .button(super::application_layout_runtime::app_layout_text(
-                            lang,
-                            "Копировать ошибку",
-                            "Copy error",
-                        ))
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(self.status_msg.clone());
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(super::application_layout_runtime::app_layout_text(
+                                lang,
+                                "Копировать ошибку",
+                                "Copy error",
+                            ))
+                            .on_hover_text(super::application_layout_runtime::app_layout_text(
+                                lang,
+                                "Текст ошибки может содержать имена и пути. Для публикации откройте технический отчёт.",
+                                "The error may contain names and paths. Use the technical report for sharing.",
+                            ))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(self.status_msg.clone());
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        super::ak820_report_ui::link(
+                            ui,
+                            lang == crate::i18n::Language::Russian,
+                            crate::ak820_report::Operation::failed(
+                                "connection",
+                                match self.connection_failure {
+                                    Some((generation, ConnectionFailure::LeaseBusy))
+                                        if generation == self.connection_generation => "device_busy",
+                                    _ => "connection_failed",
+                                },
+                            ),
+                        );
+                    });
                 }
 
                 ui.add_space(14.0);
@@ -734,9 +756,8 @@ mod indicator_display_tests {
     fn indicator_hid_loan_preserves_cached_page_shapes_without_writes() {
         let ctx = egui::Context::default();
         let mut app = EntropyApp::new_inert_for_test();
-        let (hid, recorder) = crate::hid::HidDevice::test_loaded_ak820_image(
-            crate::ak820::ImageContract::Beta6,
-        );
+        let (hid, recorder) =
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         app.hid_device = Some(hid.into());
         app.magic_settings.supported = true;
         let _ = draw_magic(&mut app, &ctx);

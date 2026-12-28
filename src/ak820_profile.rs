@@ -183,6 +183,28 @@ pub(crate) fn supports_keycode_for_row(
     {
         return false;
     }
+    let classic = row
+        .settings_identity
+        .as_ref()
+        .and_then(|id| id.compact_controls_version)
+        == Some(4);
+    let additional_control = classic
+        && (matches!(code, 0x7c7b | 0x52e0..=0x52e5)
+            || (enabled("one-shot") && matches!(code, 0x5280..=0x5285 | 0x7c5a..=0x7c5c))
+            || (enabled("space-cadet") && matches!(code, 0x7c18..=0x7c1e))
+            || (matches!(code,0x7000..=0x7010 | 0x7014..=0x701d)
+                && [
+                    "qmk-settings",
+                    "one-shot",
+                    "gui-lock",
+                    "mac-pc",
+                    "ctrl-gui-swap",
+                ]
+                .into_iter()
+                .all(enabled))
+            || (enabled("mouse-keys")
+                && (code < 0x4000 || (0x4000..0x4600).contains(&code))
+                && matches!(code & 255, 0xcd..=0xdf)));
     let compact_control = matches!(code, 0x7c50..=0x7c52 | 0x7e00..=0x7e02);
     if compact_control {
         if source != KeycodeSource::Matrix
@@ -194,7 +216,7 @@ pub(crate) fn supports_keycode_for_row(
         {
             return false;
         }
-    } else if !keycode_supported(code, enabled) {
+    } else if !additional_control && !keycode_supported(code, enabled) {
         return false;
     }
     if let Some(identity) = &row.settings_identity {
@@ -203,7 +225,7 @@ pub(crate) fn supports_keycode_for_row(
         }
     }
     if source != KeycodeSource::Matrix
-        && ((0x5700..=0x5707).contains(&code)
+        && (((0x5700..=0x5707).contains(&code) && !(classic && source == KeycodeSource::Encoder))
             || (0x7c53..=0x7c58).contains(&code)
             || (0x7c13..=0x7c15).contains(&code))
     {
@@ -216,9 +238,15 @@ pub(crate) fn supports_keycode_for_row(
             | KeycodeSource::MacroDown
             | KeycodeSource::MacroUp
     );
+    if classic
+        && is_macro
+        && matches!(code, 0x7c7b | 0x7c5a..=0x7c5c | 0x5280..=0x5285 | 0x52c0..=0x52c5 | 0x52e0..=0x52e5)
+    {
+        return false;
+    }
     !(is_macro
         && ((0x7c5d..=0x7c5f).contains(&code) && source != KeycodeSource::MacroTap
-            || matches!(code, 0x7c1a | 0x7c1b | 0x7c1e)))
+            || matches!(code, 0x7c18..=0x7c1e)))
 }
 
 pub(crate) fn macro_layer_tap_keycode(code: u16) -> bool {

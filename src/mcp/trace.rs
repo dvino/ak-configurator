@@ -62,7 +62,7 @@ impl Recorder {
             Some(0x05 | 0x0f) => "settings_command",
             Some(0xfe)
                 if matches!(data.get(1), Some(4 | 6..=8 | 11))
-                    || (data.get(1) == Some(&13) && matches!(data.get(2), Some(2 | 4 | 6))) =>
+                    || (data.get(1) == Some(&13) && matches!(data.get(2), Some(2 | 4 | 6 | 8))) =>
             {
                 "vial_command"
             }

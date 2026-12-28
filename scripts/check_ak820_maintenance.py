@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare settings reset and restore with the public beta.6 C52 image.
+"""Compare settings reset and restore with the public beta.7 C52 image.
 
 Only public defaults and synthetic edits enter this test. The tagged keyboard
 project supplies the CPU fixture and the CH555 storage peripheral model. It
@@ -16,9 +16,9 @@ import tempfile
 from capture_ak820_settings import MODEL, ROOT, verify_inputs
 from test_ak820_update_model import factory_nvm
 
-TRACE = ROOT / "tests/fixtures/ak820-beta6-maintenance.json"
-BEGIN = 0xC700
-SIZE = 0x2800
+TRACE = ROOT / "tests/fixtures/ak820-beta7-maintenance.json"
+BEGIN = 0xD700
+SIZE = 0x1800
 
 
 def require(condition, message):
@@ -34,20 +34,42 @@ def read_settings(board):
     return bytes(board.read("rom", BEGIN, SIZE))
 
 
-def sample(linked):
+def changed_settings(codec):
+    values = codec.decode_settings(codec.settings_record(version=4, default_leader=300), version=4)
+    for key, value in values.items():
+        maximum = 1 if key in codec.V4_BITS else codec.V4_FIELDS[key][3]
+        values[key] = maximum if maximum != value else 0
+    values.update({"1": 7, "ak820_22": 0, "ak820_23": 950})
+    return values
+
+
+def setting_writes(codec):
+    values = changed_settings(codec)
+    for key in [*sorted((k for k in values if k.isdecimal()), key=int), "ak820_22", "ak820_23"]:
+        prefix = 0xFD if key.startswith("ak820_") else 0xFE
+        yield [prefix, 11, int(key.split("_")[-1]), 0, *values[key].to_bytes(2, "little")]
+
+
+    yield [0xFD, 11, 24, 0, 32, 0]
+    yield [0xFD, 11, 25, 0, 0, 0]
+
+
+def sample(codec):
     """Populate every editable region, including a multi-packet text macro."""
     changes = {
-        24: [25, 42, 38, 92, 27], 40: [1],
-        0x40: [0, 4], 0x640: [0, 5, 0, 6],
-        0x6A8: linked.record(grave=7, caps_word_language=0, leader=950),
-        0x780: [4, 0, 5, 0, 1, 0, 1, 0, 0, 7],
+        3: [32], 5: [0x10], 24: [25, 42, 38, 92, 27], 40: [1],
+        # Stored CW / CCW. Vial reads and writes CCW first.
+        0x40: [0, 4], 0x640: [0x57, 6, 0x57, 7],
+        0x780: list(codec.settings_record(changed_settings(codec), version=4)),
+        0x754: [4, 0, 5, 0, 1, 0, 1, 0, 0, 7],
+        0x7EA: [4, 0, 5, 0, 3, 10],
         0x7F1: [58, 0], 0x800: [120] * 42 + [0] * 16, 0x865: [126],
     }
     for i in range(8):
-        changes[0x658 + 10 * i] = [0, 0, 0, 0, 32, 8, 1, 0, 0, 0]
-        changes[0x6C0 + (i // 6) * 64 + (i % 6) * 10] = [0] * 8 + [200, 0]
-    changes[0x658] = [4, 0, 5, 0, 32, 8, 1, 0, 6, 0]
-    changes[0x700] = [4, 0, 5, 0, 0, 0, 0, 0, 150, 0]
+        changes[0x6C4 + i * 10] = [0] * 8 + [200, 0]
+    # Four Combo inputs and both ends of the unmodified Mouse Keys range.
+    changes[0x658] = [4, 0, 5, 0, 7, 0, 8, 0, 0xDF, 0]
+    changes[0x700] = [4, 0, 0xCD, 0, 5, 0, 0, 0, 150, 0]
     return sorted(changes.items())
 
 
@@ -100,7 +122,7 @@ def getters(request):
     if op == 7:
         return [[8, 65]]
     if op == 9:
-        return [[8, 65], [253, 0, 0xC7, 24, 8]]
+        return [[8, 65], [253, 0, 0xD7, 24, 8]]
     require(op in (6, 15, 16), "Unexpected setter")
     return []
 
@@ -139,7 +161,7 @@ def interrupted_macros(board, before):
     expected[0x7F0] = 1
     expected[0x800:0x81C] = bytes([121] * 28)
     require(read_settings(board) == expected, "Unexpected partial macro write")
-    for symbol in ("_eeprom_driver_init", "_via_init", "_vial_init", "_rgb_matrix_init"):
+    for symbol in ("_eeprom_driver_init", "_ak820_oneshot_init", "_via_init", "_vial_init", "_rgb_matrix_init"):
         board.call(symbol)
     require(board.healthy() and read_settings(board) == expected,
             "Unexpected change to the interrupted upload on reinitialization")
@@ -162,30 +184,39 @@ def run(build, simulator, work, linked, pack, iap):
     try:
         link_map = (build / "ajazz_ak820_vial.map").read_bytes()
         defaults = factory_nvm(pack, board.fw.code, pack.parse_symbols_bytes(link_map), link_map)
-        patches = sample(linked)
+        import ak820_extension_settings as codec
+        patches = sample(codec)
         before = bytearray(defaults)
         for offset, data in patches:
             before[offset:offset + len(data)] = bytes(data)
         pack.validate_image_nvm(before, pack.EXTENSION_BUILD_ID)
         for offset in range(0, SIZE, 48):
             board.console.command(iap.emitted.memory("rom", BEGIN + offset, before[offset:offset + 48]))
-        for symbol in ("_eeprom_driver_init", "_via_init", "_vial_init", "_rgb_matrix_init"):
+        for symbol in ("_eeprom_driver_init", "_ak820_oneshot_init", "_via_init", "_vial_init", "_rgb_matrix_init"):
             board.call(symbol)
         require(read_settings(board) == before and not board.operations, "Boot changed input")
+        require(packet(board, [0xFD, 10, 24])[:3] == [0, 32, 24], "Default layer differs")
+        require(packet(board, [0xFD, 10, 25])[:3] == [0, 0, 25], "One Shot state differs")
+        for selector, value in ((24, 1), (25, 1)):
+            require(packet(board, [0xFD, 11, selector, 0, value])[0] == 255, "Locked setter allowed")
+        require(read_settings(board) == before and not board.operations, "Locked setter changed storage")
         hold(board, 2000)
         reset = execute(board, [[6], [16], [3, 2], [7, 65, 2, 0, 96, 0, 255, 80], [9]])
         require(packet(board, [8, 65])[2:8] == [2, 0, 96, 0, 255, 80], "Reset effect differs")
+        require(packet(board, [0xFD, 10, 24])[:3] == [0, 1, 24], "Reset left a saved layer")
+        require(packet(board, [0xFD, 10, 25])[:3] == [0, 1, 25], "Reset left One Shot disabled")
         hold(board, 6500)
         restore = execute(board, [
-            [5, 0, 0, 0, 0, 4], [254, 4, 0, 0, 0, 0, 6], [254, 4, 0, 0, 1, 0, 5],
+            [5, 0, 0, 0, 0, 4], [254, 4, 0, 0, 0, 0x57, 7], [254, 4, 0, 0, 1, 0x57, 6],
             [3, 2, 0, 0, 0, 1],
             [15, 0, 0, 28] + [120] * 28, [15, 0, 28, 2, 120, 120],
             [15, 0, 30, 28] + [120] * 12 + [0] * 16,
             [7, 65, 31, 0, 27, 42, 38, 92], [9],
-            [254, 13, 4, 0, 4, 0, 5, 0, 0, 0, 0, 0, 6, 0],
-            [254, 11, 1, 0, 7], [253, 11, 22], [253, 11, 23, 0, 182, 3],
-            [254, 13, 2, 6, 4, 0, 5, 0, 0, 0, 0, 0, 150, 0],
+            [254, 13, 4, 0, 4, 0, 5, 0, 7, 0, 8, 0, 0xDF, 0],
+            *setting_writes(codec),
+            [254, 13, 2, 6, 4, 0, 0xCD, 0, 5, 0, 0, 0, 150, 0],
             [254, 13, 6, 6, 4, 0, 5, 0, 1, 0, 1, 0, 0, 7],
+            [254, 13, 8, 7, 4, 0, 5, 0, 3, 10],
         ])
         board.call("_eeprom_driver_init")
         require(board.healthy(), "Storage fault on reinitialization")

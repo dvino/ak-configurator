@@ -270,7 +270,7 @@ impl Scene {
     }
 }
 
-// Exact physical LED centers, aligned by index with the beta.6 SLOT_MAP. Source:
+// Exact physical LED centers, aligned by index with the beta.7 SLOT_MAP. Source:
 // firmware v0.6.0-beta.2 keymap.c ak820_led_points[] at commit
 // 2990ef877c5c6c54013b8821450c5a91878b8c3a.
 pub(crate) const LED_POINTS: [(u16, u16); LED_COUNT] = [

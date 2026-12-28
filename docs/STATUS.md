@@ -6,25 +6,19 @@ The desktop editor integrates [Entropy 0.10.0](https://github.com/ergohaven/entr
 
 ## Desktop beta.2 development
 
-This intermediate build tests the beta.6 editor. The planned release waits for the published beta.7 keyboard package and a new verification run.
+The desktop beta.2 editor targets the single Main build of [AK820 beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7). See the [keyboard file checksums and permissions](session-evidence/BETA2-KEYBOARD.json).
 
-The app recognizes ten exact beta.5 images for updating only. It can install the bundled beta.6 or find a newer release. The single **Update** action and the physical hold prompt both show what will happen to settings. See [eligibility and transfer rules](KEYBOARD-UPDATE.md) and [update checks](session-evidence/KEYBOARD-UPDATE.md).
+Ten beta.5 images and the single beta.6 build are recognized for updates only. Before choosing **Update**, you can see what will happen to the settings and whether you’ll need a newer app. The transfer decision is independent of editor access. See the [transfer rules](KEYBOARD-UPDATE.md) and [update checks](session-evidence/KEYBOARD-UPDATE.md).
 
-On beta.6 the desktop app and MCP support saved edits, backup, restore and factory reset. A reset changes settings without entering the loader. It clears the active macros without securely erasing unused storage. The previous configuration remains in a private local backup. Direct colors, host scenes and operating system preferences are outside the keyboard's saved settings.
+Desktop and MCP support saved edits, backup, restore and factory reset. A reset clears active macros and reapplies the base layer even if saved values already match. It leaves the firmware in place. Unused storage can retain old data. A private local backup preserves the previous settings. Direct colors, host scenes and operating system preferences are outside the keyboard's saved settings.
 
 **Hardware qualification is pending.** No physical installation, USB readback, long-term retention, key behavior, encoder or LED response has been established by the offline tests. Keep distribution in the beta channel until the owner tests the keyboard.
 
 ## Supported keyboard
 
-The wired AK820 has one [beta.6 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) with 17 modules. The editor uses six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs, 16 macro slots and eight slots each for Combo, Tap Dance and Key Overrides. Version 3 projects require the current identity. Older images and files have no migration path.
+The editor targets a single wired AK820 main build with all 17 modules. There are six layers, 83 keys including the knob press, two turn directions per layer, 82 LEDs and 16 macro slots sharing 4096 bytes. Combo, Tap Dance, Key Overrides and Alternate Repeat each have eight slots. Of the 30 key behavior settings, 26 use Vial and four use AK820 commands.
 
-| Input | SHA256 |
-| --- | --- |
-| Linked application, 97,048 bytes | `6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a` |
-| Packed CODE region | `2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00` |
-| Public editor metadata | `2906dee1f52483f582df8f81be064b7e05a559d710164f9f615aabbee303ea49` |
-
-The linked file, packed program and editor metadata serve different purposes. A full session requires an exact program match, healthy storage and a complete settings read. Device requests are bound to that connection. A local project, a matching product name or control access alone cannot authorize a write.
+Project version 4 and storage schema `0x082004` are checked separately from build identity. Editing requires an exact program match, healthy storage and a full settings read in the current session. Older projects and backups have no migration path.
 
 ## Reports from the Windows alpha
 
@@ -39,17 +33,47 @@ The table distinguishes checks on a computer from observations that require a ke
 | [#6](https://github.com/dvino/ak-configurator/issues/6) | The keyboard page uses the existing menus. A single Update action appears for an eligible release. | English and Russian views with a simulated offer and hold prompt. No device update was offered or run. |
 | [#7](https://github.com/dvino/ak-configurator/issues/7) and [#9](https://github.com/dvino/ak-configurator/issues/9) | The current input language and the saved light modes have separate rows. Unsupported sources leave control with the keyboard after the lease expires. | X11, virtual KWin and a private IBus daemon passed. Windows x86_64 passed all six checks across two windows. Windows ARM64 matched the initial language but withheld focus from the test window. |
 
-## Keyboard release check
+## Published keyboard files
+
+On 27 December 2026 all 16 beta.7 downloads matched the sizes and SHA-256 digests on GitHub. All 78 files in the catalog archive matched. A separate local build from [d75403b1](https://github.com/dvino/ak820/commit/d75403b13830e0f1ebcf192796b8735d31d31c98) reproduced the IHX, MAP and MEM byte for byte. All 519 source records and 81 relocated listings matched the published report.
+
+The complete reports differ. Of 2812 artifact records, 2695 matched exactly. The other 117 cover 81 compile records, 32 syntax tree logs, three parameter spill records and the keymap generation record. The compile log digest, two spill report references and Python executable used after linking also differ. The app uses the published report digest. The release declares `ak820-wired-1`. Its installer approval applies only to the exact Main image. Editing uses the keyboard’s separate Vial access rules.
+
+## Desktop beta.2 checks
+
+With the published beta.7 program, the C52 model returned [174 settings replies](../tests/fixtures/ak820-beta7-vial-settings.json). Both [session scenarios](../tests/fixtures/ak820-beta7-session.json) produced 692 connection and 21 lock replies each. Lighting accounted for 127 replies in the built-in effect scenario and 124 in Direct. Both restored the mode and all 82 colors.
+
+The [maintenance check](../tests/fixtures/ak820-beta7-maintenance.json) covered five reset commands, 43 restore commands and 818 simulated storage events. All 6144 settings bytes matched after restoration. A separate case checked macro clearing after an interrupted upload. The [keycode checks](../tests/fixtures/ak820-beta7-keycodes.json) cover every 16-bit value in ten contexts, including knob actions, generated outputs and Alternate Repeat. See [reproduction steps](../BUILD.md#reproduce-the-beta7-cpu-checks).
+
+Local Linux x86_64 builds passed 3,454 tests without MCP and 3,534 with `mcp-mock`. The general runs skipped 40 and 49 tests respectively. Separate runs passed 13 local model checks, 84 packaging and contract tests, the Node SDK and Inspector CLI. Linux checks covered launch, navigation, the system tray, installation, upgrade and removal with user data preserved.
+
+Both guides’ examples ran against the MCP build with both protocol versions. The client listed 19 tools and 30 settings, created a project, read 16 positions, changed and undid an assignment and requested help in both languages. A separate run with default access passed 396 local editor requests per protocol version without contacting the keyboard.
+
+At 800 × 500, 46 interface states ran in both languages and both light and dark themes. All 184 cases rendered without device access. In a separate X11 demo at 1200 × 700, the pixels matched the four English and Russian layout and gaming light screenshots in the [app overview](../README.md).
+
+With X11 disabled, the Linux x86_64 app submitted at least three frames from each main window in a virtual KWin 6.3.6 session and in GNOME Shell 48.7 without the extension. The checks covered normal startup without USB access, the demo and the standalone key tester in English and Russian. A separate Weston 14.0.2 check covered the demo and both tester languages. These checks traced Wayland surface commits. They do not measure display latency or physical key input.
+
+Language checks used X11/XKB, a virtual KWin 6.3.6 session and a separate IBus 1.5.32 process. With KWin and IBus both MCP versions reported EN → RU → DE → RU → EN correctly, leaving the indicator mode unset for DE. Separate checks covered KWin focus events, X11 scene switching and PulseAudio capture. The sessions used temporary settings without USB access. Physical indicators remain untested.
+
+A separate check on GNOME Shell 48.7 with a virtual display exercised the Entropy extension files and activation through dconf. Both MCP versions ran against a build without `mcp-mock`. The installer rejected read-only access, missing consent, stale revisions and a caller-supplied path. After signing in again, the extension reported protocol version 4, identified the focused demo window and reported focus loss when it closed. An unrelated extension setting survived. When user extensions were disabled, setup left files and settings untouched. The UI model covered cancellation by button and Esc, confirmation and feedback. With the test metadata set to GNOME 47, setup on GNOME 48.7 refreshed the version and left the script unchanged. A locally edited file stayed untouched. A separate D-Bus fixture passed 20 consecutive cycles of activation, focus changes, loss and reactivation by a new process.
+
+On KWin 6.3.6 two different executables opened windows with the same class. Both MCP versions selected and previewed separate scenes without returning titles, paths or process IDs.
+
+Sway 1.10.1 ran normal startup, the demo and both key tester languages without X11. A virtual keyboard in a private session supplied XKB keymaps without key events. Both MCP versions detected EN and RU. DE, conflicting keyboards and no keyboard returned unavailable. Detection resumed when a supported layout returned.
+
+Two test programs shared one executable with distinct app IDs. Both MCP versions selected them, assigned separate scenes in the draft and previewed each rule by index. The test ran first with two Wayland windows and then with one XWayland 24.1.6 window. Replies contained no titles, process IDs or paths.
+
+Hyprland 0.55.2 ran in a Linux x86_64 virtual machine without X11. Normal startup, the demo and both key tester languages submitted at least three frames each on the 1280 × 800 virtual display. Both MCP versions selected two apps sharing an executable, previewed separate scenes and reported EN → RU → DE → RU → EN with no indicator mode for DE. The compositor switched layouts without key events.
+
+Private socket fixtures also covered unsupported languages, contradictory replies and disconnects in Sway and Hyprland.
+
+The production Linux MCP build passed settings import and export with both protocols. A simulated portal on a private D-Bus session exercised file selection, cancellation, refusal to overwrite, concurrent edits and recovery from an automatic copy. This check did not run the file chooser of a particular desktop environment.
+
+## Previous beta.6 firmware check
 
 On 27 December 2026 the [beta.6 tag](https://github.com/dvino/ak820/commit/fbcf381a96d0a611764f66a7d476fbf7837ed77a) matched the source used in the model. All 16 downloads matched the [published sizes and checksums](session-evidence/BETA1-KEYBOARD.json). The IHX and MEM files were byte-identical to the local build. The MAP matched after replacing the two build paths. All 518 input hashes and all 81 symbol listings matched the published report. The editor uses the published MAP, report and source manifest hashes.
 
 The [installer catalog](session-evidence/BETA1-KEYBOARD.json) allows installation of the exact approved image. Its sole transfer pair is beta.6 to itself. It does not grant separate settings writes. The desktop editor uses the keyboard's [Vial protocol](https://github.com/dvino/ak820/blob/v0.6.0-beta.6/README.md) independently. Firmware update eligibility does not enable editing on a different image.
-
-## Beta.2 checks
-
-A build at the release path reproduced the IHX, MAP and MEM files byte for byte. Its generated build report differed. The C52 checks used the published report and compared all 81 listings with it. All 63 settings replies and both session traces matched, including 967 connection exchanges and 21 lock exchanges in each run.
-
-The [maintenance test](../BUILD.md#check-factory-reset-and-restore) runs the linked handlers on a simulated C52. The Rust test matched five reset commands, fifteen restore commands and the SHA256 of all 10,240 settings bytes after each step. An interrupted macro transfer stayed disabled after the handlers were initialized again. A separate macro clear changed only the active length, marker and first sixteen bytes of macro storage. The full sequence produced 414 storage events in the peripheral model. These are simulated events, with synthetic input and temporary storage.
 
 ## Desktop beta.1 publication
 
@@ -75,7 +99,7 @@ The [maintenance test](../BUILD.md#check-factory-reset-and-restore) runs the lin
 - Linux desktop · an isolated X11 session used a test StatusNotifier host. The menu switched from Russian to English and back while the app was open. Show restored the editor and Quit ended it with exit code 0. Simulated USB setup refusal changed the welcome screen in both languages. The test did not install a system rule.
 - Beta.6 · the editor metadata matches the [verified release files](session-evidence/BETA1-KEYBOARD.json). Three private offline tests checked program identity, settings decoding and byte-for-byte agreement with the reference packer. No recovery data is distributed.
 - Vial · two independent runs of the C52 simulator returned the same [63 replies](../tests/fixtures/ak820-beta6-vial-settings.json). The connection loader checked the eight standard settings and two AK820 values at defaults and at both limits. Each incorrect namespace failed in the model and was refused before I/O by the app. A separate fault injection showed that two equal values could mask a stale byte ID. The loader now checks this ID and the unused bytes.
-- [CPU model inputs](../BUILD.md#reproduce-the-settings-replies) · a separate directory with the matching build report, three linked files and 81 verified listings reproduced the settings fixture byte for byte and passed both session checks. The input tests reject missing, extra, renamed, duplicate and modified listings.
+- [CPU model inputs](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.1/BUILD.md#reproduce-the-settings-replies) · a separate directory with the matching build report, three linked files and 81 verified listings reproduced the settings fixture byte for byte and passed both session checks. The input tests reject missing, extra, renamed, duplicate and modified listings.
 - [Desktop session on C52](../tests/fixtures/ak820-beta6-session.json) · both runs matched all 967 exchanges after image verification. Six indicator changes, two RGB frames and a restore matched 127 replies from a built-in effect and 124 from Direct. The original mode and all 82 colors were restored. Each run also matched 21 lock replies. With simulated key states, Esc alone never confirmed the hold. Releasing left Ctrl reset it. Confirmation arrived at 3,000 ms and was still absent at 2,999 ms. With no keys pressed, the second hold was still pending after 65 seconds. A lock followed by a status read confirmed the wait had ended.
 - [Linux verification](https://github.com/dvino/ak-configurator/commit/a2c33728ebcd79a8a12c7fed9c94e097c0ea18ae) · Rust 1.97.0 passed 3,302 default tests with 38 skipped. With `mcp-mock`, 3,354 passed and 39 were skipped. The packaging subset passed 76 tests.
 - Lighting · a focus change and return matched all 82 colors. A private audio signal produced frames, followed by darkness on silence. An independent OpenRGB client exercised controller, zone and individual LED updates over loopback.

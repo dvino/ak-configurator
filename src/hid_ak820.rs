@@ -2,6 +2,7 @@
 //! session serializes a setter with its storage check and exact readback.
 use super::{padded_request, HidDevice, MSG_LEN};
 use crate::ak820::ImageContract;
+use crate::ak820_storage as storage;
 use crate::app::ak820_profile::KeycodeSource;
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
@@ -65,7 +66,7 @@ impl Ak820Session {
     }
 
     fn permits_settings(&self) -> bool {
-        self.image == Some(ImageContract::Beta6)
+        self.image == Some(ImageContract::Beta7)
             && self
                 .source
                 .as_ref()
@@ -74,7 +75,7 @@ impl Ak820Session {
 }
 
 /// Only the current keyboard uses this exact key pair and 30-tick countdown.
-/// Keep the generic Vial/RMK response formats out of the beta.6 control path.
+/// Keep the generic Vial/RMK response formats out of the beta.7 control path.
 fn validate_unlock_reply(op: u8, reply: &[u8; MSG_LEN]) -> Result<()> {
     match op {
         5 => ensure!(
@@ -132,8 +133,8 @@ fn storage_ready(response: &[u8; MSG_LEN]) -> Result<()> {
 /// contain zero in this firmware; its terminators therefore remain unambiguous.
 pub(crate) fn macro_stream_length(stream: &[u8]) -> Result<usize> {
     ensure!(
-        (16..=8192).contains(&stream.len()),
-        "AK820 macros need 16 terminators and at most 8192 bytes"
+        (16..=storage::MACRO_BYTES).contains(&stream.len()),
+        "AK820 macros need 16 terminators and at most 4096 bytes"
     );
     let (mut terminated, mut arguments, mut logical_end) = (0, 0, 0);
     for (offset, &value) in stream.iter().enumerate() {
@@ -253,7 +254,7 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
             let n = p[3] as usize;
             (
                 (1..=28).contains(&n)
-                    && be(1) + n <= 8192
+                    && be(1) + n <= storage::MACRO_BYTES
                     && tail(if p[0] == 0x0E { 4 } else { 4 + n }),
                 p[0] == 0x0F,
             )
@@ -264,17 +265,16 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
         ),
         0xFD | 0xFE if matches!(p[1], 10 | 11) => {
             let id = u16::from_le_bytes([p[2], p[3]]);
-            let matches = image.and_then(|i| i.setting_prefix(id)) == Some(p[0]);
+            let key = image.and_then(|i| i.setting_key(p[0], id));
             if p[1] == 10 {
-                (matches && tail(4), false)
+                (key.is_some() && tail(4), false)
             } else {
                 let value = u16::from_le_bytes([p[4], p[5]]);
-                let valid = matches
-                    && image == Some(ImageContract::Beta6)
-                    && tail(if matches!(id, 1 | 3 | 22) { 5 } else { 6 })
-                    && crate::ak820_current::decode_settings(&[0; 24])
-                        .and_then(|mut qs| qs.set(id, value))
-                        .is_ok();
+                let valid = image == Some(ImageContract::Beta7)
+                    && tail(6)
+                    && key
+                        .and_then(|key| ImageContract::Beta7.setting_set(key, value))
+                        .is_some_and(|request| request == p[..6]);
                 (valid, true)
             }
         }
@@ -309,6 +309,16 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
                     tail(14) && image.is_some_and(|i| i.valid_combo_record(&p[..14])),
                     true,
                 ),
+                7 | 8 => {
+                    let count = image.map_or(0, |i| i.dynamic_counts().3);
+                    let write = p[2] == 8;
+                    let valid = if write {
+                        tail(10) && storage::alt_repeat(&p[4..10]).is_ok()
+                    } else {
+                        tail(4)
+                    };
+                    (p[3] < count && valid, write)
+                }
                 1 | 5 => {
                     let count = image
                         .map(|i| {
@@ -332,9 +342,17 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
                         })
                         .unwrap_or(0);
                     let record_ok = if p[2] == 2 {
-                        crate::ak820_typed_storage::TapDance::decode(&p[4..14]).is_ok()
+                        if image == Some(ImageContract::Beta7) {
+                            crate::ak820_typed_storage::TapDance::decode_current(&p[4..14]).is_ok()
+                        } else {
+                            crate::ak820_typed_storage::TapDance::decode(&p[4..14]).is_ok()
+                        }
                     } else {
-                        crate::ak820_typed_storage::KeyOverride::decode(&p[4..14]).is_ok()
+                        if image == Some(ImageContract::Beta7) {
+                            storage::key_override(&p[4..14]).is_ok()
+                        } else {
+                            crate::ak820_typed_storage::KeyOverride::decode(&p[4..14]).is_ok()
+                        }
                     };
                     (p[3] < count && tail(14) && record_ok, true)
                 }
@@ -359,46 +377,57 @@ fn validate_request(p: &[u8; MSG_LEN], image: Option<ImageContract>, saved: bool
 }
 
 fn saved_writes_authorized(image: ImageContract) -> bool {
-    image == ImageContract::Beta6 && crate::ak820_update::bundled_identity().is_ok()
+    image == ImageContract::Beta7 && crate::ak820_update::bundled_identity().is_ok()
 }
 
 fn typed_setter(p: &[u8; MSG_LEN]) -> bool {
     (matches!(p[0], 0xFD | 0xFE) && p[1] == 11)
-        || (p[0] == 0xFE && p[1] == 13 && matches!(p[2], 2 | 6))
+        || (p[0] == 0xFE && p[1] == 13 && matches!(p[2], 2 | 4 | 6 | 8))
 }
 
 fn typed_candidate(p: &[u8; MSG_LEN], image: ImageContract, before: &[u8]) -> Result<Vec<u8>> {
-    use crate::ak820_typed_storage::{slot_offset, KeyOverride, NonQsExtensions, TapDance};
+    use crate::ak820_typed_storage::TapDance;
     ensure!(
-        image == ImageContract::Beta6,
-        "Only beta.6 settings may be edited"
+        image == ImageContract::Beta7,
+        "Only beta.7 settings may be edited"
     );
     crate::ak820_settings_model::validate_nvm_structure(before, image.schema())
         .and_then(|layout| layout.validate_macros(before))
         .map_err(anyhow::Error::msg)?;
-    NonQsExtensions::decode_nvm(before).map_err(anyhow::Error::msg)?;
-    let mut qs =
-        crate::ak820_current::decode_settings(&before[0x6a8..0x6c0]).map_err(anyhow::Error::msg)?;
+    storage::Entries::decode_nvm(before).map_err(anyhow::Error::msg)?;
+    let mut qs = storage::KeyboardSettings::from_nvm(before).map_err(anyhow::Error::msg)?;
     let mut after = before.to_vec();
     match (p[1], p[2]) {
         (11, _) => {
-            let id = u16::from_le_bytes([p[2], p[3]]);
+            let id = image
+                .setting_key(p[0], u16::from_le_bytes([p[2], p[3]]))
+                .context("Unknown settings namespace")?;
             let value = u16::from_le_bytes([p[4], p[5]]);
             if qs.get(id).map_err(anyhow::Error::msg)? != value {
                 qs.set(id, value).map_err(anyhow::Error::msg)?;
-                after[0x6a8..0x6c0].copy_from_slice(&qs.encode());
+                qs.apply_to(id, &mut after).map_err(anyhow::Error::msg)?;
             }
         }
         (13, 2 | 6) => {
             let tap = p[2] == 2;
-            let at = slot_offset(tap, usize::from(p[3])).map_err(anyhow::Error::msg)?;
+            let at = storage::slot_offset(tap, usize::from(p[3])).map_err(anyhow::Error::msg)?;
             let raw = if tap {
-                TapDance::decode(&p[4..14]).and_then(|r| r.encode())
+                TapDance::decode_current(&p[4..14]).and_then(|r| r.encode_current())
             } else {
-                KeyOverride::decode(&p[4..14]).and_then(|r| r.encode())
+                storage::key_override(&p[4..14])
             }
             .map_err(anyhow::Error::msg)?;
             after[at..at + 10].copy_from_slice(&raw);
+        }
+        (13, 4) => {
+            ensure!(image.valid_combo_record(&p[..14]), "Invalid Combo entry");
+            let at = 0x658 + 10 * usize::from(p[3]);
+            after[at..at + 10].copy_from_slice(&p[4..14]);
+        }
+        (13, 8) => {
+            let at = storage::alt_offset(usize::from(p[3])).map_err(anyhow::Error::msg)?;
+            let raw = storage::alt_repeat(&p[4..10]).map_err(anyhow::Error::msg)?;
+            after[at..at + 6].copy_from_slice(&raw);
         }
         _ => bail!("Unknown typed setting"),
     }
@@ -453,6 +482,11 @@ fn capture_reconcile_getters(
     let contract = image
         .matrix_profile()
         .context("Missing exact image profile")?;
+    if image == ImageContract::Beta7 {
+        crate::ak820_settings_model::validate_nvm_structure(nvm, storage::SCHEMA)
+            .map_err(anyhow::Error::msg)?;
+        crate::ak820_current::decode_settings(&nvm[storage::QS]).map_err(anyhow::Error::msg)?;
+    }
     for key in settings["keys"]
         .as_array()
         .context("Missing captured keys")?
@@ -492,15 +526,31 @@ fn capture_reconcile_getters(
             && counts[2] == contract.capabilities.dynamic_entries.key_overrides,
         "Captured dynamic capability counts differ"
     );
-    let qsid_reply = send(&[0xfe, 9, 0, 0])?;
-    ensure!(
-        image.matches_settings_query(&qsid_reply),
-        "Captured QSID capabilities differ"
-    );
+    if image == ImageContract::Beta7 {
+        ensure!(
+            counts[3] == image.dynamic_counts().3
+                && counts[4..31] == [0; 27]
+                && counts[31] == image.dynamic_counts().4,
+            "Captured Alternate Repeat count or feature bits differ"
+        );
+    }
+    for (request, expected) in image.settings_pages() {
+        ensure!(
+            send(&request)? == expected,
+            "Captured QSID capabilities differ"
+        );
+    }
     let macro_count = send(&[0x0c])?;
     let macro_size = send(&[0x0d])?;
     ensure!(
-        macro_count[1] == 16 && macro_size[1..3] == [0x20, 0],
+        macro_count[1] == 16
+            && macro_size[1..3]
+                == (if image == ImageContract::Beta7 {
+                    storage::MACRO_BYTES as u16
+                } else {
+                    8192
+                })
+                .to_be_bytes(),
         "Captured macro capabilities differ"
     );
     let length = u16::from_le_bytes([nvm[0x7f1], nvm[0x7f2]]) as usize;
@@ -514,29 +564,7 @@ fn capture_reconcile_getters(
             "Captured macro getter differs"
         );
     }
-    let (qs_values, tap_dance, key_overrides) = if matches!(image, ImageContract::Beta6) {
-        let qs = crate::ak820_current::decode_settings(&nvm[0x6a8..0x6c0])
-            .map_err(anyhow::Error::msg)?;
-        let extensions = crate::ak820_typed_storage::NonQsExtensions::decode_nvm(nvm)
-            .map_err(anyhow::Error::msg)?;
-        let values = image
-            .qsid_ids()
-            .iter()
-            .map(|&id| qs.get(id).map(|value| (id, value)))
-            .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
-            .map_err(anyhow::Error::msg)?;
-        (values, extensions.tap_dance, extensions.key_overrides)
-    } else {
-        let extensions =
-            crate::ak820_typed_storage::Extensions::decode_nvm(nvm).map_err(anyhow::Error::msg)?;
-        let values = image
-            .qsid_ids()
-            .iter()
-            .map(|&id| extensions.settings.get(id).map(|value| (id, value)))
-            .collect::<std::result::Result<std::collections::BTreeMap<_, _>, _>>()
-            .map_err(anyhow::Error::msg)?;
-        (values, extensions.tap_dance, extensions.key_overrides)
-    };
+    let qs_values = &settings["extensions"]["qmk_settings"];
     for &id in image.qsid_ids() {
         let request = image
             .setting_get(id)
@@ -546,24 +574,35 @@ fn capture_reconcile_getters(
             .setting_value(id, &reply)
             .context("Invalid settings reply")?;
         ensure!(
-            qs_values.get(&id) == Some(&actual),
+            qs_values[storage::storage_key(id)] == actual,
             "Captured QMK getter differs"
         );
     }
-    for (op, count) in [
-        (1, contract.capabilities.dynamic_entries.tap_dance),
-        (5, contract.capabilities.dynamic_entries.key_overrides),
+    for (op, kind, count, size) in [
+        (
+            1,
+            "tap_dance",
+            contract.capabilities.dynamic_entries.tap_dance,
+            10,
+        ),
+        (
+            5,
+            "key_overrides",
+            contract.capabilities.dynamic_entries.key_overrides,
+            10,
+        ),
+        (7, "alt_repeat_keys", image.dynamic_counts().3, 6),
     ] {
         for index in 0..count {
             let reply = send(&[0xfe, 13, op, index])?;
-            let expected = if op == 1 {
-                tap_dance[index as usize].encode()
-            } else {
-                key_overrides[index as usize].encode()
-            }
-            .map_err(anyhow::Error::msg)?;
+            let hex: String = reply[1..1 + size]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
             ensure!(
-                reply[0] == 0 && reply[1..11] == expected,
+                reply[0] == 0
+                    && reply[1 + size..].iter().all(|&b| b == 0)
+                    && settings["extensions"][kind][index as usize] == hex,
                 "Captured extension getter differs"
             );
         }
@@ -613,7 +652,7 @@ impl HidDevice {
             .image
             .context("Exact image required for OS indication")?;
         ensure!(
-            image == ImageContract::Beta6 && image.has_feature("os-indicators"),
+            image == ImageContract::Beta7 && image.has_feature("os-indicators"),
             "Image has no OS indicator module"
         );
         let result = self.usb_send_traced(&request).and_then(|reply| {
@@ -692,14 +731,14 @@ impl HidDevice {
                 Ok(bytes)
             }
             let rom = read(&mut send, 0, 65536)?;
-            let nvm = &rom[0xc700..0xef00];
+            let nvm = &rom[storage::RANGE];
             // Production decoder is mandatory before interpreting offsets or
             // accepting any live getter reconciliation.
             let settings = capture_decode_rom(image, &rom, nvm)
                 .map_err(|_| anyhow::anyhow!("Captured ROM failed exact archive validation"))?;
             let rgb_matches_saved =
                 capture_reconcile_getters(profile, image, nvm, &settings, &mut send)?;
-            let repeated_nvm = read(&mut send, 0xc700, 0x2800)?;
+            let repeated_nvm = read(&mut send, storage::START, storage::SIZE)?;
             let repeated_manifest = read(&mut send, 0xef80, 64)?;
             crate::ak820_backup_capture::check_stability(&rom, &repeated_nvm, &repeated_manifest)
                 .map_err(anyhow::Error::msg)?;
@@ -1138,7 +1177,7 @@ impl HidDevice {
                 request[4..4 + chunk.len()].copy_from_slice(chunk);
                 self.usb_send(&request)?;
             }
-            let actual = self.get_macro_buffer(8192, 16)?;
+            let actual = self.get_macro_buffer(storage::MACRO_BYTES as u16, 16)?;
             let actual_len = macro_stream_length(&actual)?;
             ensure!(
                 actual[..actual_len] == *data,
@@ -1211,7 +1250,7 @@ impl HidDevice {
                 state.loaded
                     && state.failure.is_none()
                     && state.image.is_some_and(|image| {
-                        image == ImageContract::Beta6 && image.has_feature("os-indicators")
+                        image == ImageContract::Beta7 && image.has_feature("os-indicators")
                     })
             })
     }
@@ -1241,7 +1280,7 @@ impl HidDevice {
     /// the device is locked and no physical confirmation is pending.
     pub(crate) fn ak820_lock_verified(&self) -> Result<Vec<(u8, u8)>> {
         ensure!(
-            self.ak820_image() == Some(ImageContract::Beta6) && self.ak820_control_session(),
+            self.ak820_image() == Some(ImageContract::Beta7) && self.ak820_control_session(),
             "A verified AK820 control session is required"
         );
         let result = (|| {
@@ -1339,11 +1378,13 @@ impl HidDevice {
             .unwrap()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !source.editor_compatible {
+        let editable = source.supports_editor();
+        if !editable || state.source.as_ref().is_some_and(|old| old != &source) {
             state.loaded = false;
+            state.rgb_owner = None;
         }
         state.interrupted_macros = None;
-        state.image = source.editor_compatible.then_some(ImageContract::Beta6);
+        state.image = editable.then_some(ImageContract::Beta7);
         state.source = Some(source);
     }
 
@@ -1365,21 +1406,30 @@ impl HidDevice {
             .map(|b| format!("{b:02x}"))
             .collect();
         ensure!(
-            parsed.schema == crate::ak820_typed_storage::SCHEMA,
+            matches!(
+                parsed.schema,
+                crate::ak820_typed_storage::SCHEMA | crate::ak820_storage::SCHEMA
+            ),
             "Unsupported AK820 update format"
         );
         let source = crate::ak820_update::resolve_source(&expected).map_err(|issue| {
             anyhow::anyhow!("AK820 release check failed. {}", issue.message(false))
         })?;
+        ensure!(
+            parsed.schema == source.schema(),
+            "AK820 image and settings schema differ"
+        );
+        let code_end =
+            crate::ak820_storage::nvm_start(parsed.schema).context("Unknown storage layout")?;
         let mut hash = Sha256::new();
-        for start in (0x2800..0xC700).step_by(27 * 32) {
+        for start in (0x2800..code_end).step_by(27 * 32) {
             let message = format!(
                 "Checking AK820 firmware… {}%",
-                (start - 0x2800) * 100 / (0xC700 - 0x2800)
+                (start - 0x2800) * 100 / (code_end - 0x2800)
             );
             hash.update(self.ak820_read_rom_checked(
                 start,
-                (0xC700 - start).min(27 * 32),
+                (code_end - start).min(27 * 32),
                 || progress(&message).map_err(anyhow::Error::msg),
             )?);
         }
@@ -1453,7 +1503,7 @@ impl HidDevice {
     pub(crate) fn ak820_diagnostic_status(&self) -> Result<crate::ak820_diagnostics::Status> {
         ensure!(
             self.ak820_update_source().is_some()
-                || matches!(self.ak820_image(), Some(ImageContract::Beta6)),
+                || matches!(self.ak820_image(), Some(ImageContract::Beta7)),
             "FD01 diagnostics require an exact image with a reviewed contract"
         );
         ensure!(
@@ -1606,9 +1656,12 @@ impl HidDevice {
             }
             let expected_nvm = if write && typed_setter(&p) {
                 let image = state.image.context("AK820 image is not verified")?;
-                let before = self.ak820_read_rom_traced(0xC700, 0x2800)?;
+                let before = self.ak820_read_rom_traced(storage::START, storage::SIZE)?;
                 let candidate = typed_candidate(&p, image, &before)?;
-                if candidate == before {
+                // FD24 also applies the saved default to RAM after a temporary
+                // DF switch. The device skips the page write for an equal mask.
+                let apply_layer = p[..4] == [0xfd, 11, 24, 0];
+                if candidate == before && !apply_layer {
                     // An unchanged effective value must not materialize blank
                     // default storage or wear flash. No setter was sent.
                     let mut unchanged = p;
@@ -1623,7 +1676,7 @@ impl HidDevice {
             if !super::response_matches_command(data, &reply) {
                 bail!("AK820 reply does not match the request");
             }
-            if state.image == Some(ImageContract::Beta6) && p[0] == 0xfe && (5..=8).contains(&p[1])
+            if state.image == Some(ImageContract::Beta7) && p[0] == 0xfe && (5..=8).contains(&p[1])
             {
                 validate_unlock_reply(p[1], &reply)?;
             }
@@ -1633,7 +1686,7 @@ impl HidDevice {
                     storage_ready(&send(&[0xFD, 1])?)?;
                 }
                 if let Some(expected) = expected_nvm {
-                    let actual = self.ak820_read_rom_traced(0xC700, 0x2800)?;
+                    let actual = self.ak820_read_rom_traced(storage::START, storage::SIZE)?;
                     ensure!(
                         actual == expected,
                         "AK820 full NVM readback differs after module setting; operation stopped"
@@ -1721,8 +1774,13 @@ impl HidDevice {
                 );
             }
             (0xFD | 0xFE, 11) => {
-                ensure!(reply[0] == 0, "AK820 setting was rejected");
-                let id = u16::from_le_bytes([p[2], p[3]]);
+                ensure!(
+                    reply[0] == 0 && reply[1..] == p[1..],
+                    "AK820 setting was rejected"
+                );
+                let id = image
+                    .setting_key(p[0], u16::from_le_bytes([p[2], p[3]]))
+                    .context("Unknown settings namespace")?;
                 let request = image
                     .setting_get(id)
                     .context("Unknown settings namespace")?;
@@ -1734,12 +1792,14 @@ impl HidDevice {
             }
             (0xFE, 13) => {
                 ensure!(
-                    reply[0] == 0 && reply[1..14] == p[1..14],
+                    reply[0] == 0 && reply[1..] == p[1..],
                     "AK820 dynamic entry setter was rejected"
                 );
                 let actual = self.usb_send_traced(&[0xFE, 13, p[2] - 1, p[3]])?;
                 ensure!(
-                    actual[0] == 0 && actual[1..11] == p[4..14],
+                    actual[0] == 0
+                        && actual[1..11] == p[4..14]
+                        && actual[11..].iter().all(|&b| b == 0),
                     "AK820 dynamic entry readback differs"
                 );
             }
@@ -1755,9 +1815,9 @@ impl HidDevice {
                 ensure!(reply == p, "AK820 RGB save was rejected");
                 let actual = send(&[8, 0x41])?;
                 ensure!(actual[..2] == [8, 0x41], "AK820 RGB readback reply differs");
-                let saved = send(&[0xFD, 0, 0xC7, 0x18, 8])?;
+                let saved = send(&[0xFD, 0, 0xD7, 0x18, 8])?;
                 ensure!(
-                    saved[..5] == [0xFD, 0, 0xC7, 0x18, 8],
+                    saved[..5] == [0xFD, 0, 0xD7, 0x18, 8],
                     "AK820 saved RGB reply differs"
                 );
                 let raw = &saved[5..13];
@@ -1804,7 +1864,7 @@ impl HidDevice {
 
     #[cfg(test)]
     pub(crate) fn test_scripted_settings_transport() -> (Self, super::TestHidRecorder) {
-        Self::test_loaded_ak820_image(ImageContract::Beta6)
+        Self::test_loaded_ak820_image(ImageContract::Beta7)
     }
 
     #[cfg(test)]
@@ -1842,7 +1902,7 @@ impl HidDevice {
     pub(crate) fn test_loaded_ak820_image(image: ImageContract) -> (Self, super::TestHidRecorder) {
         let (hid, recorder) = Self::test_ak820_device(true);
         hid.ak820.as_ref().unwrap().lock().unwrap().image = Some(image);
-        if image == ImageContract::Beta6 {
+        if image == ImageContract::Beta7 {
             hid.ak820_set_source(crate::ak820_update::Source::current());
         }
         (hid, recorder)
@@ -1909,13 +1969,13 @@ mod settings_write_policy_tests {
     }
 
     #[test]
-    fn current_v3_routes_settings_by_namespace_before_device_io() {
-        let current = Some(ImageContract::Beta6);
-        for id in 0u8..=24 {
+    fn current_v4_routes_settings_by_namespace_before_device_io() {
+        let current = Some(ImageContract::Beta7);
+        for id in 0u8..=28 {
             for prefix in [0xFD, 0xFE] {
                 let valid = matches!(
                     (prefix, id),
-                    (0xFD, 22 | 23) | (0xFE, 1..=4 | 6 | 7 | 18 | 19)
+                    (0xFD, 22..=25) | (0xFE, 1..=7 | 9..=27)
                 );
                 let read = padded_request(&[prefix, 10, id, 0]);
                 let write = padded_request(&[prefix, 11, id, 0, 1]);
@@ -2004,7 +2064,7 @@ mod os_indicator_tests {
             hid.unlock_start().unwrap();
             hid.unlock_poll_guarded(|| Ok(())).unwrap();
             hid.lock().unwrap();
-            if image == ImageContract::Beta6 && image.has_feature("os-indicators") {
+            if image == ImageContract::Beta7 && image.has_feature("os-indicators") {
                 hid.ak820_os_indicator_set(Mode::On).unwrap();
             } else {
                 assert!(hid.ak820_os_indicator_set(Mode::On).is_err());
@@ -2014,7 +2074,7 @@ mod os_indicator_tests {
             assert_eq!(
                 requests.len(),
                 3 + usize::from(
-                    image == ImageContract::Beta6 && image.has_feature("os-indicators")
+                    image == ImageContract::Beta7 && image.has_feature("os-indicators")
                 )
             );
             assert_eq!(&requests[0][..2], &[0xfe, 6]);
@@ -2049,7 +2109,7 @@ mod os_indicator_tests {
 
     #[test]
     fn fd02_has_one_exchange_and_never_touches_nvm() {
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         log.respond_by(|p| {
             let mut reply = [0; 32];
             reply[..10].copy_from_slice(&[0xfd, 2, 1, 0, p[4], 0xa8, 0xb8, 0x0b, 0, 0x10]);
@@ -2066,7 +2126,7 @@ mod os_indicator_tests {
 
     #[test]
     fn fd02_bad_reply_latches_without_retry_or_next_refresh() {
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         log.respond_by(|_| Some(Ok([0; 32])));
         assert!(hid.ak820_os_indicator_set(Mode::On).is_err());
         assert!(hid.ak820_os_indicator_set(Mode::Normal).is_err());
@@ -2107,11 +2167,11 @@ mod tests {
             (8, padded_request(&[0xfe, 8])),
         ] {
             let request = [0xfe, op];
-            let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+            let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta7);
             log.respond_by(move |_| Some(Ok(valid)));
             assert_eq!(hid.usb_send(&request).unwrap(), valid);
             for offset in [2, 5, 31] {
-                let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+                let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta7);
                 let mut bad = valid;
                 bad[offset] ^= 0x80;
                 log.respond_by(move |_| Some(Ok(bad)));
@@ -2131,7 +2191,7 @@ mod tests {
     #[test]
     fn capture_decoder_uses_exact_release_and_rejects_untrusted_rom() {
         let rom = vec![0; 65536];
-        let nvm = &rom[0xc700..0xef00];
+        let nvm = &rom[storage::RANGE];
         for row in crate::app::ak820_profile::profiles() {
             for image in [
                 ImageContract::Beta2(row.profile),
@@ -2150,7 +2210,7 @@ mod tests {
             }
         }
         assert!(capture_decode_rom(ImageContract::Alpha3, &rom, nvm).is_err());
-        assert!(capture_decode_rom(ImageContract::Beta6, &rom, nvm)
+        assert!(capture_decode_rom(ImageContract::Beta7, &rom, nvm)
             .unwrap_err()
             .to_string()
             .contains("protected"));

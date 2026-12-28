@@ -59,6 +59,7 @@ pub enum Section {
     Combos,
     TapDance,
     KeyOverrides,
+    AltRepeat,
     Macros,
 }
 #[derive(Debug, Deserialize, JsonSchema)]

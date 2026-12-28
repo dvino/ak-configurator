@@ -20,6 +20,7 @@ enum Target {
     MacroUp,
     ComboInput,
     ComboOutput,
+    AltRepeat,
     TapDance,
     OverrideTrigger,
     OverrideReplacement,
@@ -27,7 +28,7 @@ enum Target {
 
 impl Target {
     fn accepts(self, code: u16) -> bool {
-        let image = ImageContract::Beta6;
+        let image = ImageContract::Beta7;
         let source = match self {
             Self::Key => KeycodeSource::Matrix,
             Self::Encoder => KeycodeSource::Encoder,
@@ -36,12 +37,13 @@ impl Target {
             Self::MacroUp => KeycodeSource::MacroUp,
             Self::ComboInput | Self::OverrideTrigger => return (4..=0xa4).contains(&code),
             Self::ComboOutput => return image.valid_combo([4, 5, 0, 0], code),
+            Self::AltRepeat => return crate::ak820_storage::alt_code(code),
             Self::TapDance => {
                 return TapDance {
                     outputs: [code, 0, 0, 0],
                     term: 0,
                 }
-                .encode()
+                .encode_current()
                 .is_ok()
             }
             Self::OverrideReplacement => {
@@ -52,7 +54,7 @@ impl Target {
                     options: 1,
                     ..Default::default()
                 }
-                .encode()
+                .encode_current()
                 .is_ok()
             }
         };
@@ -142,14 +144,26 @@ impl Entry {
 fn candidates() -> &'static [Entry] {
     static TABLE: OnceLock<Vec<Entry>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        crate::ak820_current::matrix()
-            .settings_identity
-            .as_ref()
-            .expect("checked current image")
-            .supported_keycodes
-            .iter()
-            .copied()
-            .filter(|&value| ImageContract::Beta6.assignable(value, KeycodeSource::Matrix))
+        // Build the union of destination domains, not just physical keys:
+        // generated outputs and Alternate Repeat have different rules.
+        (0..=u16::MAX)
+            .filter(|&value| {
+                [
+                    Target::Key,
+                    Target::Encoder,
+                    Target::MacroTap,
+                    Target::MacroDown,
+                    Target::MacroUp,
+                    Target::ComboInput,
+                    Target::ComboOutput,
+                    Target::AltRepeat,
+                    Target::TapDance,
+                    Target::OverrideTrigger,
+                    Target::OverrideReplacement,
+                ]
+                .into_iter()
+                .any(|target| target.accepts(value))
+            })
             .map(Entry::new)
             .collect()
     })
@@ -231,9 +245,25 @@ mod tests {
             ("key", 0x7c03, 0),
             ("key", 0x7c58, 1),
             ("encoder", 0x7c58, 0),
+            ("encoder", 0x5700, 1),
+            ("encoder", 0x5707, 1),
+            ("encoder", 0x5708, 0),
+            ("macro_tap", 0x5700, 0),
             ("combo_output", 0xa9, 1),
             ("combo_input", 0xa9, 0),
             ("tap_dance", 0xe1, 1),
+            ("tap_dance", 0x5221, 1),
+            ("tap_dance", 0x7c73, 1),
+            ("tap_dance", 0xa9, 1),
+            ("alt_repeat", 0x104, 1),
+            ("alt_repeat", 0x4FA4, 1),
+            ("key", 0x4FA4, 0),
+            ("alt_repeat", 0x4FA5, 0),
+            ("alt_repeat", 0x5221, 0),
+            ("combo_output", 0x5265, 1),
+            ("key", 0x7c5a, 1),
+            ("encoder", 0x7c5b, 1),
+            ("macro_tap", 0x7c5a, 0),
             ("override_replacement", 0xe1, 0),
             ("macro_down", 0x7c5e, 0),
             ("macro_tap", 0x7c5e, 1),
@@ -255,6 +285,36 @@ mod tests {
             json!({"limit":0}),
         ] {
             assert!(search(serde_json::from_value(request).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn discovery_contains_every_accepted_destination_code() {
+        let entries = candidates();
+        for target in [
+            Target::Key,
+            Target::Encoder,
+            Target::MacroTap,
+            Target::MacroDown,
+            Target::MacroUp,
+            Target::ComboInput,
+            Target::ComboOutput,
+            Target::AltRepeat,
+            Target::TapDance,
+            Target::OverrideTrigger,
+            Target::OverrideReplacement,
+        ] {
+            for value in 0..=u16::MAX {
+                if target.accepts(value) {
+                    assert!(
+                        entries
+                            .binary_search_by_key(&value, |entry| entry.value)
+                            .is_ok(),
+                        "missing {value:04x} for {}",
+                        serde_json::to_string(&target).unwrap()
+                    );
+                }
+            }
         }
     }
 }

@@ -102,6 +102,12 @@ impl StartupApp {
 }
 
 impl eframe::App for StartupApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(inner) = &mut self.inner {
+            inner.raw_input_hook(ctx, input);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Visible launches wait for a later completed splash frame, including
         // repeated egui passes. Initially invisible Windows launches have no ui
@@ -195,6 +201,27 @@ impl eframe::App for StartupApp {
 #[cfg(test)]
 mod tests {
     use super::LaunchGate;
+
+    #[test]
+    fn initialized_editor_receives_native_events_before_layout_and_shortcuts() {
+        struct Editor;
+        impl eframe::App for Editor {
+            fn raw_input_hook(&mut self, _: &egui::Context, raw: &mut egui::RawInput) {
+                raw.events.clear();
+            }
+
+            fn ui(&mut self, _: &mut egui::Ui, _: &mut eframe::Frame) {}
+        }
+        let ctx = egui::Context::default();
+        let mut wrapper = super::StartupApp::new(false, None);
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Copy);
+        eframe::App::raw_input_hook(&mut wrapper, &ctx, &mut raw);
+        assert_eq!(raw.events.len(), 1);
+        wrapper.inner = Some(Box::new(Editor));
+        eframe::App::raw_input_hook(&mut wrapper, &ctx, &mut raw);
+        assert!(raw.events.is_empty());
+    }
 
     #[test]
     fn editor_cannot_initialize_before_a_later_frame() {

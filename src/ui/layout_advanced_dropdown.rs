@@ -26,6 +26,10 @@ impl EntropyApp {
             let tap_dance_supported = self.keycode_picker.supports_tap_dance
                 && !self.keycode_picker.tap_dance_entries.is_empty();
             let key_override_supported = !self.key_override_entries.is_empty();
+            let alt_repeat_supported =
+                self.keycode_picker.ak820_profile && !self.alt_repeat_entries.is_empty();
+            let alt_repeat_label =
+                app_layout_text(lang, "Альтернативный повтор", "Alternate Repeat");
             let show_application_layouts_item = self.application_layouts_supported();
             let auto_shift_supported = !self.keycode_picker.ak820_profile
                 && (self.auto_shift_timeout.is_some() || self.supported_qmk_settings.contains(&4));
@@ -44,6 +48,7 @@ impl EntropyApp {
                 + combo_supported as usize
                 + auto_shift_supported as usize
                 + key_override_supported as usize
+                + alt_repeat_supported as usize
                 + key_behavior_supported as usize;
             let autolayer_label = app_layout_text(lang, "Автослой", "Autolayer");
             let mut advanced_menu_labels = Vec::new();
@@ -68,6 +73,9 @@ impl EntropyApp {
             }
             if key_override_supported {
                 advanced_menu_labels.push(crate::i18n::tr(lang, TrKey::KeyOverridesTitle));
+            }
+            if alt_repeat_supported {
+                advanced_menu_labels.push(alt_repeat_label);
             }
             if key_behavior_supported {
                 advanced_menu_labels.push(behavior_label);
@@ -210,6 +218,22 @@ impl EntropyApp {
                                     && self.settings_tab == SettingsTab::KeyOverrides,
                             )
                         });
+                        let alt_repeat_resp = alt_repeat_supported.then(|| {
+                            top_dropdown_icon_item(
+                                ui,
+                                item_width,
+                                TopMenuIcon::AltRepeat,
+                                alt_repeat_label,
+                                true,
+                                self.main_menu_tab == MainMenuTab::Advanced
+                                    && self.settings_tab == SettingsTab::AltRepeat,
+                            )
+                        });
+                        if alt_repeat_resp.as_ref().is_some_and(|r| r.clicked()) {
+                            self.close_top_dropdowns(ui.ctx());
+                            self.settings_tab = SettingsTab::AltRepeat;
+                            self.main_menu_tab = MainMenuTab::Advanced;
+                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         let key_behavior_resp = key_behavior_supported.then(|| {
                             top_dropdown_icon_item(
@@ -304,6 +328,7 @@ impl EntropyApp {
                                 .map(|r| r.hovered())
                                 .unwrap_or(false),
                             key_override_resp.as_ref().is_some_and(|r| r.hovered())
+                                || alt_repeat_resp.as_ref().is_some_and(|r| r.hovered())
                                 || key_behavior_resp.as_ref().is_some_and(|r| r.hovered()),
                             application_layouts_resp
                                 .as_ref()
@@ -320,6 +345,7 @@ impl EntropyApp {
                                     .as_ref()
                                     .map(|r| r.clicked())
                                     .unwrap_or(false)
+                                || alt_repeat_resp.as_ref().is_some_and(|r| r.clicked())
                                 || key_behavior_resp.as_ref().is_some_and(|r| r.clicked())
                                 || key_override_resp
                                     .as_ref()

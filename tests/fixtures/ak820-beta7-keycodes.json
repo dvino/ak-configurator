@@ -1,0 +1,42 @@
+{
+  "alt-repeat": {
+    "accepted": 12881,
+    "sha256": "b64f730828764cf3dc8daab416fca8f4251cc0911b28de9706a237a3c53a1756"
+  },
+  "encoder": {
+    "accepted": 15755,
+    "sha256": "9c5fea75c3b43251c9b3b823a246caf5ebd5228271c34c0ce3d188324f3dcd47"
+  },
+  "generated-output": {
+    "accepted": 5672,
+    "sha256": "790970bf7f319c39b64500543fdc4179807bc47d43d06d1859322c2449655b75"
+  },
+  "macro": {
+    "accepted": 15715,
+    "sha256": "560643797d399fa01f46bcae61caf721e5904dbfba569cd894fe9ac9bd26b05e"
+  },
+  "macro-down": {
+    "accepted": 15715,
+    "sha256": "560643797d399fa01f46bcae61caf721e5904dbfba569cd894fe9ac9bd26b05e"
+  },
+  "macro-tap": {
+    "accepted": 15718,
+    "sha256": "a000656a3734b80d32911b80b53e645f91223a9e58bd400a00297b618cbbe3d4"
+  },
+  "macro-up": {
+    "accepted": 15715,
+    "sha256": "560643797d399fa01f46bcae61caf721e5904dbfba569cd894fe9ac9bd26b05e"
+  },
+  "matrix": {
+    "accepted": 15866,
+    "sha256": "4c739389a7b2ee43c497f6ed8be3c313f3c237c3cc74678c6619555821944197"
+  },
+  "override-output": {
+    "accepted": 5153,
+    "sha256": "4ae7a099d160eb50a3689e05efaf12d1fc647c4c5248fdb57409f31e46d2508e"
+  },
+  "override-trigger": {
+    "accepted": 162,
+    "sha256": "68d2897a3b6a7efb0755ba42ca740aaf9e21325a64f5fd2550406114a2856bb2"
+  }
+}

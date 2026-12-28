@@ -1,33 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Public main releases can declare the wired update protocol directly.
-//! For older catalogs, require an approved build record for the control
-//! path. This is evidence from the publisher, never a device identity,
-//! simulation of the board or substitute for the live physical hold.
+//! For a catalog without an explicit wired protocol, check the publisher's
+//! policy, linked artifacts and wired target. New implementation bytes are
+//! expected on every release. This validates an installation target only.
+//! A new running image needs the publisher's wired protocol declaration.
 use super::{
     catalog::{digest, SCHEMA},
     Issue,
 };
 use crate::ak820_settings_backup::{parse_json, sha256};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 pub(super) const REPORT: &str = "reports/build-report.json";
-// Computed by control_inputs from the approved beta.6 build report. It
-// covers the complete input and object inventories, including generated
-// headers, toolchain, firmware build configuration, matrix scan, debounce,
-// board IRQ, timer, Vial, USB and loader. Host tools do not grant access.
-const CONTROL_INPUTS: &str = "95b034f10e1ab724bc7bdc2bc619b7989641dfde2cde994c70b463344b1d30df";
-const OBJECTS: &str = ".build/ci-profiles/main/dce-input/";
-
-// These two standalone units convert colors and define brightness tables.
-// The board renderer also writes EEPROM. Its implementation, shared LED
-// state, board interrupts and USB commands must remain covered.
-fn color_math(unit: &str) -> bool {
-    matches!(unit, "quantum/color" | "quantum/led_tables")
-}
+const WIRED_UNITS: &[(&str, &str)] = &[
+    ("keyboards/ajazz/ak820/ak820_boot.c", "ak820_boot"),
+    ("quantum/vial.c", "quantum/vial"),
+    ("quantum/via.c", "quantum/via"),
+    (
+        "tmk_core/protocol/ch555/usb_ak820.c",
+        "protocol/ch555/usb_ak820",
+    ),
+];
 
 fn file(item: &Value) -> Result<(&str, &str), Issue> {
     let path = item["path"].as_str().ok_or(Issue::Invalid)?;
+    if path.contains(['\\', '\0']) || path.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return Err(Issue::Invalid);
+    }
     let hash = item["sha256"]
         .as_str()
         .filter(|s| digest(s))
@@ -35,83 +34,69 @@ fn file(item: &Value) -> Result<(&str, &str), Issue> {
     Ok((path, hash))
 }
 
-fn control_inputs(policy: &Value, report: &Value, ihx: &str, map: &str) -> Result<String, Issue> {
-    let mut sources = BTreeMap::new();
+fn control_inputs(policy: &Value, report: &Value, ihx: &str, map: &str) -> Result<(), Issue> {
+    let board = &report["configuration"];
+    if report["keyboard"] != "ajazz/ak820"
+        || report["keymap"] != "vial"
+        || board["profile"] != "main"
+        || report["build_id"] != SCHEMA
+        || report["code_window"] != serde_json::json!([0x3027, crate::ak820_storage::START])
+        || report["binary_load_address"] != 0x28a0
+        || !report["external_roots"].as_array().is_some_and(|roots| {
+            ["_USB_DeviceInterrupt", "_ak820_timer_irq"]
+                .iter()
+                .all(|symbol| roots.iter().any(|name| name == symbol))
+        })
+    {
+        return Err(Issue::NewApp);
+    }
+    let mut sources = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for input in report["sources"].as_array().ok_or(Issue::Invalid)? {
         let (path, hash) = file(input)?;
         let origin = input["origin"].as_str().ok_or(Issue::Invalid)?;
-        if origin == "source" && !path.starts_with(".build/") {
-            let name = format!("qmk-8051-ak820/{path}");
-            if policy["source_files"][name]["sha256"] != hash {
-                return Err(Issue::Invalid);
-            }
-        }
-        let pin = if path.strip_suffix(".c").is_some_and(color_math) {
-            ""
-        } else {
-            hash
-        };
-        if sources.insert(path, (origin, pin)).is_some() {
+        if !seen.insert(path) {
             return Err(Issue::Invalid);
         }
-    }
-    let mut objects = BTreeMap::new();
-    let mut found = [false; 2];
-    for item in report["artifacts"].as_array().ok_or(Issue::Invalid)? {
-        let (path, hash) = file(item)?;
-        if let Some(unit) = path
-            .strip_prefix(OBJECTS)
-            .and_then(|s| s.strip_suffix(".rel"))
-        {
-            let pin = if color_math(unit) { "" } else { hash };
-            if objects.insert(unit, pin).is_some() {
+        if origin == "source" && !path.starts_with(".build/") {
+            if policy["source_files"][format!("qmk-8051-ak820/{path}")]["sha256"] != hash {
                 return Err(Issue::Invalid);
             }
+            sources.insert(path);
+        }
+    }
+    let mut artifacts = BTreeSet::new();
+    let mut roots = [None; 2];
+    for item in report["artifacts"].as_array().ok_or(Issue::Invalid)? {
+        let (path, hash) = file(item)?;
+        if !artifacts.insert(path) {
+            return Err(Issue::Invalid);
         }
         for (i, suffix, expected) in [
             (0, "/ajazz_ak820_vial.ihx", ihx),
             (1, "/ajazz_ak820_vial.map", map),
         ] {
-            if path.ends_with(suffix) {
-                if found[i] || hash != expected {
+            if let Some(root) = path.strip_suffix(suffix) {
+                if roots[i].replace(root).is_some() || hash != expected {
                     return Err(Issue::Invalid);
                 }
-                found[i] = true;
             }
         }
     }
-    if found != [true, true] {
+    // The CI working directory can change. All four wired objects must
+    // belong to the same build as the attested IHX and MAP.
+    let root = roots[0].ok_or(Issue::Invalid)?;
+    if !root.starts_with(".build/") || roots[1] != Some(root) {
         return Err(Issue::Invalid);
     }
-    // Exclude per-run diagnostics, optimization reports and output sizes.
-    // Unknown configuration fields cannot silently grant compatibility.
-    let mut config = BTreeMap::new();
-    for (name, value) in report.as_object().ok_or(Issue::Invalid)? {
-        if !matches!(
-            name.as_str(),
-            "sources"
-                | "artifacts"
-                | "commands"
-                | "parameter_spills"
-                | "register_saves"
-                | "tail_share"
-                | "tail_share_xmod"
-                | "short_calls"
-                | "outlining"
-                | "code_min"
-                | "code_max_inclusive"
-                | "code_bytes"
-                | "code_main_bytes"
-                | "code_low_bytes"
-                | "hardware_validated"
-                | "packed_device_update"
-        ) {
-            config.insert(name, value);
+    for &(path, unit) in WIRED_UNITS {
+        if !sources.contains(path)
+            || !artifacts.contains(format!("{root}/dce-input/{unit}.rel").as_str())
+        {
+            return Err(Issue::NewApp);
         }
     }
-    Ok(sha256(
-        &serde_json::to_vec(&(config, sources, objects)).map_err(|_| Issue::Invalid)?,
-    ))
+    Ok(())
 }
 
 pub(super) fn check(
@@ -141,10 +126,7 @@ pub(super) fn check(
         return Err(Issue::Invalid);
     }
     let report = parse_json(report).map_err(|_| Issue::Invalid)?;
-    if control_inputs(&policy, &report, ihx, map)? != CONTROL_INPUTS {
-        return Err(Issue::NewApp);
-    }
-    Ok(())
+    control_inputs(&policy, &report, ihx, map)
 }
 
 #[cfg(test)]
@@ -162,7 +144,7 @@ mod tests {
 
     impl Evidence {
         fn published() -> Self {
-            let zip = include_bytes!("../../assets/ak820/beta6-firmware-bundle.zip");
+            let zip = include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip");
             let mut archive = zip::ZipArchive::new(Cursor::new(zip.as_slice())).unwrap();
             let mut read = |name| {
                 let mut bytes = Vec::new();
@@ -181,10 +163,6 @@ mod tests {
                 map: attestation["build"]["map_sha256"].as_str().unwrap().into(),
                 attestation,
             }
-        }
-
-        fn inputs(&self) -> Result<String, Issue> {
-            control_inputs(&self.policy, &self.report, &self.ihx, &self.map)
         }
 
         fn verify(&self, broken: Option<&str>) -> Result<(), Issue> {
@@ -217,8 +195,18 @@ mod tests {
                 input["sha256"].clone();
         }
 
+        fn build_root(&self) -> String {
+            self.report["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|row| row["path"].as_str()?.strip_suffix("/ajazz_ak820_vial.ihx"))
+                .unwrap()
+                .to_owned()
+        }
+
         fn changed_object(&mut self, unit: &str) {
-            let path = format!("{OBJECTS}{unit}.rel");
+            let path = format!("{}/dce-input/{unit}.rel", self.build_root());
             let item = self.report["artifacts"]
                 .as_array_mut()
                 .unwrap()
@@ -246,70 +234,93 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_host_tools_cannot_substitute_for_matrix_clock_and_usb_inputs() {
+    fn target_build_inputs_are_accepted_only_with_matching_evidence() {
         let mut data = Evidence::published();
-        let original = data.inputs().unwrap();
-        assert_eq!(original, CONTROL_INPUTS);
-        for name in [
-            "keyboards/ajazz/ak820/matrix.c",
-            "keyboards/ajazz/ak820/ak820_timer.c",
-            "keyboards/ajazz/ak820/ak820_board.c",
-            "keyboards/ajazz/ak820/ak820_rgb.c",
-            "keyboards/ajazz/ak820/ak820_rgb_shared.c",
-            "keyboards/ajazz/ak820/ak820_boot.c",
-            "keyboards/ajazz/ak820/config.h",
-            "keyboards/ajazz/ak820/keymaps/vial/config.h",
-            "quantum/debounce/sym_defer_g.c",
-            "quantum/vial.c",
-            "quantum/vial.h",
-            "quantum/via.c",
-            "quantum/via.h",
-            "tmk_core/protocol/ch555/usb_ak820.c",
-        ] {
-            let policy_key = format!("qmk-8051-ak820/{name}");
-            let saved = data.policy["source_files"]
+        for &(name, unit) in WIRED_UNITS {
+            data.changed_input(name);
+            data.changed_object(unit);
+            assert_eq!(data.verify(None), Ok(()));
+            let key = format!("qmk-8051-ak820/{name}");
+            let record = data.policy["source_files"]
                 .as_object_mut()
                 .unwrap()
-                .remove(&policy_key)
+                .remove(&key)
                 .unwrap();
-            assert_eq!(data.inputs(), Err(Issue::Invalid), "{name}");
-            data.changed_input(name);
-            assert_ne!(data.inputs().unwrap(), original, "{name}");
-            data.report["sources"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|row| row["path"] == name)
-                .unwrap()["sha256"] = saved["sha256"].clone();
-            data.policy["source_files"][policy_key] = saved;
+            assert_eq!(data.verify(None), Err(Issue::Invalid));
+            data.policy["source_files"][&key] = record;
         }
-        data.changed_input("keyboards/ajazz/ak820/matrix.c");
-        data.changed_object("matrix");
-        assert_eq!(data.verify(None), Err(Issue::NewApp));
+        data.changed_input("keyboards/ajazz/ak820/ak820_rgb.c");
+        data.changed_input("quantum/color.c");
+        data.report["compiler_extra_flags"] = "-DNEW_OPTIONS".into();
+        assert_eq!(data.verify(None), Ok(()));
     }
 
     #[test]
-    fn only_color_calculations_and_tables_can_change_without_a_declaration() {
+    fn wired_objects_and_linked_files_follow_one_build_directory() {
         let mut data = Evidence::published();
-        for unit in ["quantum/color", "quantum/led_tables"] {
-            data.changed_input(&format!("{unit}.c"));
-            data.changed_object(unit);
+        let original = data.build_root();
+        for row in data.report["artifacts"].as_array_mut().unwrap() {
+            row["path"] = row["path"]
+                .as_str()
+                .unwrap()
+                .replacen(&original, ".build/next/main", 1)
+                .into();
         }
         assert_eq!(data.verify(None), Ok(()));
-        data.changed_object("ak820_timer");
-        assert_eq!(data.verify(None), Err(Issue::NewApp));
-        let mut data = Evidence::published();
-        data.report["compiler_extra_flags"] = "-DOTHER_OPTIONS".into();
-        assert_ne!(data.inputs().unwrap(), CONTROL_INPUTS);
+        for (file, issue) in [
+            ("ajazz_ak820_vial.map", Issue::Invalid),
+            ("dce-input/quantum/vial.rel", Issue::NewApp),
+        ] {
+            let path = format!(".build/next/main/{file}");
+            for root in [".build/other", ".build/next/main/../main"] {
+                let mut changed = data.report.clone();
+                let item = changed["artifacts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|row| row["path"] == path)
+                    .unwrap();
+                item["path"] = format!("{root}/{file}").into();
+                std::mem::swap(&mut changed, &mut data.report);
+                let expected = if root.contains("..") {
+                    Issue::Invalid
+                } else {
+                    issue
+                };
+                assert_eq!(data.verify(None), Err(expected));
+                data.report = changed;
+            }
+        }
     }
 
     #[test]
-    fn renderer_that_also_persists_settings_must_match_source_and_object() {
+    fn unrelated_hardware_or_absent_wired_transport_is_not_a_release_match() {
+        for field in [
+            "/keyboard",
+            "/keymap",
+            "/configuration/profile",
+            "/build_id",
+            "/binary_load_address",
+            "/code_window",
+            "/external_roots",
+        ] {
+            let mut data = Evidence::published();
+            *data.report.pointer_mut(field).unwrap() = Value::Null;
+            assert_eq!(data.verify(None), Err(Issue::NewApp), "{field}");
+        }
         let mut data = Evidence::published();
-        let unit = "keyboards/ajazz/ak820/ak820_rgb";
-        data.changed_object(unit);
-        assert_ne!(data.inputs().unwrap(), CONTROL_INPUTS);
-        data.changed_input(&format!("{unit}.c"));
+        let vial = format!("{}/dce-input/quantum/vial.rel", data.build_root());
+        data.report["artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| o["path"] != vial);
         assert_eq!(data.verify(None), Err(Issue::NewApp));
+        let mut data = Evidence::published();
+        let duplicate = data.report["sources"][0].clone();
+        data.report["sources"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert_eq!(data.verify(None), Err(Issue::Invalid));
     }
 }

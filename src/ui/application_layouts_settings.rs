@@ -1083,8 +1083,8 @@ impl EntropyApp {
         if rows.contains(&AutolayerRow::GnomeIntegration) {
             let integration_tooltip = app_layout_text(
                 language,
-                "Устанавливает включённую в Entropy интеграцию GNOME для определения активного окна в Wayland",
-                "Installs the GNOME integration bundled with Entropy to detect the active window on Wayland",
+                "Показывает, какие сведения об окне расширение передаёт другим приложениям",
+                "Review the window details shared with other apps before enabling the extension",
             );
             crate::ui_style::settings_list_row_with_tooltip(
                 ui,
@@ -1111,7 +1111,7 @@ impl EntropyApp {
                         );
                     } else if crate::ui_style::modern_button(
                         ui,
-                        app_layout_text(language, "Установить и включить", "Install and enable"),
+                        app_layout_text(language, "Настроить GNOME", "Set up GNOME"),
                         egui::vec2(control_width, control_height),
                         true,
                     )
@@ -1119,7 +1119,9 @@ impl EntropyApp {
                     .clicked()
                     {
                         #[cfg(target_os = "linux")]
-                        self.start_gnome_integration_install();
+                        {
+                            self.gnome_confirmation_open = true;
+                        }
                     }
                 },
             );
@@ -1238,6 +1240,51 @@ impl EntropyApp {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn show_gnome_confirmation(&mut self, ctx: &egui::Context) {
+        use crate::ui_style::modern_button;
+        let language = self.app_settings.language;
+        let modal = egui::Modal::new(egui::Id::unique("gnome_focus_install")).show(ctx, |ui| {
+            ui.set_width(410.);
+            ui.heading(app_layout_text(language, "Настроить GNOME", "Set up GNOME"));
+            ui.add_space(6.);
+            ui.label(app_layout_text(
+                language,
+                "С расширением Entropy другие приложения в этом сеансе GNOME смогут через D-Bus получать заголовки открытых окон, включая фоновые, идентификаторы программ и номера процессов.",
+                "On GNOME Wayland the Entropy extension lets other apps on the session bus (D-Bus) read titles, app IDs and process IDs for open windows, including windows in the background.",
+            ));
+            ui.add_space(6.);
+            ui.label(app_layout_text(
+                language,
+                "Для индикатора языка расширение не нужно. Отключить его можно в «Расширениях» GNOME.",
+                "The language indicator works without this extension. You can turn it off in GNOME Extensions.",
+            ));
+            ui.add_space(12.);
+            ui.horizontal(|ui| {
+                let cancel = modern_button(
+                    ui,
+                    app_layout_text(language, "Отмена", "Cancel"),
+                    egui::vec2(120., 32.),
+                    true,
+                ).clicked();
+                let install = modern_button(
+                    ui,
+                    app_layout_text(language, "Установить и включить", "Install and enable"),
+                    egui::vec2(224., 32.),
+                    self.gnome_integration_install_task.is_none(),
+                ).clicked();
+                (cancel, install)
+            }).inner
+        });
+        let (cancel, install) = modal.inner;
+        if cancel || modal.should_close() {
+            self.gnome_confirmation_open = false;
+        } else if install {
+            self.gnome_confirmation_open = false;
+            self.start_gnome_integration_install();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn start_gnome_integration_install(&mut self) {
         self.gnome_integration_install_result = None;
         match crate::app_discovery::start_gnome_shell_integration_install() {
@@ -1247,7 +1294,7 @@ impl EntropyApp {
     }
 
     #[cfg(target_os = "linux")]
-    fn poll_gnome_integration_install(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_gnome_integration_install(&mut self, ctx: &egui::Context) {
         let outcome = self
             .gnome_integration_install_task
             .as_ref()
@@ -1278,7 +1325,7 @@ impl EntropyApp {
     }
 
     #[cfg(target_os = "linux")]
-    fn gnome_integration_install_feedback(
+    pub(super) fn gnome_integration_install_feedback(
         &self,
         language: crate::i18n::Language,
         dark: bool,
@@ -1314,6 +1361,24 @@ impl EntropyApp {
                 egui::Color32::from_rgb(218, 164, 70),
             ),
             Some(Ok(report)) => (report.message.clone(), app_muted_text(dark)),
+            Some(Err(error)) if error == crate::app_discovery::GNOME_EXTENSIONS_DISABLED => (
+                app_layout_text(
+                    language,
+                    "Разрешите пользовательские расширения в «Расширениях» GNOME.",
+                    "Allow user extensions in GNOME Extensions.",
+                )
+                .to_owned(),
+                egui::Color32::from_rgb(220, 92, 76),
+            ),
+            Some(Err(error)) if error == crate::app_discovery::GNOME_FILES_CONFLICT => (
+                app_layout_text(
+                    language,
+                    "Уже установлена другая версия. Проверьте её в «Расширениях» GNOME.",
+                    "A different version is already installed. Check it in GNOME Extensions.",
+                )
+                .to_owned(),
+                egui::Color32::from_rgb(220, 92, 76),
+            ),
             Some(Err(error)) => (
                 format!(
                     "{}: {error}",

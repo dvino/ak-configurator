@@ -28,14 +28,14 @@ fn parse_request(args: &[OsString]) -> Result<Option<Option<PathBuf>>, &'static 
 fn candidate_definition_sha256(bytes: &[u8]) -> Result<String, String> {
     let digest = sha256(bytes);
     if digest != crate::ak820_current::DEFINITION_SHA256 {
-        return Err("Bundled beta.6 candidate definition differs from its pin".into());
+        return Err("Bundled beta.7 candidate definition differs from its pin".into());
     }
     Ok(digest)
 }
 
 fn report() -> Result<serde_json::Value, String> {
     let definition_sha256 =
-        candidate_definition_sha256(include_bytes!("../assets/ak820/beta6-main.json"))?;
+        candidate_definition_sha256(include_bytes!("../assets/ak820/beta7-main.json"))?;
     // The editor definition and the separate update archive have different
     // scopes. Neither check reads a keyboard or authorizes an installation.
     let (release_catalog, bundle) = crate::ak820_update::bundled_identity()?;
@@ -153,11 +153,11 @@ mod tests {
         assert_eq!(result["format"], "ak-configurator-self-check-2");
         assert_eq!(
             result["embedded_release_catalog_sha256"],
-            sha256(include_bytes!("../assets/ak820/beta6-release-catalog.json"))
+            sha256(include_bytes!("../assets/ak820/beta7-release-catalog.json"))
         );
         assert_eq!(
             result["embedded_bundle_sha256"],
-            sha256(include_bytes!("../assets/ak820/beta6-firmware-bundle.zip"))
+            sha256(include_bytes!("../assets/ak820/beta7-firmware-bundle.zip"))
         );
         assert_eq!(result["candidate_release"], crate::ak820_current::RELEASE);
         assert_eq!(result["candidate_profile"], "main");

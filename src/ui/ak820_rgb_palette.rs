@@ -253,14 +253,29 @@ pub(super) fn preview_time(ui: &egui::Ui) -> u64 {
 }
 
 impl EntropyApp {
-    /// Render the real AK820 physical key geometry with colors indexed only by
-    /// the pinned matrix-to-LED map. This edits a local preview, not readback.
-    pub(super) fn draw_ak820_rgb_palette(&mut self, ui: &mut egui::Ui, section: RgbSection) {
+    fn ak820_editor_id(&self) -> egui::Id {
         let profile = self
             .ak820_demo_profile
             .map(|p| p.as_str())
             .unwrap_or("live");
-        let id = egui::Id::unique(("ak820-rgb-editor", profile));
+        egui::Id::unique(("ak820-rgb-editor", profile))
+    }
+
+    pub(super) fn ak820_scene_preferences_busy(&self, ctx: &egui::Context) -> bool {
+        ctx.data(|d| d.get_temp::<Editor>(self.ak820_editor_id()))
+            .is_some_and(|editor| editor.file.is_some() || editor.pending_save || editor.save_error)
+    }
+
+    pub(super) fn reload_ak820_scene_preferences(&self, ctx: &egui::Context) {
+        let id = self.ak820_editor_id();
+        ctx.data_mut(|d| d.remove::<Editor>(id));
+        apps_ui::reset_selection(ctx, id.with("apps"));
+    }
+
+    /// Render the real AK820 physical key geometry with colors indexed only by
+    /// the pinned matrix-to-LED map. This edits a local preview, not readback.
+    pub(super) fn draw_ak820_rgb_palette(&mut self, ui: &mut egui::Ui, section: RgbSection) {
+        let id = self.ak820_editor_id();
         let mut e = ui
             .ctx()
             .data(|d| d.get_temp::<Editor>(id))

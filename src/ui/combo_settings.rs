@@ -138,6 +138,12 @@ fn combo_conditions(has_layer: bool, has_timeout: bool) -> Vec<ComboRow> {
 
 fn combo_full_rows(conditions: &[ComboRow], ak820: bool) -> Vec<ComboRow> {
     use ComboRow::*;
+    if ak820 {
+        let mut rows = vec![Slot, Triggers, Output];
+        rows.extend_from_slice(conditions);
+        rows.extend([Heading("rule_editor_metadata.group"), Name, Description]);
+        return rows;
+    }
     let mut rows = vec![
         Heading("rule_editor_metadata.group"),
         Slot,
@@ -148,14 +154,10 @@ fn combo_full_rows(conditions: &[ComboRow], ak820: bool) -> Vec<ComboRow> {
         Output,
     ];
     if !conditions.is_empty() {
-        if !ak820 {
-            rows.push(Heading("combo_editor.conditions_group"));
-        }
+        rows.push(Heading("combo_editor.conditions_group"));
         rows.extend_from_slice(conditions);
     }
-    if !ak820 {
-        rows.extend([Heading("combo_editor.appearance_group"), Color]);
-    }
+    rows.extend([Heading("combo_editor.appearance_group"), Color]);
     rows
 }
 
@@ -172,10 +174,10 @@ fn combo_full_editor_has_local_metadata_before_chord_and_conditions() {
 
 #[cfg(test)]
 #[test]
-fn ak820_combo_rows_end_with_output_and_interval_without_generic_controls() {
+fn ak820_combo_shows_chord_and_interval_before_metadata() {
     use ComboRow::*;
     let rows = combo_full_rows(&[AkInterval], true);
-    assert!(rows.ends_with(&[Triggers, Output, AkInterval]));
+    assert!(rows.starts_with(&[Slot, Triggers, Output, AkInterval]));
     assert!(!rows.contains(&Timeout));
     assert!(!rows.contains(&Color));
     let generic = combo_full_rows(&combo_conditions(true, true), false);
@@ -189,10 +191,10 @@ impl EntropyApp {
         if self.keycode_picker.ak820_profile {
             match self.app_settings.language {
                 crate::i18n::Language::Russian => {
-                    "Выберите две клавиши и действие для их одновременного нажатия"
+                    "Выберите от двух до четырёх клавиш и действие для их одновременного нажатия"
                 }
                 crate::i18n::Language::English => {
-                    "Choose two keys and what happens when you press them together"
+                    "Choose two to four keys and what happens when you press them together"
                 }
             }
         } else {
@@ -203,31 +205,85 @@ impl EntropyApp {
         }
     }
 
-    fn set_combo_interval(&mut self, value: u16) -> bool {
-        if self.ak820_demo && !self.ak820_offline_extensions.as_mut()
-            .is_some_and(|state| state.set_combo_term(value).is_ok()) {
-            return false;
+    pub(super) fn discard_combo_interval_history(&mut self) {
+        self.combo_undo_stack
+            .retain(|step| !matches!(step, ComboUndoStep::Interval(_)));
+    }
+
+    fn combo_interval_editable(&self) -> bool {
+        if self.ak820_demo || !self.keycode_picker.ak820_profile {
+            return true;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.keycode_picker.ak820_profile && !self.ak820_demo {
-            let Some(old) = self.combo_term else {
-                return false;
-            };
-            if self.ak820_read_only_for_display()
-                || crate::ak820::ImageContract::Beta6
+        return !self.rule_edits_blocked(RuleMetadataFeature::Combo)
+            && self.supported_qmk_settings.contains(&2)
+            && self.ak820_key_behavior_snapshot().is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    pub(super) fn set_combo_interval(&mut self, value: u16) -> bool {
+        self.edit_combo_interval(value, ComboIntervalEdit::Set)
+    }
+
+    fn edit_combo_interval(&mut self, value: u16, edit: ComboIntervalEdit) -> bool {
+        let Some(old) = self.combo_term else {
+            return false;
+        };
+        if self.keycode_picker.ak820_profile {
+            if !self.combo_interval_editable()
+                || crate::ak820::ImageContract::Beta7
                     .setting_set(2, value)
                     .is_none()
             {
                 return false;
             }
-            self.combo_term = Some(value);
-            self.combo_term_dirty = false;
-            self.queue_ak820_setting_write(2, old, value);
-            return true;
+            if self.ak820_demo {
+                if !self
+                    .ak820_offline_extensions
+                    .as_mut()
+                    .is_some_and(|state| state.set_combo_term(value).is_ok())
+                {
+                    return false;
+                }
+                self.combo_term = Some(value);
+                self.confirm_combo_interval(old, value, edit);
+                return true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if (matches!(edit, ComboIntervalEdit::Undo)
+                    && self.pending_qmk_settings_write_value(2).is_some())
+                    || !self.validate_selected_hid_owner()
+                {
+                    return false;
+                }
+                // The text field can display the draft. The confirmed setting
+                // and Undo history change together after the verified readback.
+                self.queue_combo_interval(old, value, edit);
+                return true;
+            }
+            #[cfg(target_arch = "wasm32")]
+            return false;
         }
         self.combo_term = Some(value);
-        self.combo_term_dirty = !self.ak820_demo;
+        self.combo_term_dirty = true;
         true
+    }
+
+    pub(super) fn confirm_combo_interval(&mut self, old: u16, value: u16, edit: ComboIntervalEdit) {
+        match edit {
+            ComboIntervalEdit::Set if old != value => {
+                self.save_combo_step(ComboUndoStep::Interval(old))
+            }
+            ComboIntervalEdit::Undo => {
+                if matches!(self.combo_undo_stack.last(), Some(ComboUndoStep::Interval(term)) if *term == value)
+                {
+                    self.combo_undo_stack.pop();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn ak820_qmk_combo_term(&self) -> Option<u16> {
@@ -272,7 +328,7 @@ impl EntropyApp {
         }
 
         let ak820 = self.keycode_picker.ak820_profile;
-        let conditions = if self.ak820_demo {
+        let conditions = if self.ak820_demo || (ak820 && self.ak820_qmk_combo_term().is_some()) {
             vec![Timeout]
         } else if ak820 {
             vec![AkInterval]
@@ -338,26 +394,55 @@ impl EntropyApp {
         )
     }
 
+    pub(super) fn edit_combo_entry(&mut self, slot: usize, edit: impl FnOnce(&mut ComboEntry)) {
+        let feature = RuleMetadataFeature::Combo;
+        if self.rule_edits_blocked(feature) || slot >= self.combo_entries.len() {
+            return;
+        }
+        let snapshot = self.combo_snapshot(None);
+        edit(&mut self.combo_entries[slot]);
+        if self.combo_entries[slot] != snapshot.entries[slot] {
+            self.mark_combo_dirty();
+            self.commit_rule_edit(feature, move |app| app.save_combo_undo(snapshot));
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn push_combo_undo(&mut self) {
         self.push_combo_undo_with_metadata(None);
     }
 
     fn push_combo_undo_with_metadata(&mut self, metadata: Option<RuleMetadataUndo>) {
-        self.combo_undo_stack.push(ComboUndoSnapshot {
+        let snapshot = self.combo_snapshot(metadata);
+        self.save_combo_undo(snapshot);
+    }
+
+    fn combo_snapshot(&self, metadata: Option<RuleMetadataUndo>) -> ComboUndoSnapshot {
+        ComboUndoSnapshot {
             entries: self.combo_entries.clone(),
             metadata,
             colors: self.combo_colors.clone(),
             term: self.combo_term,
             selected: self.selected_combo,
             visible_count: self.combo_visible_count,
-        });
+        }
+    }
+
+    fn save_combo_undo(&mut self, snapshot: ComboUndoSnapshot) {
+        self.save_combo_step(ComboUndoStep::Rule(snapshot));
+    }
+
+    fn save_combo_step(&mut self, step: ComboUndoStep) {
+        self.combo_undo_stack.push(step);
         if self.combo_undo_stack.len() > 64 {
             self.combo_undo_stack.remove(0);
         }
     }
 
     fn open_combo_key_picker(&mut self, combo_idx: usize, field: ComboPickField) {
-        if self.ak820_persistent_edits_blocked() { return; }
+        if self.rule_edits_blocked(RuleMetadataFeature::Combo) {
+            return;
+        }
         let current_output = matches!(field, ComboPickField::Output)
             .then(|| self.combo_entries.get(combo_idx).map(|entry| entry.output))
             .flatten();
@@ -390,6 +475,9 @@ impl EntropyApp {
         conditions: &[ComboRow],
         guide_rows: Option<&[ComboRow]>,
     ) -> bool {
+        if self.rule_input_pending(RuleMetadataFeature::Combo) {
+            ui.disable();
+        }
         let dark = ui.visuals().dark_mode;
         self.selected_combo = self
             .selected_combo
@@ -398,23 +486,22 @@ impl EntropyApp {
         self.combo_visible_count = self.combo_entries.len().max(1);
 
         let combo_idx = self.selected_combo;
-        let combo_undo_snapshot = ComboUndoSnapshot {
-            entries: self.combo_entries.clone(),
-            metadata: None,
-            colors: self.combo_colors.clone(),
-            term: self.combo_term,
-            selected: self.selected_combo,
-            visible_count: self.combo_visible_count,
-        };
+        let combo_undo_snapshot = self.combo_snapshot(None);
         let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
         let scale = metrics.scale;
         let content_width = crate::ui_style::settings_page_list_width(ui);
         let control_width = metrics.settings_control_width();
         let control_height = metrics.settings_control_height();
         let control_font_size = metrics.settings_control_font_size();
-        let input_key_size = metrics.settings_keycap_size();
+        let actions = FeatureEditorActionBar::new(ui, metrics);
+        let action_size = actions.size(crate::ui_style::modal_action_button_size() * scale);
+        let (input_key_size, row_height) = metrics.rule_keycap_geometry(
+            ui.available_height(),
+            actions.reserve(action_size),
+            self.keycode_picker.ak820_profile && guide_rows.is_none(),
+        );
         let input_key_gap = metrics.value(4.0);
-        let trigger_count = if self.keycode_picker.ak820_profile { 2 } else { 4 };
+        let trigger_count = 4;
         let input_keys_control_width = trigger_count as f32 * input_key_size.x
             + (trigger_count - 1) as f32 * input_key_gap;
         let timeout_control_width = metrics.value(118.0);
@@ -446,13 +533,11 @@ impl EntropyApp {
         } else {
             ui.visuals().text_color()
         };
-        let row_height = metrics.settings_keycap_row_height();
-        let actions = FeatureEditorActionBar::new(ui, metrics);
-        let action_size = actions.size(crate::ui_style::modal_action_button_size() * scale);
         let mut draw_rows = |app: &mut Self,
                              ui: &mut egui::Ui,
                              rows: &[ComboRow],
                              row_layout: GuidedEditorControlRow| {
+            let mut interval_commit = None;
             ui.spacing_mut().item_spacing.y = 0.0;
             for &row in rows {
                 match row {
@@ -612,10 +697,11 @@ impl EntropyApp {
                                         )
                                     };
                                     let hover_label = button_label.replace('\n', " ");
-                                    let resp = crate::ui_style::modern_keycap_button(
+                                    let resp = crate::ui_style::modern_keycap_button_sized(
                                         ui,
                                         &button_label,
                                         true,
+                                        input_key_size,
                                     );
                                     if !hover_label.is_empty() {
                                         resp.clone().on_hover_text(hover_label.as_str());
@@ -629,10 +715,12 @@ impl EntropyApp {
                                     }
                                     if resp.clicked_by(egui::PointerButton::Secondary) {
                                         app.secondary_click_handled = true;
-                                        if value != 0u16.into() && !app.ak820_persistent_edits_blocked() {
-                                            app.push_combo_undo();
-                                            app.combo_entries[combo_idx].keys[key_idx] = 0u16.into();
-                                            app.mark_combo_dirty();
+                                        if value != 0u16.into()
+                                            && !app.rule_edits_blocked(RuleMetadataFeature::Combo)
+                                        {
+                                            app.edit_combo_entry(combo_idx, |entry| {
+                                                entry.keys[key_idx] = 0u16.into()
+                                            });
                                         }
                                     }
                                 }
@@ -666,8 +754,12 @@ impl EntropyApp {
                                     )
                                 };
                                 let hover_label = button_label.replace('\n', " ");
-                                let resp =
-                                    crate::ui_style::modern_keycap_button(ui, &button_label, true);
+                                let resp = crate::ui_style::modern_keycap_button_sized(
+                                    ui,
+                                    &button_label,
+                                    true,
+                                    input_key_size,
+                                );
                                 if !hover_label.is_empty() {
                                     let tooltip = key_binding_tooltip_with_macro_names(
                                         value,
@@ -688,10 +780,12 @@ impl EntropyApp {
                                 }
                                 if resp.clicked_by(egui::PointerButton::Secondary) {
                                     app.secondary_click_handled = true;
-                                    if !value.is_no() && !app.ak820_persistent_edits_blocked() {
-                                        app.push_combo_undo();
-                                        app.combo_entries[combo_idx].output = Default::default();
-                                        app.mark_combo_dirty();
+                                    if !value.is_no()
+                                        && !app.rule_edits_blocked(RuleMetadataFeature::Combo)
+                                    {
+                                        app.edit_combo_entry(combo_idx, |entry| {
+                                            entry.output = Default::default()
+                                        });
                                     }
                                 }
                             },
@@ -741,18 +835,19 @@ impl EntropyApp {
                             } else {
                                 u8::try_from(picked - 1).ok()
                             };
-                            if app.combo_entries[combo_idx].layer != next_layer && !app.ak820_persistent_edits_blocked() {
-                                app.combo_undo_stack.push(combo_undo_snapshot.clone());
-                                if app.combo_undo_stack.len() > 64 {
-                                    app.combo_undo_stack.remove(0);
-                                }
-                                app.combo_entries[combo_idx].layer = next_layer;
-                                app.mark_combo_dirty();
+                            if app.combo_entries[combo_idx].layer != next_layer
+                                && !app.rule_edits_blocked(RuleMetadataFeature::Combo)
+                            {
+                                app.edit_combo_entry(combo_idx, |entry| entry.layer = next_layer);
                             }
                         }
                     }
                     ComboRow::Timeout => {
-                        if let Some(current_combo_term) = app.combo_term {
+                        if let Some(current_combo_term) = app
+                            .pending_settings_write_value(2)
+                            .filter(|_| app.keycode_picker.ak820_profile && !app.ak820_demo)
+                            .or(app.combo_term)
+                        {
                             row_layout.show(
                                 ui,
                                 if app.keycode_picker.ak820_profile {
@@ -781,6 +876,10 @@ impl EntropyApp {
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             let edit_id = egui::Id::unique("combo_term");
+                                            let editable = app.combo_interval_editable();
+                                            if !editable {
+                                                ui.disable();
+                                            }
                                             let max_digits = if app.keycode_picker.ak820_profile { 5 } else { 4 };
                                             let mut combo_term_text = ui.ctx().data_mut(|d| {
                                                 d.get_temp::<String>(edit_id).unwrap_or_else(|| {
@@ -823,19 +922,23 @@ impl EntropyApp {
                                                     && ui.input(|i| {
                                                         i.key_pressed(egui::Key::Enter)
                                                     }));
-                                            if commit {
+                                            if !editable {
+                                                combo_term_text = current_combo_term.to_string();
+                                            } else if commit {
                                                 match combo_term_text.trim().parse::<u16>() {
                                                     Ok(parsed) => {
                                                         let next_combo_term = if app.keycode_picker.ak820_profile {
-                                                            let (low, high) = crate::ak820_qs_versioned_offline::SettingsRecord::bounds(2).unwrap();
+                                                            let (low, high) = crate::ak820_storage::SettingsRecord::bounds(2).unwrap();
                                                             parsed.clamp(low, high)
                                                         } else { parsed.max(1) };
-                                                        if next_combo_term != current_combo_term && !app.ak820_persistent_edits_blocked() && app.set_combo_interval(next_combo_term) {
-                                                            app.combo_undo_stack
-                                                                .push(combo_undo_snapshot.clone());
+                                                        if next_combo_term != current_combo_term {
+                                                            if app.keycode_picker.ak820_profile {
+                                                                interval_commit = Some(next_combo_term);
+                                                            } else if app.set_combo_interval(next_combo_term) {
+                                                                app.save_combo_undo(combo_undo_snapshot.clone());
+                                                            }
                                                         }
-                                                        combo_term_text =
-                                                            next_combo_term.to_string();
+                                                        combo_term_text = next_combo_term.to_string();
                                                     }
                                                     Err(_) => {
                                                         combo_term_text =
@@ -843,12 +946,12 @@ impl EntropyApp {
                                                     }
                                                 }
                                             }
+                                            let draft = editable && resp.has_focus()
+                                                && combo_term_text != current_combo_term.to_string();
                                             ui.ctx().data_mut(|d| {
+                                                d.insert_temp(edit_id.with("draft"), draft);
                                                 d.insert_temp(edit_id, combo_term_text);
                                             });
-                                            if app.combo_undo_stack.len() > 64 {
-                                                app.combo_undo_stack.remove(0);
-                                            }
                                         },
                                     );
                                 },
@@ -857,16 +960,14 @@ impl EntropyApp {
                     }
                     ComboRow::AkInterval => {
                         let hint = match (app.app_settings.language, app.ak820_qmk_combo_term()) {
-                            (crate::i18n::Language::Russian, Some(term)) => format!(
-                                "Две клавиши, интервал {term} мс"
-                            ),
-                            (crate::i18n::Language::English, Some(term)) => format!(
-                                "Two keys, {term} ms interval"
-                            ),
-                            (crate::i18n::Language::Russian, None) =>
-                                "Две клавиши, интервал 40 мс (фиксирован в прошивке)".to_owned(),
-                            (crate::i18n::Language::English, None) =>
-                                "Two keys, 40 ms interval (fixed in firmware)".to_owned(),
+                            (crate::i18n::Language::Russian, Some(term)) => {
+                                format!("2–4 клавиши, интервал {term} мс")
+                            }
+                            (crate::i18n::Language::English, Some(term)) => {
+                                format!("2–4 keys, {term} ms interval")
+                            }
+                            (crate::i18n::Language::Russian, None) => "2–4 клавиши".to_owned(),
+                            (crate::i18n::Language::English, None) => "2–4 keys".to_owned(),
                         };
                         if row_layout.focused {
                             settings_guided_value_row(ui, row_layout.width, row_layout.height,
@@ -1010,7 +1111,9 @@ impl EntropyApp {
                                                                 );
                                                             }
                                                             if enabled
-                                                                && !app.ak820_persistent_edits_blocked()
+                                                                && !app.rule_edits_blocked(
+                                                                    RuleMetadataFeature::Combo,
+                                                                )
                                                                 && cell_resp.clicked()
                                                                 && app
                                                                     .combo_colors
@@ -1018,7 +1121,7 @@ impl EntropyApp {
                                                                     .copied()
                                                                     != Some(color_value)
                                                             {
-                                                                app.combo_undo_stack.push(
+                                                                app.save_combo_undo(
                                                                     combo_undo_snapshot.clone(),
                                                                 );
                                                                 if let Some(slot_color) = app
@@ -1046,7 +1149,9 @@ impl EntropyApp {
                             ui, row_layout, app.app_settings.language, feature, combo_idx, description,
                             Vec2::new(control_width, control_height),
                             app.rule_metadata_value(feature, combo_idx, description),
-                        ) {
+                        )
+                        .filter(|_| !app.rule_input_pending(feature))
+                        {
                             if !description {
                                 let undo = app.rule_metadata_undo(feature, combo_idx, false);
                                 app.push_combo_undo_with_metadata(Some(undo));
@@ -1056,6 +1161,7 @@ impl EntropyApp {
                     }
                 }
             }
+            interval_commit
         };
         if let Some(rows) = guide_rows {
             let focused = rows.len() == 1;
@@ -1064,7 +1170,7 @@ impl EntropyApp {
             } else {
                 metrics.settings_row_content_width_for(content_width)
             };
-            draw_rows(
+            let commit = draw_rows(
                 self,
                 ui,
                 rows,
@@ -1074,6 +1180,9 @@ impl EntropyApp {
                     focused,
                 },
             );
+            if let Some(value) = commit {
+                self.set_combo_interval(value);
+            }
             return combo_keycap_hovered;
         }
 
@@ -1090,10 +1199,11 @@ impl EntropyApp {
                     actions.reserve(action_size),
                     row_height,
                 );
+                let mut commit = None;
                 crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(list.viewport));
                     ui.set_min_size(list.content_rect.size());
-                    draw_rows(
+                    commit = draw_rows(
                         self,
                         ui,
                         &rows[list.first_visible_row..list.last_visible_row],
@@ -1113,7 +1223,14 @@ impl EntropyApp {
                         list.track_hovered,
                     );
                 }
-                self.draw_combo_editor_actions(ui, list.viewport, combo_idx, metrics, action_size);
+                self.draw_combo_editor_actions(
+                    ui,
+                    list.viewport,
+                    combo_idx,
+                    metrics,
+                    action_size,
+                    commit,
+                );
             },
         );
         combo_keycap_hovered
@@ -1127,29 +1244,46 @@ impl EntropyApp {
         })
     }
 
-    fn clear_combo_slot(&mut self, slot: usize) {
-        if self.ak820_persistent_edits_blocked() { return; }
+    pub(super) fn clear_combo_slot(&mut self, slot: usize) {
+        if self.rule_edits_blocked(RuleMetadataFeature::Combo) {
+            return;
+        }
         if !self.combo_clear_enabled(slot) {
             return;
         }
         let feature = RuleMetadataFeature::Combo;
         let undo = self.rule_metadata_undo(feature, slot, true);
-        self.push_combo_undo_with_metadata(Some(undo));
+        let snapshot = self.combo_snapshot(Some(undo));
         if self.combo_entries[slot] != ComboEntry::default() {
             self.combo_entries[slot] = ComboEntry::default();
             self.mark_combo_dirty();
         }
-        if let Some(color) = self.combo_colors.get_mut(slot).filter(|color| **color != COMBO_NO_COLOR) {
-            *color = COMBO_NO_COLOR;
-            self.combo_colors_dirty = true;
-        }
-        self.clear_rule_metadata(feature, slot);
+        self.commit_rule_edit(feature, move |app| {
+            app.save_combo_undo(snapshot);
+            if let Some(color) = app
+                .combo_colors
+                .get_mut(slot)
+                .filter(|color| **color != COMBO_NO_COLOR)
+            {
+                *color = COMBO_NO_COLOR;
+                app.combo_colors_dirty = true;
+            }
+            app.clear_rule_metadata(feature, slot);
+        });
     }
 
-    fn undo_combo_edit(&mut self) {
-        if self.ak820_persistent_edits_blocked() { return; }
-        let Some(snapshot) = self.combo_undo_stack.pop() else {
+    pub(super) fn undo_combo_edit(&mut self) {
+        let feature = RuleMetadataFeature::Combo;
+        if self.rule_edits_blocked(feature) {
             return;
+        }
+        let snapshot = match self.combo_undo_stack.last().cloned() {
+            Some(ComboUndoStep::Interval(term)) => {
+                self.edit_combo_interval(term, ComboIntervalEdit::Undo);
+                return;
+            }
+            Some(ComboUndoStep::Rule(snapshot)) => snapshot,
+            None => return,
         };
         if self.combo_entries != snapshot.entries {
             let mut recovery = Vec::new();
@@ -1167,21 +1301,28 @@ impl EntropyApp {
             self.mark_combo_dirty();
             self.combo_undo_recovery = Some((self.combo_edit_revision, recovery));
         }
-        self.restore_rule_metadata(RuleMetadataFeature::Combo, snapshot.metadata);
-        if self.combo_colors != snapshot.colors {
-            self.combo_colors = snapshot.colors;
-            self.combo_colors_dirty = true;
-        }
-        if self.combo_term != snapshot.term {
-            if let Some(term) = snapshot.term {
-                self.set_combo_interval(term);
-            } else if !self.ak820_demo {
-                self.combo_term = None;
-                self.combo_term_dirty = true;
+        self.commit_rule_edit(feature, move |app| {
+            app.combo_undo_stack.pop();
+            app.restore_rule_metadata(feature, snapshot.metadata);
+            if app.combo_colors != snapshot.colors {
+                app.combo_colors = snapshot.colors;
+                app.combo_colors_dirty = true;
             }
-        }
-        self.combo_visible_count = snapshot.visible_count.clamp(1, self.combo_entries.len().max(1));
-        self.selected_combo = snapshot.selected.min(self.combo_visible_count.saturating_sub(1));
+            if !app.keycode_picker.ak820_profile && app.combo_term != snapshot.term {
+                if let Some(term) = snapshot.term {
+                    app.set_combo_interval(term);
+                } else if !app.ak820_demo {
+                    app.combo_term = None;
+                    app.combo_term_dirty = true;
+                }
+            }
+            app.combo_visible_count = snapshot
+                .visible_count
+                .clamp(1, app.combo_entries.len().max(1));
+            app.selected_combo = snapshot
+                .selected
+                .min(app.combo_visible_count.saturating_sub(1));
+        });
     }
 
     fn draw_combo_editor_actions(
@@ -1191,6 +1332,7 @@ impl EntropyApp {
         combo_idx: usize,
         metrics: crate::ui_style::ResponsiveMetrics,
         action_size: Vec2,
+        interval_commit: Option<u16>,
     ) {
         let action_gap = metrics.value(8.0);
         let actions = FeatureEditorActionBar::new(ui, metrics);
@@ -1198,7 +1340,8 @@ impl EntropyApp {
         crate::ui_style::allocate_ui_at_rect(ui, actions_rect, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = action_gap;
-                let clear_enabled = !self.ak820_persistent_edits_blocked() && self.combo_clear_enabled(combo_idx);
+                let clear_enabled = !self.rule_edits_blocked(RuleMetadataFeature::Combo)
+                    && self.combo_clear_enabled(combo_idx);
                 let clear_resp = crate::ui_style::modern_button_with_font(
                     ui,
                     crate::i18n::tr_catalog(self.app_settings.language, "alt_repeat_editor.clear"),
@@ -1209,7 +1352,23 @@ impl EntropyApp {
                 if clear_resp.clicked() && clear_enabled {
                     self.clear_combo_slot(combo_idx);
                 }
-                let undo_enabled = !self.ak820_persistent_edits_blocked() && !self.combo_undo_stack.is_empty();
+                let field = egui::Id::unique("combo_term");
+                let (editing, cancelling) = ui.ctx().data_mut(|d| {
+                    (
+                        d.get_temp::<bool>(field.with("draft")).unwrap_or_default(),
+                        d.get_temp::<bool>(field.with("cancel")).unwrap_or_default(),
+                    )
+                });
+                let draft =
+                    self.keycode_picker.ak820_profile && (editing || interval_commit.is_some());
+                let waiting = self.keycode_picker.ak820_profile
+                    && matches!(
+                        self.combo_undo_stack.last(),
+                        Some(ComboUndoStep::Interval(_))
+                    )
+                    && self.pending_qmk_settings_write_value(2).is_some();
+                let undo_enabled = !self.rule_edits_blocked(RuleMetadataFeature::Combo)
+                    && (draft || cancelling || (!waiting && !self.combo_undo_stack.is_empty()));
                 let undo_resp = crate::ui_style::modern_button_with_font(
                     ui,
                     crate::i18n::tr_catalog(self.app_settings.language, "alt_repeat_editor.undo"),
@@ -1217,8 +1376,25 @@ impl EntropyApp {
                     actions.font_size(),
                     undo_enabled,
                 );
-                if undo_resp.clicked() && undo_enabled {
+                // On pointer-down the field loses focus before the button
+                // reports a click. Undo cancels the draft without a USB write
+                // and without consuming an older verified undo step.
+                let pressed = undo_resp.is_pointer_button_down_on();
+                let cancel_draft = cancelling || (draft && (pressed || undo_resp.clicked()));
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(field.with("cancel"), cancel_draft && pressed);
+                });
+                if cancel_draft {
+                    if let Some(term) = self.combo_term {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(field, term.to_string());
+                            d.insert_temp(field.with("draft"), false);
+                        });
+                    }
+                } else if undo_resp.clicked() && undo_enabled {
                     self.undo_combo_edit();
+                } else if let Some(value) = interval_commit {
+                    self.set_combo_interval(value);
                 }
             });
         });
@@ -1420,14 +1596,14 @@ mod tests {
     fn output_keycap_rect(
         output: &egui::FullOutput,
         row_y: f32,
-        key_size: egui::Vec2,
+        min_edge: f32,
     ) -> Option<egui::Rect> {
         output.shapes.iter().find_map(|shape| {
             let egui::Shape::Rect(rect) = &shape.shape else {
                 return None;
             };
-            ((rect.rect.width() - key_size.x).abs() < 1.0
-                && (rect.rect.height() - key_size.y).abs() < 1.0
+            (rect.rect.width() >= min_edge - 0.5
+                && (rect.rect.height() - rect.rect.width()).abs() < 1.0
                 && (rect.rect.center().y - row_y).abs() < 3.0
                 && rect.rect.center().x > 400.0
                 && shape.clip_rect.contains(rect.rect.center()))
@@ -1436,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_ak820_combo_page_scrolls_output_above_footer_in_both_languages() {
+    fn compact_ak820_combo_page_shows_output_without_scrolling_in_both_languages() {
         for language in [
             crate::i18n::Language::English,
             crate::i18n::Language::Russian,
@@ -1453,30 +1629,21 @@ mod tests {
             let screen =
                 egui::Rect::from_min_max(egui::pos2(20.0, 100.0), egui::pos2(780.0, 424.0));
             let _ = render_combo_page(&mut app, &ctx, vec![]);
-            let wheel = vec![
-                egui::Event::PointerMoved(egui::pos2(400.0, 300.0)),
-                egui::Event::MouseWheel {
-                    source: egui::MouseWheelSource::Unknown,
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -1_200.0),
-                    modifiers: egui::Modifiers::NONE,
-                    phase: egui::TouchPhase::Move,
-                },
-            ];
-            let mut output = render_combo_page(&mut app, &ctx, wheel);
+            let mut output = render_combo_page(&mut app, &ctx, vec![]);
             for _ in 0..4 {
                 output = render_combo_page(&mut app, &ctx, vec![]);
             }
 
             let output_label = crate::i18n::tr_catalog(language, "combo_editor.output_key");
             let output_pos = visible_text_position(&output, output_label)
-                .expect("output row should scroll into the page viewport");
+                .expect("output row should be visible immediately");
             assert!(screen.contains(output_pos), "output row is outside page viewport: {output_pos:?}");
             assert!(output_pos.y < 424.0, "output row overlaps footer: {output_pos:?}");
 
-            let key_size = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx).size(54.0, 54.0);
+            let key_size = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx).value(36.0);
             let key_rect = output_keycap_rect(&output, output_pos.y, key_size)
                 .expect("output keycap should be fully visible in its row");
+            assert!(key_rect.width() <= 54.5);
             assert!(screen.contains_rect(key_rect));
             assert!(key_rect.bottom() < 424.0);
 
@@ -1544,6 +1711,133 @@ mod tests {
         assert!(app.hid_device.is_none());
     }
 
+    fn enter_ak820_combo_draft(
+        app: &mut EntropyApp,
+        ctx: &egui::Context,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let _ = render_combo_page_at_size(app, ctx, vec![], size);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::unique("combo_term")));
+        let select = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        render_combo_page_at_size(
+            app,
+            ctx,
+            vec![select, egui::Event::Paste("95".into())],
+            size,
+        )
+    }
+
+    #[test]
+    fn ak820_combo_undo_discards_the_visible_draft_before_using_history() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        app.app_settings.language = crate::i18n::Language::English;
+        app.app_settings.ui_scale = 1.0;
+        ctx.set_zoom_factor(1.0);
+        let size = egui::vec2(1_400.0, 1_040.0);
+        assert!(app.set_combo_interval(73));
+        let output = enter_ak820_combo_draft(&mut app, &ctx, size);
+        let field = egui::Id::unique("combo_term");
+        assert_eq!(
+            ctx.data_mut(|d| d.get_temp::<String>(field)).as_deref(),
+            Some("95")
+        );
+        let pos = visible_text_position(&output, "Undo").expect("Undo is visible");
+        for (history, expected) in [(1, 73), (0, 40)] {
+            for pressed in [true, false] {
+                let click = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = render_combo_page_at_size(
+                    &mut app,
+                    &ctx,
+                    vec![egui::Event::PointerMoved(pos), click],
+                    size,
+                );
+                if pressed {
+                    assert_eq!(app.combo_term, Some(73));
+                }
+            }
+            assert_eq!(app.combo_undo_stack.len(), history);
+            assert_eq!(app.combo_term, Some(expected));
+            assert_eq!(app.ak820_qmk_combo_term(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn ak820_detached_combo_interval_does_not_accept_a_draft() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        app.ak820_demo = false;
+        app.supported_qmk_settings = vec![2];
+        assert!(!app.combo_interval_editable());
+        assert!(!app.set_combo_interval(95));
+        let size = egui::vec2(1_400.0, 1_040.0);
+        let _ = enter_ak820_combo_draft(&mut app, &ctx, size);
+        let field = egui::Id::unique("combo_term");
+        assert_ne!(
+            ctx.data_mut(|d| d.get_temp::<String>(field)).as_deref(),
+            Some("95")
+        );
+        assert_eq!(app.combo_term, Some(40));
+        assert!(app.combo_undo_stack.is_empty());
+        assert!(!app.hid_write_task_active());
+    }
+
+    #[test]
+    fn pending_combo_clear_blocks_secondary_clicks_on_another_slot() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        app.app_settings.language = crate::i18n::Language::English;
+        app.app_settings.ui_scale = 1.0;
+        ctx.set_zoom_factor(1.0);
+        app.selected_combo = 1;
+        app.combo_entries[1] = ComboEntry::from_vial([4, 5, 0, 0], 6, None);
+        let size = egui::vec2(1_400.0, 900.0);
+        app.ak820_dynamic
+            .pending_rules
+            .push((RuleMetadataFeature::Combo, Box::new(|_| {})));
+        for pending in [true, false] {
+            let output = render_combo_page_at_size(&mut app, &ctx, vec![], size);
+            let label =
+                crate::i18n::tr_catalog(crate::i18n::Language::English, "combo_editor.output_key");
+            let pos = visible_text_position(&output, label).unwrap();
+            let key = output_keycap_rect(&output, pos.y, 54.0).unwrap().center();
+            for pressed in [true, false] {
+                let click = egui::Event::PointerButton {
+                    pos: key,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = render_combo_page_at_size(
+                    &mut app,
+                    &ctx,
+                    vec![egui::Event::PointerMoved(key), click],
+                    size,
+                );
+            }
+            assert_eq!(
+                app.combo_entries[1].output.vial_keycode(),
+                if pending { 6 } else { 0 }
+            );
+            assert_eq!(app.combo_undo_stack.len(), usize::from(!pending));
+            app.ak820_dynamic.pending_rules.clear();
+        }
+    }
+
     #[test]
     fn large_combo_page_keeps_output_keycap_visible_and_clickable() {
         let ctx = egui::Context::default();
@@ -1558,7 +1852,7 @@ mod tests {
         let label =
             crate::i18n::tr_catalog(crate::i18n::Language::English, "combo_editor.output_key");
         let output_pos = visible_text_position(&output, label).expect("output label is visible");
-        let key_size = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx).size(54.0, 54.0);
+        let key_size = crate::ui_style::ResponsiveMetrics::from_ctx(&ctx).value(54.0);
         let key_rect = output_keycap_rect(&output, output_pos.y, key_size)
             .expect("output keycap should remain in its established large-window position");
         let page_rect = egui::Rect::from_min_max(

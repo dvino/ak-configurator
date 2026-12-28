@@ -2,7 +2,7 @@
 
 # Lighting
 
-Open **Config → RGB**. The diagram shows all 82 LEDs in their physical positions. The knob has no LED. Try the five tabs in the demo before connecting a keyboard. The demo uses an on-screen keyboard, a test signal, simulated apps and local color changes. It never starts capture or listens on a port.
+Open **Config → RGB**. For beta.7, the editor shows all 82 keyboard LEDs in their physical positions. The knob has no LED. Try the five tabs in the demo before connecting a keyboard. The demo uses an on-screen keyboard, a test signal, simulated apps and local color changes. It never starts capture or listens on a port.
 
 ## Built-in
 
@@ -17,11 +17,15 @@ Turn on the light, then choose Per key, Solid color, Breathing, Color cycle, Rai
 
 ## Apps and games
 
-1. Set the everyday scene in **Scenes**. In **Apps**, select a program or enter its process name, for example `game.exe`.
+1. Set the everyday scene in **Scenes**. In **Apps**, select a program or enter its process name, for example `game.exe`. If several Linux apps share an executable, select the entry with the corresponding app ID or window class.
 2. Select **Game · WASD** and click **Assign**. The preset highlights WASD, arrows, modifiers and Space. Alternatively, choose **From editor** to store a snapshot of a custom scene. Save the assignment again to replace that snapshot after editing.
 3. Compare **In the app** and **Desktop**. With a verified device, click **Start**, then switch to the assigned window. Switching away or closing it returns to the ordinary desktop scene. A missing or ambiguous match uses the same fallback.
 
 Up to 16 applications can be assigned. Rules are local and identify the program without storing window titles. The same procedure works with an editor or browser. It needs no game plug-in and reads no in-game events. The desktop brightness and quiet-hours limits still apply.
+
+On GNOME Wayland, automatic switching needs the Entropy extension. Open **Set up GNOME** in **Apps**. The extension lets other apps on your session bus read the titles, application IDs and process IDs of open windows, including windows in the background. To allow this, choose **Install and enable**. Sign out and back in if prompted. Editing scenes and using the input language indicator do not require the extension.
+
+If user extensions are off, allow them in GNOME Extensions first. You can also disable **Entropy application focus** there. After a GNOME upgrade, repeat setup. For an unmodified installation with the same bundled script, the app updates only the GNOME version in the extension metadata. For a different installation, save any local changes before removing the old copy in GNOME Extensions and repeating setup. This also affects Entropy if it uses the same extension. You can also check and install the extension through [MCP](MCP.md#desktop-controls).
 
 ## Music
 
@@ -37,7 +41,7 @@ The bridge supports the SDK v0/v1 lighting subset and negotiates up to v1. The c
 
 ## What stays on the keyboard
 
-Built-in effects preview immediately. **Save to keyboard** stores the selected mode and its parameters after unlock and readback. The keyboard can keep Direct mode but loses its per-key palette when power is removed. Save a palette or a scene on the computer to reuse the colors.
+Built-in effects run on the keyboard. In the beta.7 editor, they preview immediately; **Save to keyboard** stores the selected mode and its parameters after unlock and readback. Host scenes, app rules, music and OpenRGB are separate computer-side features and do not become saved keyboard settings. The keyboard can keep Direct mode but loses its per-key palette when power is removed. Save a palette or a scene on the computer to reuse the colors.
 
 Scene playback needs the application. **Stop** ends the stream and can leave the last frame visible. **Stop and restore effect** returns to the preceding built-in effect when it can be verified on the same connection. No automatic restore follows a fault or disconnect.
 

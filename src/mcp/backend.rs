@@ -6,6 +6,8 @@ pub(super) mod application;
 pub(super) mod keyboard;
 #[path = "maintenance.rs"]
 pub(super) mod maintenance;
+#[path = "report.rs"]
+mod report;
 use crate::{
     device::{Device, DeviceManager},
     hid::HidDevice,
@@ -37,6 +39,7 @@ struct Shared {
 }
 #[derive(Default)]
 struct Cache {
+    playback: Option<keyboard::Playback>,
     session: Option<Value>,
     lease_held: bool,
     operations: Vec<(String, Value)>,
@@ -47,6 +50,7 @@ struct Engine {
     application: application::State,
     keyboard: keyboard::State,
     preferences: crate::app::ak820_preferences_api::Editor,
+    annotations: crate::app::ak820_annotations_api::Editor,
     snapshot: Option<crate::app::ak820_snapshot::Snapshot>,
     update: Option<Arc<crate::ak820_update::Offer>>,
     lighting: super::lighting::Editor,
@@ -69,6 +73,34 @@ struct TestIo {
     candidates: Vec<Device>,
     open: TestOpen,
 }
+impl Shared {
+    /// This lock also guards ak820_operation.cancel. Either cancellation wins
+    /// before the first file change, or the operation finishes its commit.
+    fn begin_preferences_commit(&self) -> Result<(), String> {
+        let mut cache = self.cached.lock().unwrap();
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("Operation cancelled".into());
+        }
+        if super::boundary::request_expired() {
+            return Err("Preferences operation timed out".into());
+        }
+        let (_, op) = cache
+            .operations
+            .last_mut()
+            .ok_or("Missing preferences operation")?;
+        if op["state"] != "running"
+            || !matches!(
+                op["stage"].as_str(),
+                Some("choosing_backup_folder" | "exporting_preferences" | "importing_preferences")
+            )
+        {
+            return Err("Unexpected preferences operation".into());
+        }
+        op["cancellable_now"] = json!(false);
+        Ok(())
+    }
+}
+
 impl Backend {
     #[cfg(test)]
     pub fn new(mock: bool) -> Self {
@@ -108,6 +140,7 @@ impl Backend {
                 application: Default::default(),
                 keyboard: Default::default(),
                 preferences: Default::default(),
+                annotations: Default::default(),
                 snapshot: None,
                 update: None,
                 lighting: Default::default(),
@@ -212,6 +245,9 @@ impl Backend {
                         "Device control requires --mcp-access=control",
                     );
                 }
+                if let Some(reply) = request.playback_control(&self.inner) {
+                    return reply;
+                }
                 self.start_operation(request.stage(), request.timeout(), move |e, s| {
                     e.keyboard_request(s, request)
                 })
@@ -219,15 +255,19 @@ impl Backend {
             "ak820_lighting" => {
                 use super::lighting::Request as Lighting;
                 let request = parse!(Lighting);
-                if matches!(&request, Lighting::SaveDesktop { .. }) && !self.inner.control {
+                if request.requires_control() && !self.inner.control {
                     return self.error(
                         "authorization_denied",
-                        "Saving lighting requires --mcp-access=control",
+                        "Saving lighting or discovering applications requires control access",
                     );
                 }
+                let discovery = request.is_discovery();
                 let desktop = matches!(
                     &request,
-                    Lighting::SaveDesktop { .. } | Lighting::LoadDesktop { .. }
+                    Lighting::SaveDesktop { .. }
+                        | Lighting::LoadDesktop { .. }
+                        | Lighting::SaveApp { .. }
+                        | Lighting::LoadApp { .. }
                 );
                 self.work(move |e, s| {
                     let mut reply = match e.lighting.with_preferences(
@@ -241,9 +281,10 @@ impl Backend {
                             envelope(s, "failed", Value::Null, Some(("INVALID_LIGHTING", &error)))
                         }
                     };
-                    reply["evidence"] = json!(match (desktop, s.mock) {
-                        (true, true) => "host_model",
-                        (true, false) => "local_preferences",
+                    reply["evidence"] = json!(match (desktop, discovery, s.mock) {
+                        (true, _, true) | (_, true, true) => "host_model",
+                        (_, true, false) => "host_applications",
+                        (true, _, false) => "local_preferences",
                         _ => "local_preview",
                     });
                     reply
@@ -282,25 +323,43 @@ impl Backend {
                 .await
             }
             "ak820_preferences" => {
-                let request = parse!(crate::app::ak820_preferences_api::Request);
-                if !self.inner.control
-                    && matches!(
-                        request,
-                        crate::app::ak820_preferences_api::Request::Set { .. }
-                    )
-                {
+                use crate::app::ak820_preferences_api::Request as Preference;
+                let request = parse!(Preference);
+                if !self.inner.control && request.requires_control() {
                     return self.error(
                         "authorization_denied",
                         "Reopen with control access to change preferences",
                     );
                 }
-                self.work(move |e, s| {
-                    let detected = matches!(
-                        request,
-                        crate::app::ak820_preferences_api::Request::InputLanguage {}
-                    );
-                    let mut reply = match e.preferences.call(request, s.mock, s.control) {
+                let stage = request.interactive_stage();
+                let run = move |e: &mut Engine, s: &Shared| {
+                    let evidence = match &request {
+                        _ if s.mock => "host_model",
+                        Preference::InputLanguage {} => "host_input_language",
+                        Preference::UsbRule {} | Preference::InstallUsbRule { .. } => {
+                            "host_usb_rule"
+                        }
+                        Preference::GnomeFocus {} | Preference::InstallGnomeFocus { .. } => {
+                            "host_gnome_focus"
+                        }
+                        _ => "local_preferences",
+                    };
+                    let outcome = if stage.is_some() {
+                        e.preferences.call_interactive(
+                            request,
+                            s.mock,
+                            s.control,
+                            &s.cancel,
+                            &|| s.begin_preferences_commit(),
+                        )
+                    } else {
+                        e.preferences.call(request, s.mock, s.control)
+                    };
+                    let mut reply = match outcome {
                         Ok(data) => envelope(s, "ok", data, None),
+                        Err(error) if error == "Operation cancelled" => {
+                            envelope(s, "cancelled", Value::Null, Some(("CANCELLED", &error)))
+                        }
                         Err(error) => envelope(
                             s,
                             "failed",
@@ -308,12 +367,40 @@ impl Backend {
                             Some(("PREFERENCES_UNAVAILABLE", &error)),
                         ),
                     };
+                    reply["evidence"] = json!(evidence);
+                    reply
+                };
+                if let Some(stage) = stage {
+                    self.start_operation(stage, std::time::Duration::from_secs(1800), run)
+                } else {
+                    self.work(run).await
+                }
+            }
+            "ak820_annotations" => {
+                let request = parse!(crate::app::ak820_annotations_api::Request);
+                if !self.inner.expose_bindings || request.requires_control() && !self.inner.control
+                {
+                    return self.error("authorization_denied",
+                        "Desktop annotations require --mcp-expose-bindings and changes require control access");
+                }
+                self.work(move |e, s| {
+                    let mut reply =
+                        match e
+                            .annotations
+                            .call(request, s.mock, s.control, s.expose_bindings)
+                        {
+                            Ok(data) => envelope(s, "ok", data, None),
+                            Err(error) => envelope(
+                                s,
+                                "failed",
+                                Value::Null,
+                                Some(("INVALID_ANNOTATION", &error)),
+                            ),
+                        };
                     reply["evidence"] = json!(if s.mock {
                         "host_model"
-                    } else if detected {
-                        "host_input_language"
                     } else {
-                        "local_preferences"
+                        "local_annotations"
                     });
                     reply
                 })
@@ -549,6 +636,7 @@ impl Backend {
             let _scope = super::boundary::ReadScope::new(Arc::clone(&s.cancel), timeout);
             let result = task(e, s);
             let mut cache = s.cached.lock().unwrap();
+            cache.playback = None;
             cache.lease_held = e.hid.is_some();
             let cancel_requested = s.cancel.load(Ordering::Acquire);
             if let Some((_, v)) = cache.operations.iter_mut().find(|(id, _)| id == &op_worker) {
@@ -558,7 +646,7 @@ impl Backend {
                     _ => "completed",
                 };
                 *v = json!({
-                    "operation_id": op_worker, "state": state, "stage": "terminal",
+                    "operation_id": op_worker, "state": state, "stage": "terminal", "operation":stage,
                     "cancellable_now": false, "cancel_requested": cancel_requested,
                     "lease_held": e.hid.is_some(), "result": result,
                 });
@@ -584,7 +672,9 @@ impl Backend {
             op.clone(),
             json!({
                 "operation_id": op, "state": "running", "stage": stage,
-                "cancellable_now": true, "lease_held": held,
+                // USB approval belongs to the OS prompt. After admission the
+                // client cannot revoke the installer or undo its changes.
+                "cancellable_now": stage != "awaiting_usb_permission", "lease_held": held,
             }),
         ));
         drop(cache);
@@ -808,7 +898,7 @@ impl Engine {
             };
             self.image = image_json(&image);
             self.stopped = status.ensure_ready().is_err();
-            let full_read = full && !self.stopped && image.editor_compatible;
+            let full_read = full && !self.stopped && image.supports_editor();
             let interrupted = if full_read {
                 match hid.ak820_probe_interrupted_macros() {
                     Ok(value) => value,
@@ -874,7 +964,7 @@ impl Engine {
                 s.sequence.fetch_add(1, Ordering::Relaxed)
             );
             self.session = Some(session.clone());
-            let data = json!({"device_session_id":session,"session_generation":self.generation,"state":if self.stopped{"stopped"}else if !image.editor_compatible {"update_only"}else if interrupted {"interrupted_macros"}else if full {"ready"}else{"diagnostic"},"image":self.image,"storage":status,"settings_ready":self.snapshot.is_some(),"allowed_operations":self.read_sections()});
+            let data = json!({"device_session_id":session,"session_generation":self.generation,"state":if self.stopped{"stopped"}else if !image.supports_editor() {"update_only"}else if interrupted {"interrupted_macros"}else if full {"ready"}else{"diagnostic"},"image":self.image,"storage":status,"settings_ready":self.snapshot.is_some(),"allowed_operations":self.read_sections()});
             s.cached.lock().unwrap().session = Some(data.clone());
             return envelope(
                 s,
@@ -940,6 +1030,7 @@ impl Engine {
                 "combos",
                 "tap_dance",
                 "key_overrides",
+                "alt_repeat",
                 "macros",
             ]);
         }
@@ -971,9 +1062,13 @@ impl Engine {
             (dto::Section::Macros, true) => {
                 request.slot.is_some_and(|i| i < 16) && request.layer.is_none()
             }
-            (dto::Section::KeyOverrides | dto::Section::Combos | dto::Section::TapDance, true) => {
-                no_selector
-            }
+            (
+                dto::Section::AltRepeat
+                | dto::Section::KeyOverrides
+                | dto::Section::Combos
+                | dto::Section::TapDance,
+                true,
+            ) => no_selector,
             _ => false,
         };
         if !valid {
@@ -1008,6 +1103,7 @@ impl Engine {
             | dto::Section::Combos
             | dto::Section::TapDance
             | dto::Section::KeyOverrides
+            | dto::Section::AltRepeat
             | dto::Section::Macros => {
                 let name = match section {
                     dto::Section::Layout => "layout",
@@ -1016,6 +1112,7 @@ impl Engine {
                     dto::Section::Combos => "combos",
                     dto::Section::TapDance => "tap_dance",
                     dto::Section::KeyOverrides => "key_overrides",
+                    dto::Section::AltRepeat => "alt_repeat",
                     dto::Section::Macros => "macros",
                     _ => unreachable!(),
                 };
@@ -1063,7 +1160,10 @@ impl Engine {
                             "encoder_directions":layers[0]["encoders"].as_array().map(Vec::len)})
                     }
                     (
-                        dto::Section::Combos | dto::Section::TapDance | dto::Section::KeyOverrides,
+                        dto::Section::Combos
+                        | dto::Section::TapDance
+                        | dto::Section::KeyOverrides
+                        | dto::Section::AltRepeat,
                         false,
                     ) => {
                         json!({"redacted":true,"count":value["entries"].as_array().map(Vec::len)})
@@ -1130,9 +1230,9 @@ impl Engine {
 }
 fn image_json(source: &crate::ak820_update::Source) -> Value {
     json!({"status":"verified","release":source.tag,
-        "profile":source.editor_compatible.then_some("main"),
-        "modules":source.editor_compatible.then_some(crate::ak820_current::MODULES),
-        "packed_code_sha256":source.code,"update_only":!source.editor_compatible,
+        "profile":source.supports_editor().then_some("main"),
+        "modules":source.supports_editor().then_some(crate::ak820_current::MODULES),
+        "packed_code_sha256":source.code,"update_only":!source.supports_editor(),
         "provenance":"FD00 and complete packed CODE matched the published identity"})
 }
 
@@ -1185,6 +1285,112 @@ mod tests {
         })
     }
     #[test]
+    fn backup_cancel_and_publication_are_mutually_exclusive() {
+        for cancel_first in [true, false] {
+            let backend = Backend::with_access(true, true, false);
+            let shared = &backend.inner;
+            let op = json!({"stage":"backing_up","state":"running","cancellable_now":true});
+            assert!(maintenance::begin_backup_publication(shared).is_err());
+            shared
+                .cached
+                .lock()
+                .unwrap()
+                .operations
+                .push(("test".into(), op));
+            let cancel = || {
+                let mut cache = shared.cached.lock().unwrap();
+                let (_, status) = cache.operations.last_mut().unwrap();
+                maintenance::operation(shared, status, true);
+                status.clone()
+            };
+            if cancel_first {
+                let op = cancel();
+                assert_eq!(op["cancel_requested"], true);
+                assert_eq!(
+                    maintenance::begin_backup_publication(shared).unwrap_err().0,
+                    "CANCELLED"
+                );
+            } else {
+                maintenance::begin_backup_publication(shared).unwrap();
+                let op = cancel();
+                assert_eq!(op["cancellable_now"], false);
+                assert_ne!(op["cancel_requested"], true);
+                assert!(!shared.cancel.load(Ordering::Acquire));
+                assert!(maintenance::begin_backup_publication(shared).is_err());
+            }
+            backend.shutdown();
+        }
+    }
+
+    #[test]
+    fn settings_cancellation_and_file_commit_are_mutually_exclusive() {
+        for stage in [
+            "choosing_backup_folder",
+            "importing_preferences",
+            "exporting_preferences",
+        ] {
+            for cancel_first in [true, false] {
+                let backend = Backend::with_access(true, true, false);
+                let shared = &backend.inner;
+                shared.cached.lock().unwrap().operations.push((
+                    "test".into(),
+                    json!({"stage":stage,"state":"running","cancellable_now":true}),
+                ));
+                let cancel = || {
+                    let cache = shared.cached.lock().unwrap();
+                    let mut status = cache.operations.last().unwrap().1.clone();
+                    maintenance::operation(shared, &mut status, true);
+                    status
+                };
+                if cancel_first {
+                    assert_eq!(cancel()["cancel_requested"], true);
+                    assert_eq!(
+                        shared.begin_preferences_commit().unwrap_err(),
+                        "Operation cancelled"
+                    );
+                } else {
+                    shared.begin_preferences_commit().unwrap();
+                    let refused = cancel();
+                    assert_eq!(refused["cancellable_now"], false);
+                    assert_ne!(refused["cancel_requested"], true);
+                    assert!(!shared.cancel.load(Ordering::Acquire));
+                }
+                backend.shutdown();
+            }
+        }
+    }
+
+    #[test]
+    fn usb_permission_must_be_declined_in_the_os_prompt() {
+        let backend = Backend::with_access(true, true, false);
+        let (release, wait) = std::sync::mpsc::channel();
+        let accepted = backend.start_operation(
+            "awaiting_usb_permission",
+            std::time::Duration::from_secs(10),
+            move |_, s| {
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+                envelope(s, "ok", json!({}), None)
+            },
+        );
+        assert_eq!(accepted["status"], "accepted");
+        let mut status = backend
+            .inner
+            .cached
+            .lock()
+            .unwrap()
+            .operations
+            .last()
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(status["cancellable_now"], false);
+        maintenance::operation(&backend.inner, &mut status, true);
+        assert!(!backend.inner.cancel.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        backend.shutdown();
+    }
+
+    #[test]
     fn update_progress_reports_hold_samples_and_drops_them_on_cancel() {
         let s = fixture_shared();
         let mut op = json!({"stage":"updating","state":"running","cancellable_now":true});
@@ -1227,6 +1433,7 @@ mod tests {
             application: Default::default(),
             keyboard: Default::default(),
             preferences: Default::default(),
+            annotations: Default::default(),
             snapshot: None,
             update: None,
             lighting: Default::default(),
@@ -1243,7 +1450,7 @@ mod tests {
     }
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+    #[ignore = "requires an isolated AK820_BETA7_MODEL_ROM"]
     fn private_current_mcp_interrupted_macros() {
         use super::super::boundary;
         use std::os::unix::fs::PermissionsExt;
@@ -1343,13 +1550,13 @@ mod tests {
         assert!(crate::ak820_backup_files::read_backup_auto(&entry.path, None).is_err());
         let bytes = std::fs::read(entry.path.join("before-full-rom.bin")).unwrap();
         assert_eq!(bytes.len(), 65536);
-        assert_eq!(bytes[0xcef0], 1);
-        assert!(bytes[0xcf00..0xcf1c] == [b'y'; 28]);
+        assert_eq!(bytes[0xdef0], 1);
+        assert!(bytes[0xdf00..0xdf1c] == [b'y'; 28]);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+    #[ignore = "requires an isolated AK820_BETA7_MODEL_ROM"]
     fn private_current_mcp_maintenance_cycle() {
         use super::super::boundary;
         use std::os::unix::fs::PermissionsExt;
@@ -1389,6 +1596,23 @@ mod tests {
                 last[1]
             );
         }
+        let check_settings = |e: &Engine, expected: &crate::ak820_storage::KeyboardSettings| {
+            let settings = e.snapshot.as_ref().unwrap().section("settings").unwrap();
+            let rows = settings["qsid"].as_array().unwrap();
+            assert_eq!(rows.len(), 30);
+            for &key in crate::ak820_storage::SETTING_IDS {
+                let namespace = crate::ak820_storage::namespace(key);
+                let (_, id) = crate::ak820_storage::selector(key).unwrap();
+                let row = rows
+                    .iter()
+                    .find(|r| r["namespace"] == namespace && r["id"] == id)
+                    .unwrap();
+                assert_eq!(row["value"], expected.get(key).unwrap(), "field {key}");
+            }
+        };
+        let personal = crate::hid::hid_ak820::factory_tests::personal_settings();
+        let factory = crate::ak820_storage::KeyboardSettings::factory().unwrap();
+        check_settings(&e, &personal);
         let request = |action: &str| json!({"device_session_id":"session","session_generation":12,"action":action});
         let reset = |action: &str| {
             let r: maintenance::Request<maintenance::Reset> =
@@ -1423,7 +1647,13 @@ mod tests {
             assert!(!e.stopped && e.snapshot.is_some() && e.hid.is_some());
             response
         };
+        s.cached.lock().unwrap().operations.push((
+            "capture".into(),
+            json!({"stage":"backing_up","state":"running","cancellable_now":true}),
+        ));
         let created = run(&mut e, backup("create"));
+        let (_, status) = s.cached.lock().unwrap().operations.pop().unwrap();
+        assert_eq!(status["cancellable_now"], false);
         let id = &created["data"]["backup_id"];
         assert_eq!(id.as_str().unwrap().len(), 64);
         assert_eq!(created["verification"]["nvm_readback"], "verified");
@@ -1458,11 +1688,26 @@ mod tests {
         let changed = run(&mut e, reset("start"));
         assert_eq!(changed["data"]["factory_reset"], true);
         assert_eq!(changed["verification"]["nvm_readback"], "verified");
+        check_settings(&e, &factory);
         assert_eq!(
             changed["data"]["safety_backup_id"].as_str().unwrap().len(),
             64
         );
-        assert_eq!(run(&mut e, reset("start"))["data"]["changed"], false);
+        let sent = log.requests().len();
+        let reapplied = run(&mut e, reset("start"));
+        assert_eq!(reapplied["data"]["factory_reset"], true);
+        assert_eq!(reapplied["verification"]["nvm_readback"], "verified");
+        check_settings(&e, &factory);
+        let packets = log.requests();
+        assert_eq!(packets[sent..].iter().filter(|p| p[0] == 6).count(), 1);
+        assert_eq!(
+            packets[sent..]
+                .iter()
+                .filter(|p| p[..2] == [0xfe, 6])
+                .count(),
+            1
+        );
+        assert!(!packets[sent..].iter().any(|p| p[0] == 16));
         let before_compare = log.requests().len();
         let delta = run(&mut e, compare());
         assert_eq!(delta["data"]["different"], true);
@@ -1483,7 +1728,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            2
+            3
         );
         let mut restore = request("start");
         restore["backup_id"] = id.clone();
@@ -1492,12 +1737,13 @@ mod tests {
         assert_eq!(result["data"]["changed"], true);
         assert_eq!(result["data"]["factory_reset"], false);
         assert_eq!(result["verification"]["nvm_readback"], "verified");
+        check_settings(&e, &personal);
         assert_eq!(
             run(&mut e, backup("list"))["data"]["backups"]
                 .as_array()
                 .unwrap()
                 .len(),
-            3
+            4
         );
         let selected = |action: &str, confirm: Option<bool>| {
             let mut input = request(action);
@@ -1529,22 +1775,24 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            2
+            3
         );
         assert_eq!(log.requests().len(), count);
         assert!(!config.join("backups").exists());
         let requests = log.requests();
-        assert_eq!(requests.iter().filter(|p| p[0] == 6).count(), 1);
-        assert_eq!(requests.iter().filter(|p| p[..2] == [0xfe, 6]).count(), 2);
+        assert_eq!(requests.iter().filter(|p| p[0] == 6).count(), 2);
+        assert_eq!(requests.iter().filter(|p| p[..2] == [0xfe, 6]).count(), 3);
+        crate::hid::hid_ak820::factory_tests::assert_restored_fields(&requests);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "requires an isolated AK820_BETA6_MODEL_ROM"]
+    #[ignore = "requires an isolated AK820_BETA7_MODEL_ROM"]
     fn private_current_mcp_typed_settings() {
         use super::super::boundary;
         let mut s = fixture_shared();
         Arc::get_mut(&mut s).unwrap().control = true;
+        Arc::get_mut(&mut s).unwrap().expose_bindings = true;
         let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
         let mut e = fixture_engine(TestIo {
             candidates: vec![],
@@ -1589,15 +1837,24 @@ mod tests {
             json!({"kind":"encoder","layer":2,"direction":"counterclockwise","binding":9}),
             json!({"kind":"encoder","layer":2,"direction":"clockwise","binding":7}),
             json!({"kind":"macros","slots":macros}),
-            json!({"kind":"combo","index":2,"keys":[4,5,0,0],"output":6}),
-            json!({"kind":"tap_dance","index":5,"outputs":[4,5,6,7],"term":250}),
+            json!({"kind":"combo","index":7,"keys":[4,5,6,7],"output":0x5221}),
+            json!({"kind":"tap_dance","index":7,"outputs":[4,0xa8,0x7c73,0x5221],"term":250}),
             json!({"kind":"key_override","index":6,"trigger":4,"replacement":7,"layers":63,
                    "trigger_mods":1,"negative_mod_mask":0,"suppressed_mods":0,"options":7}),
             json!({"kind":"qsid","id":2,"value":10000}),
-            json!({"kind":"qsid","id":22,"value":1}),
-            json!({"kind":"qsid","id":23,"value":600}),
+            json!({"kind":"qsid","id":21,"value":513}),
+            json!({"kind":"qsid","namespace":"vial","id":22,"value":0}),
+            json!({"kind":"qsid","namespace":"vial","id":23,"value":0}),
+            json!({"kind":"qsid","namespace":"ak820","id":22,"value":1}),
+            json!({"kind":"qsid","namespace":"ak820","id":24,"value":8}),
+            json!({"kind":"qsid","namespace":"ak820","id":25,"value":1}),
+            json!({"kind":"qsid","namespace":"vial","id":24,"value":0}),
+            json!({"kind":"qsid","namespace":"vial","id":25,"value":401}),
+            json!({"kind":"alt_repeat","index":7,"keycode":4,"alt_keycode":5,"allowed_mods":3,"options":10}),
+            json!({"kind":"qsid","namespace":"ak820","id":23,"value":600}),
             save,
         ];
+        let count = edits.len();
         for (index, edit) in edits.into_iter().enumerate() {
             let reply = apply(&mut e, edit);
             assert!(
@@ -1605,17 +1862,159 @@ mod tests {
                 "edit {index} failed with {}",
                 reply["error"]["code"]
             );
-            assert_eq!(reply["verification"]["nvm_readback"], "verified");
+            assert_eq!(
+                reply["verification"]["nvm_readback"], "verified",
+                "edit {index}"
+            );
             assert!(reply["data"].get("macros").is_none());
+        }
+        // The inverse of the saved effect comes from NVM even though the
+        // live preview differed. Replay all typed rows including both
+        // directions and the overlapping Vial and AK820 selectors.
+        let mut rev = count;
+        assert_eq!(
+            run(&mut e, json!({"action":"history"}))["data"]["undo_depth"],
+            count
+        );
+        assert_eq!(
+            run(&mut e, json!({"action":"undo","revision":0}))["error"]["code"],
+            "HISTORY_STALE"
+        );
+        for action in ["undo", "redo"] {
+            for i in 0..count {
+                let reply = run(&mut e, json!({"action":action,"revision":rev}));
+                assert_eq!(
+                    reply["status"], "ok",
+                    "{action} {i} failed with {}",
+                    reply["error"]["code"]
+                );
+                assert_eq!(reply["verification"]["nvm_readback"], "verified");
+                rev += 1;
+                assert_eq!(reply["data"]["history"]["revision"], rev);
+                assert!(reply["data"].get("macros").is_none());
+            }
+            if action == "undo" {
+                let saved = e.snapshot.as_ref().unwrap();
+                assert_eq!(saved.section("rgb").unwrap()["effect"], 31);
+                assert_eq!(saved.section("macros").unwrap()["lengths"][0], 42);
+                assert_eq!(
+                    saved.section("layout").unwrap()["layers"][0]["keys"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|k| k["row"] == 0 && k["column"] == 0)
+                        .unwrap()["binding"],
+                    4
+                );
+            }
         }
         let lock = run(&mut e, json!({"action":"lock"}));
         assert_eq!(lock["data"]["unlocked"], false);
         let requests = log.requests();
-        assert_eq!(requests.iter().filter(|p| p[0] == 9).count(), 1);
+        assert_eq!(requests.iter().filter(|p| p[0] == 9).count(), 3);
+        let locked = run(&mut e, json!({"action":"undo","revision":rev}));
+        assert_eq!(locked["error"]["code"], "DEVICE_LOCKED");
+        assert_eq!(locked["verification"]["setters_sent"], 0);
+        assert_eq!(
+            run(&mut e, json!({"action":"history"}))["data"]["revision"],
+            rev
+        );
         assert_eq!(requests.iter().filter(|p| p[..2] == [0xfe, 6]).count(), 1);
         assert!(requests.iter().any(|p| p[..3] == [0xfd, 11, 22]));
         assert!(requests.iter().any(|p| p[..3] == [0xfd, 11, 23]));
-        assert!(requests.iter().all(|p| p[..2] != [0xfe, 11] || p[2] < 22));
+        for id in [21, 22, 23] {
+            assert!(requests.iter().any(|p| p[..3] == [0xfe, 11, id]));
+        }
+        assert!(requests.iter().any(|p| p[..4] == [0xfe, 13, 8, 7]));
+        // Vial and board settings share numeric IDs but have different values.
+        for (prefix, id, value) in [
+            (0xfe, 22, 0),
+            (0xfe, 23, 0),
+            (0xfd, 22, 1),
+            (0xfd, 23, 600u16),
+            (0xfd, 24, 8),
+            (0xfd, 25, 1),
+            (0xfe, 24, 0),
+            (0xfe, 25, 401),
+        ] {
+            let [lo, hi] = value.to_le_bytes();
+            assert!(requests
+                .iter()
+                .any(|p| p[..6] == [prefix, 11, id, 0, lo, hi]));
+        }
+    }
+
+    #[test]
+    fn history_preserves_authorization_bounds_branching_and_stale_device_values() {
+        let mut s = fixture_shared();
+        let scoped = Arc::get_mut(&mut s).unwrap();
+        scoped.mock = true;
+        scoped.control = true;
+        let mut e = fixture_engine(TestIo {
+            candidates: vec![],
+            open: Box::new(|_| panic!("no HID")),
+        });
+        e.generation = 1;
+        e.session = Some("test".into());
+        e.snapshot = Some(crate::app::ak820_snapshot::synthetic(false).unwrap());
+        let run = |e: &mut Engine, command: Value| {
+            let request = serde_json::from_value(
+                json!({"device_session_id":"test","session_generation":1,"command":command}),
+            )
+            .unwrap();
+            e.keyboard_request(&s, request)
+        };
+        let term = |v: u16| json!({"kind":"qsid","id":2,"value":v});
+        let history = |e: &mut Engine| run(e, json!({"action":"history"}))["data"].clone();
+        assert_eq!(run(&mut e, json!({"action":"unlock"}))["status"], "ok");
+        for i in 1..=66u16 {
+            let output = run(&mut e, json!({"action":"apply","edit":term(i)}));
+            assert_eq!(output["data"]["history"]["revision"], i);
+        }
+        assert_eq!(history(&mut e)["undo_depth"], 64);
+        assert_eq!(
+            run(&mut e, json!({"action":"undo","revision":65}))["error"]["code"],
+            "HISTORY_STALE"
+        );
+        assert_eq!(
+            run(&mut e, json!({"action":"undo","revision":66}))["status"],
+            "ok"
+        );
+        assert_eq!(history(&mut e)["redo_depth"], 1);
+        assert_eq!(
+            run(&mut e, json!({"action":"apply","edit":term(20000)}))["error"]["code"],
+            "INVALID_EDIT"
+        );
+        assert_eq!(history(&mut e)["redo_depth"], 1);
+        assert_eq!(
+            run(&mut e, json!({"action":"apply","edit":term(90)}))["status"],
+            "ok"
+        );
+        assert_eq!(history(&mut e)["redo_depth"], 0);
+        // An independent change must never be overwritten by an inverse.
+        let external: crate::ak820_edit::Edit = serde_json::from_value(term(93)).unwrap();
+        external.simulate(e.snapshot.as_mut().unwrap()).unwrap();
+        assert_eq!(
+            run(&mut e, json!({"action":"undo","revision":68}))["error"]["code"],
+            "HISTORY_STALE"
+        );
+        assert!(external
+            .value_in(e.snapshot.as_ref().unwrap())
+            .is_some_and(|v| v == external));
+        assert_eq!(history(&mut e)["undo_depth"], 0);
+        let _ = run(&mut e, json!({"action":"apply","edit":term(54)}));
+        assert_eq!(history(&mut e)["undo_depth"], 1);
+        let macros = json!({"kind":"macros","slots":vec![json!([]);16]});
+        let output = run(&mut e, json!({"action":"apply","edit":macros}));
+        assert_eq!(output["data"]["undoable"], false);
+        assert_eq!(history(&mut e)["undo_depth"], 0);
+        assert_eq!(history(&mut e)["redo_depth"], 0);
+        assert!(e.snapshot.as_ref().unwrap().macro_slots().is_none());
+        e.stop_session(&s);
+        assert_eq!(
+            run(&mut e, json!({"action":"history"}))["error"]["code"],
+            "SESSION_STOPPED"
+        );
     }
 
     #[test]
@@ -1631,7 +2030,7 @@ mod tests {
                 .unwrap();
         let offer = Arc::new(ak820_update::test_bundled(&source));
         let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         hid.test_set_update_source(source.clone());
         log.bind_device(device.clone());
         e.hid = Some(hid);
@@ -1656,15 +2055,26 @@ mod tests {
         };
         let answer = maintenance::publish_update(&mut e.update, &source, Ok(Arc::clone(&offer)));
         assert_eq!(answer["release"], "v0.6.0-beta.5");
-        assert_eq!(answer["target"], "v0.6.0-beta.6");
+        assert_eq!(answer["target"], "v0.6.0-beta.7");
         assert_eq!(answer["offer_id"], offer.id());
         assert_eq!(
             answer["release_notes_url"],
-            "https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6"
+            "https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7"
         );
         assert_eq!(answer["reset_settings"], true);
         assert_eq!(answer["message_ru"], offer.effect.message(true));
         assert_eq!(answer["settings_reason"], "no_backward_compatibility");
+        assert_eq!(answer["target_editor_supported"], true);
+        assert_eq!(answer["target_update_source_supported"], true);
+        for declared in [true, false] {
+            let future = crate::ak820_update::test_successor_with_protocol(true, declared);
+            let current = crate::ak820_update::Source::current();
+            let checked = maintenance::publish_update(&mut None, &current, Ok(future));
+            assert_eq!(checked["available"], true);
+            assert_eq!(checked["reset_settings"], false);
+            assert_eq!(checked["target_editor_supported"], false);
+            assert_eq!(checked["target_update_source_supported"], declared);
+        }
         assert_eq!(answer["physical_confirmation"]["seconds"], 3);
         assert_eq!(
             e.maintenance(&s, start(12, &offer.id(), true))["error"]["code"],
@@ -1711,7 +2121,7 @@ mod tests {
     }
 
     #[test]
-    fn beta6_mcp_cancelled_hold_finishes_locked_and_faults_stop_at_the_first_packet() {
+    fn beta7_mcp_cancelled_hold_finishes_locked_and_faults_stop_at_the_first_packet() {
         use crate::mcp::boundary::{ControlTrace, ReadScope};
         for case in [
             "start",
@@ -1736,7 +2146,7 @@ mod tests {
                 candidates: vec![],
                 open: Box::new(|_| panic!("unexpected open")),
             });
-            let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+            let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
             let stop = s.cancel.clone();
             let mut locked = 0;
             let mut open = false;
@@ -1769,7 +2179,10 @@ mod tests {
                         if case == "deadline_start" {
                             crate::mcp::boundary::expire_request_for_test();
                         }
-                        if matches!(case, "start" | "lock_fault" | "unconfirmed" | "deadline_close") {
+                        if matches!(
+                            case,
+                            "start" | "lock_fault" | "unconfirmed" | "deadline_close"
+                        ) {
                             stop.store(true, Ordering::Release);
                         }
                         reply = *p;
@@ -1806,7 +2219,9 @@ mod tests {
             let result = e.keyboard_request(&s, request);
             let ops = log.requests().iter().map(|p| p[1]).collect::<Vec<_>>();
             let expected: &[u8] = match case {
-                "start" | "unconfirmed" | "deadline_start" | "deadline_close" => &[1, 8, 5, 6, 8, 5],
+                "start" | "unconfirmed" | "deadline_start" | "deadline_close" => {
+                    &[1, 8, 5, 6, 8, 5]
+                }
                 "poll" | "late" | "deadline_poll" => &[1, 8, 5, 6, 7, 8, 5],
                 "deadline_check" => &[1, 8, 5, 6, 7, 5, 8, 5],
                 "lock_fault" => &[1, 8, 5, 6, 8],
@@ -1825,7 +2240,10 @@ mod tests {
                     assert_eq!(result["status"], "cancelled", "{case}");
                 }
                 // The trace counts FE07 as a control packet, including the last poll.
-                assert_eq!(result["verification"]["setters_sent"], if ops.contains(&7) { 4 } else { 3 });
+                assert_eq!(
+                    result["verification"]["setters_sent"],
+                    if ops.contains(&7) { 4 } else { 3 }
+                );
                 let state = e.snapshot.as_ref().unwrap().section("settings").unwrap();
                 assert_eq!(state["vial_lock"]["unlocked"], false);
                 assert_eq!(state["vial_lock"]["in_progress"], false);
@@ -1844,9 +2262,9 @@ mod tests {
     }
 
     #[test]
-    fn beta6_stdio_eof_ends_a_pending_hold_on_the_worker_before_join() {
+    fn beta7_stdio_eof_ends_a_pending_hold_on_the_worker_before_join() {
         let backend = Backend::with_access(false, true, false);
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta6);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
         let (signal, started) = std::sync::mpsc::sync_channel(1);
         log.respond_by(move |p| {
             let mut r = [0; 32];

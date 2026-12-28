@@ -13,7 +13,7 @@ import tempfile
 
 from capture_ak820_settings import MODEL, ROOT, verify_inputs
 
-TRACE = ROOT / "tests/fixtures/ak820-beta6-session.json"
+TRACE = ROOT / "tests/fixtures/ak820-beta7-session.json"
 ENDPOINT = 0x10C0
 
 # Milliseconds from the start of the lock test, debounced row 0 and expected
@@ -45,22 +45,22 @@ def permitted(p, lighting):
     if kind == 0xFD:
         if op == 0:
             addr = int.from_bytes(bytes(p[2:4]), "big")
-            return 0xC700 <= addr < addr + p[4] <= 0xEF00 and p[4] <= 27 and not any(p[5:])
-        return op == 10 and sub in (22, 23) and not any(p[3:])
+            return 0xD700 <= addr < addr + p[4] <= 0xEF00 and p[4] <= 27 and not any(p[5:])
+        return op == 10 and sub in (22, 23, 24, 25) and not any(p[3:])
     if kind == 0xFE:
-        return op in (0, 1, 2, 3, 5, 9, 10) or (op == 13 and sub in (0, 1, 3, 5))
+        return op in (0, 1, 2, 3, 5, 9, 10) or (op == 13 and sub in (0, 1, 3, 5, 7))
     return kind in (1, 12, 13, 14, 17, 18) or (kind == 8 and 0x40 <= op <= 0x44)
 
 
 def synthetic_storage(fw, build, model, pack):
     schema = model["configuration"]["nvm_schema"]
-    raw, _ = pack.nvm_for_target(
-        pack.empty_nvm(), pack.BUILD_ID, target_build_id=schema, code=fw.code,
+    raw, _ = pack.initial_nvm_for_target(
+        pack.empty_nvm(), target_build_id=schema, code=fw.code,
         map_bytes=(build / "ajazz_ak820_vial.map").read_bytes(),
     )
     nvm = bytearray(raw)
-    if (pack.NVM_START != 0xC700 or len(nvm) != 0x2800 or
-            nvm[0x6A8:0x6C0] != bytes(model["settings_defaults"])):
+    if (pack.NVM_START != 0xD700 or len(nvm) != 0x1800 or
+            nvm[0x780:0x7B4] != bytes(model["settings_defaults"])):
         raise ValueError("Unexpected storage schema or defaults")
     nvm[24:32] = bytes([5, 0, 255, 80, 96, 255, 0, 0])
     for i, layer in enumerate(model["default_layers"]):
@@ -73,12 +73,12 @@ def synthetic_storage(fw, build, model, pack):
     return nvm
 
 
-def check(fw, memory, nvm, fixture, name):
+def check(fw, memory, nvm, fixture, name, capture=False):
     commands = fw.initialize()
-    commands += [memory("rom", 0xC700 + i, nvm[i:i + 48]) for i in range(0, len(nvm), 48)]
+    commands += [memory("rom", 0xD700 + i, nvm[i:i + 48]) for i in range(0, len(nvm), 48)]
     for symbol in ("_ak820_flash_erase", "_ak820_flash_program", "_ak820_flash_program_page"):
         commands.append(f"break {fw.address(symbol):#x}")
-    for symbol in ("_eeprom_driver_init", "_via_init", "_vial_init", "_rgb_matrix_init"):
+    for symbol in ("_eeprom_driver_init", "_ak820_oneshot_init", "_via_init", "_vial_init", "_rgb_matrix_init"):
         commands += fw.call(symbol)
     commands.append(memory("sfr", 0xA8, [0]))
     connection = fixture["connection"]
@@ -142,6 +142,14 @@ def check(fw, memory, nvm, fixture, name):
     for label, address, expected in observations:
         start = offsets[label]
         raw = fw.extract(log[start:start + 480 + len(expected) * 25], label, address, len(expected))
+        if capture and label.startswith("reply-"):
+            index = int(label[6:])
+            # Connection and lock responses must be identical across the two
+            # independent target resets. Keep the first pass for comparison.
+            if name == "built_in" or len(connection) <= index < len(connection) + len(fixture[name]):
+                pairs[index][1] = list(bytes(raw).rstrip(b"\0"))
+                continue
+            expected = packet(pairs[index][1])
         if raw != expected:
             raise ValueError(f"{name} mismatch at {label}")
     print(f"{name}: {len(connection)} connection, {len(fixture[name])} lighting, "
@@ -153,12 +161,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("source", "build", "s51"):
         parser.add_argument("--" + argument, required=True, type=Path)
+    parser.add_argument("--output", type=Path, help="Record a fresh set of CPU replies to the checked requests")
     args = parser.parse_args()
     model = json.loads(MODEL.read_bytes())
     fixture = json.loads(TRACE.read_bytes())
+    if args.output:
+        fixture["ihx_sha256"] = model["identity"]["ihx_sha256"]
     if (fixture["ihx_sha256"] != model["identity"]["ihx_sha256"] or
             len(fixture["lock"]) != len(LOCK_STEPS) or
-            [len(fixture[key]) for key in ("connection", "built_in", "direct")] != [967, 127, 124]):
+            [len(fixture[key]) for key in ("connection", "built_in", "direct")] != [692, 127, 124]):
         raise ValueError("Unexpected session identity or size")
     build = args.build.resolve(strict=True)
     verify_inputs(build, model)
@@ -171,8 +182,12 @@ def main():
         fw = linked.emitted.Firmware(build, args.s51.resolve(strict=True), Path(work))
         nvm = synthetic_storage(fw, build, model, pack_ak820)
         for name in ("built_in", "direct"):
-            check(fw, linked.emitted.memory, nvm, fixture, name)
+            check(fw, linked.emitted.memory, nvm, fixture, name, bool(args.output))
     verify_inputs(build, model)
+    if args.output:
+        with args.output.open("x", encoding="utf-8") as output:
+            output.write(json.dumps(fixture, separators=(",", ":"), sort_keys=True)
+                         .replace("]],[[", "]],\n[[" ) + "\n")
 
 
 if __name__ == "__main__":

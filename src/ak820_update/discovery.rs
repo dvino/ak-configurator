@@ -146,7 +146,10 @@ impl Offer {
         &self.release.image.tag
     }
     pub fn target_editable(&self) -> bool {
-        self.release.image.editor_compatible
+        self.release.image.same_build(&Source::current())
+    }
+    pub fn target_update_source_supported(&self) -> bool {
+        self.release.protocol_declared() || self.target_editable()
     }
     pub fn id(&self) -> String {
         // Connectivity is presentation state. Restoring the network must not
@@ -196,7 +199,7 @@ impl Offer {
         } else {
             Inputs::read(
                 self,
-                include_bytes!("../../assets/ak820/beta6-firmware-bundle.zip"),
+                include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip"),
             )
         }
     }
@@ -238,7 +241,7 @@ pub(super) fn bundled(source: &Source, offline: bool) -> Result<Offer, Issue> {
         offline,
         release,
         bundle: File {
-            size: include_bytes!("../../assets/ak820/beta6-firmware-bundle.zip").len() as u64,
+            size: include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip").len() as u64,
             sha256: catalog::BASE_BUNDLE.into(),
         },
         remote: None,
@@ -315,6 +318,7 @@ pub(crate) fn check(source: &Source, cancel: &AtomicBool) -> Result<Arc<Offer>, 
 pub(super) struct Receipt {
     image: Source,
     pin: String,
+    update_source_supported: bool,
 }
 
 static INSTALLED: Mutex<Option<Receipt>> = Mutex::new(None);
@@ -324,6 +328,7 @@ impl Receipt {
         Some(Self {
             image: offer.release.image.clone(),
             pin: offer.remote.as_ref()?.pin().ok()?,
+            update_source_supported: offer.target_update_source_supported(),
         })
     }
 
@@ -341,6 +346,11 @@ impl Receipt {
         }
         history.check_code(code)?;
         history.check(&self.image.tag, &self.pin)?;
+        // Full readback proves which bytes were installed. It does not
+        // establish the semantics of this build's physical hold or handoff.
+        if !self.update_source_supported {
+            return Err(Issue::NewApp);
+        }
         Ok(Some(self.image.clone()))
     }
 }

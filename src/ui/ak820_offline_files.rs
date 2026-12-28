@@ -53,6 +53,8 @@ impl EntropyApp {
             tap_dance_descriptions: self.keycode_picker.tap_dance_descriptions.clone(),
             key_override_names: self.key_override_names.clone(),
             key_override_descriptions: self.key_override_descriptions.clone(),
+            alt_repeat_names: self.alt_repeat_names.clone(),
+            alt_repeat_descriptions: self.alt_repeat_descriptions.clone(),
             extensions: Some(self.local_editor_snapshot()?),
         })
     }
@@ -98,6 +100,8 @@ impl EntropyApp {
         self.keycode_picker.tap_dance_descriptions = project.tap_dance_descriptions;
         self.key_override_names = project.key_override_names;
         self.key_override_descriptions = project.key_override_descriptions;
+        self.alt_repeat_names = project.alt_repeat_names;
+        self.alt_repeat_descriptions = project.alt_repeat_descriptions;
         self.load_local_editors();
         self.keycode_picker.reset_offline_profile_context();
         self.undo_stack.clear();

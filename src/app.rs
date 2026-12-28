@@ -6,6 +6,13 @@ mod ak820_backup_inspection;
 pub(crate) mod ak820_profile;
 #[path = "ui/ak820_help.rs"]
 mod ak820_help_ui;
+#[path = "ui/ak820_key_tester.rs"]
+mod ak820_key_tester;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use ak820_key_tester::run_key_tester;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ui/ak820_report.rs"]
+mod ak820_report_ui;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ui/ak820_install.rs"]
 mod ak820_install;
@@ -73,6 +80,9 @@ pub(crate) mod action_admission;
 #[path = "app_init.rs"]
 mod app_init;
 #[cfg(feature = "mcp")]
+#[path = "ui/ak820_annotations_api.rs"]
+pub(crate) mod ak820_annotations_api;
+#[cfg(feature = "mcp")]
 #[path = "ui/ak820_preferences_api.rs"]
 pub(crate) mod ak820_preferences_api;
 #[cfg(feature = "mcp")]
@@ -133,6 +143,9 @@ mod entlayout;
 mod headless_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use ak820_os_indicator::{background_helper_enabled, run_background_helper, HelperExit};
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ui/ak820_portable_preferences.rs"]
+mod ak820_portable_preferences;
 #[path = "entsettings.rs"]
 mod entsettings;
 
@@ -179,6 +192,9 @@ pub(crate) use ak820_connection::snapshot as ak820_snapshot;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ui/ak820_status.rs"]
 mod ak820_status;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ui/ak820_dynamic_write.rs"]
+mod ak820_dynamic_write;
 #[path = "ui/combo_settings.rs"]
 mod combo_settings_ui;
 #[path = "ui/device_connect_apply.rs"]
@@ -285,6 +301,19 @@ mod qube_display_contract;
 mod mouse_keys_settings_ui;
 #[path = "ui/onboarding_tour.rs"]
 mod onboarding_tour;
+#[cfg(feature = "mcp")]
+pub(crate) use onboarding_tour::ak820_tour_steps;
+
+impl EntropyApp {
+    fn uses_ak820_interface(&self) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+            && (self.ak820_demo
+                || self.keycode_picker.ak820_profile
+                || self.selected_device
+                    .and_then(|i| self.device_manager.devices().get(i))
+                    .is_none_or(|dev| dev.is_ak820()))
+    }
+}
 #[path = "ui/feature_editor_guide.rs"]
 mod feature_editor_guide;
 use feature_editor_guide::FeatureEditorGuideStep;

@@ -45,12 +45,13 @@ pub(crate) fn exercise_update_connection(rom: &[u8], expected: &crate::ak820_upd
         let at = requests.iter().position(|p| p[..2] == [0xfd, 1]).unwrap();
         assert!(requests[..at].iter().all(|p| p[..2] == [0xfd, 0]));
         let measured: usize = requests[..at].iter().map(|p| usize::from(p[4])).sum();
-        assert_eq!(measured, 64 + 0x9f00);
+        let code_end = crate::ak820_storage::nvm_start(expected.schema()).unwrap();
+        assert_eq!(measured, 64 + code_end - crate::ak820_image_pack::APP_START);
         assert!(hid.ak820_update_source().as_ref() == Some(expected));
         assert!(hid.ak820_update_control());
-        assert_eq!(hid.ak820_image().is_some(), expected.editor_compatible);
+        assert_eq!(hid.ak820_image().is_some(), expected.supports_editor());
         assert!(!hid.ak820_editing_ready() && !hid.ak820_saved_writes_allowed());
-        if !expected.editor_compatible {
+        if !expected.supports_editor() {
             assert!(hid.ak820_enable_settings().is_err());
             assert!(hid.unlock_start().is_err());
             assert!(!hid.ak820_os_indicator_available());
@@ -59,13 +60,13 @@ pub(crate) fn exercise_update_connection(rom: &[u8], expected: &crate::ak820_upd
     }
 }
 
-// Explicitly run with AK820_BETA6_PERMANENT_PATH pointing to the privately
-// reconstructed 51136-byte beta.6 permanent payload. Never commit it.
+// Explicitly run with AK820_BETA7_PERMANENT_PATH pointing to the privately
+// reconstructed 51136-byte beta.7 permanent payload. Never commit it.
 #[test]
-#[ignore = "requires private beta.6 permanent payload in AK820_BETA6_PERMANENT_PATH"]
-fn diagnostic_bootstrap_exact_beta6_private_payload() {
-    let path = std::env::var_os("AK820_BETA6_PERMANENT_PATH")
-        .expect("AK820_BETA6_PERMANENT_PATH is required for the ignored private-input test");
+#[ignore = "requires private beta.7 permanent payload in AK820_BETA7_PERMANENT_PATH"]
+fn diagnostic_bootstrap_exact_beta7_private_payload() {
+    let path = std::env::var_os("AK820_BETA7_PERMANENT_PATH")
+        .expect("AK820_BETA7_PERMANENT_PATH is required for the ignored private-input test");
     let payload = std::fs::read(path).expect("cannot read private permanent payload");
     assert_eq!(payload.len(), 0xc7c0);
     for mutation in ["none", "code", "mode", "schema", "digest"] {
@@ -80,7 +81,7 @@ fn diagnostic_bootstrap_exact_beta6_private_payload() {
         }
         let candidate = crate::ak820_image_pack::identify_catalog_payload(&rom[0x2800..0xefc0]);
         if mutation == "none" {
-            assert_eq!(candidate.unwrap(), ImageContract::Beta6);
+            assert_eq!(candidate.unwrap(), ImageContract::Beta7);
         } else {
             assert!(
                 candidate.is_err(),
@@ -111,10 +112,10 @@ fn diagnostic_bootstrap_exact_beta6_private_payload() {
             );
             let code_bytes: usize = requests[..at]
                 .iter()
-                .filter(|p| u16::from_be_bytes([p[2], p[3]]) < 0xc700)
+                .filter(|p| u16::from_be_bytes([p[2], p[3]]) < 0xd700)
                 .map(|p| usize::from(p[4]))
                 .sum();
-            assert_eq!(code_bytes, 0x9f00);
+            assert_eq!(code_bytes, 0xaf00);
         }
     }
 }
@@ -171,7 +172,7 @@ fn diagnostic_status_requires_reviewed_image_and_latches_transport_failure() {
     let (unknown, record) = HidDevice::test_ak820_device(false);
     assert!(unknown.ak820_diagnostic_status().is_err());
     assert!(record.requests().is_empty());
-    let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta6);
+    let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta7);
     recorder.respond_by(|_| Some(Err("synthetic timeout".into())));
     assert!(hid.ak820_diagnostic_status().is_err());
     assert_eq!(recorder.requests().len(), 1);
@@ -192,7 +193,7 @@ fn diagnostic_status_refuses_preidentified_beta4_without_io() {
 #[test]
 fn diagnostic_status_reports_faults_without_getters_or_retry() {
     for offset in [4, 6, 7, 10, 18] {
-        let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta6);
+        let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta7);
         recorder.respond_by(move |_| {
             let mut reply = [0; 32];
             reply[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]);
@@ -219,7 +220,7 @@ fn atomic_palette_device_cancellable(
     fail_chunk: Option<u8>,
     cancel_on_read: Option<(std::sync::Arc<AtomicBool>, usize)>,
 ) -> (HidDevice, super::super::TestHidRecorder) {
-    let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta6);
+    let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta7);
     let mut fake = crate::ak820_rgb::direct::tests::Fake::default();
     fake.fail_chunk = fail_chunk;
     let mut mode = [initial_mode, 0, 42, 80, 200, 100];
@@ -880,7 +881,7 @@ fn macro_device(
                 uploaded.extend_from_slice(&p[4..4 + p[3] as usize]);
                 r = *p;
             }
-            (0xFD, 0) if p[2..5] == [0xCE, 0xF0, 3] => {
+            (0xFD, 0) if p[2..5] == [0xDE, 0xF0, 3] => {
                 r[..5].copy_from_slice(&p[..5]);
                 r[6..8].copy_from_slice(&(uploaded.len() as u16).to_le_bytes());
             }
@@ -959,7 +960,7 @@ fn multi_chunk_macro_upload_publishes_only_complete_logical_stream() {
     let (hid, log) = macro_device(true, None, false);
     let logical = stream(&[b'a'; 60]);
     let mut padded = logical.clone();
-    padded.resize(8192, 0);
+    padded.resize(4096, 0);
     hid.set_macro_buffer(&padded).unwrap();
     let writes = setters(&log);
     assert_eq!(writes.len(), 3);
@@ -1006,7 +1007,7 @@ fn rgb_save_checks_scripted_persistent_bytes_and_latches_mismatch() {
                 (0xFD, 1) => r[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]),
                 (9, _) => r = *p,
                 (8, 0x41) => r[..8].copy_from_slice(&[8, 0x41, 2, 0, 42, 80, 200, 100]),
-                (0xFD, 0) if p[2..5] == [0xC7, 0x18, 8] => {
+                (0xFD, 0) if p[2..5] == [0xD7, 0x18, 8] => {
                     r[..5].copy_from_slice(&p[..5]);
                     r[5..13].copy_from_slice(&[
                         5,
@@ -1027,7 +1028,7 @@ fn rgb_save_checks_scripted_persistent_bytes_and_latches_mismatch() {
         assert!(log
             .requests()
             .iter()
-            .any(|p| p[..5] == [0xFD, 0, 0xC7, 0x18, 8]));
+            .any(|p| p[..5] == [0xFD, 0, 0xD7, 0x18, 8]));
         assert_eq!(hid.ak820_failure().is_some(), bad_saved_value);
         if bad_saved_value {
             let before = log.requests().len();
@@ -1235,7 +1236,7 @@ fn full_verification_rejects_zero_code_trial_and_unknown_manifest_hash() {
         let mut manifest = [0u8; 64];
         manifest[..8].copy_from_slice(b"AKV1PKG\0");
         manifest[8] = 1;
-        manifest[12..16].copy_from_slice(&0x082003u32.to_le_bytes());
+        manifest[12..16].copy_from_slice(&0x082004u32.to_le_bytes());
         for (i, pair) in crate::ak820_current::PACKED_CODE_SHA256
             .unwrap()
             .as_bytes()
@@ -1267,7 +1268,7 @@ fn full_verification_rejects_zero_code_trial_and_unknown_manifest_hash() {
                     if address >= 0xEF80 && address + count <= 0xEFC0 {
                         r[5..5 + count]
                             .copy_from_slice(&manifest[address - 0xEF80..address - 0xEF80 + count]);
-                    } else if !(address >= 0x2800 && address + count <= 0xC700) {
+                    } else if !(address >= 0x2800 && address + count <= 0xD700) {
                         return Some(Err("read outside synthetic verification fixture".into()));
                     }
                 }
@@ -1290,14 +1291,14 @@ fn full_verification_rejects_zero_code_trial_and_unknown_manifest_hash() {
             .iter()
             .filter(|p| {
                 p[..2] == [0xFD, 0]
-                    && (0x2800..0xC700).contains(&(u16::from_be_bytes([p[2], p[3]]) as usize))
+                    && (0x2800..0xD700).contains(&(u16::from_be_bytes([p[2], p[3]]) as usize))
             })
             .collect();
         if case == 0 {
             assert!(error.contains("CODE differs"), "{error}");
             assert_eq!(
                 code_reads.iter().map(|p| p[4] as usize).sum::<usize>(),
-                40704
+                44800
             );
         } else {
             assert!(

@@ -16,6 +16,19 @@ impl ReadScope {
         Self(READ.with(|limit| limit.replace(Some((cancel, Instant::now() + timeout)))))
     }
 }
+/// Only the owning playback loop calls this after accepting a renewal
+/// against the live session, operation, revision and expiry. Never revive
+/// a cancelled or timed-out operation.
+pub(super) fn extend_playback(deadline: Instant) -> anyhow::Result<()> {
+    check()?;
+    READ.with(|scope| {
+        if let Some((_, limit)) = scope.borrow_mut().as_mut() {
+            *limit = (*limit).max(deadline);
+        }
+    });
+    Ok(())
+}
+
 impl Drop for ReadScope {
     fn drop(&mut self) {
         READ.with(|limit| limit.replace(self.0.take()));

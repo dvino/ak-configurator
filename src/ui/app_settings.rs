@@ -33,10 +33,15 @@ enum AppSettingsRow {
     #[cfg(target_os = "linux")]
     LinuxDeviceAccess,
     Diagnostics,
+    #[cfg(not(target_arch = "wasm32"))]
+    SupportReport,
 }
 
 /// One presentation inventory for both viewport allocation and visible rows.
-fn app_settings_rows(show_update_notifications: bool, show_app_updates: bool) -> Vec<AppSettingsRow> {
+fn app_settings_rows(
+    show_update_notifications: bool,
+    show_app_updates: bool,
+) -> Vec<AppSettingsRow> {
     use AppSettingsRow::*;
     let mut rows = vec![
         Group("app_sections.interface"),
@@ -77,6 +82,8 @@ fn app_settings_rows(show_update_notifications: bool, show_app_updates: bool) ->
         #[cfg(target_os = "linux")]
         LinuxDeviceAccess,
         Diagnostics,
+        #[cfg(not(target_arch = "wasm32"))]
+        SupportReport,
     ]);
     rows
 }
@@ -452,7 +459,11 @@ impl EntropyApp {
                             )
                             .on_hover_text(crate::i18n::tr_catalog(
                                 lang,
-                                "ui.import_app_settings_tooltip",
+                                if self.uses_ak820_interface() {
+                                    "ui.import_app_settings_tooltip"
+                                } else {
+                                    "ui.legacy_import_settings_tooltip"
+                                },
                             ))
                             .clicked()
                             {
@@ -466,7 +477,11 @@ impl EntropyApp {
                             )
                             .on_hover_text(crate::i18n::tr_catalog(
                                 lang,
-                                "ui.export_app_settings_tooltip",
+                                if self.uses_ak820_interface() {
+                                    "ui.export_app_settings_tooltip"
+                                } else {
+                                    "ui.legacy_export_settings_tooltip"
+                                },
                             ))
                             .clicked()
                             {
@@ -556,9 +571,14 @@ impl EntropyApp {
                                             metrics.size(168.0, 28.0),
                                             Sense::click(),
                                         );
-                                        option_resp.widget_info(|| egui::WidgetInfo::selected(
-                                            egui::Role::Button, ui.is_enabled(), selected, language.native_name()
-                                        ));
+                                        option_resp.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::Role::Button,
+                                                ui.is_enabled(),
+                                                selected,
+                                                language.native_name(),
+                                            )
+                                        });
                                         if option_resp.hovered() {
                                             ui.ctx()
                                                 .set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -903,8 +923,43 @@ impl EntropyApp {
                         },
                     );
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                SupportReport => {
+                    let ru = lang == crate::i18n::Language::Russian;
+                    crate::ui_style::settings_list_row_with_tooltip(
+                        ui,
+                        content_width,
+                        row_height,
+                        if ru {
+                            "Технический отчёт"
+                        } else {
+                            "Technical report"
+                        },
+                        true,
+                        tooltip(if ru {
+                            "Просмотр и сохранение отчёта без личных данных"
+                        } else {
+                            "Review and save a report without personal data"
+                        }),
+                        metrics.settings_control_width(),
+                        |ui| {
+                            if crate::ui_style::modern_button(
+                                ui,
+                                if ru { "Открыть…" } else { "Open…" },
+                                metrics.size(168.0, 32.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                super::ak820_report_ui::open(ui.ctx(), None);
+                            }
+                        },
+                    );
+                }
                 Diagnostics => {
-                    let mut diagnostics_enabled = self.app_settings.diagnostics_enabled;
+                    let was_enabled = crate::diagnostics::is_enabled();
+                    let mut diagnostics_enabled = was_enabled;
+                    let failed = crate::diagnostics::failed();
                     let diagnostics_log_path = crate::diagnostics::active_log_path_display();
                     let diagnostics_tooltip = crate::i18n::tr_catalog_format(
                         lang,
@@ -915,7 +970,14 @@ impl EntropyApp {
                         ui,
                         content_width,
                         row_height,
-                        crate::i18n::tr_catalog(lang, "ui.diagnostics_mode_label"),
+                        crate::i18n::tr_catalog(
+                            lang,
+                            if failed {
+                                "ui.diagnostics_failed_status"
+                            } else {
+                                "ui.diagnostics_mode_label"
+                            },
+                        ),
                         true,
                         (!suppress_tooltips).then_some(diagnostics_tooltip.as_str()),
                         switch_width,
@@ -928,14 +990,17 @@ impl EntropyApp {
                             );
                         },
                     );
-                    if diagnostics_enabled != self.app_settings.diagnostics_enabled {
-                        self.app_settings.diagnostics_enabled = diagnostics_enabled;
-                        crate::diagnostics::set_enabled(diagnostics_enabled);
-                        self.status_msg = if diagnostics_enabled {
-                            crate::i18n::tr_catalog(lang, "ui.diagnostics_enabled_status").into()
+                    if diagnostics_enabled != was_enabled {
+                        let success = crate::diagnostics::set_enabled(diagnostics_enabled);
+                        self.app_settings.diagnostics_enabled = crate::diagnostics::is_enabled();
+                        let status = if !success {
+                            "ui.diagnostics_failed_status"
+                        } else if self.app_settings.diagnostics_enabled {
+                            "ui.diagnostics_enabled_status"
                         } else {
-                            crate::i18n::tr_catalog(lang, "ui.diagnostics_disabled_status").into()
+                            "ui.diagnostics_disabled_status"
                         };
+                        self.status_msg = crate::i18n::tr_catalog(lang, status).into();
                         save_app_settings(&self.app_settings);
                     }
                 }
@@ -1270,7 +1335,7 @@ impl UsbSetupIssue {
 }
 
 #[cfg(target_os = "linux")]
-fn install_usb_rule() -> Result<(), UsbSetupIssue> {
+pub(super) fn install_usb_rule() -> Result<(), UsbSetupIssue> {
     let path = crate::linux_setup::setup_script_path("linux/udev/install-vial-rules.sh")
         .ok_or(UsbSetupIssue::Bundle)?;
     if std::fs::read(&path).ok().as_deref()
@@ -1280,6 +1345,7 @@ fn install_usb_rule() -> Result<(), UsbSetupIssue> {
     }
     let output = std::process::Command::new("sh")
         .arg(&path)
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|_| UsbSetupIssue::Command)?;
     UsbSetupIssue::from_exit(output.status.code(), linux_vial_udev_rules_installed())
@@ -1548,7 +1614,9 @@ mod ak820_settings_inventory_tests {
     #[test]
     fn language_helper_has_one_home_outside_the_general_preferences_list() {
         let rows = app_settings_rows(false, false);
-        assert!(!rows.iter().any(|row| matches!(row, AppSettingsRow::Group("app_sections.input_language"))));
+        assert!(!rows
+            .iter()
+            .any(|row| matches!(row, AppSettingsRow::Group("app_sections.input_language"))));
         assert!(!rows.iter().any(|row| matches!(
             row,
             AppSettingsRow::AppUpdateNotification | AppSettingsRow::FirmwareUpdateNotification

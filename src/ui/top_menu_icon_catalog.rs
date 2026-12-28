@@ -82,6 +82,7 @@ pub(super) enum TopMenuIcon {
     Combo,
     AutoShift,
     KeyOverrides,
+    AltRepeat,
     Rgb,
     LayerLeds,
     Display,
@@ -92,6 +93,7 @@ pub(super) enum TopMenuIcon {
     Bluetooth,
     LiveFeatures,
     TapHold,
+    MouseKeys,
     Magic,
     MatrixTester,
     Lock,
@@ -104,7 +106,7 @@ pub(super) enum TopMenuIcon {
 
 impl TopMenuIcon {
     #[cfg(test)]
-    pub(super) const ALL: [TopMenuIcon; 37] = [
+    pub(super) const ALL: [TopMenuIcon; 39] = [
         TopMenuIcon::Device,
         TopMenuIcon::KeyLegendOrder,
         TopMenuIcon::LayerOperations,
@@ -124,6 +126,7 @@ impl TopMenuIcon {
         TopMenuIcon::Combo,
         TopMenuIcon::AutoShift,
         TopMenuIcon::KeyOverrides,
+        TopMenuIcon::AltRepeat,
         TopMenuIcon::Rgb,
         TopMenuIcon::LayerLeds,
         TopMenuIcon::Display,
@@ -134,6 +137,7 @@ impl TopMenuIcon {
         TopMenuIcon::Bluetooth,
         TopMenuIcon::LiveFeatures,
         TopMenuIcon::TapHold,
+        TopMenuIcon::MouseKeys,
         TopMenuIcon::Magic,
         TopMenuIcon::MatrixTester,
         TopMenuIcon::Lock,
@@ -171,6 +175,7 @@ impl TopMenuIcon {
             TopMenuIcon::Combo => ("🔗", KeyBehavior),
             TopMenuIcon::AutoShift => ("⇧", KeyBehavior),
             TopMenuIcon::KeyOverrides => ("⇄", KeyBehavior),
+            TopMenuIcon::AltRepeat => ("🔁", KeyBehavior),
             TopMenuIcon::Rgb => ("💡", Lighting),
             TopMenuIcon::LayerLeds => ("🚦", Lighting),
             TopMenuIcon::Display => ("🖥", Lighting),
@@ -180,6 +185,7 @@ impl TopMenuIcon {
             TopMenuIcon::Modules => ("🧩", Input),
             TopMenuIcon::Bluetooth => ("📡", Input),
             TopMenuIcon::LiveFeatures => ("⚡", Input),
+            TopMenuIcon::MouseKeys => ("🖲", Input),
             TopMenuIcon::TapHold => ("⏱", KeyBehavior),
             TopMenuIcon::Magic => ("🪄", KeyBehavior),
             TopMenuIcon::MatrixTester => ("▦", Service),
@@ -219,7 +225,7 @@ mod tests {
         TopMenuIcon::LayoutIndicator,
         TopMenuIcon::AboutDevice,
     ];
-    const ADVANCED_MENU_ICONS: [TopMenuIcon; 8] = [
+    const ADVANCED_MENU_ICONS: [TopMenuIcon; 9] = [
         TopMenuIcon::ApplicationLayouts,
         TopMenuIcon::TextExpander,
         TopMenuIcon::TypingTrainer,
@@ -228,8 +234,9 @@ mod tests {
         TopMenuIcon::Combo,
         TopMenuIcon::AutoShift,
         TopMenuIcon::KeyOverrides,
+        TopMenuIcon::AltRepeat,
     ];
-    const CONFIG_MENU_ICONS: [TopMenuIcon; 17] = [
+    const CONFIG_MENU_ICONS: [TopMenuIcon; 18] = [
         TopMenuIcon::Rgb,
         TopMenuIcon::LayerLeds,
         TopMenuIcon::Display,
@@ -240,6 +247,7 @@ mod tests {
         TopMenuIcon::Bluetooth,
         TopMenuIcon::LiveFeatures,
         TopMenuIcon::TapHold,
+        TopMenuIcon::MouseKeys,
         TopMenuIcon::Magic,
         TopMenuIcon::MatrixTester,
         TopMenuIcon::Lock,

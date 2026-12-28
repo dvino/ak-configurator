@@ -4,7 +4,7 @@ use super::{envelope, Engine, Shared};
 use crate::ak820::ImageContract;
 use crate::ak820_os_indicator::{Scheduler as IndicatorSchedule, Settings as IndicatorSettings};
 use crate::ak820_rgb::direct::Snapshot as Palette;
-use crate::ak820_rgb_audio::{Capture, Options};
+use crate::ak820_rgb_audio::{Capture, Colors, Display, Options};
 use crate::ak820_rgb_scheduler::{Frame, FRAME_INTERVAL_MS, SUSPEND_GAP_MS};
 use crate::ak820_rgb_source::Input;
 use crate::hid::{Ak820RgbRestoreResult, Ak820RgbStream, Ak820RgbStreamResult};
@@ -16,8 +16,12 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "history.rs"]
+mod history;
+
 #[derive(Default)]
 pub(super) struct State {
+    history: history::History,
     pub(super) device: Option<crate::device::Device>,
     pub(super) stream: Option<Ak820RgbStream>,
     simulated_palette: Option<Palette>,
@@ -50,6 +54,14 @@ enum Command {
     Apply {
         edit: crate::ak820_edit::Edit,
     },
+    /// Only revision and stack depths are returned, never saved values.
+    History {},
+    Undo {
+        revision: u64,
+    },
+    Redo {
+        revision: u64,
+    },
     ReadPalette {},
     LoadPalette {
         preset: String,
@@ -65,6 +77,21 @@ enum Command {
         duration_ms: u64,
         #[serde(default)]
         follow_layout: bool,
+    },
+    /// Update the visualizer without stopping audio capture or the test source.
+    UpdateMusic {
+        operation_id: String,
+        playback_revision: u64,
+        display: Display,
+        colors: Colors,
+        color: [u8; 3],
+    },
+    /// Keep a running play or follow_layout operation active for this many
+    /// milliseconds from now. The remaining time may never exceed one hour.
+    RenewPlayback {
+        operation_id: String,
+        playback_revision: u64,
+        duration_ms: u64,
     },
     RestoreEffect {},
 }
@@ -87,11 +114,150 @@ enum Source {
     },
 }
 
+const MAX_PLAYBACK_MS: u64 = 3_600_000;
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct Visuals {
+    display: Display,
+    colors: Colors,
+    color: [u8; 3],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Playback {
+    start: Instant,
+    duration: Duration,
+    revision: u64,
+    music: Option<Visuals>,
+}
+
+// Both the worker and the control path must make the expiry decision
+// while holding the same cache lock. Once expired a lease cannot be renewed.
+fn active_playback(slot: &mut Option<Playback>, now: Instant) -> Option<&mut Playback> {
+    if slot
+        .as_ref()
+        .is_some_and(|p| now.saturating_duration_since(p.start) >= p.duration)
+    {
+        *slot = None;
+    }
+    slot.as_mut()
+}
+
 impl Request {
+    /// Playback owns the only device worker. Only bounded visual controls and
+    /// lease renewal can be queued here, under the operation status lock.
+    pub(super) fn playback_control(&self, s: &Shared) -> Option<Value> {
+        let (id, revision) = match &self.command {
+            Command::UpdateMusic {
+                operation_id,
+                playback_revision,
+                ..
+            }
+            | Command::RenewPlayback {
+                operation_id,
+                playback_revision,
+                ..
+            } => (operation_id, *playback_revision),
+            _ => return None,
+        };
+        let mut cache = s.cached.lock().unwrap();
+        let error = |code: &str, message: &str| {
+            Some(envelope(s, "failed", Value::Null, Some((code, message))))
+        };
+        if !s.control {
+            return error(
+                "authorization_denied",
+                "Device control requires --mcp-access=control",
+            );
+        }
+        if !cache.session.as_ref().is_some_and(|session| {
+            session["device_session_id"] == self.device_session_id
+                && session["session_generation"] == self.session_generation
+                && session["state"] == "ready"
+        }) {
+            return error(
+                "SESSION_STALE",
+                "The session or generation is no longer current",
+            );
+        }
+        if s.cancel.load(Ordering::Acquire)
+            || !cache.operations.last().is_some_and(|(key, op)| {
+                key == id
+                    && op["state"] == "running"
+                    && matches!(op["stage"].as_str(), Some("playing" | "following_layout"))
+            })
+        {
+            return error(
+                "PLAYBACK_INACTIVE",
+                "Wait for the matching playback operation to be running",
+            );
+        }
+        let now = Instant::now();
+        let Some(active) = active_playback(&mut cache.playback, now) else {
+            return error("PLAYBACK_INACTIVE", "Playback is no longer active");
+        };
+        let elapsed = now.saturating_duration_since(active.start);
+        if active.revision != revision {
+            return error("PLAYBACK_STALE", "Read the current playback revision");
+        }
+        let Some(next) = revision.checked_add(1) else {
+            return error("REVISION_EXHAUSTED", "Start a new playback operation");
+        };
+        match self.command {
+            Command::UpdateMusic {
+                display,
+                colors,
+                color,
+                ..
+            } => {
+                if active.music.is_none() {
+                    return error(
+                        "INVALID_LIGHTING",
+                        "Only an active music source has visualizer controls",
+                    );
+                }
+                active.music = Some(Visuals {
+                    display,
+                    colors,
+                    color,
+                });
+            }
+            Command::RenewPlayback { duration_ms, .. } => {
+                if !(100..=MAX_PLAYBACK_MS).contains(&duration_ms) {
+                    return error(
+                        "INVALID_ARGUMENT",
+                        "Choose a remaining time from 100 to 3600000 milliseconds",
+                    );
+                }
+                let duration = elapsed + Duration::from_millis(duration_ms);
+                if duration <= active.duration {
+                    return error(
+                        "INVALID_ARGUMENT",
+                        "A renewal must extend the current playback time",
+                    );
+                }
+                active.duration = duration;
+            }
+            _ => unreachable!(),
+        }
+        active.revision = next;
+        let mut reply = envelope(
+            s,
+            "ok",
+            json!({"operation_id":id,"playback_revision":next,"queued":true,
+            "duration_ms":active.duration.as_millis(),"device_session_id":self.device_session_id,"session_generation":self.session_generation}),
+            None,
+        );
+        if !s.mock {
+            reply["evidence"] = json!("local_playback_control");
+        }
+        Some(reply)
+    }
+
     pub(super) fn read_only(&self) -> bool {
         matches!(
             self.command,
-            Command::UnlockStatus {} | Command::ReadPalette {}
+            Command::UnlockStatus {} | Command::ReadPalette {} | Command::History {}
         )
     }
     pub(super) fn stage(&self) -> &'static str {
@@ -99,17 +265,21 @@ impl Request {
             Command::Unlock {} => "awaiting_physical_hold",
             Command::Lock {} | Command::UnlockStatus {} => "checking_lock",
             Command::Indicator { .. } | Command::FollowLayout { .. } => "indicator",
-            Command::Apply { .. } => "checking_edit",
+            Command::Apply { .. }
+            | Command::History {}
+            | Command::Undo { .. }
+            | Command::Redo { .. } => "checking_edit",
             Command::ReadPalette {} => "reading_palette",
             Command::LoadPalette { .. } => "loading_palette",
             Command::ShowFrame { .. } | Command::Play { .. } | Command::LightsOff {} => "lighting",
+            Command::UpdateMusic { .. } | Command::RenewPlayback { .. } => "playback_control",
             Command::RestoreEffect {} => "restoring_effect",
         }
     }
     pub(super) fn timeout(&self) -> Duration {
         match self.command {
             Command::Play { duration_ms, .. } | Command::FollowLayout { duration_ms } => {
-                Duration::from_millis(duration_ms.min(3_600_000) + 10_000)
+                Duration::from_millis(duration_ms.min(MAX_PLAYBACK_MS) + 10_000)
             }
             Command::Unlock {} => Duration::from_secs(65),
             _ => Duration::from_secs(120),
@@ -215,7 +385,12 @@ impl Engine {
         }
         Ok(())
     }
+    pub(super) fn clear_edit_history(&mut self) {
+        self.keyboard.history.invalidate();
+    }
+
     pub(super) fn stop_session(&mut self, s: &Shared) {
+        self.clear_edit_history();
         self.stopped = true;
         self.update = None;
         self.keyboard.stream = None;
@@ -243,7 +418,7 @@ impl Engine {
         }
         if !s.mock
             && !self.hid.as_ref().is_some_and(|h| {
-                h.ak820_image() == Some(ImageContract::Beta6) && h.ak820_editing_ready()
+                h.ak820_image() == Some(ImageContract::Beta7) && h.ak820_editing_ready()
             })
         {
             self.stop_session(s);
@@ -255,7 +430,11 @@ impl Engine {
             );
         }
         let physical_hold = matches!(&request.command, Command::Unlock {});
-        let persistent = matches!(&request.command, Command::Apply { edit } if !edit.volatile());
+        let persistent = matches!(&request.command, Command::Apply { edit } if !edit.volatile())
+            || matches!(
+                &request.command,
+                Command::Undo { .. } | Command::Redo { .. }
+            );
         progress(s, stage, json!({}));
         let result = check(s).and_then(|_| self.run_keyboard(s, request.command));
         let sent = boundary::attempts();
@@ -306,6 +485,9 @@ impl Engine {
     fn run_keyboard(&mut self, s: &Shared, command: Command) -> Result<Value> {
         match command {
             Command::Apply { edit } => self.apply_edit(s, edit),
+            Command::History {} => Ok(self.keyboard.history.status()),
+            Command::Undo { revision } => self.replay_edit(s, revision, false),
+            Command::Redo { revision } => self.replay_edit(s, revision, true),
             Command::Lock {} | Command::Unlock {} | Command::UnlockStatus {} => {
                 self.lock_command(s, command)
             }
@@ -362,6 +544,10 @@ impl Engine {
                 follow_layout,
             } => self.play(s, Some((revision, source)), duration_ms, follow_layout),
             Command::FollowLayout { duration_ms } => self.play(s, None, duration_ms, true),
+            Command::UpdateMusic { .. } | Command::RenewPlayback { .. } => Err(deny(
+                "PLAYBACK_INACTIVE",
+                "Use an active playback operation",
+            )),
             Command::RestoreEffect {} => self.restore_effect(s),
         }
     }
@@ -395,8 +581,9 @@ impl Engine {
                             if s.cancel.load(Ordering::Acquire) || boundary::request_expired() {
                                 return Ok(false);
                             }
-                            let (open, waiting, _) =
-                                hid.get_unlock_status_with_progress().map_err(|_| failed())?;
+                            let (open, waiting, _) = hid
+                                .get_unlock_status_with_progress()
+                                .map_err(|_| failed())?;
                             if !open || waiting {
                                 return Err(failed());
                             }
@@ -410,17 +597,17 @@ impl Engine {
                             "CANCELLED",
                             "Physical hold cancelled. Keyboard locked.",
                         )),
-                        HoldExit::Expired => Some(deny(
-                            "TIMEOUT",
-                            "The hold window expired. Keyboard locked.",
-                        )),
+                        HoldExit::Expired => {
+                            Some(deny("TIMEOUT", "The hold window expired. Keyboard locked."))
+                        }
                     };
                     (outcome == HoldExit::Confirmed, false, locked_keys)
                 } else {
                     (false, false, locked_keys)
                 }
             } else {
-                hid.get_unlock_status_with_progress().map_err(|_| failed())?
+                hid.get_unlock_status_with_progress()
+                    .map_err(|_| failed())?
             }
         } else {
             if matches!(command, Command::Unlock {}) {
@@ -452,7 +639,7 @@ impl Engine {
 
     fn apply_edit(&mut self, s: &Shared, edit: crate::ak820_edit::Edit) -> Result<Value> {
         edit.validate()
-            .map_err(|_| deny("INVALID_EDIT", "Invalid action or value for beta.6"))?;
+            .map_err(|_| deny("INVALID_EDIT", "Invalid action or value for beta.7"))?;
         if edit.volatile() {
             if let Some(hid) = self.hid.as_ref() {
                 edit.execute(hid, &s.cancel).map_err(|_| failed())?;
@@ -466,31 +653,7 @@ impl Engine {
                 json!({"scope":if s.mock {"simulation"}else{"volatile"},"volatile":true,"readback":if s.mock {"model_only"}else{"verified"}}),
             );
         }
-        if s.mock {
-            if !self.keyboard.simulated_unlocked {
-                return Err(deny("DEVICE_LOCKED", "The synthetic keyboard is locked"));
-            }
-            edit.simulate(self.snapshot.as_mut().ok_or_else(failed)?)
-                .map_err(|_| deny("INVALID_EDIT", "Invalid synthetic edit"))?;
-            return Ok(json!({"scope":"simulation","readback":"model_only"}));
-        }
-        let hid = self.hid.as_ref().ok_or_else(failed)?;
-        if !hid.ak820_saved_writes_allowed() {
-            return Err(deny(
-                "POLICY_BLOCKED",
-                "This exact image does not admit saved changes",
-            ));
-        }
-        match edit.execute(hid, &s.cancel) {
-            Ok(()) => {}
-            Err(message) if message == "device_locked" => {
-                return Err(deny("DEVICE_LOCKED", "Request physical unlock first"))
-            }
-            Err(_) => return Err(failed()),
-        }
-        progress(s, "verifying_settings", json!({}));
-        self.refresh_settings(s).map_err(|_| failed())?;
-        Ok(json!({"scope":"saved","readback":"verified"}))
+        self.record_edit(s, edit)
     }
 
     pub(super) fn refresh_settings(&mut self, s: &Shared) -> std::result::Result<(), ()> {
@@ -616,7 +779,7 @@ impl Engine {
         duration_ms: u64,
         follow_layout: bool,
     ) -> Result<Value> {
-        if !(100..=3_600_000).contains(&duration_ms) {
+        if !(100..=MAX_PLAYBACK_MS).contains(&duration_ms) {
             return Err(deny(
                 "INVALID_ARGUMENT",
                 "Playback duration is 100..3600000 milliseconds",
@@ -695,13 +858,46 @@ impl Engine {
         } else {
             None
         };
-        let duration = Duration::from_millis(duration_ms);
+        let mut duration = Duration::from_millis(duration_ms);
         let start = Instant::now();
+        let music = match lighting.as_ref().map(|(_, i)| i) {
+            Some(Input::Music { options, .. } | Input::MusicDemo(options)) => Some(Visuals {
+                display: options.display,
+                colors: options.colors,
+                color: options.color,
+            }),
+            _ => None,
+        };
+        s.cached.lock().unwrap().playback = Some(Playback {
+            start,
+            duration,
+            revision: 0,
+            music,
+        });
         let mut last_time = start;
         let mut last_wall = SystemTime::now();
         let mut count = 0u64;
-        while start.elapsed() < duration {
+        loop {
             check(s)?;
+            let active = {
+                let mut cache = s.cached.lock().unwrap();
+                let Some(active) = active_playback(&mut cache.playback, Instant::now()) else {
+                    break;
+                };
+                *active
+            };
+            if active.duration > duration {
+                duration = active.duration;
+                boundary::extend_playback(start + duration + Duration::from_secs(10))
+                    .map_err(|_| failed())?;
+            }
+            if let (Some(visuals), Some(Input::Music { options, .. } | Input::MusicDemo(options))) =
+                (active.music, lighting.as_mut().map(|(_, i)| i))
+            {
+                options.display = visuals.display;
+                options.colors = visuals.colors;
+                options.color = visuals.color;
+            }
             let now = Instant::now();
             let wall = SystemTime::now();
             let limit = Duration::from_millis(SUSPEND_GAP_MS);
@@ -725,7 +921,7 @@ impl Engine {
                     return Err(deny("PLAYBACK_PAUSED", "Input language sample expired"));
                 }
                 if start.elapsed() >= duration {
-                    break;
+                    continue;
                 }
                 if let Some(mode) = mode {
                     if let Some(hid) = &self.hid {
@@ -746,7 +942,7 @@ impl Engine {
                         return Err(deny("PLAYBACK_PAUSED", "Lighting sample expired"));
                     }
                     if start.elapsed() >= duration {
-                        break;
+                        continue;
                     }
                     self.show(s, frame)?;
                     count += 1;
@@ -759,7 +955,8 @@ impl Engine {
                 } else {
                     "following_layout"
                 },
-                json!({"frames":count,"elapsed_ms":elapsed,"duration_ms":duration_ms}),
+                json!({"frames":count,"elapsed_ms":elapsed,"duration_ms":duration.as_millis(),
+                    "playback_revision":active.revision,"music":active.music}),
             );
             // No queued frames. A slow read consumes its own frame budget.
             let interval = if lighting.is_some() {
@@ -825,5 +1022,38 @@ impl Follower {
     fn sent(&mut self, elapsed: u64, mode: crate::ak820_os_indicator::Mode) {
         self.scheduler.completed(elapsed, mode, true);
         self.updates += 1;
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+    #[test]
+    fn renewal_at_the_expiry_boundary_is_linearized_with_closing_the_lease() {
+        let start = Instant::now();
+        let length = Duration::from_secs(1);
+        let playback = Playback {
+            start,
+            duration: length,
+            revision: 0,
+            music: None,
+        };
+        let deadline = start + length;
+        let mut slot = Some(playback);
+        let before = deadline - Duration::from_millis(1);
+        // An update accepted after the previous frame snapshot must be
+        // honored even when the frame ended at the old deadline.
+        let prior = *active_playback(&mut slot, before).unwrap();
+        active_playback(&mut slot, before).unwrap().duration += length;
+        assert_eq!(prior.duration, length);
+        assert_eq!(
+            active_playback(&mut slot, deadline).unwrap().duration,
+            2 * length
+        );
+        // Expiry wins the race in the other order. No later request can
+        // queue against the operation even before the terminal report.
+        slot = Some(playback);
+        assert!(active_playback(&mut slot, deadline).is_none());
+        assert!(active_playback(&mut slot, before).is_none());
     }
 }

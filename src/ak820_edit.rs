@@ -1,11 +1,12 @@
 //! Validated saved-setting requests for the exact candidate image.
 use crate::ak820::ImageContract;
+use crate::ak820_storage as storage;
 use crate::app::ak820_profile::KeycodeSource;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Edit {
     Key {
@@ -42,7 +43,16 @@ pub(crate) enum Edit {
         suppressed_mods: u8,
         options: u8,
     },
+    AltRepeat {
+        index: u8,
+        keycode: u16,
+        alt_keycode: u16,
+        allowed_mods: u8,
+        options: u8,
+    },
     Qsid {
+        /// Select vial or ak820 explicitly for the shared IDs 22 through 25.
+        namespace: Option<Namespace>,
         id: u16,
         value: u16,
     },
@@ -58,7 +68,36 @@ pub(crate) enum Edit {
         save: bool,
     },
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Namespace {
+    Vial,
+    Ak820,
+}
+
+pub(crate) fn resolve_setting(namespace: Option<Namespace>, id: u16) -> Result<u16, String> {
+    let prefix = match namespace {
+        Some(Namespace::Ak820) => 0xfd,
+        Some(Namespace::Vial) => 0xfe,
+        None if matches!(id, 22..=25) => return Err("setting_namespace_required".into()),
+        None => 0xfe,
+    };
+    storage::setting_key(prefix, id).ok_or_else(|| "invalid_qsid".into())
+}
+
+pub(crate) fn alt_entry(
+    keycode: u16,
+    alt_keycode: u16,
+    allowed_mods: u8,
+    options: u8,
+) -> Result<[u8; 6], String> {
+    let [a, b] = keycode.to_le_bytes();
+    let [c, d] = alt_keycode.to_le_bytes();
+    storage::alt_repeat(&[a, b, c, d, allowed_mods, options])
+        .map_err(|_| "invalid_alt_repeat".into())
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Direction {
     Counterclockwise,
@@ -72,7 +111,7 @@ impl Direction {
         }
     }
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
     content = "value",
@@ -88,7 +127,7 @@ pub(crate) enum MacroAction {
 }
 
 fn code(value: u16, source: KeycodeSource) -> Result<(), String> {
-    if ImageContract::Beta6.assignable(value, source) {
+    if ImageContract::Beta7.assignable(value, source) {
         Ok(())
     } else {
         Err("invalid_binding".into())
@@ -132,7 +171,7 @@ fn macro_slots(slots: &[Vec<MacroAction>]) -> Result<Vec<Vec<u8>>, String> {
                     }
                 }
             }
-            if out.len() > 8192 {
+            if out.len() > crate::ak820_storage::MACRO_BYTES {
                 return Err("invalid_macros".into());
             }
         }
@@ -140,7 +179,7 @@ fn macro_slots(slots: &[Vec<MacroAction>]) -> Result<Vec<Vec<u8>>, String> {
             return Err("invalid_macros".into());
         }
         total = total.checked_add(out.len()).ok_or("invalid_macros")?;
-        if total > 8192 {
+        if total > crate::ak820_storage::MACRO_BYTES {
             return Err("invalid_macros".into());
         }
         result.push(out);
@@ -183,7 +222,7 @@ impl Edit {
                 keys,
                 output,
             } => {
-                if *index < 8 && ImageContract::Beta6.valid_combo(*keys, *output) {
+                if *index < 8 && ImageContract::Beta7.valid_combo(*keys, *output) {
                     Ok(())
                 } else {
                     Err("invalid_combo".into())
@@ -201,7 +240,7 @@ impl Edit {
                     outputs: *outputs,
                     term: *term,
                 }
-                .encode()
+                .encode_current()
                 .map(|_| ())
                 .map_err(|_| "invalid_tap_dance".into())
             }
@@ -227,13 +266,33 @@ impl Edit {
                     suppressed: *suppressed_mods,
                     options: *options,
                 }
-                .encode()
+                .encode_current()
                 .map(|_| ())
                 .map_err(|_| "invalid_key_override".into())
             }
-            Self::Qsid { id, value } => crate::ak820_current::decode_settings(&[0; 24])
-                .and_then(|mut s| s.set(*id, *value))
-                .map_err(|_| "invalid_qsid".into()),
+            Self::AltRepeat {
+                index,
+                keycode,
+                alt_keycode,
+                allowed_mods,
+                options,
+            } => {
+                if *index >= 8 {
+                    return Err("invalid_alt_repeat".into());
+                }
+                alt_entry(*keycode, *alt_keycode, *allowed_mods, *options).map(|_| ())
+            }
+            Self::Qsid {
+                namespace,
+                id,
+                value,
+            } => {
+                let key = resolve_setting(*namespace, *id)?;
+                ImageContract::Beta7
+                    .setting_set(key, *value)
+                    .map(|_| ())
+                    .ok_or_else(|| "invalid_qsid".into())
+            }
             Self::Rgb {
                 effect, brightness, ..
             } => {
@@ -245,6 +304,16 @@ impl Edit {
             }
         }
     }
+    pub(crate) fn matches_value(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Macros { slots: left }, Self::Macros { slots: right }) => {
+                // Consecutive text actions can be decoded as one string.
+                matches!((macro_slots(left),macro_slots(right)),(Ok(a),Ok(b)) if a==b)
+            }
+            _ => self == other,
+        }
+    }
+
     pub(crate) fn volatile(&self) -> bool {
         matches!(self, Self::Rgb { save: false, .. })
     }
@@ -263,7 +332,7 @@ impl Edit {
             save: false,
         } = self
         {
-            if hid.ak820_image() != Some(ImageContract::Beta6) || !hid.ak820_editing_ready() {
+            if hid.ak820_image() != Some(ImageContract::Beta7) || !hid.ak820_editing_ready() {
                 return Err("volatile_write_unavailable".into());
             }
             return hid
@@ -278,7 +347,7 @@ impl Edit {
                 )
                 .map_err(|_| "volatile_write_failed".into());
         }
-        if hid.ak820_image() != Some(ImageContract::Beta6)
+        if hid.ak820_image() != Some(ImageContract::Beta7)
             || !hid.ak820_saved_writes_allowed()
             || !hid.ak820_editing_ready()
         {
@@ -339,9 +408,21 @@ impl Edit {
                     options: *options,
                 },
             ),
-            Self::Qsid { id, value } => {
-                let packet = ImageContract::Beta6
-                    .setting_set(*id, *value)
+            Self::AltRepeat {
+                index,
+                keycode,
+                alt_keycode,
+                allowed_mods,
+                options,
+            } => hid.set_alt_repeat_key(*index, *keycode, *alt_keycode, *allowed_mods, *options),
+            Self::Qsid {
+                namespace,
+                id,
+                value,
+            } => {
+                let key = resolve_setting(*namespace, *id)?;
+                let packet = ImageContract::Beta7
+                    .setting_set(key, *value)
                     .ok_or("invalid_qsid")?;
                 hid.usb_send(&packet).map(|_| ())
             }
@@ -364,6 +445,143 @@ impl Edit {
         };
         result.map_err(|_| "saved_write_failed".into())
     }
+    /// Reconstruct only the addressed value for session-local undo. A
+    /// volatile light preview is never a substitute for the saved RGB record.
+    pub(crate) fn value_in(&self, snapshot: &crate::app::ak820_snapshot::Snapshot) -> Option<Self> {
+        fn word(value: &serde_json::Value) -> Option<u16> {
+            value.as_u64()?.try_into().ok()
+        }
+        fn byte(value: &serde_json::Value) -> Option<u8> {
+            value.as_u64()?.try_into().ok()
+        }
+        let row = |section: &str, index: u8| {
+            let entries = snapshot.section(section)?;
+            let record = entries["entries"].get(usize::from(index))?;
+            (record["index"] == index).then(|| record.clone())
+        };
+        let value = match self {
+            Self::Key {
+                layer, row, column, ..
+            } => {
+                let layout = snapshot.section("layout")?;
+                let key = layout["layers"][usize::from(*layer)]["keys"]
+                    .as_array()?
+                    .iter()
+                    .find(|key| key["row"] == *row && key["column"] == *column)?;
+                Self::Key {
+                    layer: *layer,
+                    row: *row,
+                    column: *column,
+                    binding: word(&key["binding"])?,
+                }
+            }
+            Self::Encoder {
+                layer, direction, ..
+            } => {
+                let layout = snapshot.section("layout")?;
+                let label = if direction.wire() == 0 {
+                    "counterclockwise"
+                } else {
+                    "clockwise"
+                };
+                let record = layout["layers"][usize::from(*layer)]["encoders"]
+                    .as_array()?
+                    .iter()
+                    .find(|e| e["index"] == 0 && e["direction"] == label)?;
+                Self::Encoder {
+                    layer: *layer,
+                    direction: direction.clone(),
+                    binding: word(&record["binding"])?,
+                }
+            }
+            Self::Macros { .. } => {
+                use crate::keycode_picker::{decode_macro_actions, MacroAction as Action};
+                let data = snapshot.macro_slots()?;
+                let mut slots = Vec::with_capacity(data.len());
+                for raw in data {
+                    let mut actions = Vec::new();
+                    for action in decode_macro_actions(raw) {
+                        actions.push(match action {
+                            Action::Tap(v) => MacroAction::Tap(v),
+                            Action::Down(v) => MacroAction::Down(v),
+                            Action::Up(v) => MacroAction::Up(v),
+                            Action::Delay(v) => MacroAction::Delay(v),
+                            Action::Text(v) => MacroAction::Text(v),
+                            Action::Raw(_) => return None,
+                        });
+                    }
+                    slots.push(actions);
+                }
+                // Refuse to turn an unrepresentable or noncanonical macro into
+                // a different sequence when undoing a later edit.
+                if macro_slots(&slots).ok()? != data {
+                    return None;
+                }
+                Self::Macros { slots }
+            }
+            Self::Combo { index, .. } => {
+                let r = row("combos", *index)?;
+                Self::Combo {
+                    index: *index,
+                    keys: serde_json::from_value(r["keys"].clone()).ok()?,
+                    output: word(&r["output"])?,
+                }
+            }
+            Self::TapDance { index, .. } => {
+                let r = row("tap_dance", *index)?;
+                Self::TapDance {
+                    index: *index,
+                    outputs: [
+                        word(&r["on_tap"])?,
+                        word(&r["on_hold"])?,
+                        word(&r["on_double_tap"])?,
+                        word(&r["on_tap_hold"])?,
+                    ],
+                    term: word(&r["tapping_term"])?,
+                }
+            }
+            Self::KeyOverride { index, .. } => {
+                let r = row("key_overrides", *index)?;
+                Self::KeyOverride {
+                    index: *index,
+                    trigger: word(&r["trigger"])?,
+                    replacement: word(&r["replacement"])?,
+                    layers: word(&r["layers"])?,
+                    trigger_mods: byte(&r["trigger_mods"])?,
+                    negative_mod_mask: byte(&r["negative_mod_mask"])?,
+                    suppressed_mods: byte(&r["suppressed_mods"])?,
+                    options: byte(&r["options"])?,
+                }
+            }
+            Self::AltRepeat { index, .. } => {
+                let r = row("alt_repeat", *index)?;
+                Self::AltRepeat {
+                    index: *index,
+                    keycode: word(&r["keycode"])?,
+                    alt_keycode: word(&r["alt_keycode"])?,
+                    allowed_mods: byte(&r["allowed_mods"])?,
+                    options: byte(&r["options"])?,
+                }
+            }
+            Self::Qsid { namespace, id, .. } => {
+                let settings = snapshot.section("settings")?;
+                let name = storage::namespace(resolve_setting(*namespace, *id).ok()?);
+                let r = settings["qsid"]
+                    .as_array()?
+                    .iter()
+                    .find(|r| r["namespace"] == name && r["id"] == *id)?;
+                Self::Qsid {
+                    namespace: *namespace,
+                    id: *id,
+                    value: word(&r["value"])?,
+                }
+            }
+            Self::Rgb { .. } => return None,
+        };
+        value.validate().ok()?;
+        Some(value)
+    }
+
     pub(crate) fn simulate(
         &self,
         snapshot: &mut crate::app::ak820_snapshot::Snapshot,
@@ -443,14 +661,28 @@ impl Edit {
             } => {
                 *entry(snapshot, "key_overrides", *index)? = json!({"index":index,"trigger":trigger,"replacement":replacement,"layers":layers,"trigger_mods":trigger_mods,"negative_mod_mask":negative_mod_mask,"suppressed_mods":suppressed_mods,"options":options});
             }
-            Self::Qsid { id, value } => {
+            Self::AltRepeat {
+                index,
+                keycode,
+                alt_keycode,
+                allowed_mods,
+                options,
+            } => {
+                *entry(snapshot, "alt_repeat", *index)? = json!({"index":index,"keycode":keycode,"alt_keycode":alt_keycode,"allowed_mods":allowed_mods,"options":options});
+            }
+            Self::Qsid {
+                namespace,
+                id,
+                value,
+            } => {
+                let key = resolve_setting(*namespace, *id)?;
                 let rows = snapshot
                     .section_mut("settings")
                     .and_then(|s| s["qsid"].as_array_mut())
                     .ok_or_else(invalid)?;
                 let row = rows
                     .iter_mut()
-                    .find(|r| r["id"] == json!(id))
+                    .find(|r| r["id"] == json!(id) && r["namespace"] == storage::namespace(key))
                     .ok_or_else(invalid)?;
                 row["value"] = json!(value);
             }
@@ -502,8 +734,15 @@ mod tests {
             json!({"kind":"encoder","layer":0,"direction":"clockwise","binding":0x7c03}),
             json!({"kind":"combo","index":8,"keys":[4,5,0,0],"output":6}),
             json!({"kind":"tap_dance","index":0,"outputs":[4,0,0,0],"term":32768}),
-            json!({"kind":"key_override","index":0,"trigger":4,"replacement":5,"layers":64,"trigger_mods":0,"negative_mod_mask":0,"suppressed_mods":0,"options":1}),
-            json!({"kind":"qsid","id":23,"value":1001}),
+            json!({"kind":"key_override","index":0,"trigger":4,"replacement":5,"layers":64,"trigger_mods":0,"negative_mod_mask":0,"suppressed_mods":0,"options":64}),
+            json!({"kind":"qsid","id":23,"value":1}),
+            json!({"kind":"qsid","id":22,"value":1}),
+            json!({"kind":"qsid","namespace":"ak820","id":23,"value":1001}),
+            json!({"kind":"qsid","namespace":"ak820","id":1,"value":1}),
+            json!({"kind":"qsid","namespace":"vial","id":23,"value":300}),
+            json!({"kind":"qsid","namespace":"vial","id":0xfd16,"value":1}),
+            json!({"kind":"alt_repeat","index":8,"keycode":4,"alt_keycode":5,"allowed_mods":0,"options":8}),
+            json!({"kind":"alt_repeat","index":0,"keycode":4,"alt_keycode":0x7c00,"allowed_mods":0,"options":8}),
             json!({"kind":"rgb","effect":1,"speed":0,"hue":0,"saturation":0,"brightness":161}),
             json!({"kind":"macros","slots":[]}),
             json!({"kind":"key","layer":0,"row":255,"column":255,"binding":4}),
@@ -526,7 +765,7 @@ mod tests {
             4
         );
         let (hid, recorder) =
-            crate::hid::HidDevice::test_preverified_ak820_image(ImageContract::Beta6);
+            crate::hid::HidDevice::test_preverified_ak820_image(ImageContract::Beta7);
         assert!(change
             .execute(&hid, &std::sync::atomic::AtomicBool::new(false))
             .is_err());
