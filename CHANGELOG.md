@@ -3,6 +3,10 @@
 AK Configurator changes are recorded here. The inherited Entropy release history
 is retained below. [Изменения на русском языке](docs/ru/CHANGELOG.md).
 
+## 0.1.0-beta.3
+
+- On Windows, an unrelated Vial HID device with unavailable identity strings no longer prevents discovery of an AK820. Other discovery failures can still interrupt the scan.
+
 ## 0.1.0-beta.2 · 28 December 2026
 
 - The editor supports the single wired AK820 beta.7 build. It exposes 30 settings, including the saved base layer, and eight Alternate Repeat rules. Built-in lighting has a separate **Save to keyboard** action.

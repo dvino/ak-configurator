@@ -136,6 +136,15 @@ fn windows_usb_ancestry(ids: impl IntoIterator<Item = String>) -> bool {
     false
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn candidate_identity<T>(vid: u16, pid: u16, read: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
+    if crate::ak820::is_candidate(vid, pid) {
+        read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(all(target_os = "windows", not(test)))]
 pub(super) fn scan() -> Result<Vec<Device>, String> {
     windows_usb::scan()
@@ -292,8 +301,12 @@ mod windows_usb {
         if !HidD_GetAttributes(handle.0, &mut attrs) {
             return Err("USB attributes unavailable".into());
         }
+        // This scan is exclusively for AK820 candidates. Other Vial devices
+        // may omit optional identity strings; do not let them abort this scan.
+        let Some((product, manufacturer, serial_number)) = candidate_identity(attrs.VendorID, attrs.ProductID, || {
+            Ok((string(handle.0, HidD_GetProductString)?, string(handle.0, HidD_GetManufacturerString)?, string(handle.0, HidD_GetSerialNumberString)?))
+        })? else { return Ok(None) };
         let path = text(path);
-        let product = string(handle.0, HidD_GetProductString)?;
         let mut d = Device {
             name: if product.is_empty() {
                 "Unknown Keyboard".into()
@@ -302,8 +315,8 @@ mod windows_usb {
             },
             vendor_id: attrs.VendorID,
             product_id: attrs.ProductID,
-            manufacturer: string(handle.0, HidD_GetManufacturerString)?,
-            serial_number: string(handle.0, HidD_GetSerialNumberString)?,
+            manufacturer,
+            serial_number,
             bus_type: "Usb".into(),
             instance_token: device_instance_token(&path),
             path,
@@ -755,6 +768,13 @@ mod tests {
         for _ in 0..2 {
             assert!(pass(temp.path(), &last, Ok(vec![])).1);
         }
+    }
+
+    #[test]
+    fn windows_candidate_identity_ignores_unrelated_string_failure() {
+        let failure = || Err::<(), String>("identity unavailable".into());
+        assert_eq!(candidate_identity(0x3434, 0xd028, failure), Ok(None));
+        assert_eq!(candidate_identity(crate::ak820::VID, crate::ak820::PID, failure), Err("identity unavailable".into()));
     }
 
     #[test]
