@@ -2,7 +2,7 @@
 
 # AK Configurator over MCP
 
-The desktop beta.2 server supports the single Main build of [AK820 beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7). The editor checks the full packed CODE hash. A matching layout or settings format alone cannot identify the image. See [verification and hardware limits](STATUS.md).
+The desktop beta.3 server supports the single Main build of [AK820 beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7). The editor checks the full packed CODE hash. A matching layout or settings format alone cannot identify the image. See [verification and hardware limits](STATUS.md).
 
 The desktop executable can run a local MCP server with 19 tools. A single process holds the working project, lighting draft and device session. There is no MCP network listener. Use a separate process for each client.
 

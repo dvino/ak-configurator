@@ -4,16 +4,16 @@
 
 Installing the app leaves the keyboard unchanged. **[Updating the keyboard](KEYBOARD-UPDATE.md) from beta.5 or beta.6 to beta.7 resets keyboard settings.** There is no backward compatibility. Try the demo without connecting a keyboard.
 
-Open the [0.1.0-beta.2 release](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2). Pick your operating system and processor. A typical Intel or AMD PC uses `x86_64`. Choose `arm64` for Apple silicon or a Windows or Linux PC with an ARM64 processor.
+Open the [0.1.0-beta.3 release](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.3). Pick your operating system and processor. A typical Intel or AMD PC uses `x86_64`. Choose `arm64` for Apple silicon or a Windows or Linux PC with an ARM64 processor.
 
 | System | Intel / AMD · x86_64 | ARM64 |
 | --- | --- | --- |
-| Windows · installer | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64-setup.exe.sha256) | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64-setup.exe.sha256) |
-| Windows · portable | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-x86_64.zip.sha256) | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-windows-arm64.zip.sha256) |
-| Linux | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-x86_64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-x86_64.tar.gz.sha256) | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-arm64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-linux-arm64.tar.gz.sha256) |
-| macOS | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-x86_64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-x86_64.app.zip.sha256) | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-arm64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.2/ak-configurator-0.1.0-beta.2-macos-arm64.app.zip.sha256) |
+| Windows · installer | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-x86_64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-x86_64-setup.exe.sha256) | [EXE](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-arm64-setup.exe) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-arm64-setup.exe.sha256) |
+| Windows · portable | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-x86_64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-x86_64.zip.sha256) | [ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-arm64.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-windows-arm64.zip.sha256) |
+| Linux | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-linux-x86_64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-linux-x86_64.tar.gz.sha256) | [TAR.GZ](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-linux-arm64.tar.gz) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-linux-arm64.tar.gz.sha256) |
+| macOS | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-macos-x86_64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-macos-x86_64.app.zip.sha256) | [APP.ZIP](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-macos-arm64.app.zip) · [SHA256](https://github.com/dvino/ak-configurator/releases/download/v0.1.0-beta.3/ak-configurator-0.1.0-beta.3-macos-arm64.app.zip.sha256) |
 
-Each filename starts with `ak-configurator-0.1.0-beta.2-`. Download **one package and its matching `.sha256` file** from the release. Save both in a new empty directory. Keep their original names. Run the commands for your system there, changing the architecture if needed. Stop on any error. A matching checksum detects corruption but cannot establish publisher identity.
+Each filename starts with `ak-configurator-0.1.0-beta.3-`. Download **one package and its matching `.sha256` file** from the release. Save both in a new empty directory. Keep their original names. Run the commands for your system there, changing the architecture if needed. Stop on any error. A matching checksum detects corruption but cannot establish publisher identity.
 
 Before replacing an installed copy, quit the application and its background helper. Use **Ctrl+Q** in the editor (**⌘Q** on macOS) or **Quit AK Configurator** in the tray. Keep your projects outside the application directory.
 
@@ -31,7 +31,7 @@ Open PowerShell in the download directory and run the following commands.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$file = 'ak-configurator-0.1.0-beta.2-windows-x86_64-setup.exe'
+$file = 'ak-configurator-0.1.0-beta.3-windows-x86_64-setup.exe'
 $expected = ((Get-Content -LiteralPath "$file.sha256" -Raw) -split '\s+')[0]
 if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
 if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Installer mismatch' }
@@ -44,7 +44,7 @@ The default location is `%LOCALAPPDATA%\Programs\AK Configurator`. An earlier in
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$name = 'ak-configurator-0.1.0-beta.2-windows-x86_64'
+$name = 'ak-configurator-0.1.0-beta.3-windows-x86_64'
 $archive = "$name.zip"
 $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw) -split '\s+')[0]
 if ($expected -notmatch '^[a-fA-F0-9]{64}$') { throw 'Invalid checksum' }
@@ -66,7 +66,7 @@ Start `ak-configurator.exe` without arguments for normal use. To keep it portabl
 Use a graphical desktop with GTK 3, OpenGL, D-Bus and udev. Music uses the default PulseAudio output or the PipeWire PulseAudio service. For a trial without USB, verify the archive and its contents, then start the demo.
 
 ```sh
-name=ak-configurator-0.1.0-beta.2-linux-x86_64
+name=ak-configurator-0.1.0-beta.3-linux-x86_64
 sha256sum -c "$name.tar.gz.sha256" &&
 test ! -e "$name" &&
 tar -xzf "$name.tar.gz" &&
@@ -84,7 +84,7 @@ To connect the wired AK820, click **Set up access** if prompted. Installing the 
 Use Terminal in the download directory. The app is not notarized. Respect the system’s security prompts. Music requires macOS 14.2 or newer and permission to capture system audio.
 
 ```sh
-name=ak-configurator-0.1.0-beta.2-macos-arm64
+name=ak-configurator-0.1.0-beta.3-macos-arm64
 shasum -a 256 -c "$name.app.zip.sha256" &&
 test ! -e "$name" &&
 ditto -x -k "$name.app.zip" . &&
@@ -103,4 +103,4 @@ Try the standard and Fn layers, [lighting](RGB-PLAN.md) and **F1**. Python and a
 
 App update checks are optional. Open **Config → About the app** in the regular application, enable **Include prereleases** for betas and click **Check for updates**. A downloaded archive is verified before use. Quit and follow the instructions for your installation type. For portable copies, extract into a fresh directory. Do not mix builds. Remove a portable copy by deleting only its extracted directory after quitting.
 
-The 0.1.0-beta.2 editor supports the single wired AK820 [beta.7 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7). Older projects and backups cannot be opened. See [verified behavior and limits](STATUS.md) or [build from source](../BUILD.md).
+The 0.1.0-beta.3 editor supports the single wired AK820 [beta.7 build](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7). Older projects and backups cannot be opened. See [verified behavior and limits](STATUS.md) or [build from source](../BUILD.md).

@@ -1,0 +1,40 @@
+name: Wait for AK820 release runner
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing AK Configurator release tag
+        required: true
+        type: string
+      run_id:
+        description: Optional exact candidate run ID when several match
+        required: false
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+  checks: read
+
+concurrency:
+  group: ak820-runner-wait-${{ github.event.inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  wait:
+    if: github.repository == 'dvino/ak-configurator'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Wait for candidate and retry unallocated macOS ARM runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
+          CANDIDATE_RUN_ID: ${{ github.event.inputs.run_id || '' }}
+        run: python3 scripts/wait_for_ak820_runner.py

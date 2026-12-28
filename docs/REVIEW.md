@@ -1,6 +1,10 @@
 [Русский](ru/REVIEW.md)
 
-# Desktop beta.2 review
+# Desktop beta.3 review
+
+The Windows discovery change filters the AK820 VID/PID before requesting identity strings from a Vial HID endpoint. Independent review found that unrelated metadata failures before that filter can still stop discovery; the release notes retain this limit. A Windows x86_64 diagnostic read passed with both the AK820 and the previously failing device connected. This is not a physical input or retention test.
+
+## Desktop beta.2 review
 
 Scope covers one wired AK820 main image with firmware beta.7, the Entropy 0.10.0 editor, MCP, updates, packaging and both documentation sets. See [status and limits](STATUS.md).
 

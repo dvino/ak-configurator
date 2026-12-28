@@ -6,7 +6,7 @@ The desktop editor uses Entropy 0.10.0 [48c10912](https://github.com/ergohaven/e
 
 ## Current work
 
-Desktop beta.2 targets the one wired AK820 `main` build in [firmware beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7) with all 17 modules. The [published files, C52 model and local builds](STATUS.md) have been checked. Keep the app in the beta channel until the owner tests the keyboard.
+Desktop beta.3 targets the one wired AK820 `main` build in [firmware beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7) with all 17 modules. The [published files, C52 model and local builds](STATUS.md) have been checked. Keep the app in the beta channel until the owner tests the keyboard.
 
 - The editor, projects, MCP, backups, restore and reset use the beta.7 format. Checks cover all 30 settings, both command families and boundary values.
 - The ten beta.5 builds and the single beta.6 build are update sources only. Tests cover a direct transfer between compatible builds, different defaults and the reset warning. Editor access and the update protocol are checked separately.
@@ -29,6 +29,8 @@ Desktop beta.2 targets the one wired AK820 `main` build in [firmware beta.7](htt
 | Backup and reset | Inspect local copies offline. Capture the current settings before restore or factory reset. Desktop and MCP use the same verified operations. | Check cancellation, fresh confirmation, the lock and all settings bytes after each write. Compare a reset and restore with the linked C52 handlers. |
 
 ## Release checks
+
+The runner-wait workflow starts on future version-tag pushes and watches the tagged candidate for up to 5 hours 45 minutes. It retries only an isolated macOS ARM64 cancellation when GitHub confirms that no hosted runner was acquired, up to eight times with backoff. Other failures stop for inspection. Re-running that job also re-runs dependent verification. The watcher does not publish releases. For an existing tag, dispatch it from a branch containing the watcher and supply the tag separately; old tags do not contain the new script.
 
 Repeat the checks below for each release. The remaining device checks require access to a wired AK820 with beta.7. Windows ARM64 still needs a foreground language switch and macOS needs a non-English source.
 

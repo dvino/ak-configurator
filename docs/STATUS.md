@@ -4,6 +4,10 @@
 
 The desktop editor integrates [Entropy 0.10.0](https://github.com/ergohaven/entropy/commit/48c109128f7111664247f1164543fd379718fee3). [Desktop guide](DESKTOP.md) · [Lighting](RGB-PLAN.md) · [MCP](MCP.md) · [Earlier builds](https://github.com/dvino/ak-configurator/blob/34a5a23331475da8822028d51b383a177ff21001/docs/STATUS.md).
 
+## Desktop 0.1.0-beta.3
+
+[Beta.3](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.3) fixes Windows discovery when another Vial device cannot provide identity strings. The [tag run](https://github.com/dvino/ak-configurator/actions/runs/52265342675) passed on its sixth attempt and verified all six packages and Windows signing evidence. All 37 published asset sizes and SHA-256 digests matched the verified candidate. Windows x86_64 discovery and diagnostic identification were checked with an AK820 and another Vial device connected; physical input and retention were not part of this check. The beta.3 archives contain the beta.2 installation guide, including its links and command examples; use the current [installation guide](INSTALL.md) for beta.3 downloads.
+
 ## Desktop 0.1.0-beta.2
 
 The [prerelease](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2) was published on 28 December 2026. The [publication report](session-evidence/BETA2-PUBLICATION.md) covers all six platforms, Windows signatures, all 37 files and the upgrade from beta.1.
