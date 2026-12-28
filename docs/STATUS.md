@@ -51,7 +51,7 @@ Both guides’ examples ran against the MCP build with both protocol versions. T
 
 At 800 × 500, 46 interface states ran in both languages and both light and dark themes. All 184 cases rendered without device access. In a separate X11 demo at 1200 × 700, the pixels matched the four English and Russian layout and gaming light screenshots in the [app overview](../README.md).
 
-With X11 disabled, the Linux x86_64 app submitted at least three frames from each main window in a virtual KWin 6.3.6 session and in GNOME Shell 48.7 without the extension. The checks covered normal startup without USB access, the demo and the standalone key tester in English and Russian. A separate Weston 14.0.2 check covered the demo and both tester languages. These checks traced Wayland surface commits. They do not measure display latency or physical key input.
+With X11 disabled, the Linux x86_64 app submitted at least three frames from each main window in a virtual KWin 6.3.6 session and in GNOME Shell 48.7 without the extension. The checks covered normal startup without USB access, the demo and the standalone key tester in English and Russian. Separate headless checks with the kiosk shell on Weston 13.0.0 and 14.0.2 covered the demo and both tester languages. These checks traced Wayland surface commits. They do not measure display latency or physical key input.
 
 Language checks used X11/XKB, a virtual KWin 6.3.6 session and a separate IBus 1.5.32 process. With KWin and IBus both MCP versions reported EN → RU → DE → RU → EN correctly, leaving the indicator mode unset for DE. Separate checks covered KWin focus events, X11 scene switching and PulseAudio capture. The sessions used temporary settings without USB access. Physical indicators remain untested.
 

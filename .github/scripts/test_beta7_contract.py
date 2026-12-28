@@ -202,7 +202,8 @@ class ModelInputTest(unittest.TestCase):
             self.second.write_bytes(b"modified listing")
             with self.assertRaises(ValueError):
                 stage(self.build, Path(output), self.model, report)
-            self.assertEqual(list(Path(output).iterdir()), [profile])
+            # stage resolves its root, including /var aliases and Windows short paths.
+            self.assertEqual(list(Path(output).resolve(strict=True).iterdir()), [profile])
             verify_inputs(profile, self.model)
 
     def test_build_paths_and_hashes_match(self):

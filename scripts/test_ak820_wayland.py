@@ -55,7 +55,7 @@ def wait_for_display(server, path):
     raise TimeoutError("The headless Wayland display did not start")
 
 
-def verify_frames(child, expected):
+def verify_frames(child, expected, server):
     # libwayland uses @ or # for object IDs depending on its version.
     # Trace the titled toplevel back to its own wl_surface, excluding
     # decoration and cursor surfaces. Discard all trace data after each run.
@@ -92,8 +92,13 @@ def verify_frames(child, expected):
                     commits += 1
                     attached = False
                     if commits == 3:
+                        if server.poll() is not None or child.poll() is not None:
+                            raise RuntimeError(f"Weston or {expected} exited while drawing the window")
                         return
-    raise RuntimeError(f"Native {expected} window submitted {commits} buffers, expected at least three")
+    raise RuntimeError(
+        f"Native {expected} window submitted {commits} buffers, expected at least three "
+        f"(Weston exit status {server.poll()}, client exit status {child.poll()})"
+    )
 
 
 def reply_to_query(server, sway, names):
@@ -172,7 +177,10 @@ def main():
         env.update(LANG="C.UTF-8", XDG_SESSION_TYPE="wayland", LIBGL_ALWAYS_SOFTWARE="1",
                    DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent-ak820-test-bus")
         display = "wayland-ak820"
-        args = ["weston", "--backend=headless-backend.so", "--use-pixman", "--no-config",
+        # On headless Weston 13 the desktop shell can exit during a window
+        # transition. The kiosk shell maps one test client at a time.
+        args = ["weston", "--backend=headless-backend.so", "--shell=kiosk-shell.so",
+                "--use-pixman", "--no-config",
                 "--width=1280", "--height=800", "--idle-time=0", f"--socket={display}"]
         with process(args, env, stdin=subprocess.DEVNULL) as server:
             wait_for_display(server, Path(root) / display)
@@ -180,7 +188,7 @@ def main():
             for flag, title in (("--demo-ak820", "AK Configurator"), ("--key-tester=en", "Key tester"),
                                 ("--key-tester=ru", "Проверка клавиш")):
                 with process([binary, flag], client, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE) as window:
-                    verify_frames(window, title)
+                    verify_frames(window, title, server)
                     print(f"Native Wayland {flag} passed with three buffer commits and no X display")
 
 
