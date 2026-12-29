@@ -2,7 +2,9 @@
 
 # Keyboard updates
 
-This guide covers [desktop beta.2](INSTALL.md). The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
+This guide covers [desktop 0.1.0](INSTALL.md). The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
+
+**Already on beta.7? Update AK Configurator first. The stable firmware 0.6.0 contains the identical Main image; no keyboard reflash is necessary.**
 
 1. Connect the wired AK820. The update page opens automatically on beta.5 and beta.6. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
 2. Click **Update**. The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.
@@ -53,7 +55,7 @@ A directed pair of IHX hashes in the target release's `settings_transitions` spe
 
 A transfer pair in the current format has only `source` and `target`. Extra conditions may require a converter. In that case the app warns of a reset. Repeating the same pair is a release error.
 
-Use canonical tags such as `v0.6.0-rc.1` and `v0.6.0` without build metadata. Each packed CODE hash must identify a single build and linked IHX. Reusing an image under a new label requires identical catalog contents except for `tag` and `status`. A conflict with any known label of that build applies to all its labels.
+Use canonical tags such as `v0.6.0-rc.1` and `v0.6.0` without build metadata. Each packed CODE hash must identify a single build and linked IHX. Reusing an image under a new label normally requires identical catalog contents except for `tag` and `status`. The app also recognizes the exact pinned 0.6.0 stable metadata for the beta.7 image, with updated documentation only. A conflict with any known label of that build applies to all its labels.
 
 The release catalog can optionally include `update_policy`. The app recognizes `blocked_sources` with exact tags or CODE and IHX hashes, `minimum_configurator` with a minimum application version and `settings_backward_compatible: false` to rule out transfer. Setting it to `true` alone does not permit transfer.
 
@@ -65,4 +67,4 @@ The report must include the sources and object files for bootloader entry, USB, 
 
 The protocol is checked again on the device. A reported unlock without a preceding wait or before three seconds never starts installation.
 
-See the [verification report](session-evidence/KEYBOARD-UPDATE.md) for test limits.
+See [build verification](../BUILD.md).

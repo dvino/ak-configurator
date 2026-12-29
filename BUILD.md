@@ -41,7 +41,7 @@ For the helper, initialize the pinned vcpkg checkout, set `VCPKG_ROOT` and follo
 
 Run `python3 .github/scripts/test_beta7_contract.py` to check the editor against the published assets offline. The Rust suite reads four beta.7 fixtures. The commands below regenerate them without a keyboard. These checks cover source and modeled behavior. USB timing, persistence, installation and physical input require a keyboard.
 
-Build `main` from the [tagged beta.7 source](https://github.com/dvino/ak820/tree/v0.6.0-beta.7). The release archive omits the relocated `.rst` listings. The local report can differ from the published report [because of the build environment](docs/STATUS.md#published-keyboard-files).
+Build `main` from the [tagged beta.7 source](https://github.com/dvino/ak820/tree/v0.6.0-beta.7). The release archive omits the relocated `.rst` listings. The local report can differ from the published report [because of the build environment](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.3/docs/STATUS.md#published-keyboard-files).
 
 The `stage_ak820_cpu_profile.py` command creates a separate `PROFILE` directory inside `OUT` and prints its path. It copies the local IHX, MAP, MEM and `dce` listings and adds the published `build-report.json` from the verified beta.7 bundle in this repository. The local build stays intact. The digests of the three linked files, the published report and all 81 listings must match. Stop and check the source and build environment on any discrepancy.
 

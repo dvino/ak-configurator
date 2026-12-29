@@ -2,6 +2,8 @@
 
 # Using AK Configurator
 
+Firmware 0.6.0 is the same Main image as beta.7. No reflash or settings migration is needed for an installed beta.7 keyboard.
+
 [Download, check and launch the app](INSTALL.md) before following these steps.
 
 ## Try a layout without a keyboard

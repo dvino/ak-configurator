@@ -1,96 +1,22 @@
 # Changelog
 
-AK Configurator changes are recorded here. The inherited Entropy release history
-is retained below. [Изменения на русском языке](docs/ru/CHANGELOG.md).
+[Русский](docs/ru/CHANGELOG.md)
 
-## 0.1.0-beta.3
+## 0.1.0
 
-- On Windows, an unrelated Vial HID device with unavailable identity strings no longer prevents discovery of an AK820. Other discovery failures can still interrupt the scan.
+First stable AK Configurator release for the wired AK820, tested by the project owner on a physical keyboard.
 
-## 0.1.0-beta.2 · 28 December 2026
+- The editor supports six layers, keys and encoder, 16 macros, Combo, Tap Dance, Key Overrides, Alternate Repeat and 30 behavior settings.
+- Built-in RGB effects, per-key colors, local scenes, app-based lighting, music and input language indication.
+- Saved edits, backups, restore, reset, keyboard updates, key tester, offline demo and optional MCP.
+- Windows, Linux and macOS packages for x86_64 and ARM64.
+- Stable [AK820 0.6.0](https://github.com/dvino/ak820/releases/tag/v0.6.0) is byte-identical to beta.7 Main. Existing beta.7 keyboards do not need reflashing; update the configurator first.
 
-- The editor supports the single wired AK820 beta.7 build. It exposes 30 settings, including the saved base layer, and eight Alternate Repeat rules. Built-in lighting has a separate **Save to keyboard** action.
-- Turn the knob one or two steps to trigger Tap Dance. Combo and Tap Dance can send unmodified Mouse Keys actions. The 16 macro slots share 4096 bytes.
-- The app finds [keyboard updates](docs/KEYBOARD-UPDATE.md) automatically. All ten beta.5 variants and the single beta.6 build can update to beta.7. The **Update** action shows the version and warns that settings will reset because there is no backward compatibility.
-- **Layout → Backups and reset** saves and restores settings and resets the keyboard to factory settings. The app saves a verified safety copy before changes. A separate command clears only the disabled macros after an interrupted upload.
-- On GNOME Wayland, **Config → RGB → Apps** now offers the optional window focus extension for automatic scene switching.
-- **Config** includes a key tester. A local technical report can be reviewed and saved without including keystrokes or personal paths.
-- The input language helper adds Sway and Hyprland. Linux apps sharing an executable can use separate lighting scenes by app ID.
-- The interactive tour now covers AK820. Transfer editor preferences and lighting in an `.entsettings` file. MCP can also show the tour steps and open the file dialog.
-- MCP adds undo and redo, editing of local labels and per-app scenes, live music adjustments and backup folder selection through a local dialog.
-- [MCP](docs/MCP.md) uses the same keyboard controls. An update, reset, restore or interrupted macro clear needs a fresh three-second Esc and left Ctrl hold.
-- [Download](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.2) for Windows, Linux and macOS on x86_64 and ARM64. See [installation and checksums](docs/INSTALL.md). Physical keyboard testing is pending.
+My New Year's gift to the community. Happy New Year! 🎄
 
-## 0.1.0-beta.1 · first desktop beta
+[Earlier public versions and development history](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.3/CHANGELOG.md)
 
-[Download](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0-beta.1) for Windows, Linux or macOS on x86_64 or ARM64. Windows includes a per-user installer and a portable ZIP. [Installation](docs/INSTALL.md) covers checksums and signing limits.
-
-- The keyboard, advanced settings and help use the existing Entropy 0.10 menus. Choose an automatic, light or dark theme. The demo opens without USB.
-- Edit all six layers, including Fn, both encoder directions, macros, Combo, Tap Dance and Key Overrides. Search in English or Russian. Save changes to a version 3 project and reopen it locally.
-- Set an OS light for each supported input language. Language checks keep the editor visible. The tray follows the app language. Linux now explains a denied USB setup request.
-- Preview effects on all 82 LEDs, paint a group or a key, build scenes, follow the foreground application, try the WASD preset, visualize playback audio or accept local OpenRGB colors.
-- [MCP](docs/MCP.md) adds local editing, help, previews, preferences, lighting and device commands. It starts read-only. Control mode uses the same device checks as the app.
-- A supported update needs one **Update** action and a fresh three-second hold of Esc and left Ctrl. The profile picker and manual preparation screen are gone.
-
-Only the single [AK820 beta.6 release](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) is supported. Older images, projects and backups are incompatible. Save projects on the computer. Persistent keyboard writes, device backup, restore, reset and update are unavailable. Physical behavior remains unverified. See [status](docs/STATUS.md).
-
-## Earlier releases
-
-### v0.1.0-alpha.1 — Windows preview
-
-The first public preview targets Windows x86_64 and ARM64. Non-Windows packages, if offered, are experimental and unqualified; native macOS acceptance is outside this alpha's scope. Interactive ARM64 use and physical keyboard behavior are not qualified.
-
-- The in-app firmware installation page defaults to AK820 firmware `v0.6.0-beta.5` and requires explicit prerelease opt-in; the Windows setup only installs the app. Its catalog describes ten exact profiles. Beta3 compatibility checks remain, but Beta3 installation is denied.
-- An optional MCP interface provides read-only metadata and a local installation preview. It does not provide settings writes, restore execution or firmware flashing.
-- The Windows download includes a per-user GUI setup and a portable ZIP for each supported architecture. Windows signatures use a local development certificate, not a public CA; Windows trust and publisher warnings depend on the computer.
-- The app does not provide complete keyboard configuration, and behavior on a real keyboard has not been verified. Non-Windows packages, if offered, are experimental and unqualified; native macOS acceptance is outside this alpha's scope.
-
-## v0.1.0-beta.2 — Historical unpublished desktop development baseline (2026-10-26)
-
-This unpublished build dates from 26 October 2026. Its version number predates the public release sequence.
-
-### Main Features
-
-- Add exact beta2 contracts for ten AK820 firmware profiles, full-image/settings checks, and guarded profile-specific settings editing
-- Add version 2 offline projects pinned to the target release, catalog, and Intel HEX image; reject beta1 version 1 projects pending explicit manual migration
-- Add typed schema03 module controls and Direct RGB palette editing for Main, Game, Mmo, and Creative, with volatile RAM-only behavior documented
-- Add local RGB scenes with up to 16 ordered layers, LED masks, Solid/Gradient/Wave/Breathing/Rain effects, axes, opacity, periods, and a quiet-hours brightness cap
-- Add animated offline previews, bounded scene undo/redo, and explicit scene v2 save/load while retaining static palette v1 files
-- Add playback through the existing HID owner with a one-frame queue, a conservative 10 frames/s application ceiling, cancellation, priority pauses, and stop-on-error or lost mode ownership
-- Add complete beta2 backup capture and guarded restore execution with fresh-capture comparison, verified safety backup, fresh physical hold, one-attempt setters and final verification; add Linux/macOS/Windows private backup storage and validated bounded history
-- Add native beta2 firmware installation with bundled public IHX/map inputs, verified packing/defaults, exact release admission and saved withdrawal blocks, immutable preview, exclusive loader ownership, fresh confirmation, durable safety snapshots, one-attempt flashing and full-ROM verification; retain the separate local three-file checker
-- Add initial bundled installation from an exact fresh OEM capture without a preexisting ROM file, using private packing bytes locally and explicit defaults; keep a personal OEM reference mandatory for project updates and prepared payloads, and reject invalid supplied references without fallback
-- Add provenance-bound local OEM rollback and a trusted recovery-manifest registry synced/reread before erase; stop on safety/registry failures while retaining saved paths; support settings preservation/migration or explicit defaults with separate firmware/settings results
-- Add release-default settings reset through the guarded safety-backup/confirmation executor and explicit digest-pinned permanent backup deletion
-- Add opt-in EN/RU OS indication through volatile FD02, shared owner/failure gates and a small `--ak820-helper`; release GUI app/renderer/windows while the helper runs and recreate the interface on request in the same process
-- Add a dedicated unsigned DRAFT candidate workflow and verifier for six platform targets: Linux `.tar.gz`, Windows `.zip` and macOS `.app.zip`, with SHA256, localized guides, public offline firmware inputs and provenance; no publication has been executed
-
-- Add explicit stable/prerelease application updates with a six-target release index, GitHub size/SHA256 checks, withdrawal/change recheck, cancellable verified cache downloads and a manual installation handoff
-- Add verified per-user installation/removal with staged replacement and stable application paths; preserve helper settings and separately stored keyboard data
-- Add `--self-check` before GUI/HID/preferences startup and require exact public-source execution reports plus native installer smoke checks in candidate CI
-
-### Corrections
-
-- Preserve the dispatch cooldown across short pauses and expire pending Off commands after sleep or clock discontinuities
-- Keep scene selection valid after import/undo and make layer controls accessible at the minimum 800-pixel window width
-- Record the peeled firmware commit separately from its annotated tag object in provenance and candidate manifests
-
-### P1 RGB integration
-
-- Reuse bundled CAVA 1.0.0 for system capture, FFT, logarithmic bands, sensitivity and smoothing; all controls and process lifecycle stay in the configurator.
-- Add spectrum/pulse/bass, no-capture test input, local-only OpenRGB SDK 0/1 bridge, shared latest-frame scheduling and live brightness/quiet-hours caps.
-- Add explicit Stop and restore effect with a session-bound original built-in mode and checked one-attempt restoration; failures and ordinary Stop never restore automatically.
-- Package the helper and corresponding source/license inputs for all targets. Native capture and six-target execution remain separately qualified.
-- Direct palette getter and atomic frame commit remain unavailable in beta2 and are not marked complete.
-
-### Candidate Notes
-
-- Candidate packages are unsigned trials; package architecture and checksum validation do not establish platform runtime or physical keyboard qualification
-- RGB scenes require explicit playback; frames remain in device RAM, have no palette readback or atomic commit, and are not saved to NVM or restored automatically
-- Previously recorded focused backup/AK820 tests and native Linux offline UI checks passed; the changed tree requires its own results in REVIEW. Physical RGB timing, safe frame rate, resource measurements, and Windows/macOS/arm64 runtime qualification remain open
-- Native restore, reset, installation, OEM rollback and helper lifecycle are implemented in source; their physical behavior and platform lifecycle/resource qualification remain open. No hardware operation is claimed. Public linked firmware and default-settings fixtures do not replace the unavailable positive released packed-image/full-ROM fixture or its OEM erase-helper inputs. Historical isolated Windows GNU/macOS arm64 adapter typechecks are not current full-app build evidence. Current six-target execution, per-platform runtime/HID/function checks and signing remain separate gates. Per-user install scripts are included; MSI/DEB/PKG packaging and signed/notarized distribution are not claimed. The candidate workflow remains DRAFT-only; no publication occurred.
-- Firmware admission is pinned to beta2 with explicit prerelease opt-in and persistent known withdrawal blocks. Offline metadata can miss a later withdrawal; latest-stable/history browsing and arbitrary custom-build support remain outside this path. OEM rollback requires locally pinned first-capture ownership evidence; missing usable serial/provenance blocks it.
-- Existing Entropy release history below is retained unchanged
+# Inherited Entropy release history
 
 ## v0.10
 

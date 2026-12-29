@@ -13,6 +13,14 @@ use std::sync::OnceLock;
 
 pub(super) const UPDATE_PROTOCOL: &str = "ak820-wired-1";
 pub(super) const BASE_TAG: &str = current::RELEASE;
+// The first stable release republishes the exact beta.7 Main image with
+// corrected public documentation. Admit only the independently pinned catalog
+// as its alias, not arbitrary catalogs claiming the same packed CODE.
+pub(super) const STABLE_TAG: &str = "v0.6.0";
+pub(super) const STABLE_CATALOG: &str =
+    "0f4fc4bb84f9e4964063a8280d398ac70d14cd6a312f149e8e26b05270f11db8";
+const STABLE_CATALOG_BYTES: &[u8] =
+    include_bytes!("../../assets/ak820/stable-release-catalog.json");
 const BETA6_CODE: &str = "2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00";
 const BETA6_IHX: &str = "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a";
 const BETA6_CATALOG: &str = "0e37842b92d6b09868824395505d824d652899e622e0acda6d604ae2477e9eef";
@@ -117,6 +125,14 @@ pub(super) fn first_previous() -> Source {
 }
 
 fn build_id(bytes: &[u8]) -> Result<String, Issue> {
+    // Preserve the original beta.7 canonical build ID and the existing local
+    // history records. The stable catalog is byte-pinned, with only tag/status
+    // and documentation asset records changed. No other change is normalized.
+    let bytes = if sha256(bytes) == STABLE_CATALOG {
+        include_bytes!("../../assets/ak820/beta7-release-catalog.json").as_slice()
+    } else {
+        bytes
+    };
     let mut value = parse_json(bytes).map_err(|_| Issue::Invalid)?;
     let fields = value.as_object_mut().ok_or(Issue::Invalid)?;
     fields.remove("tag");
@@ -250,6 +266,19 @@ pub(super) fn base_pin() -> &'static str {
             File::measured(include_bytes!(
                 "../../assets/ak820/beta7-firmware-bundle.zip"
             )),
+        )
+    })
+}
+
+pub(super) fn stable_pin() -> &'static str {
+    static PIN: OnceLock<String> = OnceLock::new();
+    PIN.get_or_init(|| {
+        assert_eq!(sha256(STABLE_CATALOG_BYTES), STABLE_CATALOG);
+        release_pin(
+            File::measured(STABLE_CATALOG_BYTES),
+            File::measured(include_bytes!("../../assets/ak820/beta7-firmware-matrix.json")),
+            File::measured(include_bytes!("../../assets/ak820/beta7-capability-catalog.json")),
+            File::measured(include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip")),
         )
     })
 }
@@ -571,7 +600,9 @@ impl Published {
         caps: &[u8],
     ) -> Result<Self, Issue> {
         let c = decode(bytes, tag)?;
-        if tag == BASE_TAG && sha256(bytes) != BASE_CATALOG {
+        if (tag == BASE_TAG && sha256(bytes) != BASE_CATALOG)
+            || (tag == STABLE_TAG && sha256(bytes) != STABLE_CATALOG)
+        {
             return Err(Issue::Changed);
         }
         required(&c.assets, MATRIX)?.check(matrix)?;
@@ -686,6 +717,11 @@ impl Published {
             defaults: Some(defaults),
         };
         if tag == BASE_TAG && image != Source::current() {
+            return Err(Issue::Invalid);
+        }
+        if tag == STABLE_TAG
+            && (!image.same_build(&Source::current()) || !image.settings_compatible)
+        {
             return Err(Issue::Invalid);
         }
         Ok(Self {

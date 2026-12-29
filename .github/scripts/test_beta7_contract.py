@@ -93,6 +93,30 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual((alt['enabled_entries'], alt['stored_entries'], alt['entry_bytes']), (8, 8, 6))
         self.assertEqual(alt['entry_offsets'], list(range(0x7c0, 0x7f0, 6)))
 
+    def test_first_stable_catalog_is_a_pinned_documentation_only_alias(self):
+        assets = ROOT / 'assets/ak820'
+        old = json.loads((assets / 'beta7-release-catalog.json').read_bytes())
+        raw = (assets / 'stable-release-catalog.json').read_bytes()
+        new = json.loads(raw)
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),
+                         '0f4fc4bb84f9e4964063a8280d398ac70d14cd6a312f149e8e26b05270f11db8')
+        self.assertEqual(new['tag'], 'v0.6.0')
+        self.assertEqual(new['status'], 'stable')
+        # Permit no contract/asset change beyond these documented text files.
+        docs = {'README.md', 'docs/ru/README.md', 'docs/INSTALL.md',
+                'docs/ru/INSTALL.md', 'docs/STATUS.md', 'docs/ru/STATUS.md',
+                'docs/CONFIGURATION.md', 'docs/ru/CONFIGURATION.md',
+                'docs/SETTINGS-BACKUP.md', 'docs/ru/SETTINGS-BACKUP.md',
+                'INSTALL-en.md', 'INSTALL-ru.md'}
+        self.assertEqual(set(old['assets']), set(new['assets']))
+        self.assertEqual({name for name in old['assets'] if old['assets'][name] != new['assets'][name]}, docs)
+        new['tag'], new['status'] = old['tag'], old['status']
+        new['assets'] = {name:old['assets'][name] for name in new['assets']}
+        self.assertEqual(new, old)
+        implementation = (ROOT / 'src/ak820_update/catalog.rs').read_text(encoding='utf-8')
+        self.assertIn(hashlib.sha256(raw).hexdigest(), implementation)
+        self.assertIn('stable-release-catalog.json', implementation)
+
     def test_editor_matches_the_published_keyboard_receipt(self):
         receipt = json.loads((ROOT / 'docs/session-evidence/BETA2-KEYBOARD.json').read_bytes())
         raw = package.public_inputs()['offline/beta7-main.json']

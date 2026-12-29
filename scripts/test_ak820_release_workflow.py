@@ -374,7 +374,7 @@ class ReleaseVerificationTests(unittest.TestCase):
         self.assertEqual(set(index), {"schema_version", "tag", "version", "prerelease", "assets"})
         self.assertEqual(index["schema_version"], 1)
         self.assertEqual(index["tag"], f"v{VERSION}")
-        self.assertTrue(index["prerelease"])
+        self.assertEqual(index["prerelease"], "-" in VERSION)
         self.assertEqual({asset["name"] for asset in index["assets"]}, {item["archive"] for item in report["platforms"].values()})
         for asset in index["assets"]:
             self.assertEqual(set(asset), {"name", "target", "platform", "arch", "url", "sha256", "size"})

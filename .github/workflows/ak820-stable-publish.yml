@@ -1,0 +1,144 @@
+name: Publish first stable AK Configurator
+
+on:
+  workflow_run:
+    workflows: ["Desktop development builds"]
+    branches: [main]
+    types: [completed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ak820-first-stable-publication
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'dvino/ak-configurator' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == 'dvino/ak-configurator'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+      source: ${{ steps.gate.outputs.source }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Gate the single reviewed beta.3 to 0.1.0 transition
+        id: gate
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          old="$(git show HEAD^:Cargo.toml | python3 -c 'import sys,tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])')"
+          new="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          if [[ "$old" != '0.1.0-beta.3' || "$new" != '0.1.0' ]]; then
+            echo "Not the first stable release transition."
+            exit 0
+          fi
+          test "$(gh api repos/dvino/ak-configurator/git/ref/heads/main --jq .object.sha)" = "$SOURCE_SHA"
+          echo '0f4fc4bb84f9e4964063a8280d398ac70d14cd6a312f149e8e26b05270f11db8  assets/ak820/stable-release-catalog.json' | sha256sum -c
+          python3 .github/scripts/test_beta7_contract.py
+          python3 scripts/test_ak820_stable_assets.py
+          echo "source=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v7
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          pattern: desktop-candidate-*
+          path: candidate-artifacts
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Verify native packages and stage the release files
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          SOURCE_SHA: ${{ steps.gate.outputs.source }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_ak820_release_candidate.py \
+            --directory candidate-artifacts --version 0.1.0 --source-commit "$SOURCE_SHA" \
+            --require-windows-signing --manifest candidate-artifacts/release-manifest.json \
+            --update-index candidate-artifacts/app-update-index.json
+          python3 scripts/ak820_stable_assets.py stage candidate-artifacts
+      - uses: actions/upload-artifact@v7
+        if: steps.gate.outputs.ready == 'true'
+        with:
+          name: ak-configurator-verified-stable-0.1.0
+          path: candidate-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.source }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: ak-configurator-verified-stable-0.1.0
+          path: candidate-artifacts
+      - name: Recheck source and publish exact verified files
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ needs.verify.outputs.source }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(gh api repos/dvino/ak-configurator/git/ref/heads/main --jq .object.sha)" = "$SOURCE_SHA"
+          (cd candidate-artifacts && sha256sum -c SHA256SUMS)
+          python3 scripts/verify_ak820_release_candidate.py \
+            --directory candidate-artifacts --version 0.1.0 --source-commit "$SOURCE_SHA" \
+            --require-windows-signing --manifest /tmp/verified-release.json \
+            --update-index /tmp/verified-update-index.json
+          cmp /tmp/verified-release.json candidate-artifacts/release-manifest.json
+          cmp /tmp/verified-update-index.json candidate-artifacts/app-update-index.json
+          # Never move an existing tag. A pre-existing release is never
+          # overwritten: it must match the verified candidate exactly.
+          set +e
+          tag_ref="$(git ls-remote --exit-code origin refs/tags/v0.1.0)"
+          status=$?
+          set -e
+          if [[ "$status" == 2 ]]; then
+            gh api --method POST repos/dvino/ak-configurator/git/refs -f ref=refs/tags/v0.1.0 -f sha="$SOURCE_SHA" >/dev/null
+          elif [[ "$status" == 0 ]]; then
+            test "$(echo "$tag_ref" | cut -f1)" = "$SOURCE_SHA"
+          else
+            exit "$status"
+          fi
+          test "$(gh api repos/dvino/ak-configurator/commits/v0.1.0 --jq .sha)" = "$SOURCE_SHA"
+          if gh release view v0.1.0 --repo dvino/ak-configurator --json isDraft --jq .isDraft > /tmp/exists; then
+            if [[ "$(cat /tmp/exists)" == false ]]; then
+              gh api repos/dvino/ak-configurator/releases/tags/v0.1.0 |
+                python3 scripts/ak820_stable_assets.py published candidate-artifacts
+              exit 0
+            fi
+            gh api repos/dvino/ak-configurator/releases/tags/v0.1.0 |
+              python3 scripts/ak820_stable_assets.py draft candidate-artifacts
+          else
+            gh release create v0.1.0 candidate-artifacts/* --repo dvino/ak-configurator \
+              --verify-tag --draft --title 'AK Configurator 0.1.0' \
+              --notes-file scripts/ak820-release/notes-0.1.0.md
+            gh api repos/dvino/ak-configurator/releases/tags/v0.1.0 |
+              python3 scripts/ak820_stable_assets.py draft candidate-artifacts
+          fi
+          test "$(gh api repos/dvino/ak-configurator/commits/v0.1.0 --jq .sha)" = "$SOURCE_SHA"
+          gh release edit v0.1.0 --repo dvino/ak-configurator --draft=false --prerelease=false --latest
+          gh api repos/dvino/ak-configurator/releases/tags/v0.1.0 |
+            python3 scripts/ak820_stable_assets.py published candidate-artifacts
+          test "$(gh api repos/dvino/ak-configurator/releases/latest --jq .tag_name)" = v0.1.0

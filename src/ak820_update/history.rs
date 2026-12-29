@@ -96,7 +96,9 @@ impl History {
             return Err(Issue::Invalid);
         }
         self.check_block(tag)?;
-        if tag == catalog::BASE_TAG && hash != catalog::base_pin() {
+        if (tag == catalog::BASE_TAG && hash != catalog::base_pin())
+            || (tag == catalog::STABLE_TAG && hash != catalog::stable_pin())
+        {
             return Err(Issue::Changed);
         }
         Self::compare(&self.path(tag, "sha256")?, hash)

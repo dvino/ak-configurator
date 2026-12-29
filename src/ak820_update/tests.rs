@@ -653,7 +653,7 @@ fn no_per_version_rebuild_or_settings_whitelist_for_installation() {
         discover(&newer, &obs, &site, &history).unwrap().target(),
         v11
     );
-    let stable = "v0.6.0";
+    let stable = "v0.6.1";
     site.add(
         stable,
         future_files(stable, json!({"settings_backward_compatible":false}), true),
@@ -1322,10 +1322,10 @@ fn prereleases_follow_semver_and_require_the_same_public_permissions() {
     let obs = ReleaseObservation::default();
     let mut site = Site::new();
     for (tag, status) in [
-        ("v0.6.0-beta.11", "beta"),
-        ("v0.6.0-rc.1", "rc"),
-        ("v0.6.0-rc.10", "prerelease"),
-        ("v0.6.0", "stable"),
+        ("v0.6.1-beta.11", "beta"),
+        ("v0.6.1-rc.1", "rc"),
+        ("v0.6.1-rc.10", "prerelease"),
+        ("v0.6.1", "stable"),
     ] {
         let mut files = future_files(tag, Value::Null, true);
         let mut catalog = parse_json(&files[CATALOG]).unwrap();
@@ -1493,9 +1493,9 @@ fn relabel(
 
 #[test]
 fn promoting_a_release_candidate_unchanged_never_rewrites_or_strands_that_keyboard() {
-    let rc = "v0.6.0-rc.1";
-    let stable = "v0.6.0";
-    let next = "v0.6.1";
+    let rc = "v0.6.1-rc.1";
+    let stable = "v0.6.1";
+    let next = "v0.6.2";
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let obs = ReleaseObservation::default();
@@ -1533,13 +1533,13 @@ fn an_unchanged_publication_of_the_bundled_build_is_already_installed() {
     let history = History(tmp.path().into());
     let obs = ReleaseObservation::default();
     let mut site = Site::new();
-    site.add("v0.6.0", relabel(base_files(), "v0.6.0"));
+    site.add("v0.6.1", relabel(base_files(), "v0.6.1"));
     assert_eq!(
         discover(&Source::current(), &obs, &site, &history).unwrap_err(),
         Issue::Current
     );
     let upgrade = discover(&previous(), &obs, &site, &history).unwrap();
-    assert_eq!(upgrade.target(), "v0.6.0");
+    assert_eq!(upgrade.target(), "v0.6.1");
     assert!(upgrade.target_editable());
     assert_eq!(upgrade.effect, SettingsEffect::Reset);
     assert!(upgrade.inputs(&site).is_ok());
@@ -1549,9 +1549,54 @@ fn an_unchanged_publication_of_the_bundled_build_is_already_installed() {
 }
 
 #[test]
+fn first_stable_release_is_the_exact_beta7_image_without_reflash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let history = History(tmp.path().into());
+    let obs = ReleaseObservation::default();
+    let current = Source::pinned(crate::ak820_current::PACKED_CODE_SHA256.unwrap()).unwrap();
+    assert!(current.supports_editor());
+    history.remember_image(&current).unwrap();
+    let mut site = Site::new();
+    let mut stable = base_files();
+    let catalog = include_bytes!("../../assets/ak820/stable-release-catalog.json").to_vec();
+    assert_eq!(sha256(&catalog), STABLE_CATALOG);
+    stable.insert(CATALOG, catalog);
+    site.add(STABLE_TAG, stable.clone());
+    assert_eq!(discover(&current, &obs, &site, &history).unwrap_err(), Issue::Current);
+    assert!(history.check_code(&current.code).is_ok());
+    let upgrade = discover(&previous(), &obs, &site, &history).unwrap();
+    assert_eq!(upgrade.target(), STABLE_TAG);
+    assert!(upgrade.target_editable());
+    assert_eq!(upgrade.effect, SettingsEffect::Reset);
+    assert!(upgrade.inputs(&site).is_ok());
+    // The pinned beta.7 contract remains readable from old history while the
+    // stable publication is known, and a later genuine update still works.
+    assert!(history.check_code(&current.code).is_ok());
+    let next = "v0.7.0";
+    site.add(next, future_files(next, Value::Null, true));
+    let offer = discover(&current, &obs, &site, &history).unwrap();
+    assert_eq!(offer.target(), next);
+    assert_eq!(offer.effect, SettingsEffect::Preserve);
+
+    // A changed stable catalog or replacement machine asset cannot inherit
+    // the alias, even with no local history from the beta release.
+    for field in [CATALOG, MATRIX, CAPS, BUNDLE] {
+        let temp = tempfile::tempdir().unwrap();
+        let other_history = History(temp.path().into());
+        let mut changed_site = Site::new();
+        let mut files = stable.clone();
+        let value = files.get_mut(field).unwrap();
+        value.push(b' ');
+        changed_site.add(STABLE_TAG, files);
+        assert!(discover(&current, &obs, &changed_site, &other_history).is_err());
+        assert!(discover(&previous(), &obs, &changed_site, &other_history).is_err());
+    }
+}
+
+#[test]
 fn a_tag_specific_conflict_survives_relabeling_and_removal_of_the_original_tag() {
-    let rc = "v0.6.0-rc.1";
-    let stable = "v0.6.0";
+    let rc = "v0.6.1-rc.1";
+    let stable = "v0.6.1";
     let next = "v0.7.0";
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
@@ -1580,8 +1625,8 @@ fn a_tag_specific_conflict_survives_relabeling_and_removal_of_the_original_tag()
 
 #[test]
 fn remembered_code_cannot_be_reissued_with_changed_policy_even_after_withdrawal() {
-    let rc = "v0.6.0-rc.1";
-    let stable = "v0.6.0";
+    let rc = "v0.6.1-rc.1";
+    let stable = "v0.6.1";
     let tmp = tempfile::tempdir().unwrap();
     let history = History(tmp.path().into());
     let obs = ReleaseObservation::default();
