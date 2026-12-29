@@ -1,0 +1,110 @@
+name: Recover verified AK Configurator 0.1.0 draft
+
+on:
+  push:
+    branches: ['release-recovery/v0.1.0']
+    paths: ['.github/workflows/recover-ak820-stable-0.1.0.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ak820-first-stable-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'dvino/ak-configurator' && github.ref == 'refs/heads/release-recovery/v0.1.0' && github.event.before == '97da333a7c935cc3a0c140fb2e047bda745872f9'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    env:
+      SOURCE_SHA: 97da333a7c935cc3a0c140fb2e047bda745872f9
+      ARTIFACT_ID: '18185402703'
+      ARTIFACT_DIGEST: dff3fbc227e6619a282a648c5520e82c5d77c828ff97552099988485b7b5fae1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Recover only the exact existing verified release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(gh api repos/dvino/ak-configurator/git/ref/heads/main --jq .object.sha)" = "$SOURCE_SHA"
+          test "$(gh api repos/dvino/ak-configurator/git/ref/tags/v0.1.0 --jq .object.sha)" = "$SOURCE_SHA"
+          gh api repos/dvino/ak-configurator/actions/artifacts/"$ARTIFACT_ID" > /tmp/artifact.json
+          jq -e --arg sha "$SOURCE_SHA" --arg digest "sha256:$ARTIFACT_DIGEST" '
+            .id == 18185402703 and .name == "ak-configurator-verified-stable-0.1.0" and
+            .expired == false and .digest == $digest and .size_in_bytes == 277941262 and
+            .workflow_run.id == 52619248185 and .workflow_run.head_sha == $sha
+          ' /tmp/artifact.json
+          gh api repos/dvino/ak-configurator/actions/artifacts/"$ARTIFACT_ID"/zip > /tmp/verified-candidate.zip
+          echo "$ARTIFACT_DIGEST  /tmp/verified-candidate.zip" | sha256sum -c
+          mkdir candidate-artifacts
+          unzip -q /tmp/verified-candidate.zip -d candidate-artifacts
+          (cd candidate-artifacts && sha256sum -c SHA256SUMS)
+          python3 scripts/verify_ak820_release_candidate.py \
+            --directory candidate-artifacts --version 0.1.0 --source-commit "$SOURCE_SHA" \
+            --require-windows-signing --manifest /tmp/verified-release.json \
+            --update-index /tmp/verified-update-index.json
+          cmp /tmp/verified-release.json candidate-artifacts/release-manifest.json
+          cmp /tmp/verified-update-index.json candidate-artifacts/app-update-index.json
+
+          # The by-tag endpoint cannot see an unpublished draft. Identify the
+          # specific draft from the previous successful creation, not by title alone.
+          gh api repos/dvino/ak-configurator/releases --paginate --slurp > /tmp/releases.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          releases = sum(json.load(open("/tmp/releases.json")), [])
+          draft_url = "https://github.com/dvino/ak-configurator/releases/tag/untagged-7a7a4b7528e53eaba113"
+          matches = [r for r in releases if r.get("tag_name") == "v0.1.0" or r.get("html_url") == draft_url]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one existing release; no draft created or edited")
+          release = matches[0]
+          if release["name"] != "AK Configurator 0.1.0" or release["body"].rstrip() != Path("scripts/ak820-release/notes-0.1.0.md").read_text().rstrip():
+              raise SystemExit("Release title or notes differ")
+          if release["draft"] is True:
+              if release["html_url"] != draft_url or release["tag_name"] not in ("v0.1.0", "untagged-7a7a4b7528e53eaba113"):
+                  raise SystemExit("Unexpected draft identity")
+          elif release["draft"] is not False or release["tag_name"] != "v0.1.0":
+              raise SystemExit("Unexpected publication state")
+          Path("/tmp/release-id").write_text(str(int(release["id"])))
+          PY
+          RELEASE_ID="$(cat /tmp/release-id)"
+          gh api repos/dvino/ak-configurator/releases/"$RELEASE_ID" > /tmp/release.json
+
+          # Only the observed draft URL may carry the temporary untagged name.
+          # Compare the complete uploaded asset inventory using the same audited
+          # verifier, normalizing that placeholder only in a local copy.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          r = json.load(open("/tmp/release.json"))
+          if r["name"] != "AK Configurator 0.1.0" or r["body"].rstrip() != Path("scripts/ak820-release/notes-0.1.0.md").read_text().rstrip():
+              raise SystemExit("Release notes changed")
+          if r["draft"]:
+              if r["html_url"] != "https://github.com/dvino/ak-configurator/releases/tag/untagged-7a7a4b7528e53eaba113":
+                  raise SystemExit("Unexpected draft URL")
+              if r["tag_name"] == "untagged-7a7a4b7528e53eaba113":
+                  r["tag_name"] = "v0.1.0"
+          Path("/tmp/normalized-release.json").write_text(json.dumps(r))
+          PY
+          if [[ "$(jq -r .draft /tmp/release.json)" == true ]]; then
+            python3 scripts/ak820_stable_assets.py draft candidate-artifacts < /tmp/normalized-release.json
+            test "$(gh api repos/dvino/ak-configurator/git/ref/tags/v0.1.0 --jq .object.sha)" = "$SOURCE_SHA"
+            test "$(gh api repos/dvino/ak-configurator/git/ref/heads/main --jq .object.sha)" = "$SOURCE_SHA"
+            gh api --method PATCH repos/dvino/ak-configurator/releases/"$RELEASE_ID" \
+              -f tag_name=v0.1.0 -F draft=false -F prerelease=false -f make_latest=true >/tmp/published.json
+            python3 scripts/ak820_stable_assets.py published candidate-artifacts < /tmp/published.json
+          fi
+          gh api repos/dvino/ak-configurator/releases/tags/v0.1.0 > /tmp/final.json
+          python3 scripts/ak820_stable_assets.py published candidate-artifacts < /tmp/final.json
+          test "$(jq -r .id /tmp/final.json)" = "$RELEASE_ID"
+          test "$(gh api repos/dvino/ak-configurator/releases/latest --jq .tag_name)" = v0.1.0
+          test "$(gh api repos/dvino/ak-configurator/git/ref/tags/v0.1.0 --jq .object.sha)" = "$SOURCE_SHA"
+          jq -r '.html_url' /tmp/final.json
