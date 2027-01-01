@@ -96,6 +96,7 @@ pub(crate) fn with_mcp_settings_guard<T>(operation: impl FnOnce() -> Result<T,St
 }
 #[cfg(any(test, feature = "mcp"))]
 pub(crate) use app_init::ak820_local_project_template;
+pub(crate) use app_init::StartupSettings;
 #[path = "startup_device.rs"]
 mod startup_device;
 use startup_device::*;

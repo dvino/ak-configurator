@@ -23,6 +23,70 @@ fn resolve_import_backup_namespace() -> Result<entlayout::backup_durability::Bac
     Ok(namespace)
 }
 
+#[derive(Default)]
+pub(crate) struct StartupSettings(Option<std::thread::JoinHandle<AppSettings>>);
+
+impl StartupSettings {
+    pub(crate) fn begin(&mut self) {
+        #[cfg(test)]
+        let root = app_storage::test_config_root();
+        self.0 = std::thread::Builder::new()
+            .name("ak-settings".into())
+            .spawn(move || {
+                #[cfg(test)]
+                app_storage::adopt_test_config_root(root);
+                load_app_settings()
+            })
+            .ok();
+    }
+
+    // A hidden launch or a failed spawn uses the synchronous path.
+    fn finish(mut self) -> AppSettings {
+        match self.0.take() {
+            Some(worker) => worker.join().unwrap_or_else(|error| std::panic::resume_unwind(error)),
+            None => load_app_settings(),
+        }
+    }
+}
+
+impl Drop for StartupSettings {
+    fn drop(&mut self) {
+        // Closing the splash must not leave a settings migration in progress.
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_settings_tests {
+    use super::*;
+
+    #[test]
+    fn background_and_synchronous_load_restore_the_same_preferences() {
+        let _scope = app_storage::ScopedTempConfig::new();
+        let size = Some([1013.0, 765.0]);
+        app_storage::save_app_settings(&AppSettings { window_size: size, ..Default::default() });
+        let mut settings = StartupSettings::default();
+        settings.begin();
+        assert!(settings.0.is_some());
+        assert_eq!(settings.finish().window_size, size);
+        assert_eq!(StartupSettings::default().finish().window_size, size);
+    }
+
+    #[test]
+    fn closing_splash_waits_for_library_migration() {
+        let _scope = app_storage::ScopedTempConfig::new();
+        let path = app_storage::pictogram_library_path();
+        assert!(!path.exists());
+        let mut settings = StartupSettings::default();
+        settings.begin();
+        drop(settings);
+        assert!(path.is_file());
+        assert_eq!(load_app_settings().saved_pictograms.len(), AppSettings::default().saved_pictograms.len());
+    }
+}
+
 // Bootstrap effects are resolved once by `new`; both real and inert callers
 // then use the same application-state initializer.
 struct AppBootstrap {
@@ -49,10 +113,15 @@ impl EntropyApp {
         Self::new_ak820_demo_for_context(&cc.egui_ctx)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_ak820_demo_for_context(ctx: &egui::Context) -> Self {
+        Self::demo_with_settings(ctx, StartupSettings::default())
+    }
+
+    pub(crate) fn demo_with_settings(ctx: &egui::Context, startup: StartupSettings) -> Self {
         let mut settings = AppSettings {
             onboarding_tour_seen_version: ONBOARDING_TOUR_VERSION,
-            ..load_app_settings()
+            ..startup.finish()
         };
         // The separate demo process uses fresh storage. Only the UI language is
         // inherited when launched explicitly from the empty device screen.
@@ -211,8 +280,13 @@ impl EntropyApp {
         Self::new_for_context(&cc.egui_ctx)
     }
 
+    #[cfg(test)]
     pub(crate) fn new_for_context(ctx: &egui::Context) -> Self {
-        let mut app_settings = load_app_settings();
+        Self::editor_with_settings(ctx, StartupSettings::default())
+    }
+
+    pub(crate) fn editor_with_settings(ctx: &egui::Context, startup: StartupSettings) -> Self {
+        let mut app_settings = startup.finish();
         crate::startup::mark("preferences_loaded");
         app_settings.ui_scale = clamp_ui_scale(app_settings.ui_scale);
         app_settings.diagnostics_enabled = crate::diagnostics::is_enabled();

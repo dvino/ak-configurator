@@ -39,6 +39,8 @@ The idle standalone session yielded to the editor in a model. A busy session and
 
 On Linux x86_64 with Xvfb and software rendering, 20 paired starts per shader cache condition measured the time until a sampled line of the editor display stabilized. The median fell from 265 to 254 ms with an empty cache and from 166 to 155 ms with a warm cache. Peak resident memory rose by about 0.6%. Measurements preceded integration with version 0.1.0. Windows and macOS results remain unverified.
 
+In two later Linux runs of 20 pairs per cache condition, loading settings while drawing the splash reduced median logo time by 2.5–3.0 ms. Peak resident memory rose by about 1.1%. With an empty shader cache, the 95th percentile for the full startup increased in both runs. The stabilized editor matched pixel for pixel at 100%, 125% and 150% scaling.
+
 ## Key labels on desktop-dev
 
 In a Linux x86_64 egui 0.37 test with 82 labels, median time for the UI pass fell from 48.84 to 31.08 µs. The paired median reduction was 36% (95% bootstrap interval 34.47–38.72%, 30 pairs). The renderer reuses the measured text layout when it fits and borrows label segments. Shapes matched in 36 combinations of size, scale, rotation and theme. The measurement excludes tessellation, display and keyboard communication.

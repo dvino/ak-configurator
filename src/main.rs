@@ -714,13 +714,18 @@ fn install_editor_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn initialize_gui(ctx: &egui::Context, launch_minimized: bool, launch_device: Option<String>) -> Box<dyn eframe::App> {
+fn initialize_gui(
+    ctx: &egui::Context,
+    launch_minimized: bool,
+    launch_device: Option<String>,
+    settings: app::StartupSettings,
+) -> Box<dyn eframe::App> {
     install_editor_fonts(ctx);
     startup::mark("editor_fonts_configured");
     let mut app = if isolated_runtime() {
-        EntropyApp::new_ak820_demo_for_context(ctx)
+        EntropyApp::demo_with_settings(ctx, settings)
     } else {
-        EntropyApp::new_for_context(ctx).with_startup_device(launch_device)
+        EntropyApp::editor_with_settings(ctx, settings).with_startup_device(launch_device)
     };
     app.apply_initial_ui_theme(ctx);
     #[cfg(target_os = "windows")]

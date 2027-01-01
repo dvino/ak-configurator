@@ -87,6 +87,7 @@ pub(crate) struct StartupApp {
     launch_minimized: bool,
     launch_device: Option<String>,
     gate: LaunchGate,
+    settings: crate::app::StartupSettings,
     logo: Option<egui::TextureHandle>,
     inner: Option<Box<dyn eframe::App>>,
 }
@@ -101,6 +102,7 @@ impl StartupApp {
             // there but skips ui; initialize the tray/restore handlers directly.
             // Visible launches still require a completed splash frame.
             gate: LaunchGate::new(cfg!(target_os = "windows") && launch_minimized),
+            settings: Default::default(),
             logo: None,
             inner: None,
         }
@@ -108,7 +110,12 @@ impl StartupApp {
 
     fn initialize(&mut self, ctx: &egui::Context) {
         mark("editor_initialization_started");
-        self.inner = Some(crate::initialize_gui(ctx, self.launch_minimized, self.launch_device.take()));
+        self.inner = Some(crate::initialize_gui(
+            ctx,
+            self.launch_minimized,
+            self.launch_device.take(),
+            std::mem::take(&mut self.settings),
+        ));
         mark("editor_initialization_finished");
     }
 }
@@ -188,6 +195,9 @@ impl eframe::App for StartupApp {
         });
         if self.gate.splash_submitted(root.ctx().cumulative_frame_nr()) {
             mark("splash_first_frame_submitted");
+            if self.inner.is_none() {
+                self.settings.begin();
+            }
         }
         root.ctx().request_repaint();
     }
