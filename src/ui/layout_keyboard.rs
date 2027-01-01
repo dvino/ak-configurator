@@ -1191,23 +1191,29 @@ fn combo_key_colors_for_layer(
     combos: &[ComboEntry],
     colors: &[u32],
 ) -> Vec<Vec<(usize, Option<Color32>)>> {
+    let mut active = Vec::new();
+    for (index, combo) in combos.iter().enumerate() {
+        if combo.layer.is_some_and(|l| usize::from(l) != layer) || combo.output.is_no() {
+            continue;
+        }
+        let value = colors.get(index).copied().unwrap_or(COMBO_NO_COLOR);
+        let color = (value != COMBO_NO_COLOR).then(|| combo_color32(value));
+        active.push((index, combo, color));
+    }
+    if active.is_empty() {
+        return Vec::new();
+    }
+
+    // Resolve transparent layers only once per key. Preserve marker order
+    // and emit a single marker when a Combo repeats a trigger.
     let mut key_colors = vec![Vec::new(); layout.keys.len()];
-    for (combo_idx, combo) in combos.iter().enumerate() {
-        if combo
-            .layer
-            .is_some_and(|combo_layer| combo_layer as usize != layer)
-        {
-            continue;
-        }
-        if combo.output.is_no() {
-            continue;
-        }
-        let color_value = colors.get(combo_idx).copied().unwrap_or(COMBO_NO_COLOR);
-        let color = (color_value != COMBO_NO_COLOR).then(|| combo_color32(color_value));
-        for (key_idx, slot) in key_colors.iter_mut().enumerate() {
-            let binding = super::layout_indicator::layout_effective_binding(layout, layer, key_idx);
-            if combo.trigger_bindings().any(|trigger| layout_combo_trigger_matches(binding, trigger)) {
-                slot.push((combo_idx, color));
+    for (key_idx, slot) in key_colors.iter_mut().enumerate() {
+        let binding = super::layout_indicator::layout_effective_binding(layout, layer, key_idx);
+        for &(index, combo, color) in &active {
+            if combo.keys.iter().chain(&combo.extra_keys)
+                .any(|&trigger| layout_combo_trigger_matches(binding, trigger))
+            {
+                slot.push((index, color));
             }
         }
     }

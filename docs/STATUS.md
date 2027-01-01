@@ -49,6 +49,8 @@ In a Linux x86_64 egui 0.37 test with 82 labels, median time for the UI pass fel
 
 In the isolated Linux demo, sharing a clip rectangle across each row reduced main thread CPU time by a paired median of 6.3% during pointer movement (12 pairs, 95% bootstrap interval 1.8–9.3%). Long or rotated labels retain their own clipping. Six Xvfb screenshots matched at 100%, 125% and 150% in English and Russian. These software-rendered measurements do not establish an improvement on Windows.
 
+For an 82-key layout with eight active Combos, the editor resolves each key once when calculating marker colors. In a Linux x86_64 release-mode benchmark with 30 pairs of 250 iterations, median calculation time fell from 19.1 to 13.5 µs on the base layer and from 21.2 to 13.6 µs on a transparent layer. The benchmark excludes drawing.
+
 ## Help search
 
 The editor and MCP share search over the same help topics. An empty query returns all topics without processing their text. The first nonempty query prepares lowercase text for the selected language. In a Linux x86_64 test with 38 topics and 30 pairs, median time for a repeated two-word search fell from 398 to 3.3 µs in Russian and from 73 to 1.6 µs in English. These timings exclude display and MCP message processing.

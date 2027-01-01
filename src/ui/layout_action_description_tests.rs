@@ -208,3 +208,26 @@ fn native_override_hover_uses_full_trigger_and_upper_layer_mask() {
         .layout_binding_hover_text(trigger, &[], true, true)
         .contains("Only with Shift"));
 }
+
+#[test]
+fn combo_colors_resolve_inherited_keys_and_preserve_marker_order() {
+    use crate::keyboard::KeyBinding;
+    let mut layout = crate::app::ak820_local_project_template().unwrap().layout;
+    layout.layers[0][0] = 4.into();
+    layout.layers[1][0] = 1.into();
+    layout.layers[1][1] = 0.into();
+    layout.layers[1][2] = 5.into();
+    let mut entries = [
+        ComboEntry::from_vial([4, 5, 0, 0], 10, Some(0)),
+        ComboEntry::from_vial([4, 4, 5, 0], 11, None),
+        ComboEntry::from_vial([4, 5, 0, 0], 0, None),
+        ComboEntry::from_vial([7, 8, 0, 0], 12, Some(1)),
+    ];
+    entries[3].extra_keys.push(KeyBinding::Vial(4));
+    let markers = combo_key_colors_for_layer(&layout, 1, &entries, &[0, 0x112233]);
+    let first = (1, Some(combo_color32(0x112233)));
+    assert_eq!(markers[0], [first, (3, None)]);
+    assert!(markers[1].is_empty());
+    assert_eq!(markers[2], [first]);
+    assert!(combo_key_colors_for_layer(&layout, 1, &entries[..1], &[]).is_empty());
+}
