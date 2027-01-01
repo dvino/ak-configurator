@@ -4,7 +4,7 @@
 
 Use the repository root, Rust 1.97.0, Git and an updated Python 3.11 or later with tar extraction filters. Preserve `Cargo.lock`. Give concurrent builds separate `CARGO_TARGET_DIR` values and adjust the example paths accordingly. No physical keyboard is needed.
 
-The approved target for the unpublished 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only; updates from those images to 0.7.0-beta.1 reset settings without transfer. Old projects and backups cannot be imported or migrated. Integration and testing remain in progress. This build produces a desktop application.
+The approved target for the 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only; updates from those images to 0.7.0-beta.1 reset settings without transfer. Old projects and backups cannot be imported or migrated. This build produces a desktop application.
 
 ## Linux and macOS
 

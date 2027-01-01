@@ -19,11 +19,13 @@ AK Configurator is a desktop editor for the wired AK820, built on [Entropy](http
 3. Open **Config → RGB** to preview built-in effects or edit a scene. The demo does not access USB, capture audio, or open an OpenRGB listener.
 4. Press **F1** for built-in help. To [show the input language on the keyboard](https://github.com/dvino/ak-configurator/blob/v0.1.0/docs/DESKTOP.md#follow-the-input-language), launch the app without `--demo-ak820`. Open **Config → Input language** and enable **OS indicator on the keyboard**. The current language appears even without a keyboard. The demo displays **Demo**.
 
-## Upcoming desktop 0.2.0-beta.1
+## Desktop beta 0.2.0-beta.1
 
-The editor targets only the exact Main image of [AK820 0.7.0-beta.1](https://github.com/dvino/ak820/releases/tag/v0.7.0-beta.1). The image was verified offline. Physical keyboard behavior remains unverified; application packages are not yet published. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updating any of these to 0.7.0-beta.1 resets keyboard settings. Old projects and backups cannot be imported or migrated. Record your layout before updating.
+[Find 0.2.0-beta.1 after publication](https://github.com/dvino/ak-configurator/releases) · [Desktop guide](docs/DESKTOP.md) · [MCP](docs/MCP.md)
 
-The planned release adds undo and redo for supported edits and conflict detection when the editor and MCP share a connection. See [changes](CHANGELOG.md) and [installation](docs/INSTALL.md).
+The editor targets only the exact Main image of [AK820 0.7.0-beta.1](https://github.com/dvino/ak820/releases/tag/v0.7.0-beta.1). The image was verified offline. Physical keyboard behavior remains unverified. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updating any of these to 0.7.0-beta.1 resets keyboard settings. Old projects and backups cannot be imported or migrated. Record your layout before updating.
+
+This beta adds undo and redo for supported edits and conflict detection when the editor and MCP share a connection. See [changes](CHANGELOG.md) and [installation](docs/INSTALL.md).
 
 ## Published desktop 0.1.0
 

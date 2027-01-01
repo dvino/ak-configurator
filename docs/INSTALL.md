@@ -24,9 +24,9 @@ Before replacing an installed copy, quit the application and its background help
 After installation, both English and Russian guides are available offline. Open `DESKTOP.en.md` for the editor or `MCP.en.md` for MCP. On Windows, look next to `ak-configurator.exe`. On Linux, the default directory is `~/.local/share/ak-configurator/current/`. On macOS, choose **Show Package Contents** for `AK-Configurator.app` and open `Contents/Resources/`. Links to GitHub require an internet connection.
 
 
-## Planned 0.2.0-beta.1 packages
+## 0.2.0-beta.1 packages
 
-The app beta is not yet published. Once available, select the package and matching `.sha256` for your system and architecture. The examples below describe the published 0.1.0 release; for the beta substitute its exact package name and verify its own checksum. Do not mix versions.
+Once 0.2.0-beta.1 appears in [Releases](https://github.com/dvino/ak-configurator/releases), open that entry and select the package and matching `.sha256` for your system and architecture. The examples below describe the published 0.1.0 release; for the beta substitute its exact package name and verify its own checksum. Do not mix versions.
 
 | System | x86_64 | arm64 |
 | --- | --- | --- |

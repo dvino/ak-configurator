@@ -12,7 +12,7 @@ This document sets requirements for AK Configurator, maintained in the separate 
 
 The native desktop configurator is the first milestone. No browser client is implemented in this milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
 
-The approved target for the unpublished 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten exact beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updates from these images to 0.7.0-beta.1 reset settings without transfer; old projects and backups cannot be imported or migrated. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
+The approved target for the 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten exact beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updates from these images to 0.7.0-beta.1 reset settings without transfer; old projects and backups cannot be imported or migrated. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
 
 ## 1. Goal and scope
 

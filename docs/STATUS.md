@@ -19,7 +19,7 @@ Check the [desktop guide](https://github.com/dvino/ak-configurator/blob/v0.1.0/d
 
 [Historical beta release reports](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.3/docs/STATUS.md) are retained for developers.
 
-## Preparing 0.2.0-beta.1
+## Desktop beta 0.2.0-beta.1
 
 The 0.2.0-beta.1 editor and MCP accept only the exact Main build of [firmware 0.7.0-beta.1](https://github.com/dvino/ak820/releases/tag/v0.7.0-beta.1). The ten beta.5 builds, one beta.6 and 0.6.0 (beta.7 Main) are update sources only. **Upgrading resets keyboard settings.** The schema remains `0x082004`, but the accepted actions have changed. Old projects and backups cannot be transferred.
 
