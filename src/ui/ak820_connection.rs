@@ -128,8 +128,8 @@ fn load_verified_with_rgb(
     let image = dev_conn
         .ak820_image()
         .ok_or("AK820 image has not been verified")?;
-    if image != crate::ak820::ImageContract::Beta7 {
-        return Err("Unsupported AK820 build. Connect the matching beta.7 keyboard.".into());
+    if image != crate::ak820::ImageContract::CurrentMain {
+        return Err("Unsupported AK820 build. Connect the matching 0.7.0-beta.1 keyboard.".into());
     }
     progress("Reading AK820 protocol identity…")?;
     let via_protocol = dev_conn

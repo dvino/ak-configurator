@@ -2205,7 +2205,7 @@ mod tests {
     fn ak820_override_loan_retains_pending_until_returned_owner_is_rechecked() {
         let mut app = EntropyApp::new_inert_for_test();
         let (hid, recorder) =
-            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         app.hid_device = Some(hid.into());
         app.keycode_picker.ak820_profile = true;
         app.key_override_entries = vec![KeyOverrideEntry::default()];

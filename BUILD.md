@@ -4,7 +4,7 @@
 
 Use the repository root, Rust 1.97.0, Git and an updated Python 3.11 or later with tar extraction filters. Preserve `Cargo.lock`. Give concurrent builds separate `CARGO_TARGET_DIR` values and adjust the example paths accordingly. No physical keyboard is needed.
 
-The editor targets the single wired AK820 `main` build in [beta.7](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.7) with all 17 modules. The ten beta.5 images and the beta.6 `main` image are update sources only. See the [keyboard file hashes](docs/session-evidence/BETA2-KEYBOARD.json). This build produces a desktop application.
+The approved target for the unpublished 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only; updates from those images to 0.7.0-beta.1 reset settings without transfer. Old projects and backups cannot be imported or migrated. Integration and testing remain in progress. This build produces a desktop application.
 
 ## Linux and macOS
 
@@ -37,22 +37,26 @@ python scripts/test_mcp_production_metadata.py --binary .\target\release\ak-conf
 
 For the helper, initialize the pinned vcpkg checkout, set `VCPKG_ROOT` and follow the [audio build instructions](docs/THIRD-PARTY-AUDIO.md). Place `cava.exe` in `target\release\audio` or pass the original helper directory's executable to the packager. Keep its dependency source archive alongside it.
 
-## Reproduce the beta.7 CPU checks
+## Check the 0.7.0-beta.1 contract
 
-Run `python3 .github/scripts/test_beta7_contract.py` to check the editor against the published assets offline. The Rust suite reads four beta.7 fixtures. The commands below regenerate them without a keyboard. These checks cover source and modeled behavior. USB timing, persistence, installation and physical input require a keyboard.
+Run `python3 -B scripts/test_ak820_next_contract.py --candidate MAIN_JSON --linked-build BUILD` with the derived definition and qualified public CI build profile. Both arguments are required for linked C52 predicate checks; `--output domains.json` also records domain counts and digests. The public IHX SHA-256 is `812c84353b2756f1739bf905368555fb204f5fa1821d396c11d1138e93cef82b`; packed CODE SHA-256 is `653a3e11c7df702fe675c20e0b6f3240b8e215ceb5851f3fd543b6d719164f26`. Firmware source commit `167a845a36d6c03f8dfd7f439cc2be2d829335a9` and [CI run 53177305034](https://github.com/dvino/ak820/actions/runs/53177305034) identify the release evidence. Model checks do not prove device behavior.
 
-Build `main` from the [tagged beta.7 source](https://github.com/dvino/ak820/tree/v0.6.0-beta.7). The release archive omits the relocated `.rst` listings. The local report can differ from the published report [because of the build environment](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.3/docs/STATUS.md#published-keyboard-files).
+## Reproduce the C52 checks
 
-The `stage_ak820_cpu_profile.py` command creates a separate `PROFILE` directory inside `OUT` and prints its path. It copies the local IHX, MAP, MEM and `dce` listings and adds the published `build-report.json` from the verified beta.7 bundle in this repository. The local build stays intact. The digests of the three linked files, the published report and all 81 listings must match. Stop and check the source and build environment on any discrepancy.
+Run `python3 .github/scripts/test_beta7_contract.py` to check the editor against the published assets offline. The Rust suite reads four 0.7.0-beta.1 fixtures. The commands below regenerate them without a keyboard. These checks cover source and modeled behavior. USB timing, persistence, installation and physical input require a keyboard.
 
-The first three checks repeat the verification before and after each C52 simulation. The fourth checks keycodes against the source validators and build metadata. It uses no simulator or listings.
+Use the [firmware checkout](https://github.com/dvino/ak820/tree/v0.7.0-beta.1) in the adjacent `../ak820` directory. Extract `profile-main.tar.gz` from the `ak820-qualified-profile-main` artifact of the CI run above. Use its `qmk-8051-ak820/.build/ci-profiles/main` directory. The firmware update archive omits the relocated `.rst` listings.
+
+The `stage_ak820_cpu_profile.py` command creates a separate `PROFILE` directory inside `OUT` and prints its path. It copies the local IHX, MAP, MEM and `dce` listings and adds the published `build-report.json` from the verified 0.7.0-beta.1 bundle in this repository. The local build stays intact. The digests of the three linked files, the published report and all 81 listings must match. Stop and check the source and build environment on any discrepancy.
+
+The first three checks verify inputs before and after each simulation. The fourth compares keycodes with the firmware sources and two linked functions running on the C52 model.
 
 | Variable | Required input |
 | --- | --- |
-| `SOURCE` | Trusted checkout of the exact published beta.7 source, including the keyboard project's test helpers. |
+| `SOURCE` | Trusted checkout of the exact published 0.7.0-beta.1 source, including the keyboard project's test helpers. |
 | `LOCAL_BUILD` | Local `main` build directory with IHX, MAP, MEM and every relocated `.rst` listing under `dce`. |
 | `S51` | Path to the uCsim `s51` executable. |
-| `CANDIDATE` | Checked `assets/ak820/beta7-main.json` derived from the exact published and locally built inputs. |
+| `CANDIDATE` | Checked `assets/ak820/beta0701-main.json` derived from the exact published and locally built inputs. |
 | `OUT` | New temporary output directory for regenerated fixtures. |
 
 The simulator needs addresses of static variables omitted from the MAP. The settings capture runs three synthetic settings records (default, minimum and maximum) through the linked Raw HID handler. It checks the classic Vial settings IDs separately from the four AK820-specific IDs, including unsupported prefixes and header fields. The supported settings total 30: 26 classic Vial settings and four AK820 settings. The command writes a new file and refuses to overwrite an existing one.
@@ -61,21 +65,21 @@ The simulator needs addresses of static variables omitted from the MAP. The sett
 set -eu
 mkdir -p "$OUT"
 PROFILE="$(python3 -B scripts/stage_ak820_cpu_profile.py --local-build "$LOCAL_BUILD" --output-root "$OUT")"
-python3 -B scripts/capture_ak820_settings.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$OUT/ak820-beta7-vial-settings.json"
-cmp "$OUT/ak820-beta7-vial-settings.json" tests/fixtures/ak820-beta7-vial-settings.json
-python3 -B scripts/check_ak820_session.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$OUT/ak820-beta7-session.json"
-cmp "$OUT/ak820-beta7-session.json" tests/fixtures/ak820-beta7-session.json
-python3 -B scripts/check_ak820_maintenance.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$OUT/ak820-beta7-maintenance.json"
-cmp "$OUT/ak820-beta7-maintenance.json" tests/fixtures/ak820-beta7-maintenance.json
-python3 -B scripts/check_ak820_keycodes.py --source "$SOURCE" --candidate "$CANDIDATE" --output "$OUT/ak820-beta7-keycodes.json"
-cmp "$OUT/ak820-beta7-keycodes.json" tests/fixtures/ak820-beta7-keycodes.json
+python3 -B scripts/capture_ak820_settings.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$OUT/ak820-beta0701-vial-settings.json"
+cmp "$OUT/ak820-beta0701-vial-settings.json" tests/fixtures/ak820-beta0701-vial-settings.json
+python3 -B scripts/check_ak820_session.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$OUT/ak820-beta0701-session.json"
+cmp "$OUT/ak820-beta0701-session.json" tests/fixtures/ak820-beta0701-session.json
+python3 -B scripts/check_ak820_maintenance.py --source "$SOURCE" --build "$PROFILE" --s51 "$S51" --output "$OUT/ak820-beta0701-maintenance.json"
+cmp "$OUT/ak820-beta0701-maintenance.json" tests/fixtures/ak820-beta0701-maintenance.json
+python3 -B scripts/test_ak820_next_contract.py --linked-build "$LOCAL_BUILD" --candidate "$CANDIDATE" --output "$OUT/ak820-beta0701-keycodes.json"
+cmp "$OUT/ak820-beta0701-keycodes.json" tests/fixtures/ak820-beta0701-keycodes.json
 ```
 
 The session check compares full 32-byte replies against the recorded requests. It covers the 692-packet connection sequence, 127 built-in-lighting exchanges, 124 Direct-lighting exchanges and lock-confirmation sequence. The Direct case starts with 82 distinct synthetic LED colors and checks restoration. The maintenance check exercises reset, restore, interrupted macro handling, storage health, all 6,144 NVM bytes and return to a locked state. The keycode oracle hashes acceptance over all 65,536 values for each supported context. All four commands use the linked CPU model or public metadata and synthetic state; none opens USB or uses a personal backup.
 
 ## Verification and packages
 
-- `--self-check` verifies the compiled editor metadata, the embedded beta.7 update inputs and their linked defaults without starting the GUI, accessing the network or opening USB. `--demo-ak820` opens an isolated example. `--runtime-smoke` runs a separate window lifecycle check and needs a graphical desktop.
+- `--self-check` verifies the compiled editor metadata, the embedded update inputs and their linked defaults without starting the GUI, accessing the network or opening USB. `--demo-ak820` opens an isolated example. `--runtime-smoke` runs a separate window lifecycle check and needs a graphical desktop.
 - `mcp` includes the optional [stdio server](docs/MCP.md). A plain Cargo build omits it. Use `mcp-mock` only for isolated tests. Never ship this test build.
 - In an isolated test account without devices, build the test runner with `cargo +1.97.0 test --locked --features mcp-mock --bin ak-configurator --no-run`. The private PulseAudio test takes `python3 scripts/test_ak820_lighting_pulse.py --runner PATH_TO_RUNNER --binary target/audio-helper/cava` on Linux. It requires `pulseaudio`, `pactl` and `pacat`. The desktop workflow also runs the MCP checks.
 - On Linux, run `bash scripts/test_ak820_lighting_x11.sh PATH_TO_RUNNER target/release/ak-configurator` in the same isolated account. Xvfb has 30 seconds to report a display. The test allows 20 seconds for each `xmessage` window. It checks the scene after focus changes, then the active XKB layout through MCP. On failure it prints the stage and the last lines of the fixture logs.

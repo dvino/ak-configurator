@@ -918,7 +918,7 @@ fn mcp_backup_private_container_rejects_unknown_and_duplicate_schema() {
 
 #[cfg(all(test, feature = "mcp"))]
 #[test]
-#[ignore = "requires the isolated, synthetic beta.7 ROM model in AK820_BETA7_MODEL_ROM"]
+#[ignore = "requires the isolated, synthetic 0.7.0-beta.1 ROM model in AK820_BETA7_MODEL_ROM"]
 fn private_current_model_roundtrips_native_and_mcp_archives() {
     use crate::ak820::ImageContract;
     use crate::ak820_backup_capture::CapturedBackup;
@@ -928,11 +928,11 @@ fn private_current_model_roundtrips_native_and_mcp_archives() {
     assert_eq!(rom.len(), 65536);
     assert_eq!(
         classify_snapshot(&rom).unwrap(),
-        SnapshotKind::Project(ImageContract::Beta7)
+        SnapshotKind::Project(ImageContract::CurrentMain)
     );
     let capture = CapturedBackup::from_rom(ProfileId::Main, rom.clone(), true)
-        .expect("exact beta.7 model must decode offline");
-    assert_eq!(capture.image(), ImageContract::Beta7);
+        .expect("exact 0.7.0-beta.1 model must decode offline");
+    assert_eq!(capture.image(), ImageContract::CurrentMain);
     assert_eq!(
         capture.identity().definition_sha256,
         crate::ak820_current::matrix()
@@ -1248,7 +1248,7 @@ mod inspection_tests {
     #[test]
     fn ak820_backup_inspection_legacy_denials_are_bounded() {
         use crate::ak820::ImageContract;
-        let identity = ImageContract::Beta7
+        let identity = ImageContract::CurrentMain
             .matrix_profile()
             .unwrap()
             .settings_identity

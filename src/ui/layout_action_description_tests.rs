@@ -108,7 +108,7 @@ fn layout_hover_shows_conditional_notes_only_at_their_related_keys() {
 fn beta7_knob_overrides_and_blank_default_replacements_have_rule_notes() {
     let mut app = example();
     app.selected_layer = 0;
-    app.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::Beta7);
+    app.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::CurrentMain);
     let tip = app.layout_binding_hover_text(4.into(), &[], false, true);
     assert!(tip.contains("Only with Shift"), "{tip}");
     assert!(!tip.contains("Two keys together"));

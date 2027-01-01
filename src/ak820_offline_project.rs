@@ -154,7 +154,7 @@ pub(crate) fn profile_id(raw: &[u8]) -> Result<ProfileId> {
 }
 fn check_code(profile: ProfileId, code: u16, source: KeycodeSource) -> Result<()> {
     require(
-        profile == ProfileId::Main && crate::ak820::ImageContract::Beta7.assignable(code, source),
+        profile == ProfileId::Main && crate::ak820::ImageContract::CurrentMain.assignable(code, source),
         "Keycode is unsupported for profile/source",
     )
 }
@@ -408,7 +408,7 @@ impl Project {
         for c in &self.combos {
             require(
                 c.layer.is_none()
-                    && crate::ak820::ImageContract::Beta7.valid_combo(c.keys, c.output),
+                    && crate::ak820::ImageContract::CurrentMain.valid_combo(c.keys, c.output),
                 "Unsupported Combo record",
             )?;
         }

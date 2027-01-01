@@ -6,15 +6,15 @@ use crate::app::ak820_profile::{self as profiles, FixedLimits, KeycodeSource, Ma
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
-pub(crate) const RELEASE: &str = "v0.6.0-beta.7";
-pub(crate) const DEFINITION: &[u8] = include_bytes!("../assets/ak820/beta7-main.json");
-pub(crate) const BUNDLE: &[u8] = include_bytes!("../assets/ak820/beta7-firmware-bundle.zip");
-pub(crate) const CATALOG: &[u8] = include_bytes!("../assets/ak820/beta7-release-catalog.json");
-pub(crate) const MATRIX: &[u8] = include_bytes!("../assets/ak820/beta7-firmware-matrix.json");
-pub(crate) const CAPABILITIES: &[u8] = include_bytes!("../assets/ak820/beta7-capability-catalog.json");
+pub(crate) const RELEASE: &str = "v0.7.0-beta.1";
+pub(crate) const DEFINITION: &[u8] = include_bytes!("../assets/ak820/beta0701-main.json");
+pub(crate) const BUNDLE: &[u8] = include_bytes!("../assets/ak820/beta0701-firmware-bundle.zip");
+pub(crate) const CATALOG: &[u8] = include_bytes!("../assets/ak820/beta0701-release-catalog.json");
+pub(crate) const MATRIX: &[u8] = include_bytes!("../assets/ak820/beta0701-firmware-matrix.json");
+pub(crate) const CAPABILITIES: &[u8] = include_bytes!("../assets/ak820/beta0701-capability-catalog.json");
 /// Only change with the reviewed packed image, IHX and matching catalogs.
 /// Never infer these actions from the shared v4 schema or a server response.
-pub(crate) const EXPANDED_ACTIONS: bool = false;
+pub(crate) const EXPANDED_ACTIONS: bool = true;
 pub(crate) const MODULES: &[&str] = &[
     "nkro",
     "grave-escape",
@@ -35,11 +35,11 @@ pub(crate) const MODULES: &[&str] = &[
     "dynamic-macros",
 ];
 pub(crate) const PACKED_CODE_SHA256: Option<&str> =
-    Some("4e023a36d3497eef22a4be20c8324516212b5cd4ca625c29adad6341fe9e31dc");
+    Some("653a3e11c7df702fe675c20e0b6f3240b8e215ceb5851f3fd543b6d719164f26");
 pub(crate) const IHX_SHA256: &str =
-    "f3e8c497a798fae2c953a73a880b589edf70401cd07cb5a23fcffa872cd32786";
+    "812c84353b2756f1739bf905368555fb204f5fa1821d396c11d1138e93cef82b";
 pub(crate) const DEFINITION_SHA256: &str =
-    "c9288ada36462f427bcb90f8f11a10240fffd6f47ea5f1559f6a402e54bfd472";
+    "4dffc159a1f095f87faaa5252fb178bf9b806aa138964d70c52d8fb3285cc8cf";
 /// The published installer does not grant saved-setting writes. The desktop
 /// application implements the wired Vial controls independently. Never infer
 /// these operations from a compatible editor, a downloaded catalog or a UID.
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn current_keycodes_match_the_reference_for_every_code_and_source() {
         let expected: serde_json::Value = serde_json::from_slice(include_bytes!(
-            "../tests/fixtures/ak820-beta7-keycodes.json"
+            "../tests/fixtures/ak820-beta0701-keycodes.json"
         ))
         .unwrap();
         let check = |name: &str, accepts: &dyn Fn(u16) -> bool| {
@@ -254,6 +254,7 @@ mod tests {
             check(name, &|code| supports_keycode(code, source));
         }
         check("generated-output", &storage::generated_output);
+        check("combo-input", &|code| ImageContract::CurrentMain.valid_combo([0,code,0,0],0));
         check("alt-repeat", &storage::alt_code);
         for (name, offset) in [("override-trigger", 0), ("override-output", 2)] {
             check(name, &|code| {
@@ -322,18 +323,18 @@ mod tests {
         assert_eq!(row.capabilities.optional_modules.len(), 17);
         assert!(MODULES
             .iter()
-            .all(|feature| ImageContract::Beta7.has_feature(feature)));
-        assert_eq!(ImageContract::Beta7.qsid_ids(), SETTING_IDS);
-        assert_eq!(ImageContract::Beta7.dynamic_counts(), (8, 8, 8, 8, 3));
-        assert_eq!(ImageContract::Beta7.direct_protocol(), Some(1));
-        assert!(ImageContract::Beta7.valid_combo([4, 5, 6, 7], 0x104));
-        assert!(ImageContract::Beta7.valid_combo([0, 5, 6, 0], 0));
-        assert!(!ImageContract::Beta7.valid_combo([4, 0, 6, 4], 0));
+            .all(|feature| ImageContract::CurrentMain.has_feature(feature)));
+        assert_eq!(ImageContract::CurrentMain.qsid_ids(), SETTING_IDS);
+        assert_eq!(ImageContract::CurrentMain.dynamic_counts(), (8, 8, 8, 8, 3));
+        assert_eq!(ImageContract::CurrentMain.direct_protocol(), Some(1));
+        assert!(ImageContract::CurrentMain.valid_combo([4, 5, 6, 7], 0x104));
+        assert!(ImageContract::CurrentMain.valid_combo([0, 5, 6, 0], 0));
+        assert!(!ImageContract::CurrentMain.valid_combo([4, 0, 6, 4], 0));
         let schema = storage::SCHEMA;
         let digest = PACKED_CODE_SHA256.unwrap();
         assert_eq!(
             crate::ak820::contract_for_hash(schema, digest),
-            Some(ImageContract::Beta7)
+            Some(ImageContract::CurrentMain)
         );
         for other in [IHX_SHA256, DEFINITION_SHA256, crate::ak820::CODE_SHA256] {
             assert_eq!(crate::ak820::contract_for_hash(schema, other), None);
@@ -350,9 +351,9 @@ mod tests {
             (6, 16, 4096, 1)
         );
         assert_eq!((limits.rgb_leds, limits.rgb_maximum_brightness), (82, 160));
-        assert!(ImageContract::Beta7.valid_combo([4, 5, 0, 0], 0x00a8));
-        assert_eq!(ImageContract::Beta7.valid_combo([4, 5, 0, 0], 0x01a8), EXPANDED_ACTIONS);
-        assert!(ImageContract::Beta7.valid_combo([4, 5, 0, 0], 0x7c73));
+        assert!(ImageContract::CurrentMain.valid_combo([4, 5, 0, 0], 0x00a8));
+        assert_eq!(ImageContract::CurrentMain.valid_combo([4, 5, 0, 0], 0x01a8), EXPANDED_ACTIONS);
+        assert!(ImageContract::CurrentMain.valid_combo([4, 5, 0, 0], 0x7c73));
         assert!(supports_keycode(0x7c58, KeycodeSource::Matrix));
         assert!(!supports_keycode(0x7c58, KeycodeSource::Encoder));
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the exact beta.7 model in a private, isolated Linux test environment.
+"""Exercise the exact 0.7.0-beta.1 model in a private, isolated Linux test environment.
 
 Use trusted, read-only artifacts and a local native reference. Run without device
 nodes or network. Derived binary inputs stay in anonymous memory. This performs
@@ -26,7 +26,7 @@ def model(source, build, native_reference):
     import pack_ak820 as pack
 
     directory = Path(__file__).resolve().parents[1]
-    contract = json.loads((directory / 'assets/ak820/beta7-main.json').read_bytes())
+    contract = json.loads((directory / 'assets/ak820/beta0701-main.json').read_bytes())
     identity = contract['identity']
     native = native_reference.read_bytes()
     pack.validate_native(native)

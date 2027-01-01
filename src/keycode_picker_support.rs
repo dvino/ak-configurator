@@ -308,7 +308,7 @@ impl KeycodePicker {
             BindingTarget::AltRepeatTrigger | BindingTarget::AltRepeatOutput
         ) {
             return if self.supports_alt_repeat_key
-                && self.ak820_image == Some(crate::ak820::ImageContract::Beta7)
+                && self.ak820_image == Some(crate::ak820::ImageContract::CurrentMain)
                 && source == Ak820KeycodeSource::Matrix
                 && crate::ak820_storage::alt_code(value)
             {
@@ -317,7 +317,7 @@ impl KeycodePicker {
                 Support::Unsupported("Invalid AK820 Alternate Repeat action")
             };
         }
-        if self.ak820_image == Some(crate::ak820::ImageContract::Beta7)
+        if self.ak820_image == Some(crate::ak820::ImageContract::CurrentMain)
             && matches!(target, BindingTarget::ComboOutput | BindingTarget::TapDance)
         {
             let enabled = match target {

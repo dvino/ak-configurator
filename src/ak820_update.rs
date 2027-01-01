@@ -243,7 +243,7 @@ pub(crate) enum HoldExit {
 }
 
 /// Run only after a validated start acknowledgement on the same handle.
-/// beta.7 suppresses ordinary input while waiting. A voluntary stop or
+/// 0.7.0-beta.1 suppresses ordinary input while waiting. A voluntary stop or
 /// expiry of our prompt must end the wait, even if the last poll just
 /// confirmed it. A USB failure is terminal and never calls `stop`.
 pub(crate) fn wait_for_hold<E>(
@@ -327,7 +327,7 @@ impl HoldProgress {
     }
 }
 
-/// A new hold always starts after FE08 plus a locked FE05 read. beta.7
+/// A new hold always starts after FE08 plus a locked FE05 read. 0.7.0-beta.1
 /// advances its counter during matrix scans, independently of polling.
 pub(crate) fn hold_ticks(reply: &[u8; 32]) -> Result<u8, &'static str> {
     match reply[..3] {
@@ -547,7 +547,7 @@ mod tests {
             Source::pinned("cd11665942abb5dc01b3bdce0c73b1520c6e106a9cb8d754b891b12171e4f784")
                 .unwrap();
         let offer = test_bundled(&source);
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         for cancelled in [true, false] {
             let progress = AtomicU32::new(0);
             assert_eq!(

@@ -13,7 +13,7 @@ import tempfile
 
 from capture_ak820_settings import MODEL, ROOT, verify_inputs
 
-TRACE = ROOT / "tests/fixtures/ak820-beta7-session.json"
+TRACE = ROOT / "tests/fixtures/ak820-beta0701-session.json"
 ENDPOINT = 0x10C0
 
 # Milliseconds from the start of the lock test, debounced row 0 and expected

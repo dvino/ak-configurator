@@ -2,19 +2,21 @@
 
 # Firmware updates
 
-This guide covers [desktop 0.1.0](INSTALL.md). The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
+This guide describes desktop 0.2.0-beta.1 and firmware 0.7.0-beta.1 Main. The image was verified offline. Physical keyboard behavior remains unverified. The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
 
-**Already on beta.7? Update AK Configurator first. The stable firmware 0.6.0 contains the identical Main image; no keyboard reflash is necessary.**
+**Firmware 0.6.0 is identical to beta.7 Main. Both are update-only sources; upgrading to 0.7.0-beta.1 resets settings without migration or transfer. Old projects and backups cannot be opened in the editor.**
 
-1. Connect the wired AK820. The update page opens automatically on beta.5 and beta.6. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
+1. Connect the wired AK820. The update page opens automatically on beta.5, beta.6 and 0.6.0 (beta.7 Main). In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
 2. Click **Update firmware** (**Update** in 0.1.0). The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.
 3. At the prompt, hold **Esc and left Ctrl for three seconds**. Releasing either key early restarts the countdown. Keep the keyboard connected until you see the result.
 
 ## What happens to your settings
 
+The other rows describe possible future releases; they do not permit transfer to 0.7.0-beta.1.
+
 | Situation | Result |
 | --- | --- |
-| [Beta.5](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.5) or [beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) → beta.7 or an explicit transfer restriction | **No backward compatibility. Keyboard settings will be reset.** |
+| [Beta.5](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.5) or [beta.6](https://github.com/dvino/ak820/releases/tag/v0.6.0-beta.6) or 0.6.0 (beta.7 Main) → 0.7.0-beta.1 | **No backward compatibility. Keyboard settings will be reset.** |
 | The release permits transfer between these exact builds and the app supports both formats | Your keyboard settings will be kept. |
 | Compatibility is unknown | You can install the release. A warning says compatibility is unconfirmed and keyboard settings will be reset. |
 | Transfer is permitted but the app lacks support for these settings | A separate warning explains why the settings will be reset. |
@@ -32,8 +34,8 @@ The app checks [public AK820 releases](https://github.com/dvino/ak820/releases) 
 
 - Selection uses semantic version order, including public prereleases. For example, beta.10 follows beta.9. A release candidate follows the betas and precedes the stable release with the same three numbers. A newer beta in the next series is also eligible.
 - You can skip releases. Keeping settings requires a direct match between the installed and target builds. A chain through intermediate releases cannot establish compatibility.
-- The ten published beta.5 images and the single beta.6 build allow updates only. There is no profile picker. The editor supports the exact beta.7 main build. When a new version requires a newer app, **Editor** means you’ll need it to edit settings. **Editor and later updates** means you’ll also need it to install the next firmware release. Both notices appear before you install.
-- Offline, beta.5 and beta.6 can use the bundled beta.7 unless a withdrawal or replacement is known. The app identifies the source on screen. After installation the running app remembers the verified image and whether it can be used for later updates. On a fresh launch, versions newer than the bundle require access to the release index.
+- The ten beta.5 images, beta.6 Main and 0.6.0 (beta.7 Main) allow updates only. There is no profile picker. The editor supports the exact 0.7.0-beta.1 Main build. When a new version requires a newer app, **Editor** means you’ll need it to edit settings. **Editor and later updates** means you’ll also need it to install the next firmware release. Both notices appear before you install.
+- Offline, beta.5, beta.6 and 0.6.0 (beta.7 Main) can use the bundled 0.7.0-beta.1 unless a withdrawal or replacement is known. The app identifies the source on screen. After installation the running app remembers the verified image and whether it can be used for later updates. On a fresh launch, versions newer than the bundle require access to the release index.
 - If a release candidate becomes stable without any change to the build or the update rules, the same image is already installed. No rewrite is offered. A later update can still be installed.
 - A conflict, withdrawal, changed file or incomplete target release stops installation. Conflicting records for the same program also stop installation. The app never silently substitutes another version. If a newer configurator is required, open **About the app**. Updating the app leaves the keyboard unchanged.
 

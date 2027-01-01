@@ -1572,7 +1572,7 @@ mod background_tests {
         }]);
         app.selected_device = Some(0);
         let (hid, requests) =
-            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         requests.bind_device(app.device_manager.devices()[0].clone());
         app.hid_device = Some(hid.into());
         app.ak820_os_indicator_runtime.generation = app.connection_generation;
@@ -2853,7 +2853,7 @@ mod background_tests {
     fn rgb_scene_tab_survives_temporary_os_indicator_hid_borrow() {
         let mut app = EntropyApp::new_inert_for_test();
         let (hid, _requests) =
-            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         app.hid_device = Some(hid.into());
         let selected = 2;
         assert_eq!(
@@ -2882,7 +2882,7 @@ mod background_tests {
     fn indicator_loan_preserves_actual_direct_capability() {
         let mut app = EntropyApp::new_inert_for_test();
         let (hid, requests) =
-            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         let direct = hid.ak820_image().unwrap().rgb_modes().contains(&1);
         let normal_section = super::super::rgb_settings_ui::rgb_section_for_availability(2, direct);
         app.hid_device = Some(hid.into());

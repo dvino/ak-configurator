@@ -144,8 +144,8 @@ mod tests {
 
     impl Evidence {
         fn published() -> Self {
-            let zip = include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip");
-            let mut archive = zip::ZipArchive::new(Cursor::new(zip.as_slice())).unwrap();
+            let zip = crate::ak820_current::BUNDLE;
+            let mut archive = zip::ZipArchive::new(Cursor::new(zip)).unwrap();
             let mut read = |name| {
                 let mut bytes = Vec::new();
                 archive

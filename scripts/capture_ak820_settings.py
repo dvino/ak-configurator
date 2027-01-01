@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture settings replies from a trusted linked beta.7 build in uCsim.
+"""Capture settings replies from a trusted linked 0.7.0-beta.1 build in uCsim.
 
 Only synthetic settings are supplied. No native reference, physical keyboard,
 network, writes to the source checkout or calls to storage setters are needed.
@@ -12,7 +12,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = ROOT / "assets/ak820/beta7-main.json"
+MODEL = ROOT / "assets/ak820/beta0701-main.json"
 VIAL = (*range(1, 8), *range(9, 28))
 PRIVATE = (22, 23, 24, 25)
 

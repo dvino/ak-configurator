@@ -28,7 +28,7 @@ enum Target {
 
 impl Target {
     fn accepts(self, code: u16) -> bool {
-        let image = ImageContract::Beta7;
+        let image = ImageContract::CurrentMain;
         let source = match self {
             Self::Key => KeycodeSource::Matrix,
             Self::Encoder => KeycodeSource::Encoder,

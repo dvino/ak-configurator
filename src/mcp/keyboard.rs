@@ -495,7 +495,7 @@ impl Engine {
         }
         if !s.mock
             && !self.hid.as_ref().is_some_and(|h| {
-                h.ak820_image() == Some(ImageContract::Beta7) && h.ak820_editing_ready()
+                h.ak820_image() == Some(ImageContract::CurrentMain) && h.ak820_editing_ready()
             })
         {
             self.stop_session(s);
@@ -755,7 +755,7 @@ impl Engine {
 
     fn apply_edit(&mut self, s: &Shared, edit: crate::ak820_edit::Edit) -> Result<Value> {
         edit.validate()
-            .map_err(|_| deny("INVALID_EDIT", "Invalid action or value for beta.7"))?;
+            .map_err(|_| deny("INVALID_EDIT", "Invalid action or value for 0.7.0-beta.1"))?;
         if edit.volatile() {
             if let Some(hid) = self.hid.as_ref() {
                 edit.execute(hid, &s.cancel).map_err(|_| failed())?;

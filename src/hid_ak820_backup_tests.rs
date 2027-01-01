@@ -42,7 +42,7 @@ fn mcp_backup_failed_bootstrap_cannot_admit_diagnostic_capture() {
 #[test]
 fn no_capture_packets_for_current_unverified_or_previous_images() {
     for image in [
-        Some(ImageContract::Beta7),
+        Some(ImageContract::CurrentMain),
         Some(ImageContract::Beta5(ProfileId::Main)),
         None,
     ] {
@@ -88,7 +88,7 @@ fn modeled_getter(p: &[u8], nvm: &[u8]) -> [u8; 32] {
 
 pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContract) -> [u8; 32] {
     let contract = image.matrix_profile().unwrap();
-    let current = image == ImageContract::Beta7;
+    let current = image == ImageContract::CurrentMain;
     let mut r = [0; 32];
     match (p[0], p.get(1).copied().unwrap_or(0)) {
         (4, _) => {
@@ -204,7 +204,7 @@ pub(crate) fn modeled_getter_for_image(p: &[u8], nvm: &[u8], image: ImageContrac
 #[test]
 fn beta7_reconciles_each_v4_qsid_and_rejects_any_mismatch() {
     let profile = ProfileId::Main;
-    let image = ImageContract::Beta7;
+    let image = ImageContract::CurrentMain;
     for value in [1, 300, 1000] {
         let mut nvm = crate::ak820_update::current_defaults().unwrap().to_vec();
         let mut qs = crate::ak820_current::decode_settings(&nvm[storage::QS]).unwrap();
@@ -295,7 +295,7 @@ fn beta7_refuses_older_settings_without_sending_a_qsid_request() {
         let settings = serde_json::Value::Null;
         nvm[storage::QS.start..storage::QS.start + 24]
             .copy_from_slice(&SettingsRecord::defaults(version).unwrap().encode());
-        let image = ImageContract::Beta7;
+        let image = ImageContract::CurrentMain;
         let result = capture_reconcile_getters(ProfileId::Main, image, &nvm, &settings, &mut |p| {
             assert!(!matches!(p, [0xfe | 0xfd, 10, ..]));
             Ok(modeled_getter_for_image(p, &nvm, image))

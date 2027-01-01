@@ -254,9 +254,9 @@ impl EntropyApp {
             let title = kind.action_slot(index).rule_title(language, name);
             append_note(&mut tip, Some(&title), description);
         };
-        // The displayed layer is a preview. On the wired beta.7, an ordinary
+        // The displayed layer is a preview. On the wired 0.7.0-beta.1, an ordinary
         // knob binding can trigger a Key Override, but not a physical chord.
-        let wired = self.keycode_picker.ak820_image == Some(crate::ak820::ImageContract::Beta7);
+        let wired = self.keycode_picker.ak820_image == Some(crate::ak820::ImageContract::CurrentMain);
         if matrix_key {
             for (index, entry) in self.combo_entries.iter().enumerate() {
                 if entry.layer.is_none_or(|layer| usize::from(layer) == self.selected_layer)
@@ -689,7 +689,7 @@ impl EntropyApp {
         let encoder_key_legend_layout = self.app_settings.key_legend_layout;
         let encoder_language = self.app_settings.language;
         let ak820_controls = self.keycode_picker.ak820_profile
-            && self.keycode_picker.ak820_image == Some(crate::ak820::ImageContract::Beta7);
+            && self.keycode_picker.ak820_image == Some(crate::ak820::ImageContract::CurrentMain);
         let encoder_value_label = |kc: u16| -> String {
             if let Some(action) = crate::ak820_actions::control(kc).filter(|_| ak820_controls) {
                 return action.words(encoder_language).0.replace('\n', " ");

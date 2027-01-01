@@ -210,7 +210,7 @@ def assert_denials(client):
             client.tool(name, arguments, "authorization_denied")
 
 def assert_catalog(catalog):
-    assert catalog["release"] == "v0.6.0-beta.7", catalog
+    assert catalog["release"] == "v0.7.0-beta.1", catalog
     assert catalog["status"] == "beta" and catalog["profile"] == "main", catalog
     assert catalog["release_approved"] and catalog["flashing_authorized"]
     assert catalog["authorization_scope"] == "published_target"

@@ -163,7 +163,7 @@ fn transferred_settings(source: &super::Source, rom: &[u8]) -> Result<Vec<u8>, S
         &nvm,
         &rgb,
         true,
-        Some(crate::ak820::ImageContract::Beta7),
+        Some(crate::ak820::ImageContract::CurrentMain),
     )?;
     Ok(nvm)
 }

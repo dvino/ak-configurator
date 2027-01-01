@@ -6,7 +6,7 @@ fn table_model(
     ctx: &egui::Context,
     fault: impl Fn(&[u8; 32], &mut [u8; 32]) -> Result<(), String> + Send + 'static,
 ) -> (EntropyApp, crate::hid::TestHidRecorder) {
-    let (mut app, _) = model(ctx, Language::English, ImageContract::Beta7);
+    let (mut app, _) = model(ctx, Language::English, ImageContract::CurrentMain);
     let initial = crate::ak820_update::current_defaults().unwrap().to_vec();
     let (hid, recorder) = crate::hid::hid_ak820::qsid_transaction(initial, fault);
     recorder.bind_device(app.device_manager.devices()[0].clone());

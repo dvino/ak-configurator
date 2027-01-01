@@ -72,10 +72,12 @@ Run shell commands directly. Keep host-specific instruction paths in local confi
   error uploads. Cloud features are optional, opt-in and never include OEM data.
 - Coordinate firmware, companion and help releases by exact version and image
   identity. CI without hardware does not prove flashing, retention or input.
-- Support only the pinned beta.7 main build in the editor. The ten beta.5
-  images and the single beta.6 build are update sources only. Do not select
-  older profiles or migrate old projects or backups. Settings transfer needs
-  an explicit build pair. The firmware repository controls its release.
+- For app 0.2.0-beta.1, support only the pinned 0.7.0-beta.1 Main image in the editor.
+  The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main)
+  are update sources only. Updates from these images to 0.7.0-beta.1 reset settings without transfer.
+  For future releases, settings transfer requires an explicit compatible build pair.
+  Do not select older profiles or import or migrate old projects or backups. The
+  firmware repository controls its release.
 - Companion releases include Linux and Windows x86_64/arm64, macOS x86_64/arm64,
   SHA256 and matching EN/RU installation instructions. Do not add legacy 32-bit
   targets. These application targets do not change firmware installer policy.

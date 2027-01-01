@@ -28,9 +28,9 @@ const BETA6_IHX: &str = "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef4
 const BETA6_CATALOG: &str = "0e37842b92d6b09868824395505d824d652899e622e0acda6d604ae2477e9eef";
 const PREVIOUS: &str = "v0.6.0-beta.5";
 pub(super) const BASE_CATALOG: &str =
-    "3d1ea0708a040d203256c000006446a9e08b38bf96ae5267be9ba23da1fd85bc";
+    "02eee4b30873dd2c1c76fcc095be21ba28d21c7b5a566a30cad77bbe3e7ce183";
 pub(super) const BASE_BUNDLE: &str =
-    "f1fc98596deeb942c621a84b7494b386f4fc4fa71849c8443d009f7752a2386e";
+    "da9150a6de84cd186689c645581443bfcea316eb1cbfc28e58328c0e3a250bcf";
 const PREVIOUS_CATALOG: &str = "9a033d944db3282120df5b68c0c0c2a3c3a370d103e9482b95c66d673a43882d";
 // Packed CODE and matching IHX of the ten published starting images.
 // No profile names, old catalog parser or old editor enter the live path.

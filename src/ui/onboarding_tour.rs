@@ -123,7 +123,7 @@ impl EntropyApp {
         picker.language = self.app_settings.language;
         if self.uses_ak820_interface() {
             picker.ak820_profile = true;
-            picker.ak820_image = Some(crate::ak820::ImageContract::Beta7);
+            picker.ak820_image = Some(crate::ak820::ImageContract::CurrentMain);
             picker.set_ak820_source(crate::keycode_picker::Ak820KeycodeSource::Matrix);
         }
         picker.open_regular_key_picker_with_mod_key(false);

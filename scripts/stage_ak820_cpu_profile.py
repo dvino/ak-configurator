@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage public beta.7 C52 inputs without modifying the local firmware build."""
+"""Stage public 0.7.0-beta.1 C52 inputs without modifying the local firmware build."""
 import argparse
 import io
 import json
@@ -15,7 +15,7 @@ from capture_ak820_settings import verify_inputs
 def release_report():
     """Only the report from the embedded, receipt-checked bundle is eligible."""
     expected = package.embedded_update()["firmware-bundle.zip"]
-    data = (package.ROOT / "assets/ak820/beta7-firmware-bundle.zip").read_bytes()
+    data = (package.ROOT / "assets/ak820/beta0701-firmware-bundle.zip").read_bytes()
     if len(data) != expected["size"] or package.sha256(data) != expected["sha256"]:
         raise ValueError("The published firmware bundle changed")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -51,7 +51,7 @@ def main():
     parser.add_argument("--local-build", required=True, type=Path)
     parser.add_argument("--output-root", required=True, type=Path)
     args = parser.parse_args()
-    model = json.loads(package.public_inputs()["offline/beta7-main.json"])
+    model = json.loads(package.public_inputs()["offline/beta0701-main.json"])
     print(stage(args.local_build, args.output_root, model, release_report()))
 
 

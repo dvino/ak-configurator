@@ -157,7 +157,7 @@ fn current_combo_settings(nvm: &[u8]) -> BackupResult<Value> {
     for row in nvm[0x658..0x6a8].chunks_exact(10) {
         let keys = std::array::from_fn(|i| le(&row[2 * i..2 * i + 2]));
         require(
-            crate::ak820::ImageContract::Beta7.valid_combo(keys, le(&row[8..])),
+            crate::ak820::ImageContract::CurrentMain.valid_combo(keys, le(&row[8..])),
             "Unsupported Combo inputs or output",
         )?;
         entries.push(hex(row));
@@ -422,7 +422,7 @@ pub(crate) fn validate_rom_envelope(
     image: crate::ak820::ImageContract,
 ) -> BackupResult<()> {
     require(
-        image == crate::ak820::ImageContract::Beta7,
+        image == crate::ak820::ImageContract::CurrentMain,
         "Unknown settings image",
     )?;
     let contract = crate::ak820_current::matrix();
@@ -500,7 +500,7 @@ pub(crate) fn settings_from_nvm_for_contract(
     combos: bool,
     image: Option<crate::ak820::ImageContract>,
 ) -> BackupResult<Value> {
-    if image == Some(crate::ak820::ImageContract::Beta7) {
+    if image == Some(crate::ak820::ImageContract::CurrentMain) {
         let layout = validate_nvm_structure(nvm, storage::SCHEMA)?;
         let record = storage::KeyboardSettings::from_nvm(nvm)?;
         let rows = storage::Entries::decode_nvm(nvm)?;
@@ -1175,10 +1175,10 @@ mod tests {
 
     #[test]
     fn archive_identity_matches_only_current_main_and_all_exact_fields() {
-        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta7};
+        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, CurrentMain};
         for row in crate::app::ak820_profile::profiles() {
             let p = row.profile;
-            for image in [Beta2(p), Beta3(p), Beta4(p), Beta5(p), Beta7] {
+            for image in [Beta2(p), Beta3(p), Beta4(p), Beta5(p), CurrentMain] {
                 let exact = image
                     .matrix_profile()
                     .unwrap()
@@ -1193,7 +1193,7 @@ mod tests {
                 };
                 assert_eq!(
                     profile_image_for_identity(p, &identity),
-                    (image == Beta7 && p == ProfileId::Main).then_some(image)
+                    (image == CurrentMain && p == ProfileId::Main).then_some(image)
                 );
                 for field in 0..4 {
                     let mut wrong = identity.clone();
@@ -1212,7 +1212,7 @@ mod tests {
                 };
                 assert_eq!(
                     profile_image_for_identity(other, &identity),
-                    (image == Beta7 && other == ProfileId::Main).then_some(image)
+                    (image == CurrentMain && other == ProfileId::Main).then_some(image)
                 );
                 assert!(validate_image_archive(
                     b"{}",
@@ -1227,7 +1227,7 @@ mod tests {
 
     #[test]
     fn exact_image_decoder_selects_release_and_never_trusts_synthetic_roms() {
-        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, Beta7};
+        use crate::ak820::ImageContract::{Beta2, Beta3, Beta4, Beta5, CurrentMain};
         let rom = vec![0; 65536];
         let nvm = &rom[0xc700..0xef00];
         for row in crate::app::ak820_profile::profiles() {
@@ -1257,7 +1257,7 @@ mod tests {
                     "Unknown settings image"
                 );
                 assert!(
-                    decode_trusted_rom_for_image(&rom, nvm, &identity(image), Beta7)
+                    decode_trusted_rom_for_image(&rom, nvm, &identity(image), CurrentMain)
                         .unwrap_err()
                         .contains("catalog")
                 );
@@ -1265,8 +1265,8 @@ mod tests {
             assert!(decode_trusted_rom_for_image(
                 &rom,
                 &rom[storage::RANGE],
-                &identity(Beta7),
-                Beta7
+                &identity(CurrentMain),
+                CurrentMain
             )
             .unwrap_err()
             .contains("protected"));
@@ -1276,7 +1276,7 @@ mod tests {
 
     #[test]
     fn synthesized_rom_never_qualifies() {
-        let id = crate::ak820::ImageContract::Beta7;
+        let id = crate::ak820::ImageContract::CurrentMain;
         let exact = crate::ak820_current::matrix()
             .settings_identity
             .as_ref()

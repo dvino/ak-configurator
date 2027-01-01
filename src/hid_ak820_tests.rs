@@ -81,7 +81,7 @@ fn diagnostic_bootstrap_exact_beta7_private_payload() {
         }
         let candidate = crate::ak820_image_pack::identify_catalog_payload(&rom[0x2800..0xefc0]);
         if mutation == "none" {
-            assert_eq!(candidate.unwrap(), ImageContract::Beta7);
+            assert_eq!(candidate.unwrap(), ImageContract::CurrentMain);
         } else {
             assert!(
                 candidate.is_err(),
@@ -172,7 +172,7 @@ fn diagnostic_status_requires_reviewed_image_and_latches_transport_failure() {
     let (unknown, record) = HidDevice::test_ak820_device(false);
     assert!(unknown.ak820_diagnostic_status().is_err());
     assert!(record.requests().is_empty());
-    let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta7);
+    let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::CurrentMain);
     recorder.respond_by(|_| Some(Err("synthetic timeout".into())));
     assert!(hid.ak820_diagnostic_status().is_err());
     assert_eq!(recorder.requests().len(), 1);
@@ -193,7 +193,7 @@ fn diagnostic_status_refuses_preidentified_beta4_without_io() {
 #[test]
 fn diagnostic_status_reports_faults_without_getters_or_retry() {
     for offset in [4, 6, 7, 10, 18] {
-        let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::Beta7);
+        let (hid, recorder) = HidDevice::test_preverified_ak820_image(ImageContract::CurrentMain);
         recorder.respond_by(move |_| {
             let mut reply = [0; 32];
             reply[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]);
@@ -220,7 +220,7 @@ fn atomic_palette_device_cancellable(
     fail_chunk: Option<u8>,
     cancel_on_read: Option<(std::sync::Arc<AtomicBool>, usize)>,
 ) -> (HidDevice, super::super::TestHidRecorder) {
-    let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta7);
+    let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
     let mut fake = crate::ak820_rgb::direct::tests::Fake::default();
     fake.fail_chunk = fail_chunk;
     let mut mode = [initial_mode, 0, 42, 80, 200, 100];

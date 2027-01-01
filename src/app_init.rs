@@ -246,7 +246,7 @@ impl EntropyApp {
             .settings_identity
             .as_ref()
             .is_some_and(|i| i.combo_actions.iter().any(|a| a == "caps-word-toggle"));
-        self.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::Beta7);
+        self.keycode_picker.ak820_image = Some(crate::ak820::ImageContract::CurrentMain);
         self.keycode_picker.ak820_contract_revision = self
             .keycode_picker
             .ak820_contract_revision

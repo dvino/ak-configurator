@@ -3,7 +3,7 @@ import base64
 import json
 
 
-# Public beta.7 settings, keyed by namespace to keep IDs 22–25 distinct.
+# Public 0.7.0-beta.1 settings, keyed by namespace to keep IDs 22–25 distinct.
 # Each value is (minimum, maximum, default). The default layer is one-hot.
 VIAL = {
     1: (0, 15, 0), 2: (0, 10000, 40), 3: (0, 127, 0), 4: (0, 1000, 175),
@@ -51,7 +51,7 @@ def exercise_editors(client):
     project("unknown", "INVALID_ARGUMENT")
     assert project("new", revision=0)["revision"] == 1
     identity = project("read", section="identity", offset=0, limit=1)["items"][0]
-    assert identity["targetRelease"] == "v0.6.0-beta.7"
+    assert identity["targetRelease"] == "v0.7.0-beta.1"
     assert identity["profileId"] == "main"
     layers = project("read", section="layers", offset=0, limit=16)
     encoders = project("read", section="encoders", offset=0, limit=16)

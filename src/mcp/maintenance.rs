@@ -833,7 +833,7 @@ impl Engine {
                 ));
             }
         }
-        let image = ImageContract::Beta7;
+        let image = ImageContract::CurrentMain;
         if !s.mock
             && !self.hid.as_ref().is_some_and(|hid| {
                 hid.ak820_image() == Some(image)

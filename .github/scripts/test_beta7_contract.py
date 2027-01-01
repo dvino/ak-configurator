@@ -1,4 +1,4 @@
-"""Enforce the single AK820 beta.7 build policy across the runtime and package."""
+"""Enforce the single AK820 0.7.0-beta.1 build policy across the runtime and package."""
 import binascii
 import hashlib
 import json
@@ -17,9 +17,9 @@ from stage_ak820_cpu_profile import release_report, stage
 class CandidateTest(unittest.TestCase):
     def test_only_the_current_contract_is_distributed(self):
         inputs = package.public_inputs()
-        self.assertEqual(list(inputs), ['offline/beta7-main.json'])
+        self.assertEqual(list(inputs), ['offline/beta0701-main.json'])
         row = json.loads(next(iter(inputs.values())))
-        self.assertEqual(package.RELEASE, 'v0.6.0-beta.7')
+        self.assertEqual(package.RELEASE, 'v0.7.0-beta.1')
         self.assertEqual(row['profile'], 'main')
         self.assertEqual(row['identity']['profile'], row['profile'])
         self.assertFalse(row['installable'])
@@ -44,10 +44,11 @@ class CandidateTest(unittest.TestCase):
         # These are published installer declarations. The desktop session
         # and its separate Vial access rules are exercised by the Rust tests.
         assets = ROOT / 'assets/ak820'
-        release = json.loads((assets / 'beta7-release-catalog.json').read_bytes())
-        capabilities = json.loads((assets / 'beta7-capability-catalog.json').read_bytes())
+        release = json.loads((assets / 'beta0701-release-catalog.json').read_bytes())
+        capabilities = json.loads((assets / 'beta0701-capability-catalog.json').read_bytes())
         self.assertEqual(len(capabilities['images']), 1)
         self.assertEqual(release['update_policy']['update_protocol'], 'ak820-wired-1')
+        self.assertIs(release['update_policy']['settings_backward_compatible'], False)
         image = capabilities['images'][0]
         # The release step promotes the catalog and this one exact image.
         # A development catalog cannot authorize an installation.
@@ -64,7 +65,7 @@ class CandidateTest(unittest.TestCase):
         }])
         self.assertEqual(image['profile'], 'main')
         self.assertEqual(image['build_identity'], row['identity'])
-        matrix = json.loads((assets / 'beta7-firmware-matrix.json').read_bytes())
+        matrix = json.loads((assets / 'beta0701-firmware-matrix.json').read_bytes())
         self.assertEqual(len(matrix['profiles']), 1)
         target = matrix['profiles'][0]
         for field in ('identity', 'profile', 'configuration', 'settings_identity'):
@@ -118,8 +119,8 @@ class CandidateTest(unittest.TestCase):
         self.assertIn('stable-release-catalog.json', implementation)
 
     def test_editor_matches_the_published_keyboard_receipt(self):
-        receipt = json.loads((ROOT / 'docs/session-evidence/BETA2-KEYBOARD.json').read_bytes())
-        raw = package.public_inputs()['offline/beta7-main.json']
+        receipt = json.loads((ROOT / 'docs/session-evidence/BETA0701-KEYBOARD.json').read_bytes())
+        raw = package.public_inputs()['offline/beta0701-main.json']
         row = json.loads(raw)
         settings = row['settings_identity']
         self.assertEqual(receipt['tag'], package.RELEASE)
@@ -139,7 +140,7 @@ class CandidateTest(unittest.TestCase):
         self.assertIs(receipt['physical_check'], False)
 
     def test_one_complete_editor(self):
-        row = json.loads(package.public_inputs()['offline/beta7-main.json'])
+        row = json.loads(package.public_inputs()['offline/beta0701-main.json'])
         modules = row['capabilities']['optional_modules']
         self.assertEqual(len(modules), 17)
         self.assertEqual(list(map(len, row['default_layers'])), [128, 128])
@@ -206,7 +207,7 @@ class ModelInputTest(unittest.TestCase):
         self.identity["build_report_sha256"] = hashlib.sha256(data).hexdigest()
 
     def test_public_report_is_bound_to_the_editor(self):
-        model = json.loads(package.public_inputs()["offline/beta7-main.json"])
+        model = json.loads(package.public_inputs()["offline/beta0701-main.json"])
         self.assertEqual(package.sha256(release_report()), model["identity"]["build_report_sha256"])
 
     def test_staged_profile_uses_the_published_report_and_preserves_local_inputs(self):

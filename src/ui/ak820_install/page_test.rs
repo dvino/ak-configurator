@@ -24,7 +24,7 @@ fn model(
     recorder.bind_device(device.clone());
     app.device_manager.replace_devices(vec![device]);
     app.hid_device = Some(hid.into());
-    if image == ImageContract::Beta7 {
+    if image == ImageContract::CurrentMain {
         app.ak820_connected_image = Some(crate::app::ak820_status::ConnectedImage {
             generation: app.connection_generation,
             device: app.device_manager.devices()[0].clone(),
@@ -61,7 +61,7 @@ fn older_image_model(
     offline: bool,
     code: &str,
 ) -> (EntropyApp, crate::hid::TestHidRecorder) {
-    let (mut app, recorder) = model(ctx, lang, ImageContract::Beta7);
+    let (mut app, recorder) = model(ctx, lang, ImageContract::CurrentMain);
     let source = Source::pinned(code).unwrap();
     let mut offer = ak820_update::test_bundled(&source);
     offer.offline = offline;
@@ -115,7 +115,7 @@ fn current_image_never_offers_a_legacy_update_or_profile_picker() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ru = lang == Language::Russian;
-        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
         let mut h = harness(app);
         h.run();
         assert!(!update_available(h.state()));
@@ -132,7 +132,7 @@ fn current_image_never_offers_a_legacy_update_or_profile_picker() {
 fn the_layout_update_indicator_only_identifies_a_live_offer_and_never_starts_it() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
-        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
         app.main_menu_tab = MainMenuTab::Keyboard;
         discovery::simulate(&mut app, Ok(ak820_update::test_successor(true)));
         let name = format!(
@@ -266,7 +266,7 @@ fn future_offer_stops_an_active_scene_once_and_never_uses_a_stale_returned_owner
     let (mut app, recorder) = model(
         &egui::Context::default(),
         Language::Russian,
-        ImageContract::Beta7,
+        ImageContract::CurrentMain,
     );
     let offer = ak820_update::test_successor(true);
     discovery::simulate(&mut app, Ok(Arc::clone(&offer)));
@@ -297,7 +297,7 @@ fn future_offer_distinguishes_transfer_from_missing_proof() {
     for lang in [Language::Russian, Language::English] {
         let ru = lang == Language::Russian;
         for (transfer, declared) in [(true, true), (true, false), (false, true), (false, false)] {
-            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
             let offer = ak820_update::test_successor_with_protocol(transfer, declared);
             let warning = if declared {
                 tr(
@@ -338,7 +338,7 @@ fn check_failure_is_never_displayed_as_up_to_date() {
         let (mut app, recorder) = model(
             &egui::Context::default(),
             Language::Russian,
-            ImageContract::Beta7,
+            ImageContract::CurrentMain,
         );
         discovery::simulate(&mut app, Err(issue));
         let mut h = harness(app);
@@ -411,7 +411,7 @@ fn one_update_action_respects_connection_and_never_authenticates_from_ui_state()
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ru = lang == Language::Russian;
-        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
         assert!(selected_verified(&app).is_some());
         app.ak820_install_runtime.simulated_offer = true;
         let mut h = harness(app);
@@ -436,7 +436,7 @@ fn hold_hint_tracks_the_keyboard_when_a_key_is_released_early() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ru = lang == Language::Russian;
-        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
         let cancel = model_progress(&mut app, 10);
         let hold = Arc::clone(&app.ak820_install_runtime.worker.as_ref().unwrap().hold);
         let mut h = harness(app);
@@ -472,7 +472,7 @@ fn lighting_tabs_allow_preview_without_writes_or_a_foreground_window() {
     crate::app_discovery::with_test_application_discovery(Default::default(), || {
         for lang in [Language::Russian, Language::English] {
             let ru = lang == Language::Russian;
-            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
             app.settings_tab = SettingsTab::Rgb;
             let mut h = harness(app);
             h.run_steps(3);
@@ -540,7 +540,7 @@ fn gnome_lighting_setup_requires_a_deliberate_choice_and_never_touches_usb() {
     with_test_application_discovery(snapshot.clone(), || {
         for lang in [Language::Russian, Language::English] {
             let ru = lang == Language::Russian;
-            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
             app.settings_tab = SettingsTab::Rgb;
             let mut h = harness(app);
             h.run_steps(3);
@@ -682,7 +682,7 @@ fn confirmation_prompt_and_cancellation_follow_the_worker_stage() {
     for lang in [Language::Russian, Language::English] {
         for progress in [10, 15, 20, 92] {
             let ru = lang == Language::Russian;
-            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
             let cancel = model_progress(&mut app, progress);
             let mut h = harness(app);
             h.run();
@@ -809,7 +809,7 @@ fn render_native_update_states() {
             } else {
                 Language::Russian
             };
-            let image = ImageContract::Beta7;
+            let image = ImageContract::CurrentMain;
             let (mut app, recorder) = if matches!(
                 scene.as_str(),
                 "previous" | "previous-offline" | "previous-hold" | "previous-done"
@@ -972,7 +972,7 @@ fn current_keyboard_offers_native_backups_and_reset_without_opening_a_device() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ru = lang == Language::Russian;
-        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
         let mut h = Harness::builder()
             .with_context_setup(crate::install_editor_fonts)
             .with_size(egui::vec2(1400., 900.))
@@ -1008,7 +1008,7 @@ fn current_key_behavior_drops_drafts_after_reconnect_and_replaced_owners() {
     let _scope = ScopedTempConfig::new();
     for change in ["generation", "selection", "owner"] {
         let ctx = egui::Context::default();
-        let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+        let (mut app, recorder) = model(&ctx, Language::English, ImageContract::CurrentMain);
         app.debounce_key_behavior(&ctx, crate::ak820_storage::LEADER_TIMEOUT, 300, 450);
         match change {
             "generation" => app.connection_generation += 1,
@@ -1051,7 +1051,7 @@ fn maintenance_cycle(interrupted: bool) {
     let (mut app, _) = model(
         &egui::Context::default(),
         Language::Russian,
-        ImageContract::Beta7,
+        ImageContract::CurrentMain,
     );
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().canonicalize().unwrap();
@@ -1293,7 +1293,7 @@ fn setting_help_is_visible_across_all_groups_in_a_compact_window() {
                 &[3][..],
             ),
         ] {
-            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+            let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
             app.main_menu_tab = page;
             app.settings_tab = tab;
             let mut h = harness(app);
@@ -1326,7 +1326,7 @@ fn setting_help_supports_keyboard_and_pointer_without_writes() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ru = lang == Language::Russian;
-        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
         app.main_menu_tab = crate::app::MainMenuTab::Advanced;
         app.settings_tab = SettingsTab::KeyBehavior;
         let mut h = harness(app);
@@ -1393,7 +1393,7 @@ fn setting_help_supports_keyboard_and_pointer_without_writes() {
 fn saved_layer_click_reapplies_the_layer_but_repaint_and_translation_do_not() {
     let _scope = ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let (mut app, _) = model(&ctx, Language::Russian, ImageContract::Beta7);
+    let (mut app, _) = model(&ctx, Language::Russian, ImageContract::CurrentMain);
     app.settings_tab = crate::app::SettingsTab::KeyBehavior;
     app.vial_unlocked = Some(true);
     let initial = crate::ak820_update::current_defaults().unwrap().to_vec();
@@ -1433,7 +1433,7 @@ fn saved_layer_click_reapplies_the_layer_but_repaint_and_translation_do_not() {
     }
     h.run();
     assert!(!h.state().qmk_settings_write_pending());
-    let packet = ImageContract::Beta7.setting_set(id, 1).unwrap();
+    let packet = ImageContract::CurrentMain.setting_set(id, 1).unwrap();
     let sent = recorder.requests();
     assert_eq!(sent.iter().filter(|p| p[1] == 11).count(), 1);
     assert_eq!(sent.iter().filter(|p| p[..6] == packet).count(), 1);
@@ -1443,7 +1443,7 @@ fn saved_layer_click_reapplies_the_layer_but_repaint_and_translation_do_not() {
 fn current_key_behavior_coalesces_drag_and_confirms_all_fields_on_the_owner() {
     let _scope = ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let (mut app, _) = model(&ctx, Language::Russian, ImageContract::Beta7);
+    let (mut app, _) = model(&ctx, Language::Russian, ImageContract::CurrentMain);
     let initial = crate::ak820_update::current_defaults().unwrap().to_vec();
     let (hid, recorder) = crate::hid::hid_ak820::qsid_transaction(initial, |_, _| Ok(()));
     recorder.bind_device(app.device_manager.devices()[0].clone());
@@ -1500,7 +1500,7 @@ fn current_key_behavior_coalesces_drag_and_confirms_all_fields_on_the_owner() {
     assert_eq!(sent.iter().filter(|p| p[1] == 11).count(), values.len());
     for &(id, value) in &values {
         assert_eq!(settings.get(id).unwrap(), value);
-        let packet = ImageContract::Beta7.setting_set(id, value).unwrap();
+        let packet = ImageContract::CurrentMain.setting_set(id, value).unwrap();
         assert_eq!(sent.iter().filter(|p| p[..6] == packet).count(), 1);
     }
     assert_eq!(app.combo_term, Some(75));
@@ -1529,7 +1529,7 @@ fn report_and_focused_key_tester_never_access_the_selected_transport() {
         (Language::Russian, "Настройки", "Проверка клавиш"),
     ] {
         let ctx = egui::Context::default();
-        let (mut app, recorder) = model(&ctx, lang, ImageContract::Beta7);
+        let (mut app, recorder) = model(&ctx, lang, ImageContract::CurrentMain);
         app.main_menu_tab = MainMenuTab::Keyboard;
         let mut h = Harness::builder()
             .with_context_setup(crate::install_editor_fonts)
@@ -1607,7 +1607,7 @@ fn ak820_tour_can_be_traversed_and_closed_without_touching_the_layout_or_device(
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ctx = egui::Context::default();
-        let (mut app, recorder) = model(&ctx, lang, ImageContract::Beta7);
+        let (mut app, recorder) = model(&ctx, lang, ImageContract::CurrentMain);
         let layer = app.selected_layer;
         app.start_onboarding_tour(&ctx);
         let steps = crate::app::onboarding_tour::ak820_tour_steps(lang);
@@ -1639,7 +1639,7 @@ fn tour_practice_picker_assigns_esc_to_the_sample_only() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ctx = egui::Context::default();
-        let (mut app, recorder) = model(&ctx, lang, ImageContract::Beta7);
+        let (mut app, recorder) = model(&ctx, lang, ImageContract::CurrentMain);
         let layer = app.selected_layer;
         app.start_onboarding_tour(&ctx);
         app.tour_state.step = 1;
@@ -1675,7 +1675,7 @@ fn tour_practice_picker_assigns_esc_to_the_sample_only() {
 fn mcp_sharing_keeps_the_editor_connected_in_both_languages() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
-        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);
         let generation = app.connection_generation;
         let mut h = harness(app);
         h.run();
@@ -1693,7 +1693,7 @@ fn mcp_sharing_keeps_the_editor_connected_in_both_languages() {
 fn mcp_loan_never_interrupts_dirty_settings_unlock_or_firmware() {
     let _scope = ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::CurrentMain);
     assert!(can_share_with_mcp(&app, &ctx));
     app.combo_dirty = true;
     assert!(!can_share_with_mcp(&app, &ctx));
@@ -1713,7 +1713,7 @@ fn mcp_loan_never_interrupts_dirty_settings_unlock_or_firmware() {
 fn shared_loan_serializes_desktop_access_and_rejects_stale_returns() {
     let _scope = ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::CurrentMain);
     let device = app.device_manager.devices()[0].clone();
     let generation = app.connection_generation;
     let mut other = device.clone();
@@ -1747,7 +1747,7 @@ fn shared_loan_serializes_desktop_access_and_rejects_stale_returns() {
 fn desktop_reclaims_the_same_handle_from_a_worker_without_reopening_usb() {
     let _scope = ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::CurrentMain);
     let device = app.device_manager.devices()[0].clone();
     let owner = app.mcp_owner(&ctx);
     let worker = std::thread::spawn(move || {
@@ -1774,7 +1774,7 @@ fn shared_mcp_process_uses_the_desktop_owner_and_verified_readback() {
     let _scope = ScopedTempConfig::new();
     for control in [false, true] {
         let ctx = egui::Context::default();
-        let (mut app, _) = model(&ctx, Language::English, ImageContract::Beta7);
+        let (mut app, _) = model(&ctx, Language::English, ImageContract::CurrentMain);
         let device = app.device_manager.devices()[0].clone();
         let (hid, recorder) = crate::app::ak820_snapshot::shared_fixture(&device);
         app.hid_device = Some(hid.into());
@@ -1842,7 +1842,7 @@ fn shared_mcp_process_uses_the_desktop_owner_and_verified_readback() {
 fn shared_lock_and_preview_return_without_replacing_saved_settings() {
     let _scope = ScopedTempConfig::new();
     let ctx = egui::Context::default();
-    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::CurrentMain);
     let device = app.device_manager.devices()[0].clone();
     let generation = app.connection_generation;
     let loan = app.lend_to_mcp(&ctx, &device, None).unwrap();

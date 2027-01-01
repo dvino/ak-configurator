@@ -1,4 +1,4 @@
-//! Owned, presentation-free view of a fully reconciled beta.7 read.
+//! Owned, presentation-free view of a fully reconciled 0.7.0-beta.1 read.
 use serde_json::{json, Value};
 
 pub(crate) struct Snapshot {
@@ -174,7 +174,7 @@ pub(crate) fn synthetic(expose: bool) -> Result<Snapshot, String> {
 }
 
 fn settings_rows(settings: &crate::ak820_storage::KeyboardSettings) -> Result<Vec<Value>, String> {
-    crate::ak820::ImageContract::Beta7
+    crate::ak820::ImageContract::CurrentMain
         .qsid_ids()
         .iter()
         .map(|&id| Ok(json!({"id":crate::ak820_storage::selector(id).ok_or("Unknown selector")?.1,"namespace":crate::ak820_storage::namespace(id), "value":settings.get(id)?})))
@@ -314,7 +314,7 @@ mod tests {
 
     fn device() -> crate::device::Device {
         crate::device::Device {
-            name: "synthetic beta.7".into(),
+            name: "synthetic 0.7.0-beta.1".into(),
             manufacturer: "AJAZZ".into(),
             vendor_id: crate::ak820::VID,
             product_id: crate::ak820::PID,

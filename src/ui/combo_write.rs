@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn beta7_partial_rows_are_scheduled_and_validated_as_storage() {
-        let image = crate::ak820::ImageContract::Beta7;
+        let image = crate::ak820::ImageContract::CurrentMain;
         for entry in [
             combo([4, 0, 0, 0], 5),
             combo([4, 5, 0, 0], 0),
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn beta7_preflight_checks_every_changed_row_including_partial_rows() {
-        let image = crate::ak820::ImageContract::Beta7;
+        let image = crate::ak820::ImageContract::CurrentMain;
         let good = combo([4, 5, 0, 0], 6);
         let duplicate = combo([7, 7, 0, 0], 0);
         let invalid_trigger = combo([0x0104, 0, 0, 0], 0);

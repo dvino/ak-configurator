@@ -2,26 +2,30 @@
 
 # Supported hardware and compatibility
 
+## Previously published 0.1.0
+
 AK Configurator 0.1.0 supports the **wired AJAZZ AK820** with the Main image of [AK820 firmware 0.6.0](https://github.com/dvino/ak820/releases/tag/v0.6.0), which is identical to beta.7. The project owner has tested the firmware and application together on a physical keyboard.
 
 - Six layers, 83 keys including the knob press, two knob directions per layer.
 - 82 LEDs, 16 macro slots sharing 4096 bytes, eight slots each for Combo, Tap Dance, Key Overrides and Alternate Repeat.
 - 30 key behavior settings, saved and temporary RGB modes, local scenes, input language indication, backup, restore and reset.
-- Windows, Linux and macOS packages for x86_64 and ARM64. See [installation](INSTALL.md) for certificate and platform requirements.
+- Windows, Linux and macOS packages for x86_64 and ARM64. See [installation](https://github.com/dvino/ak-configurator/blob/v0.1.0/docs/INSTALL.md) for certificate and platform requirements.
 
 The editor verifies the exact program image and settings format before enabling writes. Projects use format 4 and storage schema `0x082004`. Existing compatible beta.7 projects and backups still work; changing the firmware release label does not change the stored settings. [Firmware identity and checksums](session-evidence/BETA2-KEYBOARD.json) record the exact beta.7 image.
 
-The ten beta.5 images and single beta.6 image are recognized for firmware updates only. Their settings cannot be transferred to 0.6.0. See [keyboard updates](KEYBOARD-UPDATE.md).
+The ten beta.5 images and single beta.6 image are recognized for firmware updates only. Their settings cannot be transferred to 0.6.0. See [keyboard updates](https://github.com/dvino/ak-configurator/blob/v0.1.0/docs/KEYBOARD-UPDATE.md).
 
-Check the [desktop guide](DESKTOP.md), [lighting guide](RGB-PLAN.md), and [MCP guide](MCP.md) for details. Build and automated verification instructions are in [BUILD.md](../BUILD.md).
+Check the [desktop guide](https://github.com/dvino/ak-configurator/blob/v0.1.0/docs/DESKTOP.md), [lighting guide](https://github.com/dvino/ak-configurator/blob/v0.1.0/docs/RGB-PLAN.md), and [MCP guide](https://github.com/dvino/ak-configurator/blob/v0.1.0/docs/MCP.md) for details. Build and automated verification instructions are in [BUILD.md](../BUILD.md).
 
 [Historical beta release reports](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.3/docs/STATUS.md) are retained for developers.
 
 ## Preparing 0.2.0-beta.1
 
-This beta is planned alongside firmware 0.7.0-beta.1. **Upgrading from 0.6.0 (including the identical beta.7 image) will reset keyboard settings.** There is no automatic transfer. The schema remains `0x082004`, but the accepted actions have changed.
+The 0.2.0-beta.1 editor and MCP accept only the exact Main build of [firmware 0.7.0-beta.1](https://github.com/dvino/ak820/releases/tag/v0.7.0-beta.1). The ten beta.5 builds, one beta.6 and 0.6.0 (beta.7 Main) are update sources only. **Upgrading resets keyboard settings.** The schema remains `0x082004`, but the accepted actions have changed. Old projects and backups cannot be transferred.
 
-The candidate model was checked separately from the editor. Run `python3 -B scripts/test_ak820_next_contract.py` from the repository root with the firmware sources and build audit in the adjacent `../ak820` checkout. To check a specific build, add `--candidate main.json --linked-build BUILD` with its derived definition and the corresponding build directory. Add `--output domains.json` to save counts and SHA-256 digests for every set. Each of 13 checks covered 65,536 codes for the 17-module candidate. Combo and Tap Dance outputs accept 7,255 values, each Alt Repeat field accepts 14,400 and Key Override replacements accept 5,431. Each of the four Combo inputs accepts 211 values. New inputs include unmodified system, media and mouse keys. Knob turns cannot trigger a Combo. Counts include empty values. For the candidate with IHX SHA-256 `812c84353b2756f1739bf905368555fb204f5fa1821d396c11d1138e93cef82b`, the C52 simulator checked all 65,536 values against each of the two linked functions for generated actions and Key Override replacements. The encoder accepts 15,772 values. Run `python3 -B scripts/test_prepare_ak820_beta0701.py` to check the importer with test data. Import requires both an explicit false settings compatibility flag and a migration policy restricted to the same image. The importer repacks the bundled IHX and map in memory with the trusted local packer and a private reference. An offline test reproduced the beta.7 CODE digest and rejected a different digest even when all supplied pins agreed on it. The final image, six desktop packages and physical keyboard behavior remain unverified.
+The candidate model was checked separately from the editor. Run `python3 -B scripts/test_ak820_next_contract.py` from the repository root with the firmware sources and build audit in the adjacent `../ak820` checkout. To check a specific build, add `--candidate main.json --linked-build BUILD` with its derived definition and the corresponding build directory. Add `--output domains.json` to save counts and SHA-256 digests for every set. Each of 13 checks covered 65,536 codes for the 17-module candidate. Combo and Tap Dance outputs accept 7,255 values, each Alt Repeat field accepts 14,400 and Key Override replacements accept 5,431. Each of the four Combo inputs accepts 211 values. New inputs include unmodified system, media and mouse keys. Knob turns cannot trigger a Combo. Counts include empty values. For the candidate with IHX SHA-256 `812c84353b2756f1739bf905368555fb204f5fa1821d396c11d1138e93cef82b`, the C52 simulator checked all 65,536 values against each of the two linked functions for generated actions and Key Override replacements. The encoder accepts 15,772 values. Run `python3 -B scripts/test_prepare_ak820_beta0701.py` to check the importer with test data. Import requires both an explicit false settings compatibility flag and a migration policy restricted to the same image. The importer repacks the bundled IHX and map in memory with the trusted local packer and a private reference. An offline test reproduced the beta.7 CODE digest and rejected a different digest even when all supplied pins agreed on it.
+
+The public files matched the [qualified build](https://github.com/dvino/ak820/actions/runs/53177305034). Repacking produced CODE SHA-256 `653a3e11c7df702fe675c20e0b6f3240b8e215ceb5851f3fd543b6d719164f26`. The [image receipt](session-evidence/BETA0701-KEYBOARD.json) records offline checks. Physical keyboard behavior remains unverified.
 
 ## Editor and MCP on desktop-dev
 

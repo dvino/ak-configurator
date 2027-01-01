@@ -2,7 +2,7 @@
 
 # Using AK Configurator
 
-Firmware 0.6.0 is the same Main image as beta.7. No reflash or settings migration is needed for an installed beta.7 keyboard.
+This guide describes AK Configurator 0.2.0-beta.1 and wired AK820 firmware 0.7.0-beta.1 Main contract. The image was verified offline. Physical keyboard behavior remains unverified. Firmware 0.6.0 is identical to beta.7 Main; both are update sources only. Updating to 0.7.0-beta.1 resets settings without migration.
 
 [Download, check and launch the app](INSTALL.md) before following these steps.
 
@@ -15,7 +15,7 @@ Select **Open AK820 demo** on the connection screen, or launch `ak-configurator 
 3. Select the knob press or either turn direction. The standard turns change volume. With Fn they rewind and fast-forward.
 4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. Before confirming **Undo import**, save any edits you want to keep. Restoring the previous project discards all changes made since the import. Closing the demo discards unsaved work.
 
-The file contains local assignments, layer names, macros and advanced settings. It may contain private text. Only a matching version 4 project opens. Lighting scenes have separate files. Neither file is a backup of the keyboard.
+The file contains local assignments, layer names, macros and advanced settings. It may contain private text. Only a project for the exact supported build opens; older projects and backups cannot be opened in the editor or migrated. Lighting scenes have separate files. Neither file is a backup of the keyboard.
 
 Choose **Config → App settings → Interactive tour → Show tour**. Try assigning Esc to the sample Caps Lock key. The keyboard and project stay unchanged. Use the left and right arrows to move between steps and Esc to exit.
 
@@ -42,11 +42,13 @@ The system can intercept shortcuts before they reach the window. Identical actio
 | Under Advanced | What to do |
 | --- | --- |
 | Macros | Enter ASCII text, taps, presses, releases and delays, then assign the macro to a key. The 16 slots share 4096 bytes. |
-| Combo | Choose two to four distinct basic keys and the result of pressing them together. Eight slots share a 40 ms interval by default. Combo and Tap Dance can send media actions, Caps Word and unmodified Mouse Keys. |
+| Combo | Choose two to four distinct keys, including unmodified system, media and mouse keys, and the result of pressing them together. Knob turns cannot trigger a Combo. Eight slots share a 40 ms interval by default. Combo and Tap Dance can send layer actions, Caps Word, media and mouse actions, including modified media and mouse actions. Auto Shift changes last until restart; One Shot changes are saved; Layer Lock toggles the highest active layer. |
 | Tap Dance | Assign one of eight entries to a key or a knob direction. A key supports tap, hold, double tap and tap then hold. Turn the knob one or two steps in the assigned direction for a single or double tap. |
 | Key Overrides | In each of eight slots, pick the trigger and replacement in either order. A new rule applies on all six layers. Adjust layers and modifiers as needed. An ordinary key assigned to a knob direction can trigger a rule too. |
 | Alternate Repeat | Assign the action to a key and choose one of eight slots. Select the last key and its replacement, then enable the rule. **Both ways** also matches the pair in reverse. **Default replacement** allows a blank source. A blank result on a matching rule suppresses the built-in alternative. |
 | Key behavior | Edit timing, base layer, Auto Shift, Grave Escape and Caps Word. The Combo interval also changes in the Combo editor. Auto Shift starts off. |
+
+Dynamic Macros are separate from the 16 saved macros. Assign DM_REC1 or DM_REC2 to start recording, DM_RSTP to stop, and DM_PLY1 or DM_PLY2 to play. A new recording replaces that slot. Both slots share space for 255 completed taps in RAM and are cleared on restart.
 
 In Key behavior, Mouse keys, Key swaps and NKRO, and Input language, hover over the **ⓘ** next to a setting or move focus to it with Tab. Click it or press Enter to open the corresponding help article.
 
@@ -66,7 +68,7 @@ The Combo interval and the tap or hold threshold accept 0–10,000 ms. Zero leav
 
 On Linux, choose **Set up access** if offered on the welcome screen or under **Config → App settings → AK820 USB access**. Approve the one-time setup as an administrator. The app checks its udev rule. If setup fails, follow the message on the welcome screen or hover over the USB access row. The demo needs no USB permissions. For Flatpak, configure USB access on the host. The setup button is unavailable in the sandbox.
 
-Connect the wired AK820 via USB. If several keyboards are listed, select the one you want. **Layout → About the keyboard** shows the verified version. The editor supports the single beta.7 Main build. Identification uses keyboard data as well as the version number. A beta.5 or beta.6 keyboard can be offered the bundled beta.7 update, including offline. The update resets keyboard settings because these versions are not backward compatible.
+Connect the wired AK820 via USB. If several keyboards are listed, select the one you want. **Layout → About the keyboard** shows the verified version. The editor supports only the exact 0.7.0-beta.1 Main build. Identification uses keyboard data as well as the version number. The ten beta.5 builds, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update-only sources; the bundled 0.7.0-beta.1 update can be offered offline. The update resets keyboard settings because these versions are not backward compatible.
 
 Click a key or the knob to assign an action. **Advanced** contains macros, Combo, Tap Dance, Key Overrides and key behavior. The editor checks saved changes by reading them back. Let the current change finish before unplugging the keyboard.
 
@@ -74,7 +76,7 @@ When asked to unlock, hold **Esc and left Ctrl** together for three seconds. Rel
 
 ### Using MCP
 
-On `desktop-dev` with MCP enabled, connect the keyboard in the editor. List devices through [MCP](MCP.md) and open a shared session. Verified MCP edits appear automatically in the editor. The About keyboard page shows “MCP · Shared editing”. MCP can edit key bindings while a desktop scene plays. Stop the scene in the editor before changing lighting through MCP.
+With MCP enabled, connect the keyboard in the editor. List devices through [MCP](MCP.md) and open a shared session. Verified MCP edits appear automatically in the editor. The About keyboard page shows “MCP · Shared editing”. MCP can edit key bindings while a desktop scene plays. Stop the scene in the editor before changing lighting through MCP.
 
 ## Backups and factory reset
 
@@ -114,19 +116,19 @@ Open **Config → RGB**. Preview a built-in effect, then choose **Save to keyboa
 
 ## Updating the firmware
 
-1. Connect the keyboard. With beta.5 or beta.6 the update page can offer the bundled beta.7 build. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
+1. Connect the keyboard. With beta.5, beta.6 or 0.6.0 (beta.7 Main), the update page can offer the bundled 0.7.0-beta.1 build. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
 2. Click **Update firmware** (**Update** in 0.1.0) once. The app stops playback, checks the files and saves a private copy. If the copy cannot be verified, the update stops.
 3. Wait for the prompt. Hold Esc and left Ctrl together for three seconds. The keyboard reports the countdown. Releasing either key early restarts it. Keep the keyboard connected through verification.
 
-**Beta.5 or beta.6 → beta.7 resets keyboard settings because there is no backward compatibility.** App preferences, input-language indicator settings, offline projects and scene files stay on the computer. The separate full memory copy made before the update is private and is not an ordinary settings backup or a supported restore source. See [keyboard updates](KEYBOARD-UPDATE.md) for future versions, offline use and cancellation.
+**Beta.5, beta.6 or 0.6.0 (beta.7 Main) → 0.7.0-beta.1 resets keyboard settings; there is no migration or transfer.** App preferences, input-language indicator settings, offline projects and scene files stay on the computer. The separate full memory copy made before the update is private and is not an ordinary settings backup or a supported restore source. See [keyboard updates](KEYBOARD-UPDATE.md) for future versions, offline use and cancellation.
 
 If a read times out, storage fails or readback differs, check the reported cause. Avoid a blind retry or reset. [Verification status](STATUS.md) distinguishes offline checks from physical behavior.
 
 ## Update the app
 
-**Published 0.1.0.** Open **Config → About the app**. By default the app looks for stable versions. If it says **No stable release yet**, turn on **Include prereleases** to see betas. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
+**App updates.** Open **Config → About the app**. By default the app looks for stable versions. If it says **No stable release yet**, turn on **Include prereleases** to see betas. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
 
-**Windows on `desktop-dev` after 0.1.0.** **Download and verify** saves the `-setup.exe` in a separate `%TEMP%\AK-Configurator-…` folder. The app checks its size and SHA256 against release metadata and verifies the signed build report linking the installer to the archive for this version and architecture. Choose **Quit and install** and follow the wizard. Wait for any keyboard writes to finish first. Choose **Install for this user** or **Portable copy**. To update an extracted ZIP or convert it to an installed copy, select the folder containing its executable. See [installation](INSTALL.md).
+**Windows in 0.2.0-beta.1.** **Download and verify** saves the `-setup.exe` in a separate `%TEMP%\AK-Configurator-…` folder. The app checks its size and SHA256 against release metadata and verifies the signed build report linking the installer to the archive for this version and architecture. Choose **Quit and install** and follow the wizard. Wait for any keyboard writes to finish first. Choose **Install for this user** or **Portable copy**. To update an extracted ZIP or convert it to an installed copy, select the folder containing its executable. See [installation](INSTALL.md).
 
 ## Save a technical report
 

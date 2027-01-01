@@ -328,7 +328,7 @@ impl EntropyApp {
         if self.ak820_demo {
             return self.ak820_demo_profile.is_some_and(|p| {
                 p == ak820_profile::ProfileId::Main
-                    && crate::ak820::ImageContract::Beta7.volatile_rgb()
+                    && crate::ak820::ImageContract::CurrentMain.volatile_rgb()
             });
         }
         matches!(self.connect_state, ConnectState::Idle)
@@ -1217,7 +1217,7 @@ mod tests {
     }
     fn live_app(fail: bool) -> (EntropyApp, crate::hid::TestHidRecorder) {
         let mut app = EntropyApp::new_inert_for_test();
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         script_lighting(&log, fail, false);
         app.hid_device = Some(hid.into());
         app.connect_state = ConnectState::Idle;
@@ -1408,7 +1408,7 @@ mod tests {
         let mut app = EntropyApp::new_inert_for_test();
         use crate::ak820::ImageContract;
         for (image, direct) in [
-            (ImageContract::Beta7, true),
+            (ImageContract::CurrentMain, true),
             (ImageContract::Beta5(ProfileId::Main), false),
             (ImageContract::Beta3(ProfileId::Main), false),
             (ImageContract::Beta2(ProfileId::Game), false),

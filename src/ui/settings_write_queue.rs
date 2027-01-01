@@ -346,7 +346,7 @@ fn run_settings_write(
                 device.ak820_saved_writes_allowed(),
                 "AK820 settings session changed"
             );
-            let packet = crate::ak820::ImageContract::Beta7
+            let packet = crate::ak820::ImageContract::CurrentMain
                 .setting_set(request.qsid, request.requested)
                 .ok_or_else(|| anyhow::anyhow!("Invalid AK820 setting"))?;
             // The checked path validates the namespace, status, value and

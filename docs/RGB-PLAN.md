@@ -2,7 +2,7 @@
 
 # Lighting
 
-Open **Config → RGB**. For beta.7, the editor shows all 82 keyboard LEDs in their physical positions. The knob has no LED. Try the five tabs in the demo before connecting a keyboard. The demo uses an on-screen keyboard, a test signal, simulated apps and local color changes. It never starts capture or listens on a port.
+Open **Config → RGB**. For 0.7.0-beta.1, the editor shows all 82 keyboard LEDs in their physical positions. The knob has no LED. Try the five tabs in the demo before connecting a keyboard. The demo uses an on-screen keyboard, a test signal, simulated apps and local color changes. It never starts capture or listens on a port.
 
 ## Built-in
 
@@ -41,7 +41,7 @@ The bridge supports the SDK v0/v1 lighting subset and negotiates up to v1. The c
 
 ## What stays on the keyboard
 
-Built-in effects run on the keyboard. In the beta.7 editor, they preview immediately; **Save to keyboard** stores the selected mode and its parameters after unlock and readback. Host scenes, app rules, music and OpenRGB are separate computer-side features and do not become saved keyboard settings. The keyboard can keep Direct mode but loses its per-key palette when power is removed. Save a palette or a scene on the computer to reuse the colors.
+Built-in effects run on the keyboard. In the 0.7.0-beta.1 editor, they preview immediately; **Save to keyboard** stores the selected mode and its parameters after unlock and readback. Host scenes, app rules, music and OpenRGB are separate computer-side features and do not become saved keyboard settings. The keyboard can keep Direct mode but loses its per-key palette when power is removed. Save a palette or a scene on the computer to reuse the colors.
 
 Scene playback needs the application. **Stop** ends the stream and can leave the last frame visible. **Stop and restore effect** returns to the preceding built-in effect when it can be verified on the same connection. No automatic restore follows a fault or disconnect.
 

@@ -41,7 +41,7 @@ def derive(source, build, toolchain, native_reference):
     # input hashes and optimization replay. These checks do not qualify a release.
     inspected = configured.inspect(build, toolchain)
     require(inspected['configuration'] == config and not inspected['release_approved']
-            and not inspected['hardware_validated'], 'Expected an unapproved beta.7 build')
+            and not inspected['hardware_validated'], 'Expected an unapproved linked build')
     row['identity'] = inspected['identity']
     artifacts = {ext: configured.artifact(report, build, ext) for ext in ('ihx', 'map', 'mem')}
     # The firmware's packer validates the native reference and constructs an

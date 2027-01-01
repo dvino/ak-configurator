@@ -127,7 +127,7 @@ pub(crate) enum MacroAction {
 }
 
 fn code(value: u16, source: KeycodeSource) -> Result<(), String> {
-    if ImageContract::Beta7.assignable(value, source) {
+    if ImageContract::CurrentMain.assignable(value, source) {
         Ok(())
     } else {
         Err("invalid_binding".into())
@@ -222,7 +222,7 @@ impl Edit {
                 keys,
                 output,
             } => {
-                if *index < 8 && ImageContract::Beta7.valid_combo(*keys, *output) {
+                if *index < 8 && ImageContract::CurrentMain.valid_combo(*keys, *output) {
                     Ok(())
                 } else {
                     Err("invalid_combo".into())
@@ -288,7 +288,7 @@ impl Edit {
                 value,
             } => {
                 let key = resolve_setting(*namespace, *id)?;
-                ImageContract::Beta7
+                ImageContract::CurrentMain
                     .setting_set(key, *value)
                     .map(|_| ())
                     .ok_or_else(|| "invalid_qsid".into())
@@ -332,7 +332,7 @@ impl Edit {
             save: false,
         } = self
         {
-            if hid.ak820_image() != Some(ImageContract::Beta7) || !hid.ak820_editing_ready() {
+            if hid.ak820_image() != Some(ImageContract::CurrentMain) || !hid.ak820_editing_ready() {
                 return Err("volatile_write_unavailable".into());
             }
             return hid
@@ -347,7 +347,7 @@ impl Edit {
                 )
                 .map_err(|_| "volatile_write_failed".into());
         }
-        if hid.ak820_image() != Some(ImageContract::Beta7)
+        if hid.ak820_image() != Some(ImageContract::CurrentMain)
             || !hid.ak820_saved_writes_allowed()
             || !hid.ak820_editing_ready()
         {
@@ -421,7 +421,7 @@ impl Edit {
                 value,
             } => {
                 let key = resolve_setting(*namespace, *id)?;
-                let packet = ImageContract::Beta7
+                let packet = ImageContract::CurrentMain
                     .setting_set(key, *value)
                     .ok_or("invalid_qsid")?;
                 hid.usb_send(&packet).map(|_| ())
@@ -765,7 +765,7 @@ mod tests {
             4
         );
         let (hid, recorder) =
-            crate::hid::HidDevice::test_preverified_ak820_image(ImageContract::Beta7);
+            crate::hid::HidDevice::test_preverified_ak820_image(ImageContract::CurrentMain);
         assert!(change
             .execute(&hid, &std::sync::atomic::AtomicBool::new(false))
             .is_err());

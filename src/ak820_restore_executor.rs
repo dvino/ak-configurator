@@ -33,7 +33,7 @@ fn compile(step: &RestoreStep, image: ImageContract) -> Result<[u8; MSG_LEN]> {
         // particular neither opcode is in the ordinary editor allowlist.
         op @ ("reset_keymap" | "reset_macros") => {
             ensure!(
-                image == ImageContract::Beta7 && a.as_array().is_some_and(Vec::is_empty),
+                image == ImageContract::CurrentMain && a.as_array().is_some_and(Vec::is_empty),
                 "Invalid factory command"
             );
             p[0] = if op == "reset_keymap" { 0x06 } else { 0x10 };
@@ -213,7 +213,7 @@ fn interrupted_snapshot(
     let initial = send(&[0xfd, 1])?;
     storage_ready(&initial)?;
     let rom = read_range(send, 0, 65536)?;
-    let image = ImageContract::Beta7;
+    let image = ImageContract::CurrentMain;
     crate::ak820_settings_model::validate_rom_envelope(
         &rom,
         plan.before_nvm(),
@@ -275,7 +275,7 @@ impl HidDevice {
             "Macro status changed while reading"
         );
         let plan = crate::ak820_restore_plan::plan_interrupted_macros(
-            &capture_identity(ImageContract::Beta7)?,
+            &capture_identity(ImageContract::CurrentMain)?,
             &nvm,
         )
         .map_err(anyhow::Error::msg)?;
@@ -665,7 +665,7 @@ mod tests {
         }
 
         fn replay(plan: &RestorePlan, records: &[Step]) {
-            let image = ImageContract::Beta7;
+            let image = ImageContract::CurrentMain;
             let (hid, log) = HidDevice::test_loaded_ak820_image(image);
             assert_eq!(records.len(), plan.steps().len());
             let mut nvm = plan.before_nvm();
@@ -693,7 +693,7 @@ mod tests {
         }
 
         let trace: Trace = serde_json::from_str(include_str!(
-            "../tests/fixtures/ak820-beta7-maintenance.json"
+            "../tests/fixtures/ak820-beta0701-maintenance.json"
         ))
         .unwrap();
         let mut data = crate::ak820_update::current_defaults().unwrap().to_vec();
@@ -896,11 +896,11 @@ mod tests {
     fn unapproved_restore_neither_reads_nor_unlocks_a_loaded_keyboard() {
         let plan = RestorePlan::untrusted_ui_fixture();
         for image in [
-            ImageContract::Beta7,
+            ImageContract::CurrentMain,
             ImageContract::Beta5(crate::app::ak820_profile::ProfileId::Main),
         ] {
             let (hid, recorder) = HidDevice::test_loaded_ak820_image(image);
-            if image == ImageContract::Beta7 {
+            if image == ImageContract::CurrentMain {
                 let mut other = crate::ak820_update::Source::current();
                 other.code = "ee".repeat(32);
                 hid.test_set_update_source(other);

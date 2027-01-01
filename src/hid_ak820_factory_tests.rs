@@ -8,7 +8,7 @@ use crate::app::ak820_restore_request::PreparedRestore;
 use std::sync::{atomic::AtomicU32, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const IMAGE: ImageContract = ImageContract::Beta7;
+const IMAGE: ImageContract = ImageContract::CurrentMain;
 const NVM: std::ops::Range<usize> = 0xd700..0xef00;
 
 /// Every field differs from the factory record. This forces a restore through

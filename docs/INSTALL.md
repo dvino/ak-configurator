@@ -2,7 +2,9 @@
 
 # Download and run AK Configurator
 
-Installing the app leaves the keyboard unchanged. **[Updating the keyboard](KEYBOARD-UPDATE.md) from beta.5 or beta.6 to 0.6.0 (beta.7) resets keyboard settings.** There is no backward compatibility. Try the demo without connecting a keyboard.
+Installing the app leaves the keyboard unchanged. **Upgrading the firmware to 0.7.0-beta.1 resets keyboard settings.** Record the assignments you need first. Try the demo without connecting a keyboard.
+
+## Stable version 0.1.0
 
 Open the [0.1.0 release](https://github.com/dvino/ak-configurator/releases/tag/v0.1.0). Pick your operating system and processor. A typical Intel or AMD PC uses `x86_64`. Choose `arm64` for Apple silicon or a Windows or Linux PC with an ARM64 processor.
 
@@ -20,6 +22,22 @@ Each filename starts with `ak-configurator-0.1.0-`. Download **one package and i
 Before replacing an installed copy, quit the application and its background helper. Use **Ctrl+Q** in the editor (**⌘Q** on macOS) or **Quit AK Configurator** in the tray. Keep your projects outside the application directory.
 
 After installation, both English and Russian guides are available offline. Open `DESKTOP.en.md` for the editor or `MCP.en.md` for MCP. On Windows, look next to `ak-configurator.exe`. On Linux, the default directory is `~/.local/share/ak-configurator/current/`. On macOS, choose **Show Package Contents** for `AK-Configurator.app` and open `Contents/Resources/`. Links to GitHub require an internet connection.
+
+
+## Planned 0.2.0-beta.1 packages
+
+The app beta is not yet published. Once available, select the package and matching `.sha256` for your system and architecture. The examples below describe the published 0.1.0 release; for the beta substitute its exact package name and verify its own checksum. Do not mix versions.
+
+| System | x86_64 | arm64 |
+| --- | --- | --- |
+| Windows installer | `ak-configurator-0.2.0-beta.1-windows-x86_64-setup.exe` | `ak-configurator-0.2.0-beta.1-windows-arm64-setup.exe` |
+| Windows portable | `ak-configurator-0.2.0-beta.1-windows-x86_64.zip` | `ak-configurator-0.2.0-beta.1-windows-arm64.zip` |
+| Linux | `ak-configurator-0.2.0-beta.1-linux-x86_64.tar.gz` | `ak-configurator-0.2.0-beta.1-linux-arm64.tar.gz` |
+| macOS | `ak-configurator-0.2.0-beta.1-macos-x86_64.app.zip` | `ak-configurator-0.2.0-beta.1-macos-arm64.app.zip` |
+
+The beta editor supports only the exact 0.7.0-beta.1 Main image. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updating any of them resets keyboard settings; old projects and backups cannot be imported or migrated. Record your layout first. The image was verified offline. Physical keyboard behavior remains unverified.
+
+For Windows, the in-app update downloads and verifies the installer. Finish keyboard writes, quit with **Ctrl+Q**, then follow the installer. For a manually downloaded installer, verify its own checksum and launch it yourself. In setup choose **Portable copy** to update an extracted ZIP in place, or **Install for this user** for a registered installation. MCP downloads the installer but does not launch it; quit and open it manually. Both modes use the same user settings.
 
 ## Windows
 

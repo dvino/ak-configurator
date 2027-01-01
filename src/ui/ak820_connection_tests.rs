@@ -38,7 +38,7 @@ fn scripted_with(
 ) -> (crate::hid::HidDevice, crate::hid::TestHidRecorder) {
     use crate::ak820_rgb::SLOT_MAP;
     let (hid, log) =
-        crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::Beta7);
+        crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::CurrentMain);
     let image = hid.ak820_image().unwrap();
     let mut compressed = Vec::new();
     lzma_rs::xz_compress(
@@ -391,7 +391,7 @@ fn beta7_public_definition_matches_exact_image_identity() {
         serde_json::from_str(include_str!("../../assets/ak820/layout.json")).unwrap();
     let mut canonical = serde_json::to_vec_pretty(&json).unwrap();
     canonical.push(b'\n');
-    let identity = crate::ak820::ImageContract::Beta7
+    let identity = crate::ak820::ImageContract::CurrentMain
         .matrix_profile()
         .unwrap()
         .settings_identity
@@ -631,7 +631,7 @@ fn replay_linked_vial_and_private_settings_through_the_connection() {
         replies: Vec<(u8, u8, u8, [u8; 32])>,
     }
     let fixture: Capture = serde_json::from_str(include_str!(
-        "../../tests/fixtures/ak820-beta7-vial-settings.json"
+        "../../tests/fixtures/ak820-beta0701-vial-settings.json"
     ))
     .unwrap();
     assert_eq!(fixture.ihx_sha256, crate::ak820_current::IHX_SHA256);
@@ -686,7 +686,7 @@ fn replay_linked_vial_and_private_settings_through_the_connection() {
         assert_eq!(result.ak820_key_behavior.unwrap().record.encode(), record);
         assert_eq!(result.supported_qmk_settings, VIAL_IDS);
         assert_read_only(&log);
-        let image = crate::ak820::ImageContract::Beta7;
+        let image = crate::ak820::ImageContract::CurrentMain;
         let mut ids = Vec::new();
         for (prefix, op, id, reply) in rejected {
             assert_eq!(op, 10);
@@ -741,7 +741,7 @@ fn replay_linked_connection_rgb_restore_and_lock() {
         block
     }
     let trace: Capture = serde_json::from_str(include_str!(
-        "../../tests/fixtures/ak820-beta7-session.json"
+        "../../tests/fixtures/ak820-beta0701-session.json"
     ))
     .unwrap();
     assert_eq!(trace.ihx_sha256, crate::ak820_current::IHX_SHA256);
@@ -757,7 +757,7 @@ fn replay_linked_connection_rgb_restore_and_lock() {
             .collect();
         let count = packets.len();
         let (hid, log) =
-            crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::Beta7);
+            crate::hid::HidDevice::test_preverified_ak820_image(crate::ak820::ImageContract::CurrentMain);
         log.respond_by(move |p| {
             let (request, reply) = packets.pop_front().expect("unrecorded request");
             assert_eq!(request, *p, "packet {}", count - packets.len());

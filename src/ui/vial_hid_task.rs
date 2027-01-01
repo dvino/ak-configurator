@@ -666,7 +666,7 @@ trait UnlockIo {
 #[cfg(not(target_arch = "wasm32"))]
 impl UnlockIo for &crate::hid::HidDevice {
     fn is_ak820(&self) -> bool {
-        self.ak820_image() == Some(crate::ak820::ImageContract::Beta7)
+        self.ak820_image() == Some(crate::ak820::ImageContract::CurrentMain)
     }
     fn stop_owned_wait(&mut self, reason: UnlockResult) -> anyhow::Result<UnlockResult> {
         if !self.is_ak820() {
@@ -1205,7 +1205,7 @@ fn run_vial_hid_operation_with_progress(
             })
         }
         VialHidOperation::Lock => {
-            if hid.ak820_image() == Some(crate::ak820::ImageContract::Beta7) {
+            if hid.ak820_image() == Some(crate::ak820::ImageContract::CurrentMain) {
                 hid.require_vial()?.ak820_lock_verified()?;
             } else {
                 hid.lock()?;
@@ -2250,7 +2250,7 @@ impl EntropyApp {
         if matches!(result.operation, VialHidOperation::Ak820Table(_))
             && (!self.ak820_table_owner_current()
                 || result.hid_device.as_ref().is_some_and(|hid| {
-                    hid.ak820_image() != Some(crate::ak820::ImageContract::Beta7)
+                    hid.ak820_image() != Some(crate::ak820::ImageContract::CurrentMain)
                         || !self
                             .current_connection_view()
                             .is_some_and(|v| hid.is_bound_to(&v.device))
@@ -3289,7 +3289,7 @@ mod repeat_lifecycle_tests {
     fn rgb_delayed_worker_coalesces_and_quit_discards_draft() {
         let (mut app, ctx, _) = app();
         let (hid, recorder) =
-            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         let image = hid.ak820_image().unwrap();
         app.hid_device = Some(hid.into());
         let device = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
@@ -5030,7 +5030,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut app = EntropyApp::new_inert_for_test();
             let (hid, log) =
-                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
             let d = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
             log.bind_device(d.clone());
             app.device_manager.replace_devices(vec![d]);
@@ -5104,7 +5104,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut app = EntropyApp::new_inert_for_test();
             let (hid, log) =
-                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+                crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
             let d = crate::device::test_usb_device("3-1", 1, crate::ak820::PID);
             log.bind_device(d.clone());
             app.device_manager.replace_devices(vec![d]);
@@ -6079,7 +6079,7 @@ mod ak820_backup_task_tests {
 
     fn ready_app() -> EntropyApp {
         let mut app = EntropyApp::new_inert_for_test();
-        let image = crate::ak820::ImageContract::Beta7;
+        let image = crate::ak820::ImageContract::CurrentMain;
         let (hid, recorder) = crate::hid::HidDevice::test_loaded_ak820_image(image);
         let device = crate::device::Device {
             name: "AK820".into(),

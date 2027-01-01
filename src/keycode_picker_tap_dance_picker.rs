@@ -80,7 +80,7 @@ mod tests {
     fn ak820_tap_dance_picker_rejects_non_output_actions_without_mutating_entry() {
         let mut picker = KeycodePicker {
             ak820_profile: true,
-            ak820_image: Some(crate::ak820::ImageContract::Beta7),
+            ak820_image: Some(crate::ak820::ImageContract::CurrentMain),
             supports_tap_dance: true,
             tap_dance_entries: vec![TapDanceEntry::default()],
             ..Default::default()

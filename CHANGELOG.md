@@ -8,7 +8,8 @@
 - The editor and MCP can use one keyboard connection. If both edit the same setting, the configurator detects the conflict before applying the pending change.
 - On Windows, the app downloads its update to a temporary directory, verifies it and opens the graphical installer.
 - Windows Setup can update an installed copy or an extracted ZIP in place. Choose a portable copy or an installation for the current user. Both use the same user settings.
-- The planned upgrade from firmware 0.6.0 to 0.7.0-beta.1 resets the keyboard settings. Keep a record of your layout before upgrading. Backups from the old build cannot be restored to the new one.
+- The editor targets the exact published firmware 0.7.0-beta.1 Main image. Integration and physical behavior remain unverified. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Upgrading from any of them resets keyboard settings. Record your layout first; old projects and backups cannot be imported or migrated.
+- Undo and redo supported keyboard edits; conflicting changes are detected before a pending edit is applied.
 
 ## 0.1.0
 

@@ -225,7 +225,7 @@ fn mcp_setting_edits_use_the_exact_namespace_only_after_authorization() {
             id,
             value,
         };
-        let (locked, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta7);
+        let (locked, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
         let mut other = crate::ak820_update::Source::current();
         other.code = "ee".repeat(32);
         locked.test_set_update_source(other);

@@ -39,7 +39,7 @@ def header(platform):
 
 class CandidateTests(unittest.TestCase):
     def test_installer_permission_cannot_come_from_the_editor(self):
-        check = Path("docs/session-evidence/BETA2-KEYBOARD.json")
+        check = Path("docs/session-evidence/BETA0701-KEYBOARD.json")
         receipt = json.loads((metadata.ROOT / check).read_bytes())
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -85,10 +85,10 @@ class CandidateTests(unittest.TestCase):
             root = Path(directory)
             target = root / "assets/ak820"
             target.mkdir(parents=True)
-            metadata = target / "beta7-main.json"
-            original = (candidate.ROOT / "assets/ak820/beta7-main.json").read_bytes()
+            metadata = target / "beta0701-main.json"
+            original = (candidate.ROOT / "assets/ak820/beta0701-main.json").read_bytes()
             metadata.write_bytes(original)
-            self.assertEqual(public_inputs(root), {"offline/beta7-main.json": original})
+            self.assertEqual(public_inputs(root), {"offline/beta0701-main.json": original})
             for bad in (original[:-1], bytes([original[0] ^ 1]) + original[1:]):
                 metadata.write_bytes(bad)
                 with self.assertRaises(ValueError):
@@ -167,7 +167,7 @@ class CandidateTests(unittest.TestCase):
             archive = candidate.build_package(binary, "linux-x86_64", root / "out", allow_dirty=True, cava_helper=binary)
             with tarfile.open(archive, "r:gz") as package:
                 contents = {item.name.split("/", 1)[1]: package.extractfile(item).read() for item in package.getmembers()}
-                self.assertTrue({"ak-configurator", "INSTALL.en.md", "INSTALL.ru.md", "RGB-PLAN.en.md", "RGB-PLAN.ru.md", "manifest.json", "firmware-provenance.json", "SHA256SUMS", "LICENSE", "FONT-LICENSES.txt", "LUCIDE-LICENSE.txt", "eframe-LICENSE-MIT", "eframe-LICENSE-APACHE", "offline/beta7-main.json"}.issubset(contents))
+                self.assertTrue({"ak-configurator", "INSTALL.en.md", "INSTALL.ru.md", "RGB-PLAN.en.md", "RGB-PLAN.ru.md", "manifest.json", "firmware-provenance.json", "SHA256SUMS", "LICENSE", "FONT-LICENSES.txt", "LUCIDE-LICENSE.txt", "eframe-LICENSE-MIT", "eframe-LICENSE-APACHE", "offline/beta0701-main.json"}.issubset(contents))
                 self.assertEqual(contents["audio/cava"], binary.read_bytes())
                 self.assertIn("audio-sources/fftw-3.3.10.tar.gz", contents)
                 self.assertIn("audio-sources/cava-patched-source.tar.gz", contents)
@@ -194,9 +194,9 @@ class CandidateTests(unittest.TestCase):
                 self.assertEqual(manifest["audio_helper"]["path"], "audio/cava")
                 for language in ("en", "ru"):
                     link = (f"https://github.com/dvino/ak-configurator/blob/{manifest['source_commit']}/"
-                            "docs/session-evidence/BETA2-KEYBOARD.json")
+                            "docs/session-evidence/BETA0701-KEYBOARD.json")
                     self.assertIn(link.encode(), contents[f"STATUS.{language}.md"])
-                self.assertEqual(manifest["firmware_release"], "v0.6.0-beta.7")
+                self.assertEqual(manifest["firmware_release"], "v0.7.0-beta.1")
                 provenance = json.loads(contents["firmware-provenance.json"])
                 self.assertEqual(provenance["format"], "ak-configurator-firmware-provenance-2")
                 self.assertFalse(provenance["editor_grants_installation"])
@@ -204,7 +204,7 @@ class CandidateTests(unittest.TestCase):
                 self.assertTrue(update["requires_physical_hold"] and update["requires_device_check"])
                 self.assertEqual(update["assets"]["firmware-bundle.zip"]["sha256"],
                                  runtime_identity()["embedded_bundle_sha256"])
-                self.assertEqual(provenance["metadata_sha256"], hashlib.sha256(contents["offline/beta7-main.json"]).hexdigest())
+                self.assertEqual(provenance["metadata_sha256"], hashlib.sha256(contents["offline/beta0701-main.json"]).hexdigest())
                 self.assertFalse(any(name.startswith("offline/firmware-") for name in contents))
                 self.assertEqual(manifest["binary_sha256"], hashlib.sha256(binary.read_bytes()).hexdigest())
                 for line in contents["SHA256SUMS"].decode().splitlines():

@@ -125,7 +125,7 @@ impl Engine {
         let Some(loan) = desktop.owner.acquire(target, Some(generation)) else {
             return false;
         };
-        if loan.hid.ak820_image() != Some(crate::ak820::ImageContract::Beta7)
+        if loan.hid.ak820_image() != Some(crate::ak820::ImageContract::CurrentMain)
             || !loan.hid.ak820_editing_ready()
         {
             loan.completion.finish(loan.hid);

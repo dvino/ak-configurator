@@ -496,7 +496,7 @@ mod compact_beta_keycode_tests {
         KeycodePicker {
             session: Some(PickerSession::external(BindingTarget::Key, PickerGrammar::Full, false)),
             ak820_profile: true,
-            ak820_image: Some(crate::ak820::ImageContract::Beta7),
+            ak820_image: Some(crate::ak820::ImageContract::CurrentMain),
             supports_compact_leader: leader,
             supports_compact_dynamic_macros: dynamic_macros,
             language,

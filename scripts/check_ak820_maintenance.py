@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare settings reset and restore with the public beta.7 C52 image.
+"""Compare settings reset and restore with the public 0.7.0-beta.1 C52 image.
 
 Only public defaults and synthetic edits enter this test. The tagged keyboard
 project supplies the CPU fixture and the CH555 storage peripheral model. It
@@ -16,7 +16,7 @@ import tempfile
 from capture_ak820_settings import MODEL, ROOT, verify_inputs
 from test_ak820_update_model import factory_nvm
 
-TRACE = ROOT / "tests/fixtures/ak820-beta7-maintenance.json"
+TRACE = ROOT / "tests/fixtures/ak820-beta0701-maintenance.json"
 BEGIN = 0xD700
 SIZE = 0x1800
 

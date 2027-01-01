@@ -2,9 +2,9 @@
 
 # AK Configurator over MCP
 
-The stable firmware 0.6.0 is byte-identical to beta.7 Main. The MCP project and backup formats retain their beta.7 contract.
+This guide describes the 0.2.0-beta.1 MCP contract for wired 0.7.0-beta.1 Main. The image was verified offline. Physical keyboard behavior remains unverified. Firmware 0.6.0 is identical to beta.7 Main; both are update-only. Updating resets settings without transfer. Old projects and backups cannot be opened or migrated.
 
-The desktop 0.1.0 server supports the single Main build of [AK820 0.6.0](https://github.com/dvino/ak820/releases/tag/v0.6.0). The editor checks the full packed CODE hash. A matching layout or settings format alone cannot identify the image. See [compatibility](STATUS.md).
+The server supports only the exact 0.7.0-beta.1 Main build. The editor checks the full packed CODE hash. A matching layout or settings format alone cannot identify the image. See [compatibility](STATUS.md).
 
 The desktop executable can run a local MCP server with 19 tools. A single process holds the working project, lighting draft and device session. There is no MCP network listener. Use a separate process for each client.
 
@@ -20,7 +20,7 @@ Give control only to a trusted client. It can change local preferences, sign-in 
 
 ### Running MCP alongside the editor on desktop-dev
 
-In MCP builds after 0.1.0, keep the server and editor open together. Keycode search, help, local projects and reading saved preferences need no keyboard connection. The server cannot see unsaved changes in the window.
+In 0.2.0-beta.1, keep the server and editor open together. Keycode search, help, local projects and reading saved preferences need no keyboard connection. The server cannot see unsaved changes in the window.
 
 1. Start MCP and the editor under the same account in either order. Select the keyboard in the editor and wait for settings to load.
 2. Call `ak820_devices`. Use `ak820_session` with `action: "open"` and `load: "full"` for the selected keyboard. Check the operation result for `data.shared: true`.
@@ -38,7 +38,7 @@ After a handoff or a lost connection, call `ak820_devices` again and open a fres
 
 ## Try it without USB
 
-Call `ak820_project` three times with these arguments in order. The first call creates the standard beta.7 project contract in the local draft. The next one reads 16 positions. The last one sets the Combo interval to 42 ms.
+Call `ak820_project` three times with these arguments in order. The first call creates the standard 0.7.0-beta.1 project contract in the local draft. The next one reads 16 positions. The last one sets the Combo interval to 42 ms.
 
 ```json
 {"action":"new","revision":0}
@@ -59,7 +59,7 @@ Read `data.revision` after each change. An out-of-date revision fails without re
 | `ak820_startup` | Read startup preferences, choose or clear a preferred keyboard and change launch at sign-in. |
 | `ak820_application` | App details, local technical report, separate key tester window and application update checks and downloads. |
 
-For a large project use `export` with byte `offset` and `length` of up to 16384. Decode `data` as base64 and continue to `total`. Upload with `import_start`, consecutive `import_chunk` calls with byte offsets and base64 data, then `import_finish`. Use the same revision throughout the upload. The project limit is 2 MiB. Only a matching version 4 project is accepted. An oversized record can be read via chunked export.
+For a large project use `export` with byte `offset` and `length` of up to 16384. Decode `data` as base64 and continue to `total`. Upload with `import_start`, consecutive `import_chunk` calls with byte offsets and base64 data, then `import_finish`. Use the same revision throughout the upload. The project limit is 2 MiB. Only a project for the exact supported build is accepted. An oversized record can be read via chunked export.
 
 For lighting, start with `read`. Call `bind_app` with the current `revision`, `executable: "example.exe"` and `preset: "game"`. Try `preview_app` with the new revision, `elapsed_ms: 730`, `local_minute: 765` and the same executable. Omit the executable to preview the desktop. `load_desktop` replaces the draft with saved data. `save_desktop` needs control, the draft revision and the current `preferences_revision`. See [lighting](RGB-PLAN.md) for all five modes and the limits on local services.
 
@@ -67,11 +67,11 @@ For saved per-app scenes, use `load_app` with the rule `index`, edit the scene, 
 
 On Linux the name can include an application ID or window class to distinguish programs that use the same executable. On KDE, discovery pairs each window class with the executable verified locally for its process. Windows with no verifiable executable are skipped. Neither paths nor process IDs are returned to the MCP client. `apps` returns the `index` of each rule and an optional descriptive `name`. To preview that exact scene, pass its `index` to `preview_app` in place of `executable`. Omit both fields to preview the desktop.
 
-`ak820_annotations` supports `layer`, `macro`, `tap_dance`, `combo`, `key_override` and `alt_repeat` labels/descriptions, plus `combo` colors. In 0.1.0, quit the desktop app first. On `desktop-dev`, saved annotations can be read with the editor open. Quit before editing them. Read a target and field, then use its returned revision for `set_text`, `set_color` or `clear`. Values remain local. All annotation reads and changes require `--mcp-expose-bindings`; changes also need control access. These values can reveal personal configuration.
+`ak820_annotations` supports `layer`, `macro`, `tap_dance`, `combo`, `key_override` and `alt_repeat` labels/descriptions, plus `combo` colors. In 0.2.0-beta.1, saved annotations can be read with the editor open. Quit before editing them. Read a target and field, then use its returned revision for `set_text`, `set_color` or `clear`. Values remain local. All annotation reads and changes require `--mcp-expose-bindings`; changes also need control access. These values can reveal personal configuration.
 
 ### Key behavior
 
-Read `settings` in `ak820://catalog`. The beta.7 contract has 30 settings: the Vial namespace (`FE`) has IDs `1–7` and `9–27` (26 entries); the AK820 namespace (`FD`) has IDs `22–25` (4 entries). IDs 22–25 exist in both namespaces and have different meanings, so always pass `namespace` for those IDs. For example, `{"action":"set_qsid","revision":1,"namespace":"ak820","qsid":22,"value":1}` selects Russian Caps Word, while `{"action":"set_qsid","revision":1,"namespace":"vial","qsid":22,"value":1}` enables Vial's permissive hold. To set the Combo interval to 65 ms, use `{"action":"set_qsid","revision":1,"qsid":2,"value":65}`. Replace the revision with the current project revision. Catalog ranges and defaults are authoritative.
+Read `settings` in `ak820://catalog`. The 0.7.0-beta.1 contract has 30 settings: the Vial namespace (`FE`) has IDs `1–7` and `9–27` (26 entries); the AK820 namespace (`FD`) has IDs `22–25` (4 entries). IDs 22–25 exist in both namespaces and have different meanings, so always pass `namespace` for those IDs. For example, `{"action":"set_qsid","revision":1,"namespace":"ak820","qsid":22,"value":1}` selects Russian Caps Word, while `{"action":"set_qsid","revision":1,"namespace":"vial","qsid":22,"value":1}` enables Vial's permissive hold. To set the Combo interval to 65 ms, use `{"action":"set_qsid","revision":1,"qsid":2,"value":65}`. Replace the revision with the current project revision. Catalog ranges and defaults are authoritative.
 
 For Auto Shift, `qsid` 3 holds the full bit mask. Add the values of the desired flags. Enable is 1, modifiers 2, exclude Tab and symbols 4, exclude numbers 8, exclude letters 16, repeat 32 and single tap on hold 64. For letters alone with Auto Shift on, use 13. Set the hold time in milliseconds with `qsid` 4. Editing the project leaves device memory unchanged.
 
@@ -99,11 +99,9 @@ With control access, `{"action":"open_key_tester","confirm_open_window":true,"la
 
 The check reads up to ten pages of 20 releases, with a 2 MiB limit per page. After a full page it checks the next page even if the pagination link is missing. A full tenth page, an incomplete response, an invalid release identity or a repeated published tag stops the check with an error.
 
-**Published 0.1.0.** If `update_available` is true, call `download` with the returned `offer_id`. Poll `ak820_operation` for both jobs. The app checks the release again and saves the file under `ak-configurator/app-updates` in the application cache. SHA256 is checked against the release metadata. This does not establish publisher identity. Installation is manual.
+**App updates.** If `update_available` is true, call `download` with the returned `offer_id`. Poll `ak820_operation` for both jobs. The app checks the release again and verifies SHA256 against release metadata. Read `release_url`, `cache_hint` and `install_hint` in `data.result.data`. MCP does not start installation or update keyboard firmware with this action.
 
-After a successful download, read `release_url` and `install_hint` in `data.result.data` of the `ak820_operation` status response. For an installation made with Windows setup, download the new `-setup.exe` and its `.sha256` file from that release. [Verify the installer](INSTALL.md) separately. This tool cannot update a keyboard.
-
-On Windows in `desktop-dev` after 0.1.0, `download` saves the verified installer in a separate temporary directory. The `cache_hint` field gives the path relative to `%TEMP%`. MCP never starts setup. Quit the app with **Ctrl+Q** and open the file manually. Linux and macOS keep the archive in the cache as in 0.1.0.
+On Windows, 0.2.0-beta.1 verifies the signed build report and saves the `-setup.exe` in a separate folder under `%TEMP%`. Find the path in `cache_hint`. Wait for keyboard writes to finish, quit the app with **Ctrl+Q**, stop any standalone MCP server and run the downloaded file. On Linux and macOS the archive goes into `ak-configurator/app-updates` in the application cache. See [installation](INSTALL.md).
 
 ## Work with a keyboard
 
@@ -129,7 +127,7 @@ For live audio playback, `update_music` takes the active playback `operation_id`
 
 On `desktop-dev`, a saved `apply` checks the target against the session snapshot before writing. If the target changed, `EDIT_CONFLICT` clears the undo and redo history and leaves the keyboard unchanged. Read the affected section with `ak820_read` and review the change before submitting a new edit. Reading a private layout layer updates the comparison for that layer only. A macro edit replaces all slots. Lighting edits compare saved settings and ignore temporary previews.
 
-`history` returns only the history revision and undo/redo depths, not prior values. `undo` and `redo` require control, the current history revision and an unlocked, verified beta.7 session. Each checks that the current keyboard value still matches the expected history entry, applies one inverse or forward edit, then reads settings back before advancing history. A mismatch clears stale history and returns an error. Macro values are never included in history results; macro edits are undoable only with `--mcp-expose-bindings`. The same flag is required to read macro values.
+`history` returns only the history revision and undo/redo depths, not prior values. `undo` and `redo` require control, the current history revision and an unlocked, verified 0.7.0-beta.1 session. Each checks that the current keyboard value still matches the expected history entry, applies one inverse or forward edit, then reads settings back before advancing history. A mismatch clears stale history and returns an error. Macro values are never included in history results; macro edits are undoable only with `--mcp-expose-bindings`. The same flag is required to read macro values.
 
 The `unlock` prompt lasts up to 60 seconds. Hold Esc and left Ctrl together for three seconds when prompted. On cancellation, EOF or expiry the server ends its own pending hold on the same connection. It allows up to five extra seconds for one lock command and one status read. A USB timeout or invalid reply stops the session without a retry.
 
@@ -139,7 +137,7 @@ The application audio helper is started only for a requested `system_audio` play
 
 ### Saving settings
 
-Use a `full` session with control access and inspect the live image and capabilities first. The exact editor is available only when the full packed CODE hash and settings schema identify pinned beta.7. A beta.5/beta.6 or other recognized older image is `update_only`: diagnostics and eligible update checks only, no settings editor, saved setting writes, backup, restore or factory reset. An unknown image remains blocked. The source catalog currently reports `hardware_validated: false`, `settings_writes_authorized: false`, `backup_authorized: false` and `restore_authorized: false`; these catalog flags do not grant or deny the separate desktop Vial session methods. Read the session's `writes`, `backup`, `restore`, `factory_reset`, `update` and `physical_behavior_validated` values for live permissions. Source-level support is not proof of device behavior.
+Use a `full` session with control access and inspect the live image and capabilities first. The exact editor is available only when the full packed CODE hash and settings schema identify pinned 0.7.0-beta.1. A beta.5, beta.6 or 0.6.0 (beta.7 Main) recognized older image is `update_only`: diagnostics and eligible update checks only, no settings editor, saved setting writes, backup, restore or factory reset. An unknown image remains blocked. The source catalog currently reports `hardware_validated: false`, `settings_writes_authorized: false`, `backup_authorized: false` and `restore_authorized: false`; these catalog flags do not grant or deny the separate desktop Vial session methods. Read the session's `writes`, `backup`, `restore`, `factory_reset`, `update` and `physical_behavior_validated` values for live permissions. Source-level support is not proof of device behavior.
 
 1. For a saved edit, request `{"action":"unlock"}` in the `command` field of `ak820_keyboard` and complete the fresh physical confirmation: hold Esc and left Ctrl together for three seconds when prompted. A previous unlock does not count. A request on a locked keyboard returns `DEVICE_LOCKED`.
 2. Send `command` with `action: "apply"` and an `edit` of kind `key`, `encoder`, `macros`, `combo`, `tap_dance`, `key_override`, `alt_repeat`, `qsid` or `rgb`. For example, `{"action":"apply","edit":{"kind":"qsid","id":2,"value":65}}` sets the Combo interval to 65 ms. A macro edit supplies all 16 slots. Their encoded data shares a 4096-byte area; reject an edit that exceeds it.
@@ -148,11 +146,11 @@ Use a `full` session with control access and inspect the live image and capabili
 
 ### Dynamic records
 
-The full session exposes eight Combo entries, eight Tap Dance entries, eight Key Override entries and eight Alternate Repeat entries. Reads return these records only for an exact editable beta.7 image. Use `--mcp-expose-bindings` plus `include_values: true` when reading private values.
+The full session exposes eight Combo entries, eight Tap Dance entries, eight Key Override entries and eight Alternate Repeat entries. Reads return these records only for an exact editable 0.7.0-beta.1 image. Use `--mcp-expose-bindings` plus `include_values: true` when reading private values.
 
-A Combo uses two to four distinct basic keys. Fill unused positions with `0`. Partial rows are valid during editing. Tap Dance has four actions and a tapping term. All eight slots (`0x5700–0x5707`) can be assigned to knob directions. Macro steps cannot invoke Tap Dance.
+A Combo uses two to four distinct keys, including unmodified system, media and mouse keys. Fill unused positions with `0`. Partial rows are valid during editing. Tap Dance has four actions and a tapping term. All eight slots (`0x5700–0x5707`) can be assigned to knob directions. Macro steps cannot invoke Tap Dance.
 
-Combo and Tap Dance outputs accept unmodified Mouse Keys (`0x00cd–0x00df`). This local project command sets a Combo that toggles Caps Word (`31859`, or `0x7c73`) — `{"action":"set_combo","revision":1,"index":0,"keys":[4,5,0,0],"output":31859,"name":"","description":"","color":0}`. The next command assigns A on tap and a mouse action (`205`, or `0x00cd`) on hold — `{"action":"set_tap_dance","revision":2,"index":0,"outputs":[4,205,0,0],"term":200,"name":"","description":""}`. Both calls change only the project.
+Knob turns cannot trigger Combo. Combo and Tap Dance outputs include layer actions, Caps Word and modified media and mouse actions. Auto Shift changes last until restart; One Shot changes are saved; Layer Lock toggles the highest active layer. Dynamic Macros use two RAM slots sharing 255 completed taps; recording replaces the slot and restart clears both. They are separate from the 16 saved macros. This local project command sets a Combo that toggles Caps Word (`31859`, or `0x7c73`) — `{"action":"set_combo","revision":1,"index":0,"keys":[4,5,0,0],"output":31859,"name":"","description":"","color":0}`. The next command assigns A on tap and a mouse action (`205`, or `0x00cd`) on hold — `{"action":"set_tap_dance","revision":2,"index":0,"outputs":[4,205,0,0],"term":200,"name":"","description":""}`. Both calls change only the project.
 
 Use `ak820_keycodes` with `target: "alt_repeat"` to find Alternate Repeat actions. An enabled two-way A/B rule looks like `{"action":"set_alt_repeat","revision":3,"index":0,"keycode":4,"alt_keycode":5,"allowed_mods":3,"options":10,"name":"","description":""}`. A default rule can have source `0`. A matching rule with output `0` suppresses the built-in alternative. To change the keyboard, use `ak820_keyboard` with `apply`. The same session and image checks apply as for other persistent edits.
 
@@ -168,14 +166,14 @@ If a full read reports `state: "interrupted_macros"`, all 16 macros are disabled
 
 ## Keyboard updates
 
-A recognized older beta.5 or beta.6 image returns `state: "update_only"`. It allows diagnostics and a read-only update check, but not settings edits. The static `ak820://catalog` describes the published beta.7 contract; check the live session and offer for current permissions. A future image is editable only if its exact identity is separately pinned and supported. A future or unknown image does not become editable because its visible layout matches beta.7; if it is not recognized, update resolution may fail and editing stays blocked.
+A recognized beta.5, beta.6 or 0.6.0 (beta.7 Main) image returns `state: "update_only"`: diagnostics and eligible update checks are available, but settings editing is blocked. Check the live session and offer for current permissions. Unknown images remain blocked.
 
 1. Call `ak820_update` with `action: "check"`, `device_session_id` and `session_generation`. The real keyboard can be opened with either load mode. The check is read-only. When `available` is false, report `reason` and `message`. Only `current` means there is no newer build. The same build republished under a new number can also return `current`. The reason `ambiguous_image` indicates conflicting records for the same program.
 2. When available, show `release`, `target`, `message` or `message_ru`, `offline`, `release_notes_url`, `target_editor_supported` and `target_update_source_supported`. A false value for the first support flag means the editor requires a newer app. A false value for the second means a newer app is needed for subsequent firmware updates. The current offer can still be installed. The exact `settings_reason` and `reset_settings` values come from the returned offer. Do not assume compatibility or reset behavior from a version label, and do not start an offer until it is published and verified. Do not start without the user's decision.
 3. In a control session send `action: "start"` with both session fields and the exact `offer_id` and boolean `reset_settings` returned by the check. A missing or mismatched offer requires another check. A new check replaces the old result. A new session always needs its own check.
 4. Poll `ak820_operation`. The update saves its own private snapshot. No backup path, file or private contents are exchanged. Close a stopped session before opening another. The mock backend has no installable offer.
 
-For a live start, `verification.installer` gives the number of control requests to the helper, whether handoff and erase were requested and how many blocks the helper accepted. `setters_sent` includes those control requests, including failed attempts. It cannot prove a USB transfer. Only `full_rom_readback: "verified"` confirms the resulting image. Firmware beta.7 is published. This workflow has been tested with models only. Cancelling before handoff retires the session without requiring recovery.
+For a live start, `verification.installer` gives the number of control requests to the helper, whether handoff and erase were requested and how many blocks the helper accepted. `setters_sent` includes those control requests, including failed attempts. It cannot prove a USB transfer. Only `full_rom_readback: "verified"` confirms the resulting image. This workflow has been tested with models only. Cancelling before handoff retires the session without requiring recovery.
 
 An eligible update requires a fresh hold of Esc and left Ctrl for three seconds on the same keyboard. Follow the operation prompt. During physical confirmation, `progress.hold.remaining_ms` reports the keyboard’s remaining time in 100 ms steps. It is `null` before the first sample. The separate `unlock` command returns `progress.remaining_ms` while the keys are held. Releasing either key early restarts the countdown. A previous unlock does not count. Once the loader handoff starts, cancellation is unavailable. On a timeout, device change, storage fault or bad readback, stop and inspect the error. Never automatically retry, reset or restore.
 

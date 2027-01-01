@@ -89,16 +89,39 @@ def previous_main(source, native, fd):
     require(os.write(fd, rom) == 65536, "Incomplete anonymous source")
 
 
+def stable_source(source, native, fd):
+    # Stable 0.6.0 and beta.7 Main share one packed CODE identity. Unlike
+    # beta.5 and beta.6, the source already has a v4 record. Personalize it.
+    pack = packer(source)
+    raw = (ASSETS / 'beta7-firmware-bundle.zip').read_bytes()
+    require(pack.digest(raw) == 'f1fc98596deeb942c621a84b7494b386f4fc4fa71849c8443d009f7752a2386e',
+            'Unexpected stable bundle')
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        code = pack.parse_ihex_bytes(archive.read('profiles/main/firmware/application.ihx'))
+        link_map = archive.read('profiles/main/firmware/application.map')
+    symbols = pack.parse_symbols_bytes(link_map)
+    settings = bytearray(factory_nvm(pack, code, symbols, link_map))
+    require(settings[0x40:0x42] != bytes([0, 4]), 'Expected a distinct factory key')
+    settings[0x40:0x42] = bytes([0, 4])
+    payload = pack.pack(code, symbols, native, bytes(settings), False, target_build_id=pack.EXTENSION_BUILD_ID)
+    pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
+    require(pack.digest(payload[:pack.CODE_END - pack.APP_START]) ==
+            '4e023a36d3497eef22a4be20c8324516212b5cd4ca625c29adad6341fe9e31dc', 'Unexpected 0.6.0 CODE')
+    rom = bytearray(native)
+    rom[pack.APP_START:pack.APP_END] = payload
+    require(os.write(fd, rom) == 65536, 'Incomplete anonymous source')
+
+
 def expected(current, build, native):
     pack = packer(current)
     pack.validate_native(native)
     code = pack.read_ihex(build / "ajazz_ak820_vial.ihx")
     link_map = (build / "ajazz_ak820_vial.map").read_bytes()
     symbols = pack.parse_symbols_bytes(link_map)
-    with zipfile.ZipFile(ASSETS / "beta7-firmware-bundle.zip") as archive:
+    with zipfile.ZipFile(ASSETS / "beta0701-firmware-bundle.zip") as archive:
         require(link_map == archive.read("profiles/main/firmware/application.map")
                 and (build / "ajazz_ak820_vial.ihx").read_bytes() ==
-                archive.read("profiles/main/firmware/application.ihx"), "Unexpected beta.7 build")
+                archive.read("profiles/main/firmware/application.ihx"), "Unexpected 0.7.0-beta.1 build")
     defaults = factory_nvm(pack, code, symbols, link_map)
     payload = pack.pack(code, symbols, native, defaults, False, target_build_id=pack.EXTENSION_BUILD_ID)
     pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
@@ -170,7 +193,7 @@ def synthetic_successor(pack, code, symbols, native, defaults, *, prior_ihx=None
         return buf.getvalue()
 
     prefix = "profiles/main/"
-    with zipfile.ZipFile(ASSETS / "beta7-firmware-bundle.zip") as original:
+    with zipfile.ZipFile(ASSETS / "beta0701-firmware-bundle.zip") as original:
         members = {prefix + name: original.read(prefix + name) for name in
                    ("firmware/application.ihx", "firmware/application.map", "reference/vial.json")}
         installer = json.loads(original.read(prefix + "installer-release.json"))
@@ -214,7 +237,7 @@ def synthetic_successor(pack, code, symbols, native, defaults, *, prior_ihx=None
     result["firmware-bundle.zip"] = archive(members)
 
     def read(name):
-        return json.loads((ASSETS / ("beta7-" + name)).read_bytes())
+        return json.loads((ASSETS / ("beta0701-" + name)).read_bytes())
 
     catalog = read("release-catalog.json")
     caps = read("capability-catalog.json")
@@ -233,11 +256,14 @@ def synthetic_successor(pack, code, symbols, native, defaults, *, prior_ihx=None
             rows.reverse()
             rows[0]["description"] = "Example display text"
     del matrix["compatibility_scope"]
+    # The explicit reset applies to the actual release. The simulated
+    # successor below has its own directed grant to exercise transfers.
+    del catalog["update_policy"]["settings_backward_compatible"]
     identity = catalog["flashing_authorized_images"][0]
     old = prior_ihx or identity["ihx_sha256"]
     identity["ihx_sha256"] = installer["files"][ihx]["sha256"]
     identity["code_sha256"] = pack.digest(result["kept"][:pack.CODE_END - pack.APP_START])
-    catalog["tag"] = "v0.6.0-beta.8" if prior_ihx is None else "v0.6.0-beta.9"
+    catalog["tag"] = "v0.7.0-beta.8" if prior_ihx is None else "v0.7.0-beta.9"
     caps["images"][0]["build_identity"]["ihx_sha256"] = identity["ihx_sha256"]
     matrix["profiles"][0]["identity"]["ihx_sha256"] = identity["ihx_sha256"]
     matrix["profiles"][0]["settings_identity"].update(identity)
@@ -256,10 +282,11 @@ def synthetic_successor(pack, code, symbols, native, defaults, *, prior_ihx=None
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("runner", "previous", "beta6", "current", "build", "native-reference"):
+    for name in ("runner", "previous", "beta6", "stable", "current", "build", "native-reference"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--sources-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--main-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--stable-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     require(hasattr(os, "memfd_create") and not Path("/sys/class/hidraw").exists(),
             "Use the Linux device-free test sandbox")
@@ -270,6 +297,9 @@ def main():
     if args.main_fd is not None:
         previous_main(args.beta6, native, args.main_fd)
         return
+    if args.stable_fd is not None:
+        stable_source(args.stable, native, args.stable_fd)
+        return
     sources = os.memfd_create("update-sources")
     target = os.memfd_create("update-target")
     future = os.memfd_create("update-model")
@@ -277,6 +307,8 @@ def main():
         subprocess.run([sys.executable, *sys.argv, "--sources-fd", str(sources)],
                        pass_fds=(sources,), check=True, timeout=60)
         subprocess.run([sys.executable, *sys.argv, "--main-fd", str(sources)],
+                       pass_fds=(sources,), check=True, timeout=60)
+        subprocess.run([sys.executable, *sys.argv, "--stable-fd", str(sources)],
                        pass_fds=(sources,), check=True, timeout=60)
         payload, model = expected(args.current, args.build, native)
         require(os.write(future, model) == len(model), "Incomplete anonymous successor")
@@ -290,7 +322,7 @@ def main():
                                 stderr=subprocess.STDOUT, text=True, timeout=120, check=False)
         require(result.returncode == 0 and "test result: ok. 1 passed;" in result.stdout,
                 "Update model failed or test was missing")
-        print("PASS 10 beta.5 sources and beta.6 Main against the exact beta.7 reset package")
+        print("PASS 10 beta.5 sources, beta.6 Main and 0.6.0 against the exact 0.7.0-beta.1 reset package")
         print("PASS two modeled successors with explicit and implicit settings, direct transfers and reset bytes")
     finally:
         os.close(sources)

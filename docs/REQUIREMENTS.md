@@ -12,7 +12,7 @@ This document sets requirements for AK Configurator, maintained in the separate 
 
 The native desktop configurator is the first milestone. No browser client is implemented in this milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
 
-The reference editor targets the single wired AK820 `main` image from beta.7, with all 17 modules. The ten exact beta.5 images and the beta.6 `main` image are update sources only. A source-to-target settings transfer is allowed only for an explicitly checked pair; absence of a transfer pair does not by itself block an otherwise approved update. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
+The approved target for the unpublished 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten exact beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updates from these images to 0.7.0-beta.1 reset settings without transfer; old projects and backups cannot be imported or migrated. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
 
 ## 1. Goal and scope
 
@@ -24,7 +24,7 @@ The reference editor targets the single wired AK820 `main` image from beta.7, wi
 
 **Acceptance:** flashing is available only for the listed model and a confirmed revision. An unknown device or protected area blocks the write and explains why.
 
-**AKW-003 · Web/Desktop.** Use the single wired AK820 beta.7 `main` build with all 17 modules. Do not offer profile selection, custom builds, import of old projects or restoration of incompatible backups. Recognize the ten exact beta.5 images and the beta.6 `main` image as update sources only. Allow later approved `main` builds in the editor only with a matching contract. A name or version string alone grants no permissions.
+**AKW-003 · Web/Desktop.** Use the exact wired AK820 0.7.0-beta.1 Main build with all 17 modules. Do not offer profile selection, custom builds, import of old projects or restoration of incompatible backups. Recognize the ten exact beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) as update sources only; reset settings without transfer. Allow later approved `main` builds in the editor only with a matching contract. A name or version string alone grants no permissions.
 
 **Acceptance** Check public defaults, limits and modules against the exact compiled source. Track identity, release status, runtime commands, saved writes, backup, restore, installation and physical tests separately. Unknown identity or a missing permission blocks the corresponding operation.
 
@@ -58,7 +58,7 @@ The reference editor targets the single wired AK820 `main` image from beta.7, wi
 
 **Acceptance:** after a disconnect, the interface does not show success or continue without a new check and confirmation.
 
-**AKW-015 · Image contract.** Bind the beta.7 capabilities, matrix and bilingual help by stable IDs and exact IHX identity. Preserve the configuration, schema `0x082004`, settings record v4, modules, table counts, active settings IDs, action restrictions and explicit transition policy. The capability catalog’s `code_identity` covers two linked CODE ranges, `[0x28A0, 0x3000)` and `[0x3027, 0xD700)`. For beta.7, independently verify `code_sha256` over the entire packed CODE range `[0x2800, 0xD700)` against the manifest and release catalog. Matching settings requires an explicitly checked source-to-target pair and packed identity.
+**AKW-015 · Image contract.** Bind the 0.7.0-beta.1 capabilities, matrix and bilingual help by stable IDs and exact IHX identity. Preserve the configuration, schema `0x082004`, settings record v4, modules, table counts, active settings IDs, action restrictions and explicit transition policy. The capability catalog’s `code_identity` covers two linked CODE ranges, `[0x28A0, 0x3000)` and `[0x3027, 0xD700)`. Independently verify `code_sha256` over the entire packed CODE range `[0x2800, 0xD700)` against the manifest and release catalog. Image identity requires the exact packed CODE digest; the approved older-image transitions do not transfer settings.
 
 **Acceptance** Reject mismatches, duplicate and unknown fields, missing identity, unsupported modules and invalid transitions. The offline example opens without a device and cannot change the active image.
 
@@ -120,7 +120,7 @@ The reference editor targets the single wired AK820 `main` image from beta.7, wi
 
 **Acceptance** Stop on backup or read failure. Never discard or silently truncate incompatible data. Preserve private files from previous versions without accepting them.
 
-**AKW-042 · Web/Desktop.** Back up and verify the keyboard before an update. Keep settings only for a supported, explicit source-to-target pair, including a checked pair from a beta.5 or beta.6 update source to the current target when one is defined. Otherwise use the new release defaults and show the reason before the user clicks Update and again at confirmation. An attempted transfer that fails must stop the update.
+**AKW-042 · Web/Desktop.** Verify the keyboard and preserve any existing local backups before an update. For updates from the recognized older images to 0.7.0-beta.1, use the new release defaults without transferring settings. Show the reset warning before the user clicks Update and again at confirmation.
 
 **Acceptance** Distinguish no backward compatibility, unknown compatibility and unsupported transfer. Never switch from promised retention to reset on error. Keep the private copy and verify the resulting image including settings.
 
@@ -132,7 +132,7 @@ The reference editor targets the single wired AK820 `main` image from beta.7, wi
 
 **Acceptance:** all required device-specific data and protected areas are checked before writing; an archived file does not replace these checks.
 
-**AKW-045 · Backup compatibility.** Use the exact `ak820-settings-backup-3` contract in Rust with the beta.7 schema and image identity. Preserve all typed storage, including inactive values. Restore requires a complete match and separate permission. Earlier backup formats and cross-version backup migration are excluded.
+**AKW-045 · Backup compatibility.** Use the exact `ak820-settings-backup-3` contract in Rust with the exact target schema and image identity. Preserve all typed storage, including inactive values. Restore requires a complete match and separate permission. Earlier backup formats and cross-version backup migration are excluded.
 
 **Acceptance** Compare bytes, defaults and invalid cases with the reference. Reject duplicate, unknown or missing fields, inaccessible data and unsupported values before the first write. An offline project or a partial layout is insufficient for recovery.
 
@@ -224,4 +224,4 @@ Development trials may cover a subset of platforms. Record each tested OS, archi
 
 **Acceptance:** the report maps every applicable requirement to code and tests with passed, failed, missing, skipped or hardware-gated status. Cover complete successful image verification through full settings loading, both encoder mappings, every capability/source context and failure at every mutation stage. Hardware-only gates name the exact remaining operation: identity/USB behavior, fresh unlock, flash/readback, physical input or persistence. Offline preparation is not blocked merely because hardware qualification remains open.
 
-Use [the plan](PLAN.md) and [status](STATUS.md) to track acceptance by platform. Exercise successful paths and safe stops for damaged files, incompatible data, wrong identity, revoked releases, timeouts and readback mismatches. Distinguish future browser and OEM recovery requirements from the single beta.7 editor target and beta.5/beta.6 update sources.
+Use [the plan](PLAN.md) and [status](STATUS.md) to track acceptance by platform. Exercise successful paths and safe stops for damaged files, incompatible data, wrong identity, revoked releases, timeouts and readback mismatches. Distinguish future browser and OEM recovery requirements from the single 0.7.0-beta.1 editor target and older update-only images.

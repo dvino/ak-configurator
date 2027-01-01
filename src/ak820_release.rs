@@ -453,7 +453,7 @@ pub(crate) fn sources_for_image(
     _image: crate::ak820::ImageContract,
 ) -> BackupResult<(&'static str, &'static str)> {
     #[cfg(test)]
-    if _image != crate::ak820::ImageContract::Beta7 {
+    if _image != crate::ak820::ImageContract::CurrentMain {
         return archived_sources(_image);
     }
     Err("This image is unavailable to the legacy restore path".into())
@@ -567,7 +567,7 @@ pub(crate) fn defaults_for_image(image: crate::ak820::ImageContract) -> BackupRe
     let (ihx, map) = sources_for_image(image)?;
     let symbols = read_symbols(map)?;
     #[cfg(test)]
-    let nvm = if image != crate::ak820::ImageContract::Beta7 {
+    let nvm = if image != crate::ak820::ImageContract::CurrentMain {
         crate::ak820_image_pack::archived_default_nvm(ihx, &symbols)?
     } else {
         default_nvm(ihx, &symbols)?

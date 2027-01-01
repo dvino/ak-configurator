@@ -271,7 +271,7 @@ pub(crate) fn versioned_metadata(
     nvm: &[u8],
 ) -> BackupResult<Value> {
     ensure(
-        image == crate::ak820::ImageContract::Beta7,
+        image == crate::ak820::ImageContract::CurrentMain,
         "Unsupported versioned backup image",
     )?;
     ensure(
@@ -299,7 +299,7 @@ mod versioned_metadata_tests {
     #[test]
     fn only_current_image_describes_a_versioned_archive() {
         let nvm = vec![0xff; crate::ak820_storage::SIZE];
-        let image = ImageContract::Beta7;
+        let image = ImageContract::CurrentMain;
         let metadata = versioned_metadata(image, &nvm).unwrap();
         assert_eq!(
             metadata["observed_image"]["release"],
@@ -330,7 +330,7 @@ mod versioned_metadata_tests {
 
     #[test]
     fn mutations_and_old_envelopes_fail_before_the_trusted_decoder() {
-        let contract = ImageContract::Beta7;
+        let contract = ImageContract::CurrentMain;
         let row = contract.matrix_profile().unwrap();
         let exact = row.settings_identity.as_ref().unwrap();
         let image = ImageIdentity {
@@ -447,7 +447,7 @@ mod versioned_metadata_tests {
     #[test]
     fn persisted_qs_header_is_distinct_from_image_format() {
         use crate::ak820_qs_versioned_offline::{RecordVersion, SettingsRecord};
-        let image = ImageContract::Beta7;
+        let image = ImageContract::CurrentMain;
         for version in [RecordVersion::V1, RecordVersion::V2, RecordVersion::V3] {
             let mut nvm = vec![0; crate::ak820_storage::SIZE];
             let bytes = if version == RecordVersion::V3 {
@@ -633,7 +633,7 @@ mod tests {
     // The decoder rejection proves envelope integrity is never sufficient.
     #[test]
     fn envelope_never_bypasses_trusted_decoder() {
-        let contract = crate::ak820::ImageContract::Beta7;
+        let contract = crate::ak820::ImageContract::CurrentMain;
         let exact = crate::ak820_current::matrix()
             .settings_identity
             .as_ref()

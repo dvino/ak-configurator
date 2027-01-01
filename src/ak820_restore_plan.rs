@@ -218,7 +218,7 @@ fn target_contract(
     let image = crate::ak820::contract_for_hash(id.schema, &id.code_sha256)
         .ok_or("Unknown exact target image")?;
     require(
-        image == crate::ak820::ImageContract::Beta7 && profile == ProfileId::Main,
+        image == crate::ak820::ImageContract::CurrentMain && profile == ProfileId::Main,
         "Expected the current AK820 image",
     )?;
     let row = image
@@ -289,20 +289,20 @@ pub(crate) fn plan_for_capture(
 }
 
 fn current_settings(nvm: &[u8]) -> BackupResult<Value> {
-    use crate::ak820::ImageContract::Beta7;
+    use crate::ak820::ImageContract::CurrentMain;
     crate::ak820_settings_model::validate_nvm_structure(nvm, storage::SCHEMA)?;
     crate::ak820_settings_model::settings_from_nvm_for_contract(
         nvm,
         &rgb_wire(&nvm[24..32], false)?,
         true,
-        Some(Beta7),
+        Some(CurrentMain),
     )
 }
 
 fn current_extensions(plan: &mut RestorePlan, source: &[u8]) -> BackupResult<()> {
     let desired = storage::KeyboardSettings::from_nvm(source)?;
     let mut current = storage::KeyboardSettings::from_nvm(&plan.before)?;
-    for &id in crate::ak820::ImageContract::Beta7.qsid_ids() {
+    for &id in crate::ak820::ImageContract::CurrentMain.qsid_ids() {
         let value = desired.get(id)?;
         if current.get(id)? != value {
             current.set(id, value)?;
@@ -991,17 +991,17 @@ mod tests {
                 assert!(plan_factory_reset(p, &id, &raw).is_err());
                 let mut a = current_archive(&raw);
                 a.source = id;
-                assert!(plan_restore(&a, &raw, ProfileId::Main, &id_for(Beta7), &raw).is_err());
+                assert!(plan_restore(&a, &raw, ProfileId::Main, &id_for(CurrentMain), &raw).is_err());
             }
         }
-        let mut unknown = id_for(Beta7);
+        let mut unknown = id_for(CurrentMain);
         unknown.code_sha256 = "ee".repeat(32);
         assert!(plan_factory_reset(ProfileId::Main, &unknown, &raw).is_err());
     }
 
     #[test]
     fn interrupted_upload_requires_one_busy_marker_and_otherwise_healthy_storage() {
-        let identity = id_for(crate::ak820::ImageContract::Beta7);
+        let identity = id_for(crate::ak820::ImageContract::CurrentMain);
         let mut raw = crate::ak820_update::current_defaults().unwrap().to_vec();
         let check = |bytes: &[u8]| plan_interrupted_macros(&identity, bytes);
         assert!(check(&raw).is_err());
@@ -1031,7 +1031,7 @@ mod tests {
 
     #[test]
     fn current_factory_defaults_reset_all_sections_and_keep_unused_neighbors() {
-        let id = id_for(crate::ak820::ImageContract::Beta7);
+        let id = id_for(crate::ak820::ImageContract::CurrentMain);
         let defaults = crate::ak820_update::current_defaults().unwrap();
         let initial = plan_factory_reset(ProfileId::Main, &id, defaults).unwrap();
         assert_eq!(initial.steps().len(), 1);
@@ -1109,7 +1109,7 @@ mod tests {
         bytes
     }
     pub(crate) fn current_archive(raw: &[u8]) -> ValidatedArchive {
-        let source = id_for(crate::ak820::ImageContract::Beta7);
+        let source = id_for(crate::ak820::ImageContract::CurrentMain);
         let mut settings = current_settings(raw).unwrap();
         crate::ak820_settings_model::apply_image_limitations(&mut settings, &source);
         ValidatedArchive {

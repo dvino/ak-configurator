@@ -1,0 +1,54 @@
+{
+  "alt-repeat": {
+    "accepted": 14400,
+    "sha256": "50d1e529bf1ae5efffc29b6ea1baf64c1bdccaae105c897374d364e7dc83c05c"
+  },
+  "alt-repeat-both-fields": {
+    "accepted": 14400,
+    "sha256": "50d1e529bf1ae5efffc29b6ea1baf64c1bdccaae105c897374d364e7dc83c05c"
+  },
+  "combo-input": {
+    "accepted": 211,
+    "sha256": "d16fdadafd2b66ff0e19fe6bc4ed0f5b49eee5c9fdf9b42e7d58fae2d6594c3d"
+  },
+  "encoder": {
+    "accepted": 15772,
+    "sha256": "45d14bb4aaf61ce76c3ef44f88fa8bb19f41d0c0b9bb60489bfd96a603971b91"
+  },
+  "generated-output": {
+    "accepted": 7255,
+    "sha256": "6812d112eb49975053e1a8213edde147936d3fd7e60566662f6d82eef4f8911a"
+  },
+  "macro": {
+    "accepted": 15718,
+    "sha256": "2590115de7779076982eadeff6e6d6cd446cc263241bf9bb65e0fbf80c91e51c"
+  },
+  "macro-down": {
+    "accepted": 15718,
+    "sha256": "2590115de7779076982eadeff6e6d6cd446cc263241bf9bb65e0fbf80c91e51c"
+  },
+  "macro-tap": {
+    "accepted": 15721,
+    "sha256": "d99ab4be2569b228a29b04d1c19ebe179b1364d68d15c2924478854deafb4dd7"
+  },
+  "macro-up": {
+    "accepted": 15718,
+    "sha256": "2590115de7779076982eadeff6e6d6cd446cc263241bf9bb65e0fbf80c91e51c"
+  },
+  "matrix": {
+    "accepted": 15875,
+    "sha256": "dde1530c47d25da47a39818ec1d9821bbe8793c08138509654aac812a5fdbf3a"
+  },
+  "override-output": {
+    "accepted": 5431,
+    "sha256": "52105005b104ada715b14692a46bcaf2b1a0f02caf12c6d484a06fb203586fff"
+  },
+  "override-trigger": {
+    "accepted": 162,
+    "sha256": "68d2897a3b6a7efb0755ba42ca740aaf9e21325a64f5fd2550406114a2856bb2"
+  },
+  "tap-dance-output": {
+    "accepted": 7255,
+    "sha256": "6812d112eb49975053e1a8213edde147936d3fd7e60566662f6d82eef4f8911a"
+  }
+}

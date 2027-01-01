@@ -34,7 +34,7 @@ impl Write {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            hid.ak820_image() == Some(ImageContract::Beta7)
+            hid.ak820_image() == Some(ImageContract::CurrentMain)
                 && hid.ak820_saved_writes_allowed()
                 && !cancel.load(std::sync::atomic::Ordering::Acquire),
             "AK820 edit stopped before writing"
@@ -69,7 +69,7 @@ impl EntropyApp {
     pub(super) fn remember_ak820_tables(&mut self) {
         self.ak820_dynamic = if self
             .current_connection_view()
-            .is_some_and(|view| view.image == ImageContract::Beta7)
+            .is_some_and(|view| view.image == ImageContract::CurrentMain)
         {
             Runtime {
                 generation: Some(self.connection_generation),
@@ -191,7 +191,7 @@ impl EntropyApp {
             self.check_combo_action_assignments()
                 .map_err(anyhow::Error::msg)?;
             validate_ak820_combo_revision(
-                ImageContract::Beta7,
+                ImageContract::CurrentMain,
                 &self.combo_entries,
                 &self.combo_synced_entries,
             )?;
@@ -259,7 +259,7 @@ impl EntropyApp {
         self.ak820_dynamic.generation == Some(self.connection_generation)
             && self
                 .current_connection_view()
-                .is_some_and(|v| v.image == ImageContract::Beta7 && v.saved_writes)
+                .is_some_and(|v| v.image == ImageContract::CurrentMain && v.saved_writes)
     }
 
     pub(super) fn confirm_ak820_table(&mut self, edit: Write) {

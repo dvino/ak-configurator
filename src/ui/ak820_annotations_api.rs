@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
-// The product descriptor in the beta.7 firmware's keyboard info; the desktop
+// The product descriptor in the 0.7.0-beta.1 firmware's keyboard info; the desktop
 // uses the HID product string as its local metadata namespace.
 const DEVICE: &str = "AK820 wired RGB (VS11K28A)";
 const MAX_FILE: u64 = 1024 * 1024;

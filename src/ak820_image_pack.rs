@@ -628,7 +628,7 @@ pub(crate) fn update_defaults(
     let mut nvm = default_nvm(ihx, symbols)?;
     let settings = linked_settings_defaults(&code, symbols, leader_ms)?;
     nvm[crate::ak820_storage::QS].copy_from_slice(&settings.encode());
-    validate_nvm_for_image(&nvm, crate::ak820::ImageContract::Beta7)?;
+    validate_nvm_for_image(&nvm, crate::ak820::ImageContract::CurrentMain)?;
     Ok(nvm)
 }
 
@@ -660,7 +660,7 @@ pub(crate) fn verify_update_payload(payload: &[u8], code: &str) -> BackupResult<
     let mode = verify_payload_for_image(
         payload,
         crate::ak820_storage::SCHEMA,
-        Some(crate::ak820::ImageContract::Beta7),
+        Some(crate::ak820::ImageContract::CurrentMain),
     )?;
     // Installed devices may still rely on implicit defaults. Every newly
     // prepared image must carry an explicit, checksummed v4 record.
@@ -753,7 +753,7 @@ fn validate_nvm_for_image(nvm: &[u8], image: crate::ak820::ImageContract) -> Bac
         .matrix_profile()
         .and_then(|row| row.settings_identity.as_ref())
         .ok_or("Image lacks qualified packed identity")?;
-    if image == crate::ak820::ImageContract::Beta7 {
+    if image == crate::ak820::ImageContract::CurrentMain {
         validate_nvm(nvm, exact.nvm_schema)?;
         return Ok(());
     }
@@ -931,9 +931,9 @@ fn pack_core(
 }
 
 #[test]
-#[ignore = "requires the isolated beta.7 build and models from scripts/test_ak820_private_model.py"]
+#[ignore = "requires the isolated 0.7.0-beta.1 build and models from scripts/test_ak820_private_model.py"]
 fn private_current_packer_agrees_with_reference() {
-    use crate::ak820::ImageContract::Beta7;
+    use crate::ak820::ImageContract::CurrentMain;
     let read = |key| {
         std::fs::read(std::env::var_os(key).expect("missing isolated model input"))
             .expect("unreadable isolated model input")
@@ -967,10 +967,10 @@ fn private_current_packer_agrees_with_reference() {
             );
         }
     }
-    assert_eq!(identify_catalog_payload(&payload).unwrap(), Beta7);
+    assert_eq!(identify_catalog_payload(&payload).unwrap(), CurrentMain);
     let nvm = &payload[CODE_END - APP_START..NVM_END - APP_START];
     let packed =
-        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Permanent, Beta7)
+        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Permanent, CurrentMain)
             .expect("pack native model");
     assert!(
         packed.bytes() == payload,
@@ -982,7 +982,7 @@ fn private_current_packer_agrees_with_reference() {
         &model,
         nvm,
         EntryMode::Permanent,
-        Beta7,
+        CurrentMain,
     )
     .expect("repack project model");
     assert!(
@@ -998,7 +998,7 @@ fn private_current_packer_agrees_with_reference() {
         assert!(identify_catalog_payload(&bad).is_err());
     }
     assert!(
-        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Trial, Beta7).is_err()
+        pack_candidate_for_image(&ihx, &symbols, &native, nvm, EntryMode::Trial, CurrentMain).is_err()
     );
 }
 

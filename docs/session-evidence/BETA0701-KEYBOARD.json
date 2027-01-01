@@ -1,0 +1,80 @@
+{
+  "firmware_commit": "167a845a36d6c03f8dfd7f439cc2be2d829335a9",
+  "firmware_ci": 53177305034,
+  "github_assets_verified": true,
+  "editor_grants_installation": false,
+  "physical_check": false,
+  "tag": "v0.7.0-beta.1",
+  "url": "https://github.com/dvino/ak820/releases/tag/v0.7.0-beta.1",
+  "assets": {
+    "firmware-matrix.json": {
+      "size": 110028,
+      "sha256": "77d6d91430195a90c8171a3b6ea24b361ca7ad9f0282e160cc3ab33f1dbccfdd"
+    },
+    "release-catalog.json": {
+      "size": 9602,
+      "sha256": "02eee4b30873dd2c1c76fcc095be21ba28d21c7b5a566a30cad77bbe3e7ce183"
+    },
+    "capability-catalog.json": {
+      "size": 12235,
+      "sha256": "4e8de19bc5ad6f052adfb55baae5d64458f9785d2991c6c15b7683b229d47e77"
+    },
+    "firmware-bundle.zip": {
+      "size": 324919,
+      "sha256": "da9150a6de84cd186689c645581443bfcea316eb1cbfc28e58328c0e3a250bcf"
+    }
+  },
+  "metadata_sha256": "4dffc159a1f095f87faaa5252fb178bf9b806aa138964d70c52d8fb3285cc8cf",
+  "profile": "main",
+  "identity": {
+    "build_report_sha256": "c998a8c20911a92a2a4bb44f961665a4c1c7fb57e9a3ed88ad89d8cc824127e9",
+    "compiler_sha256": "3387975f6c295af8913065804c2f7f8d54a668849237ba98b119ad9b38d27891",
+    "configuration_sha256": "16b5733f35c2863f6cb7f67c7fc738e83c787fd1755bc2ec6dba10adc19a6435",
+    "ihx_sha256": "812c84353b2756f1739bf905368555fb204f5fa1821d396c11d1138e93cef82b",
+    "map_sha256": "f949fb5cc1d27ad15f6d5e1724c597c05c2c9ffc7dcf07012452c33be6f36946",
+    "mem_sha256": "e0510a304223b0925df234ac72579fe577b8a819276e49a0aea509607688c83c",
+    "nvm_schema": 532484,
+    "profile": "main",
+    "source_manifest_sha256": "795df0afbf6a52666c867df535a87bf4fa00995702f90f05048279c7245821c2"
+  },
+  "packed_code_sha256": "653a3e11c7df702fe675c20e0b6f3240b8e215ceb5851f3fd543b6d719164f26",
+  "settings_record_version": 4,
+  "modules": 17,
+  "vial": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27
+  ],
+  "ak820": [
+    22,
+    23,
+    24,
+    25
+  ],
+  "settings_writes_authorized": false,
+  "release_approved": true,
+  "flashing_authorized": true
+}

@@ -28,7 +28,7 @@ fn parse_request(args: &[OsString]) -> Result<Option<Option<PathBuf>>, &'static 
 fn candidate_definition_sha256(bytes: &[u8]) -> Result<String, String> {
     let digest = sha256(bytes);
     if digest != crate::ak820_current::DEFINITION_SHA256 {
-        return Err("Bundled beta.7 candidate definition differs from its pin".into());
+        return Err("Bundled candidate definition differs from its pin".into());
     }
     Ok(digest)
 }

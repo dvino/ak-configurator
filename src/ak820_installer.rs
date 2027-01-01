@@ -185,7 +185,7 @@ pub(crate) fn classify_snapshot(rom: &[u8]) -> BackupResult<SnapshotKind> {
     if rom.len() != 65536 {
         return Err("Snapshot must contain exactly 65536 bytes".into());
     }
-    let image = crate::ak820::ImageContract::Beta7;
+    let image = crate::ak820::ImageContract::CurrentMain;
     let exact = crate::ak820_current::matrix()
         .settings_identity
         .as_ref()

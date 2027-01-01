@@ -762,7 +762,7 @@ mod indicator_display_tests {
         let ctx = egui::Context::default();
         let mut app = EntropyApp::new_inert_for_test();
         let (hid, recorder) =
-            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+            crate::hid::HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         app.hid_device = Some(hid.into());
         app.magic_settings.supported = true;
         let _ = draw_magic(&mut app, &ctx);

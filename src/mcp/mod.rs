@@ -191,7 +191,7 @@ fn build_tools() -> Vec<Tool> {
     vec![
         definition::<crate::ak820_offline_project::mcp::Request>(
             "ak820_project",
-            "Edit a local beta.7 project without HID. Use status, then new at revision 0. Read positions for key indices, legends, LEDs and bindings. Edit, undo, redo, import or export by revision. Read ak820://catalog for settings and units. No file paths.",
+            "Edit a local 0.7.0-beta.1 project without HID. Use status, then new at revision 0. Read positions for key indices, legends, LEDs and bindings. Edit, undo, redo, import or export by revision. Read ak820://catalog for settings and units. No file paths.",
             false,
         ),
         definition::<crate::app::ak820_annotations_api::Request>(

@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE = "v0.6.0-beta.7"
-METADATA_SHA256 = "c9288ada36462f427bcb90f8f11a10240fffd6f47ea5f1559f6a402e54bfd472"
+RELEASE = "v0.7.0-beta.1"
+METADATA_SHA256 = "4dffc159a1f095f87faaa5252fb178bf9b806aa138964d70c52d8fb3285cc8cf"
 
 
 def sha256(data):
@@ -13,18 +13,18 @@ def sha256(data):
 
 
 def public_inputs(root=ROOT):
-    data = (root / "assets/ak820/beta7-main.json").read_bytes()
+    data = (root / "assets/ak820/beta0701-main.json").read_bytes()
     if sha256(data) != METADATA_SHA256:
-        raise ValueError("Candidate metadata differs from pinned beta.7 main")
+        raise ValueError("Candidate metadata differs from pinned 0.7.0-beta.1 main")
     metadata = json.loads(data)
     if (metadata.get("profile") != "main" or metadata.get("installable") is not False
             or metadata.get("release_approved") is not False):
-        raise ValueError("Unexpected beta.7 candidate metadata")
-    return {"offline/beta7-main.json": data}
+        raise ValueError("Unexpected 0.7.0-beta.1 candidate metadata")
+    return {"offline/beta0701-main.json": data}
 
 
 def embedded_update():
-    receipt = json.loads((ROOT / "docs/session-evidence/BETA2-KEYBOARD.json").read_bytes())
+    receipt = json.loads((ROOT / "docs/session-evidence/BETA0701-KEYBOARD.json").read_bytes())
     if (receipt["tag"] != RELEASE or receipt.get("editor_grants_installation") is not False
             or receipt.get("release_approved") is not True
             or receipt.get("flashing_authorized") is not True
@@ -34,7 +34,7 @@ def embedded_update():
     files = {}
     for name in ("release-catalog.json", "capability-catalog.json",
                  "firmware-matrix.json", "firmware-bundle.zip"):
-        data = (ROOT / "assets/ak820" / ("beta7-" + name)).read_bytes()
+        data = (ROOT / "assets/ak820" / ("beta0701-" + name)).read_bytes()
         files[name] = {"size": len(data), "sha256": sha256(data)}
         if files[name] != receipt["assets"][name]:
             raise ValueError(f"Embedded update asset differs from the published release: {name}")
@@ -42,7 +42,7 @@ def embedded_update():
 
 
 def runtime_identity():
-    metadata = json.loads(public_inputs()["offline/beta7-main.json"])
+    metadata = json.loads(public_inputs()["offline/beta0701-main.json"])
     identity = metadata["settings_identity"]
     files = embedded_update()
     return {"candidate_release": RELEASE,

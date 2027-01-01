@@ -232,7 +232,7 @@ impl EntropyApp {
         };
         if self.keycode_picker.ak820_profile {
             if !self.combo_interval_editable()
-                || crate::ak820::ImageContract::Beta7
+                || crate::ak820::ImageContract::CurrentMain
                     .setting_set(2, value)
                     .is_none()
             {

@@ -86,7 +86,7 @@ impl EntropyApp {
                 || self.interrupted_macro_plan().is_some()
                 || (show_reread
                     && loaded
-                    && self.ak820_display_image() == Some(crate::ak820::ImageContract::Beta7)
+                    && self.ak820_display_image() == Some(crate::ak820::ImageContract::CurrentMain)
                     && !self.ak820_read_only_for_display());
             #[cfg(target_arch = "wasm32")]
             let show_backups = false;
