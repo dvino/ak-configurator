@@ -196,6 +196,7 @@ pub(crate) fn supports_keycode_for_row(
                 return enabled("dynamic-macros")
                     && matches!(source, KeycodeSource::Matrix | KeycodeSource::Encoder);
             }
+            0x7c13..=0x7c15 if source == KeycodeSource::Encoder => return enabled("auto-shift"),
             0x782b..=0x782d => return true,
             _ => {}
         }

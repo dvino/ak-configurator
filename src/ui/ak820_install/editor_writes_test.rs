@@ -276,7 +276,7 @@ fn beta7_only_confirmed_table_edits_enter_undo_history() {
             select(&mut app, 5);
             assert_eq!(state(&app), (4, 0));
             if failure == "preflight" {
-                app.keycode_picker.tap_dance_entries[7].on_tap = 0x1df.into();
+                app.keycode_picker.tap_dance_entries[7].on_tap = 0x10df.into();
                 app.keycode_picker.tap_dance_dirty = true;
             }
             drain_table_writes(&mut app, &ctx);
@@ -635,7 +635,7 @@ fn beta7_invalid_late_row_or_unbound_keyboard_cannot_start_a_table_write() {
             other.instance_token.push('x');
             app.device_manager.replace_devices(vec![other]);
         } else {
-            app.keycode_picker.tap_dance_entries[7].on_tap = 0x1df.into();
+            app.keycode_picker.tap_dance_entries[7].on_tap = 0x10df.into();
             app.keycode_picker.tap_dance_dirty = true;
         }
         app.start_ak820_table_write(&ctx);

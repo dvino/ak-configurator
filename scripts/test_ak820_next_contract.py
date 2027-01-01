@@ -32,11 +32,37 @@ def valid(fn, raw):
     except ValueError:
         return False
 
+def linked_outputs(build, candidate):
+    """Run both linked C52 predicates on the same IHX as the editor definition."""
+    sys.path[:0] = [str(FW / 'audits/beta0701-20270101'), str(FW / 'audits/ak820-vialplus-20270101')]
+    from extra import config, emitted, sha, verify
+    from linked_domains import collect
+
+    def verify_inputs():
+        verify(build)
+        for ext in ('ihx', 'map', 'mem'):
+            assert sha(build / ('ajazz_ak820_vial.' + ext)) == candidate['identity'][ext + '_sha256']
+
+    verify_inputs()
+    simulator = config.validate_tools(FW / 'toolchains/sdcc-4.6.0') / 'bin/s51'
+    with tempfile.TemporaryDirectory() as tmp:
+        firmware = emitted.Firmware(build, simulator, Path(tmp) / 'linked')
+        result = {name: bytes(collect(firmware, override))
+                  for name, override in [('generated-output', False), ('override-output', True)]}
+    verify_inputs()
+    return result
+
+
 def main():
+    if not __debug__:
+        raise RuntimeError('Contract assertions require Python without -O')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--candidate', type=Path, help='Derived main.json for the exact build')
+    parser.add_argument('--linked-build', type=Path, help='Exact firmware build for C52 predicate replay')
     parser.add_argument('--output', type=Path, help='New JSON file of verified domain counts and SHA-256 values')
     args = parser.parse_args()
+    if bool(args.linked_build) != bool(args.candidate):
+        parser.error('Supply --candidate and --linked-build together')
     if args.output and not args.candidate:
         parser.error('--output requires an exact --candidate')
     image = IMAGE
@@ -105,8 +131,7 @@ fn main() {
              ext.generated_output_valid,
              lambda c: valid(ext.validate_alt_repeat, bytes(2) + c.to_bytes(2, 'little') + bytes(2))]
     names = (*SOURCES, 'generated-output', 'override-trigger', 'override-output', 'alt-repeat', 'combo-input', 'tap-dance-output', 'alt-repeat-both-fields')
-    domains = json.loads((FW / 'audits/ak820-vialmore-20270101/domains.json').read_text())
-    linked = json.loads((FW / 'audits/ak820-vialmore-20270101/final/linked-domains.json').read_text())
+    linked = linked_outputs(args.linked_build.resolve(), candidate) if args.linked_build else {}
     checks = {}
     for i, (name, ref) in enumerate(zip(names, refs, strict=True)):
         actual = data[i*65536:(i+1)*65536]
@@ -115,20 +140,17 @@ fn main() {
             first = next(c for c, (a, b) in enumerate(zip(actual, expected)) if a != b)
             raise AssertionError(f'{name}: mismatch at {first:#06x} ({actual[first]} != {expected[first]})')
         digest = hashlib.sha256(actual).hexdigest()
-        if name in ('generated-output', 'override-output'):
-            key = 'combo_and_tap_dance' if name == 'generated-output' else 'override_replacement'
-            assert digest == linked['tests'][key]['sha256'][1], (name, digest)
-            assert sum(actual) == domains[key]['after']
-            added = [int(code, 16) for code in domains[key]['added']]
-            assert len(added) == len(set(added)) == domains[key]['after'] - domains[key]['before']
-            assert all(actual[code] for code in added)
+        if name in linked:
+            assert actual == linked[name], (name, 'linked predicate mismatch')
         checks[name] = {'accepted': sum(expected), 'sha256': hashlib.sha256(expected).hexdigest()}
         print(f'{name}: {sum(actual)} accepted, sha256 {digest}')
     if args.output:
         with args.output.open('x', encoding='utf-8') as output:
             json.dump(checks, output, indent=2, sort_keys=True)
             output.write('\n')
-    print('All domains matched firmware offline models; linked-domain hashes matched where available.')
+    print('All domains matched firmware offline models.')
+    if linked:
+        print('Both linked C52 predicates matched all 65536 codes for', image['ihx_sha256'])
 
 if __name__ == '__main__':
     main()

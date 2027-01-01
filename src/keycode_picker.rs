@@ -636,8 +636,23 @@ mod tests {
         for code in [0xa8u16, 0xc2, 0x7c73] {
             assert!(picker.ak820_binding_support(code.into(), BindingTarget::ComboOutput, matrix).is_supported(), "combo {code:04x}");
         }
-        for code in [0xa5u16, 0x01a8, 0xc3] {
+        let expanded = crate::ak820_current::EXPANDED_ACTIONS;
+        for code in [0xa5u16, 0x01a8, 0x7c13, 0x7c14, 0x7c15, 0x7c5a, 0x7c5b, 0x7c5c, 0x7c7b] {
+            for target in [BindingTarget::ComboOutput, BindingTarget::TapDance] {
+                assert_eq!(
+                    picker.ak820_binding_support(code.into(), target, matrix).is_supported(),
+                    expanded, "generated {code:04x}"
+                );
+            }
+        }
+        for code in [0xc3u16, 0x10cd, 0x7c58] {
             assert!(!picker.ak820_binding_support(code.into(), BindingTarget::ComboOutput, matrix).is_supported(), "combo {code:04x}");
+        }
+        for code in 0x7c13u16..=0x7c15 {
+            assert_eq!(
+                picker.ak820_binding_support(code.into(), BindingTarget::Encoder, encoder).is_supported(),
+                expanded
+            );
         }
         for code in 0x7c5du16..=0x7c5f {
             assert!(picker.ak820_binding_support(code.into(), BindingTarget::Key, matrix).is_supported());
@@ -1648,12 +1663,18 @@ mod tests {
                 assert!(picker
                     .ak820_binding_support(code.into(), target, source)
                     .is_supported());
-                assert!(!picker
-                    .ak820_binding_support((code | 0x100).into(), target, source)
-                    .is_supported());
-                assert!(!picker
-                    .ak820_binding_support(code.into(), BindingTarget::ComboTrigger, source)
-                    .is_supported());
+                let expanded = crate::ak820_current::EXPANDED_ACTIONS;
+                assert_eq!(
+                    picker.ak820_binding_support((code | 0x100).into(), target, source).is_supported(),
+                    expanded
+                );
+                assert_eq!(
+                    picker.ak820_binding_support(code.into(), BindingTarget::ComboTrigger, source).is_supported(),
+                    expanded
+                );
+                assert!(!picker.ak820_binding_support(
+                    (code | 0x100).into(), BindingTarget::ComboTrigger, source
+                ).is_supported());
             }
         }
     }

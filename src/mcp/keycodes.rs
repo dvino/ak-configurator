@@ -269,6 +269,7 @@ mod tests {
     }
     #[test]
     fn destination_filters_and_paging_do_not_offer_unavailable_codes() {
+        let expanded = u32::from(crate::ak820_current::EXPANDED_ACTIONS);
         for (target, keycode, count) in [
             ("key", 0x7c00, 0),
             ("key", 0x7c03, 0),
@@ -296,7 +297,13 @@ mod tests {
             ("key", 0x7c5a, 1),
             ("encoder", 0x7c5b, 1),
             ("macro_tap", 0x7c5a, 0),
-            ("override_replacement", 0xe1, 0),
+            ("override_replacement", 0xe1, expanded),
+            ("override_replacement", 0x1cd, 0),
+            ("encoder", 0x7c14, expanded),
+            ("combo_output", 0x7c13, expanded),
+            ("tap_dance", 0x7c5b, expanded),
+            ("combo_output", 0x7c7b, expanded),
+            ("macro_tap", 0x7c14, 0),
             ("macro_down", 0x7c5e, 0),
             ("macro_tap", 0x7c5e, 1),
         ] {

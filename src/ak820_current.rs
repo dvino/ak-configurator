@@ -351,7 +351,7 @@ mod tests {
         );
         assert_eq!((limits.rgb_leds, limits.rgb_maximum_brightness), (82, 160));
         assert!(ImageContract::Beta7.valid_combo([4, 5, 0, 0], 0x00a8));
-        assert!(!ImageContract::Beta7.valid_combo([4, 5, 0, 0], 0x01a8));
+        assert_eq!(ImageContract::Beta7.valid_combo([4, 5, 0, 0], 0x01a8), EXPANDED_ACTIONS);
         assert!(ImageContract::Beta7.valid_combo([4, 5, 0, 0], 0x7c73));
         assert!(supports_keycode(0x7c58, KeycodeSource::Matrix));
         assert!(!supports_keycode(0x7c58, KeycodeSource::Encoder));

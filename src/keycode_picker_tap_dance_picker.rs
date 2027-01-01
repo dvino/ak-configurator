@@ -91,9 +91,20 @@ mod tests {
             picker.set_tap_dance_field(0, 0, value);
             assert_eq!(picker.tap_dance_entries[0].on_tap, value.into());
         }
+        for value in [0xa5, 0x7700] {
+            let previous = picker.tap_dance_entries[0].clone();
+            let undo_count = picker.tap_dance_undo_stack.len();
+            picker.set_tap_dance_field(0, 0, value);
+            if crate::ak820_current::EXPANDED_ACTIONS {
+                assert_eq!(picker.tap_dance_entries[0].on_tap, value.into());
+            } else {
+                assert_eq!(picker.tap_dance_entries[0], previous);
+                assert_eq!(picker.tap_dance_undo_stack.len(), undo_count);
+            }
+        }
         let original = picker.tap_dance_entries[0].clone();
         let undo_count = picker.tap_dance_undo_stack.len();
-        for value in [1, 0xa5, 0x2004, 0x4104, 0x5226, 0x5280, 0x50c0, 0x7700] {
+        for value in [1, 0x2004, 0x4104, 0x5226, 0x5280, 0x50c0, 0x7710, 0x10df] {
             picker.set_tap_dance_field(0, 0, value);
             assert_eq!(picker.tap_dance_entries[0], original);
             assert_eq!(picker.tap_dance_undo_stack.len(), undo_count);
