@@ -515,7 +515,7 @@ impl EntropyApp {
             FileDialogAction::ExportLayoutImage => self.write_layout_image_export(path),
             FileDialogAction::ExportPictograms => {
                 self.status_msg =
-                    match write_pictogram_file(&path, &self.app_settings.saved_pictograms) {
+                    match export_pictogram_file(&path, &self.app_settings.saved_pictograms) {
                         Ok(()) => format!(
                             "{}: {}",
                             crate::i18n::tr_catalog(

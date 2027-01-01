@@ -48,3 +48,7 @@ In the isolated Linux demo, sharing a clip rectangle across each row reduced mai
 ## Help search
 
 The editor and MCP share search over the same help topics. An empty query returns all topics without processing their text. The first nonempty query prepares lowercase text for the selected language. In a Linux x86_64 test with 38 topics and 30 pairs, median time for a repeated two-word search fell from 398 to 3.3 µs in Russian and from 73 to 1.6 µs in English. These timings exclude display and MCP message processing.
+
+## Local pictogram library
+
+On first launch the app writes compact JSON for the local library. User exports keep their indentation. Both forms use the same schema and preserve pixel data and origin. With 189 stock icons the file shrank from 367,882 to 90,217 bytes. In 30 alternating pairs on Linux x86_64, median serialization time fell from 1.21 to 0.67 ms and parsing from 0.94 to 0.68 ms. These measurements exclude disk access and window startup.

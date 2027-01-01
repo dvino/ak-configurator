@@ -895,6 +895,23 @@ pub(super) fn write_pictogram_file(
     path: &std::path::Path,
     user: &[SavedPictogram],
 ) -> anyhow::Result<()> {
+    save_pictograms(path, user, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn export_pictogram_file(
+    path: &std::path::Path,
+    user: &[SavedPictogram],
+) -> anyhow::Result<()> {
+    save_pictograms(path, user, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_pictograms(
+    path: &std::path::Path,
+    user: &[SavedPictogram],
+    pretty: bool,
+) -> anyhow::Result<()> {
     let file = PictogramFile {
         version: 2,
         width: 35,
@@ -911,7 +928,13 @@ pub(super) fn write_pictogram_file(
             .collect(),
         user: user.to_vec(),
     };
-    let data = serde_json::to_vec_pretty(&file)?;
+    // Indenting every bitmap byte dominates the local library on first launch.
+    // Keep the readable formatting for user-requested exports.
+    let data = if pretty {
+        serde_json::to_vec_pretty(&file)?
+    } else {
+        serde_json::to_vec(&file)?
+    };
     if std::fs::read(path).ok().as_deref() == Some(data.as_slice()) {
         return Ok(());
     }
@@ -2216,7 +2239,15 @@ mod pictogram_portability_tests {
             bitmap: vec![0xA5; PICTOGRAM_BYTES],
         };
         write_pictogram_file(&path, std::slice::from_ref(&icon)).unwrap();
+        let export = dir.path().join("export.json");
+        export_pictogram_file(&export, std::slice::from_ref(&icon)).unwrap();
+        let local = std::fs::read(&path).unwrap();
+        let pretty = std::fs::read(&export).unwrap();
+        assert!(local.len() < pretty.len());
+        let parsed: PictogramFile = serde_json::from_slice(&local).unwrap();
+        assert_eq!(serde_json::to_vec_pretty(&parsed).unwrap(), pretty);
         let read = read_pictogram_file(&path).unwrap();
+        assert_eq!(read, read_pictogram_file(&export).unwrap());
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].bitmap, icon.bitmap);
         assert_eq!(read[0].name, icon.name);
