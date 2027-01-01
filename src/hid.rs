@@ -139,8 +139,8 @@ const BLUETOOTH_HID_PLATFORM: &str = "Windows";
 
 pub(crate) const MACOS_HID_INPUT_MONITORING_REQUIRED: &str =
     "macOS Input Monitoring permission is required for Bluetooth HID access. \
-     Allow Entropy in System Settings → Privacy & Security → Input Monitoring, \
-     then fully quit and reopen Entropy";
+     Allow AK Configurator in System Settings → Privacy & Security → Input Monitoring, \
+     then fully quit and reopen AK Configurator";
 
 pub(crate) const fn is_supported_via_protocol(version: u16) -> bool {
     matches!(version, 9 | u16::MAX)

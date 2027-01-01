@@ -1185,6 +1185,20 @@ App"# => Some("key_names.next_app"),
 }
 
 pub fn tr_text(language: Language, text: &str) -> String {
+    if let (Language::Russian, Some(details)) = (language, text.strip_prefix("Connect failed: ")) {
+        let header = tr_catalog_string(language, "dynamic_status.connect_failed");
+        return match details.split_once('\n') {
+            Some((device, reason)) => {
+                let reason = translate_status(language, reason);
+                format!("{header} {device}\n{reason}")
+            }
+            None => format!("{header} {}", translate_status(language, details)),
+        };
+    }
+    translate_status(language, text)
+}
+
+fn translate_status(language: Language, text: &str) -> String {
     if let Some(key) = static_catalog_key(text).or_else(|| exact_text_catalog_key(text)) {
         return tr_catalog_string(language, key);
     }

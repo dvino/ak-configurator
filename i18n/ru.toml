@@ -505,11 +505,12 @@ unlock_interrupted_disconnected = "Разблокировка прервана �
 unlock_poll_retry = "Связь при разблокировке прервана; повторная попытка: {error}"
 finish_unlock_before_closing = "Завершите разблокировку устройства или переподключите его перед закрытием Entropy"
 [dynamic_status]
+connect_failed = "Ошибка подключения:"
 device_not_found = "Устройство не найдено"
 connecting_to = "Подключение к {device}…"
 connected = "Подключено: {device}"
 connect_thread_died = "Поток подключения завершился"
-macos_hid_input_monitoring_required = "macOS заблокировала доступ к Bluetooth-клавиатуре. Разрешите Entropy в Системных настройках → Конфиденциальность и безопасность → Мониторинг ввода, затем полностью закройте и снова откройте Entropy."
+macos_hid_input_monitoring_required = "macOS заблокировала доступ к Bluetooth-клавиатуре. Разрешите AK Configurator в Системных настройках → Конфиденциальность и безопасность → Мониторинг ввода, затем полностью закройте и снова откройте AK Configurator."
 failed_to_save = "Не удалось сохранить {item}: {error}"
 failed_to_update = "Не удалось обновить {item}: {error}"
 set_encoder_failed = "Не удалось записать энкодер: {error}"

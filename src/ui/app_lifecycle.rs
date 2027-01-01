@@ -2801,6 +2801,38 @@ impl eframe::App for EntropyApp {
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;
         #[cfg(not(target_arch = "wasm32"))]
+        if app_storage::app_settings_unsaved() {
+            let russian = self.app_settings.language == crate::i18n::Language::Russian;
+            egui::Window::new(if russian { "Настройки не сохранены" } else { "Preferences not saved" })
+                .default_width(320.0)
+                .default_pos(egui::pos2(16.0, 60.0))
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(if russian {
+                        "Изменения действуют в этом сеансе, но могут не сохраниться после закрытия. Автозапуск в системе мог уже измениться."
+                    } else {
+                        "Changes apply in this session but may be lost when the app closes. System autostart may already have changed."
+                    });
+                    let failed = ui.id().with("preferences_retry_failed");
+                    if ui.button(if russian { "Повторить сохранение" } else { "Retry saving" }).clicked() {
+                        match app_storage::retry_app_settings(&self.app_settings) {
+                            Ok(()) => ctx.data_mut(|d| d.remove::<bool>(failed)),
+                            Err(error) => {
+                                ctx.data_mut(|d| d.insert_temp(failed, true));
+                                log::warn!("Retrying preferences save failed: {error:#}");
+                            }
+                        }
+                    }
+                    if ctx.data(|d| d.get_temp::<bool>(failed)) == Some(true) {
+                        ui.label(if russian {
+                            "Снова не удалось сохранить. Проверьте файл настроек, права на запись и место на диске."
+                        } else {
+                            "Saving failed again. Check the preferences file, write permissions and free space."
+                        });
+                    }
+                });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.rgb_exit_pending {
             egui::CentralPanel::default().show(root_ui, |ui| {
                 ui.label(

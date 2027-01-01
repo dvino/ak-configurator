@@ -725,7 +725,11 @@ impl EntropyApp {
                             self.app_settings.launch_at_startup = launch_at_startup;
                             save_app_settings(&self.app_settings);
                         } else {
-                            self.status_msg = "Failed to update startup setting".into();
+                            self.status_msg = if lang == crate::i18n::Language::Russian {
+                                "Не удалось изменить системный автозапуск"
+                            } else {
+                                "Failed to update system autostart"
+                            }.into();
                         }
                     }
                 }
@@ -765,7 +769,11 @@ impl EntropyApp {
                             self.app_settings.launch_minimized = launch_minimized;
                             save_app_settings(&self.app_settings);
                         } else {
-                            self.status_msg = "Failed to update startup setting".into();
+                            self.status_msg = if lang == crate::i18n::Language::Russian {
+                                "Не удалось изменить системный автозапуск"
+                            } else {
+                                "Failed to update system autostart"
+                            }.into();
                         }
                     }
                 }

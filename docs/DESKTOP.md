@@ -13,13 +13,15 @@ Select **Open AK820 demo** on the connection screen, or launch `ak-configurator 
 1. Click a key. Search by action or key name and choose the result. Try `Ctrl Alt Win` or `Ctrl+Alt+Super`. Search accepts `Win`, `Cmd`, `Super` and `GUI` on every platform. **Undo** reverses the last assignment. The editor filters actions for each destination.
 2. Select layer **1** to see Fn. The standard Fn key holds this layer while pressed. Layer **0** is the base. A transparent key inherits from below. An empty key sends nothing.
 3. Select the knob press or either turn direction. The standard turns change volume. With Fn they rewind and fast-forward.
-4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. You can undo that load. Closing the demo discards unsaved work.
+4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. Before confirming **Undo import**, save any edits you want to keep. Restoring the previous project discards all changes made since the import. Closing the demo discards unsaved work.
 
 The file contains local assignments, layer names, macros and advanced settings. It may contain private text. Only a matching version 4 project opens. Lighting scenes have separate files. Neither file is a backup of the keyboard.
 
 Choose **Config → App settings → Interactive tour → Show tour**. Try assigning Esc to the sample Caps Lock key. The keyboard and project stay unchanged. Use the left and right arrows to move between steps and Esc to exit.
 
 ## Transfer app settings
+
+If **Preferences not saved** appears, your edits still apply in this session. Check free disk space and write permissions, then choose **Retry saving** before quitting. The operating system may already have applied changes to autostart.
 
 Choose **Config → App settings → Export settings** and enter a new name ending in `.entsettings`. The file includes appearance, language, scale, editor and window closing preferences, RGB scenes, app rules and music settings. Rules can include executable paths. Keep the file private.
 
@@ -124,7 +126,7 @@ If a read times out, storage fails or readback differs, check the reported cause
 
 **Published 0.1.0.** Open **Config → About the app**. By default the app looks for stable versions. If it says **No stable release yet**, turn on **Include prereleases** to see betas. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
 
-**Windows on `desktop-dev` after 0.1.0.** **Download and verify** saves the `-setup.exe` in a separate `%TEMP%\AK-Configurator-…` folder. The app checks its size and SHA256 against release metadata and verifies the signed build report linking the installer to the archive for this version and architecture. Choose **Quit and install** and follow the wizard. Wait for any keyboard writes to finish first. Setup installs for the current user. A portable copy stays unchanged. To update that copy, download the ZIP from the release page.
+**Windows on `desktop-dev` after 0.1.0.** **Download and verify** saves the `-setup.exe` in a separate `%TEMP%\AK-Configurator-…` folder. The app checks its size and SHA256 against release metadata and verifies the signed build report linking the installer to the archive for this version and architecture. Choose **Quit and install** and follow the wizard. Wait for any keyboard writes to finish first. Choose **Install for this user** or **Portable copy**. To update an extracted ZIP or convert it to an installed copy, select the folder containing its executable. See [installation](INSTALL.md).
 
 ## Save a technical report
 

@@ -336,6 +336,15 @@ def verify(directory: Path, version: str, commit: str, require_windows_signing=F
                     or not isinstance(smoke.get('installed_self_check'), dict)
                     or smoke['installed_self_check'] != result['platforms'][platform]['runtime_self_check']):
                 raise ValueError(f'Invalid installer runtime smoke: {platform}')
+            if version != '0.1.0':
+                from windows_upgrade_fixtures import PINS
+                expected_upgrade = {'source_version': '0.1.0',
+                    'source_setup_sha256': PINS[platform]['setup.exe'][1],
+                    'source_zip_sha256': PINS[platform]['zip'][1],
+                    'setup_upgrade_verified': True, 'portable_upgrade_verified': True,
+                    'portable_conversion_verified': True, 'unrelated_folder_rejected': True, 'modified_and_linked_targets_rejected': True}
+                if smoke.get('upgrade_trials') != expected_upgrade:
+                    raise ValueError(f'Invalid installer upgrade smoke: {platform}')
             result['platforms'][platform]['windows_installer_smoke'] = smoke
     index = {
         "schema_version": 1,

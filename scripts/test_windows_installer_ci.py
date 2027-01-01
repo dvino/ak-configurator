@@ -8,8 +8,11 @@ from pathlib import Path
 from unittest import mock
 
 import bootstrap_inno_setup as bootstrap
+import build_windows_installer as installer
 import test_windows_installer_runtime as runtime
 import windows_signing_ci as signing
+import windows_upgrade_fixtures as fixtures
+import zipfile
 
 
 class BootstrapTests(unittest.TestCase):
@@ -67,6 +70,56 @@ class RuntimeGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(runtime, 'existing_install', return_value=[]):
             with self.assertRaisesRegex(ValueError, 'escaped'):
                 runtime.guard(Path(temp), Path(temp).parent / 'elsewhere')
+
+
+class UpgradeRulesTests(unittest.TestCase):
+    def test_only_selected_architecture_and_current_package(self):
+        contents = {'SHA256SUMS': b'current', 'audio/cava.exe': b'', 'ak-configurator.exe': b''}
+        for target in installer.PORTABLE_SUMS:
+            rules = installer.upgrade_rules(target, contents)
+            self.assertIn(installer.sha256(b'current'), rules)
+            for platform, hashes in installer.PORTABLE_SUMS.items():
+                for digest in hashes:
+                    self.assertEqual(digest in rules, platform == target)
+            self.assertIn("CanReplaceFile(Dir, 'audio/cava.exe', Lines)", rules)
+            self.assertNotIn("CanReplaceFile(Dir, 'SHA256SUMS'", rules)
+
+    def test_unsafe_payload_paths_rejected(self):
+        for name in ('../bad', 'bad//file', '/absolute', "bad'quote", 'bad:stream', 'audio/./x'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                installer.upgrade_rules('windows-arm64', {'SHA256SUMS': b'', name: b''})
+
+
+class UpgradeFixtureTests(unittest.TestCase):
+    def test_download_refuses_non_hosted_runner(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(fixtures.urllib.request, 'urlopen') as download:
+            with self.assertRaisesRegex(ValueError, 'GitHub-hosted'):
+                fixtures.download('windows-x86_64', Path(temp))
+            download.assert_not_called()
+
+    def test_extract_rejects_traversal_and_duplicates(self):
+        prefix = 'ak-configurator-0.1.0-windows-x86_64/'
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'fixture.zip'
+            destination = Path(temp) / 'out'
+            destination.mkdir()
+            with zipfile.ZipFile(archive, 'w') as package:
+                package.writestr(prefix + '../escape', b'bad')
+            with self.assertRaisesRegex(ValueError, 'Unsafe'):
+                fixtures.extract(archive, 'windows-x86_64', destination)
+            self.assertFalse((Path(temp) / 'escape').exists())
+
+    def test_extract_accepts_normal_package(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'fixture.zip'
+            destination = Path(temp) / 'out'
+            destination.mkdir()
+            with zipfile.ZipFile(archive, 'w') as package:
+                package.writestr('ak-configurator-0.1.0-windows-arm64/ak-configurator.exe', b'fixture')
+            fixtures.extract(archive, 'windows-arm64', destination)
+            self.assertEqual((destination / 'ak-configurator.exe').read_bytes(), b'fixture')
+
 
 
 class SigningGuardTests(unittest.TestCase):

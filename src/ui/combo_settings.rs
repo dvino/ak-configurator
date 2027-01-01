@@ -922,7 +922,9 @@ impl EntropyApp {
                                                     && ui.input(|i| {
                                                         i.key_pressed(egui::Key::Enter)
                                                     }));
-                                            if !editable {
+                                            let cancel = (resp.has_focus() || resp.lost_focus())
+                                                && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                            if !editable || cancel {
                                                 combo_term_text = current_combo_term.to_string();
                                             } else if commit {
                                                 match combo_term_text.trim().parse::<u16>() {
@@ -1731,6 +1733,31 @@ mod tests {
             vec![select, egui::Event::Paste("95".into())],
             size,
         )
+    }
+
+    #[test]
+    fn escape_discards_combo_interval_without_committing_on_blur() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        let size = egui::vec2(1_400.0, 1_040.0);
+        let before = app.combo_term;
+        let _ = enter_ak820_combo_draft(&mut app, &ctx, size);
+        let id = egui::Id::unique("combo_term");
+        assert_eq!(ctx.data_mut(|d| d.get_temp::<String>(id)).as_deref(), Some("95"));
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = render_combo_page_at_size(&mut app, &ctx, vec![escape], size);
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        let _ = render_combo_page_at_size(&mut app, &ctx, vec![], size);
+        assert_eq!(app.combo_term, before);
+        assert_eq!(app.ak820_qmk_combo_term(), before);
+        assert!(!app.combo_term_dirty);
     }
 
     #[test]

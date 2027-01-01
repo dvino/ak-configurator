@@ -442,9 +442,34 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
                             let row_width = ui.available_width();
                             let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
                             let control_width = (row_width * 0.62).min(metrics.value(280.0));
-                            crate::ui_style::settings_list_row(ui, row_width, metrics.settings_row_height(), tr("Last change", "Последнее изменение"), true, control_width, |ui| {
-                                if crate::ui_style::modern_button(ui, tr("Undo import", "Отменить импорт"), egui::vec2(control_width, 32.0), true).clicked() { app.undo_ak820_project_import(); }
+                            let confirm_id = message_id.with(("undo_import", app.connection_generation));
+                            crate::ui_style::settings_list_row(ui, row_width, metrics.settings_row_height(), tr("Imported project", "Импортированный проект"), true, control_width, |ui| {
+                                if crate::ui_style::modern_button(ui, tr("Undo import", "Отменить импорт"), egui::vec2(control_width, 32.0), true).clicked() {
+                                    ctx.data_mut(|d| d.insert_temp(confirm_id, true));
+                                }
                             });
+                            if ctx.data_mut(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false) {
+                                let modal = egui::Modal::new(confirm_id).show(&ctx, |ui| {
+                                    ui.set_max_width(360.0);
+                                    ui.heading(tr("Undo import?", "Отменить импорт?"));
+                                    ui.label(tr(
+                                        "This restores the previous project. All edits made after import will be lost.",
+                                        "Будет восстановлен предыдущий проект. Все правки после импорта будут потеряны.",
+                                    ));
+                                    ui.horizontal_wrapped(|ui| {
+                                        let cancel = ui.button(tr("Cancel", "Отмена")).clicked();
+                                        let restore = ui.button(tr("Restore previous project", "Вернуть прежний проект")).clicked();
+                                        (cancel, restore)
+                                    }).inner
+                                });
+                                let cancelled = modal.inner.0 || modal.should_close();
+                                if cancelled || modal.inner.1 {
+                                    ctx.data_mut(|d| d.remove::<bool>(confirm_id));
+                                    if modal.inner.1 && !cancelled {
+                                        app.undo_ak820_project_import();
+                                    }
+                                }
+                            }
                         }
                     }
                     if let Some(form) = &mut entry {
@@ -1056,8 +1081,19 @@ mod ak820_local_profile_ui_tests {
         harness.get_by_label("Cancel").click();
         harness.run();
         assert!(harness.query_by_label("Open…").is_some());
+        let previous = harness.state().layer_names[0].clone();
+        assert!(harness.state_mut().rename_ak820_offline_layer(0, "After import"));
         harness.get_by_label("Undo import").click();
         harness.run();
+        assert_eq!(harness.state().layer_names[0], "After import");
+        harness.get_by_label("Cancel").click();
+        harness.run();
+        assert_eq!(harness.state().layer_names[0], "After import");
+        harness.get_by_label("Undo import").click();
+        harness.run();
+        harness.get_by_label("Restore previous project").click();
+        harness.run();
+        assert_eq!(harness.state().layer_names[0], previous);
         assert!(harness.query_by_label("Undo import").is_none());
         assert!(harness.state().hid_device.is_none());
     }

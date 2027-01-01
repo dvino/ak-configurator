@@ -5,6 +5,34 @@ use crate::app::typing_trainer_symbols::TypingTrainerCharacterStatsMap;
 const TYPING_TRAINER_SYMBOL_STATS_VERSION: u8 = 1;
 pub(super) static APP_SETTINGS_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+// Keep failures visible until an explicit retry. Parallel tests use separate
+// preferences directories and must not affect each other's windows.
+#[cfg(not(test))]
+static SETTINGS_SAVE_FAILURE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+#[cfg(test)]
+thread_local! {
+    static SETTINGS_SAVE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn app_settings_unsaved() -> bool {
+    #[cfg(test)]
+    return SETTINGS_SAVE_FAILURE.get();
+    #[cfg(not(test))]
+    { *SETTINGS_SAVE_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn retry_app_settings(settings: &AppSettings) -> anyhow::Result<()> {
+    #[cfg(not(test))]
+    let mut unsaved = SETTINGS_SAVE_FAILURE.lock().unwrap_or_else(|e| e.into_inner());
+    try_save_app_settings(settings)?;
+    #[cfg(test)]
+    SETTINGS_SAVE_FAILURE.set(false);
+    #[cfg(not(test))]
+    { *unsaved = false; }
+    Ok(())
+}
+
 /// Replace a mutable application file with a synced sibling in one rename.
 /// Backups and exports have their own no-clobber policy.
 #[cfg(not(target_arch = "wasm32"))]
@@ -72,6 +100,31 @@ mod resident_save_regression {
     use super::*;
     include!("app_storage_resident_save_tests.inc");
     include!("host_managed_migration_tests.inc");
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod unsaved_preferences_tests {
+    use super::*;
+
+    #[test]
+    fn failed_save_keeps_session_value_and_retry_persists_it() {
+        let _storage = ScopedTempConfig::new();
+        let path = app_settings_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"invalid existing preferences").unwrap();
+        let mut settings = AppSettings::default();
+        settings.launch_at_startup = true;
+        save_app_settings(&settings);
+        assert!(app_settings_unsaved());
+        assert!(settings.launch_at_startup);
+        assert!(retry_app_settings(&settings).is_err());
+        assert!(app_settings_unsaved());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid existing preferences");
+        std::fs::remove_file(&path).unwrap();
+        retry_app_settings(&settings).unwrap();
+        assert!(load_app_settings().launch_at_startup);
+        assert!(!app_settings_unsaved());
+    }
 }
 
 #[cfg(test)]
@@ -1004,7 +1057,13 @@ pub(super) fn load_app_settings() -> AppSettings {
 
 pub(super) fn save_app_settings(settings: &AppSettings) {
     #[cfg(not(target_arch = "wasm32"))]
-    {if let Err(e)=try_save_app_settings(settings){log::warn!("save_app_settings failed: {e:#}");}return;}
+    if let Err(error) = try_save_app_settings(settings) {
+        #[cfg(test)]
+        SETTINGS_SAVE_FAILURE.set(true);
+        #[cfg(not(test))]
+        { *SETTINGS_SAVE_FAILURE.lock().unwrap_or_else(|e| e.into_inner()) = true; }
+        log::warn!("save_app_settings failed: {error:#}");
+    }
     #[cfg(target_arch = "wasm32")]
     match serde_json::to_string_pretty(settings) {
         Ok(json)=>{if let Err(e)=std::fs::write(app_settings_path(),json){log::warn!("save_app_settings failed: {e}");}},

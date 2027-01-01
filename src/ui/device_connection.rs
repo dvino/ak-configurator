@@ -687,6 +687,11 @@ mod tests {
                         _ => None,
                     })
                     .expect("failure is absent");
+                let prefix = match lang {
+                    crate::i18n::Language::Russian => "Ошибка подключения: K04",
+                    crate::i18n::Language::English => "Connect failed: K04",
+                };
+                assert!(error.galley.job.text.starts_with(prefix));
                 assert!(error.galley.rows.len() > 1);
                 assert!(error.galley.size().x <= size.x - 24.0);
                 let choice = output

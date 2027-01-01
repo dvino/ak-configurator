@@ -57,7 +57,7 @@ def main():
         str(args.output_dir / (base + '.zip')), '--platform', args.platform,
         '--report', str(args.output_dir / ('install-smoke-' + args.platform + '.json'))], cwd=ROOT, check=True)
     setup_test = common + ['scripts/test_windows_installer_runtime.py', '--execute',
-        '--setup', str(args.output_dir / (base + '-setup.exe')),
+        '--setup', str(args.output_dir / (base + '-setup.exe')), '--upgrade-fixtures',
         '--report', str(args.output_dir / ('setup-smoke-' + args.platform + '.json'))]
     if args.signed:
         setup_test += ['--signing-thumbprint', thumb, '--signtool', str(args.signtool)]

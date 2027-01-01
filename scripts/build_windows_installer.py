@@ -116,6 +116,43 @@ def check_start_menu_override(setup_text):
             raise ValueError(f'Installer must explicitly support isolated Start Menu group: {directive}')
 
 
+# SHA256SUMS from the published ZIPs. A folder name alone never proves ownership.
+PORTABLE_SUMS = {
+    'windows-arm64': (
+        'bc8cb01eecc079bf2d70624016bc6745e4417d14f2e43c8273769780d686523b',  # 0.1.0
+        'd715ff5634fd96e5c26ce18897fac0afa6e540c717df4b797a37b52da59cd4d7',  # 0.1.0-beta.3
+        'c7bf81c4cb5eaa2ba39a8010039abdecbe1f27b594bc23b5c4c343aa4fc79bb6',  # 0.1.0-beta.2
+        '45bac09b0bd713ff1e3051932d6e2d38f3d68bb21db911b73fbbf27a65ee5e8e',  # 0.1.0-beta.1
+        'cb0f1b19539a26e38a190b396956a78858e181bc5343e845efaafc19334d4a2e',  # 0.1.0-alpha.1
+    ),
+    'windows-x86_64': (
+        'd73431ce44c7724108ceaa6ee7971e2728ce5a1604df691df99cbb2e4db5e2cb',  # 0.1.0
+        '319b166fc367f40a47f27ac6d3bcc71a2bc3a9c7cf0e10f048f91c9c08d973d2',  # 0.1.0-beta.3
+        'a00ab33192b1be3c81ea89737df480e0a413b0f236e448773c1f29baff361c27',  # 0.1.0-beta.2
+        '489c85a6769c4c963afe823a62011e812e7b481b283ca3622a1dfef4f7844700',  # 0.1.0-beta.1
+        '8788229fd8bb61e79a0a634736dbded227eeadae30a85994dda5263ccd05d2ac',  # 0.1.0-alpha.1
+    ),
+}
+
+
+def upgrade_rules(platform, contents):
+    # Only paths in the verified new payload may be touched. The old
+    # manifest is used for comparison, never to construct a destination.
+    hashes = (*PORTABLE_SUMS[platform], sha256(contents['SHA256SUMS']))
+    lines = ['function KnownPackage(Hash: String): Boolean;', 'begin', '  Result :=']
+    lines.append(' or\n'.join(f"    (CompareText(Hash, '{h}') = 0)" for h in hashes) + ';')
+    lines.extend(['end;', '', 'function CanReplaceFiles(Dir: String; var Lines: TArrayOfString): Boolean;',
+                  'begin', '  Result := False;'])
+    for name in sorted(contents):
+        if not re.fullmatch(r'[A-Za-z0-9._/-]+', name) or any(
+                part in ('', '.', '..') for part in name.split('/')):
+            raise ValueError('Unsafe installer payload name')
+        if name != 'SHA256SUMS':
+            lines.append(f"  if not CanReplaceFile(Dir, '{name}', Lines) then exit;")
+    lines.extend(['  Result := True;', 'end;', ''])
+    return '\n'.join(lines)
+
+
 def build(archive, compiler, output, allow_dirty=False, signing_thumbprint=None, signtool=None, timestamp_url=None, platform=PLATFORM):
     installer_source = ROOT / 'installer/ak-configurator.iss'
     check_start_menu_override(installer_source.read_text(encoding='utf-8-sig'))
@@ -153,7 +190,9 @@ def build(archive, compiler, output, allow_dirty=False, signing_thumbprint=None,
                 raise ValueError('Staging path escaped')
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        command = [str(compiler), f'/DSourceDir={stage}', f'/DOutputDir={tmp}',
+        rules = tmp / 'upgrade.iss'
+        rules.write_text(upgrade_rules(platform, contents), encoding='ascii')
+        command = [str(compiler), f'/DUpgradeRules={rules}', f'/DSourceDir={stage}', f'/DOutputDir={tmp}',
                    f'/DAppVersion={version}', f'/DNumericVersion={numeric}', f'/DMyPlatform={platform}']
         if signing_thumbprint or signtool or timestamp_url:
             signing_thumbprint = thumbprint(signing_thumbprint or '')

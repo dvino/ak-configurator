@@ -42,6 +42,13 @@ Start-Process -FilePath ".\$file" -Wait
 
 The default location is `%LOCALAPPDATA%\Programs\AK Configurator`. An earlier installation made with this installer can be updated in place. If setup reports a conflict, choose an empty directory. Start **AK Configurator** from the Start menu and choose **Open AK820 demo** for a first look. To remove an installer-based copy, use Windows **Installed apps**.
 
+**Windows setup in 0.2.0-beta.1.** Wait for keyboard writes to finish, quit with **Ctrl+Q** and close any separate MCP server. Run the new `-setup.exe` manually or launch it from the app. Choose the installation mode before selecting the destination.
+
+- **Install for this user** updates a registered installation in its original folder. Select an extracted ZIP folder to convert it to an installed copy with a Start menu shortcut and a Windows uninstaller.
+- **Portable copy** updates an extracted ZIP in place or creates a new copy. It adds no shortcut or uninstaller. Choose a separate folder if you already have a registered copy. Both modes use settings in the current user's profile.
+
+For an in-place ZIP update, choose the directory containing `ak-configurator.exe`, `manifest.json` and `SHA256SUMS`. Setup recognizes the matching architecture of the published 0.1.0 alpha.1, beta.1–3 and stable ZIPs, plus the ZIP used to build this installer. If the check fails, keep the old copy and choose a new empty directory.
+
 ### Portable ZIP
 
 ```powershell

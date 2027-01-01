@@ -43,6 +43,8 @@ In two later Linux runs of 20 pairs per cache condition, loading settings while 
 
 [Windows CI](https://github.com/dvino/ak-configurator/actions/runs/53165990263) compared 0.1.0 with `ce84ea84` before background settings loading. Each architecture ran 20 alternating pairs in isolated demo mode with fresh settings. The first pair was recorded separately. Median time from process entry to submission of the first editor frame fell from 302 to 274 ms on x86_64 and from 371 to 341 ms on ARM64. The interval between splash and editor submissions fell from 131 to 123 ms and from 181 to 170 ms respectively. CI provided Mesa alongside the executable. The active driver, cold OS caches, physical GPU and actual screen presentation were not verified.
 
+A [later Windows x86_64 run](https://github.com/dvino/ak-configurator/actions/runs/53173082482) compared 0.1.0 with `b7ad1136` including background preference loading. Across 20 pairs, the median time to submit the editor frame fell from 246 to 209 ms and the splash interval from 105 to 86 ms. The paired median difference for the splash interval was −19 ms (95% interval −21 to −17 ms). These timings cover the two builds on that runner. They do not isolate the effect of loading preferences or measure screen presentation.
+
 ## Key labels on desktop-dev
 
 In a Linux x86_64 egui 0.37 test with 82 labels, median time for the UI pass fell from 48.84 to 31.08 µs. The paired median reduction was 36% (95% bootstrap interval 34.47–38.72%, 30 pairs). The renderer reuses the measured text layout when it fits and borrows label segments. Shapes matched in 36 combinations of size, scale, rotation and theme. The measurement excludes tessellation, display and keyboard communication.

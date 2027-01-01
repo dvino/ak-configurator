@@ -59,8 +59,8 @@ impl VerifiedDownload {
     }
     pub(crate) fn installer_instructions(&self, lang: crate::i18n::Language) -> &'static str {
         match (lang, cfg!(windows)) {
-            (crate::i18n::Language::Russian, true) => "Мастер установит приложение для текущего пользователя. Переносная копия останется без изменений.",
-            (crate::i18n::Language::English, true) => "Setup installs the app for the current user. A portable copy stays unchanged.",
+            (crate::i18n::Language::Russian, true) => "Мастер предложит установку для текущего пользователя или режим «Переносная версия». Чтобы обновить ZIP-копию, выберите её папку.",
+            (crate::i18n::Language::English, true) => "Setup offers a per-user installation or a portable copy. To update an extracted ZIP copy, select its folder.",
             (crate::i18n::Language::Russian, false) => "Нажмите Ctrl+Q (⌘Q в macOS), чтобы закрыть редактор и помощник. Распакуйте архив в новую папку и следуйте инструкции в INSTALL.ru.md.",
             (crate::i18n::Language::English, false) => "Press Ctrl+Q (⌘Q on macOS) to quit the editor and helper. Extract the archive to a new folder and follow INSTALL.en.md.",
         }
