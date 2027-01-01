@@ -115,6 +115,16 @@ pub(super) fn load_verified_ak820(
     dev_conn: crate::hid::HidDevice,
     progress: impl Fn(&str) -> Result<(), String>,
 ) -> Result<ConnectResult, String> {
+    load_verified_with_rgb(dev, dev_conn, progress).map(|(result, _)| result)
+}
+
+// Saved RGB can differ from a temporary preview. Keep the header verified
+// against the same NVM read as the rest of the editor state.
+fn load_verified_with_rgb(
+    dev: &crate::device::Device,
+    dev_conn: crate::hid::HidDevice,
+    progress: impl Fn(&str) -> Result<(), String>,
+) -> Result<(ConnectResult, [u8; 8]), String> {
     let image = dev_conn
         .ak820_image()
         .ok_or("AK820 image has not been verified")?;
@@ -601,7 +611,7 @@ pub(super) fn load_verified_ak820(
         rynk: None,
     };
     let layer_names_from_firmware = vec![false; layer_count];
-    Ok(ConnectResult {
+    let result = ConnectResult {
         ak820_key_behavior,
         device_name: dev.name.clone(),
         keyboard_id,
@@ -655,7 +665,10 @@ pub(super) fn load_verified_ak820(
         supported_qmk_settings,
         deferred_load: DeferredDeviceLoadState::complete(layer_count),
         rynk_read_losses: Vec::new(),
-    })
+    };
+    let mut saved_rgb = [0; 8];
+    saved_rgb.copy_from_slice(&saved_header[24..32]);
+    Ok((result, saved_rgb))
 }
 
 #[cfg(test)]

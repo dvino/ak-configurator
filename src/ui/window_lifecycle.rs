@@ -159,7 +159,7 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn deferred_exit_has_pending_hid_writes(&self) -> bool {
+    pub(super) fn deferred_exit_has_pending_hid_writes(&self) -> bool {
         // Macros over the keyboard's memory stay dirty but will not be
         // written until edited, so they must not hold the window open.
         (self.keycode_picker.macros_dirty
@@ -299,6 +299,12 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn poll_single_instance_signal(&mut self, ctx: &egui::Context) {
+        // The signal persists on disk. Avoid reopening it at animation frame rate.
+        let now = self.app_clock_now();
+        if now < self.next_instance_signal_check {
+            return;
+        }
+        self.next_instance_signal_check = now + 0.1;
         let signal = read_single_instance_signal();
         if signal.is_empty() || signal == self.last_single_instance_signal {
             return;
@@ -1563,6 +1569,22 @@ fn linux_close_to_tray_prompt_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_signal_checks_skip_intermediate_animation_frames() {
+        let mut app = EntropyApp::new_inert_for_test();
+        let ctx = egui::Context::default();
+        app.test_set_app_clock(1.0);
+        app.poll_single_instance_signal(&ctx);
+        let deadline = app.next_instance_signal_check;
+        assert!(deadline > 1.0);
+        app.test_set_app_clock(1.016);
+        app.poll_single_instance_signal(&ctx);
+        assert_eq!(deadline, app.next_instance_signal_check);
+        app.test_set_app_clock(deadline);
+        app.poll_single_instance_signal(&ctx);
+        assert!(app.next_instance_signal_check > deadline);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -7,6 +7,14 @@ use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 pub(crate) const RELEASE: &str = "v0.6.0-beta.7";
+pub(crate) const DEFINITION: &[u8] = include_bytes!("../assets/ak820/beta7-main.json");
+pub(crate) const BUNDLE: &[u8] = include_bytes!("../assets/ak820/beta7-firmware-bundle.zip");
+pub(crate) const CATALOG: &[u8] = include_bytes!("../assets/ak820/beta7-release-catalog.json");
+pub(crate) const MATRIX: &[u8] = include_bytes!("../assets/ak820/beta7-firmware-matrix.json");
+pub(crate) const CAPABILITIES: &[u8] = include_bytes!("../assets/ak820/beta7-capability-catalog.json");
+/// Only change with the reviewed packed image, IHX and matching catalogs.
+/// Never infer these actions from the shared v4 schema or a server response.
+pub(crate) const EXPANDED_ACTIONS: bool = false;
 pub(crate) const MODULES: &[&str] = &[
     "nkro",
     "grave-escape",
@@ -56,7 +64,7 @@ struct Candidate {
 fn candidate() -> &'static Candidate {
     static CONTRACT: OnceLock<Candidate> = OnceLock::new();
     CONTRACT.get_or_init(|| {
-        let data = include_bytes!("../assets/ak820/beta7-main.json");
+        let data = DEFINITION;
         assert_eq!(format!("{:x}", Sha256::digest(data)), DEFINITION_SHA256);
         let candidate: Candidate = serde_json::from_slice(data).expect("bundled AK820 contract");
         assert!(candidate

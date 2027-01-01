@@ -136,7 +136,7 @@ impl ImageContract {
         if self == Self::Beta7 {
             // Vial persists intermediate rows as each of four fields is edited.
             let unique = keys.iter().enumerate().all(|(i, &key)| {
-                key == 0 || ((4..=0xa4).contains(&key) && !keys[..i].contains(&key))
+                key == 0 || (crate::ak820_storage::combo_member(key) && !keys[..i].contains(&key))
             });
             return unique && crate::ak820_storage::generated_output(output);
         }

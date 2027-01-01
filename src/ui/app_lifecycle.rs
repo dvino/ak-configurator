@@ -537,6 +537,8 @@ impl EntropyApp {
         selected_device_is_bluetooth: bool,
         discovery_platform: &str,
     ) {
+        #[cfg(feature = "mcp")]
+        self.poll_mcp_loan(ctx);
         if self.rgb_exit_pending {
             self.poll_vial_hid_task(ctx);
             self.finish_deferred_exit_after_hid_write(ctx);
@@ -549,6 +551,8 @@ impl EntropyApp {
         }
         self.poll_ak820_rgb_task();
         self.poll_ak820_os_indicator_task();
+        #[cfg(feature = "mcp")]
+        self.poll_mcp_requests(ctx);
         self.poll_vial_hid_task(ctx);
         self.tick_sm62_fps(ctx);
         self.poll_sticky_layout_background(ctx);
@@ -2722,6 +2726,11 @@ impl eframe::App for EntropyApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+        if !crate::isolated_runtime() && !self.headless && !self.ak820_demo
+            && self.mcp_inbox.is_none() && self.hid_device.as_ref().is_some_and(|hid| hid.ak820_editing_ready()) {
+            crate::mcp::ipc::start(self.mcp_owner(ctx));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.rgb_exit_pending {
             self.handle_close_to_tray(ctx);
@@ -2732,6 +2741,19 @@ impl eframe::App for EntropyApp {
         // Poll before its device-work early return; starting a job remains explicit.
         #[cfg(not(target_arch = "wasm32"))]
         self.app_update_runtime.poll(&mut self.update_check);
+        #[cfg(windows)]
+        if self.app_update_runtime.take_install_request() {
+            let blocked = super::ak820_offline_files::is_busy(ctx)
+                || self.unlock_open
+                || self.vial_unlock_polling
+                || self.hid_write_lifecycle_busy()
+                || self.deferred_exit_has_pending_hid_writes()
+                || self.ak820_install_runtime.blocks_exit();
+            if self.app_update_runtime.launch_installer(self.app_settings.language, blocked) {
+                self.request_explicit_quit(ctx);
+                return;
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             // Linux startup and tray actions must use the actual winit backend,
@@ -2771,6 +2793,10 @@ impl eframe::App for EntropyApp {
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+        if self.mcp_pending.is_some() {
+            root_ui.disable();
+        }
         self.sync_main_theme(root_ui);
         let ctx_owned = root_ui.ctx().clone();
         let ctx = &ctx_owned;

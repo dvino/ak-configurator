@@ -322,7 +322,7 @@ impl EntropyApp {
             .is_err()
         {
             self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
-                "Изменение RGB недоступно для этого образа или значения"
+                "Изменение RGB недоступно для этой прошивки или этого значения"
             } else {
                 "RGB update is unavailable for this image or value"
             }

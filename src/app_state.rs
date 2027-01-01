@@ -1484,8 +1484,33 @@ impl ConnectResult {
 
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+pub(crate) struct ConnectProgress(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ConnectProgress {
+    // At most one outstanding notification per worker. Every report after
+    // a drain queues a fresh notification, even for an unchanged stage.
+    pub(crate) fn report(&self, tx: &std::sync::mpsc::Sender<ConnectTaskMessage>, text: &str) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(message) = slot.as_mut() {
+            if message != text {
+                text.clone_into(message);
+            }
+        } else {
+            *slot = Some(text.to_owned());
+            let _ = tx.send(ConnectTaskMessage::LatestProgress(self.clone()));
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) enum ConnectTaskMessage {
-    Progress(String),
+    LatestProgress(ConnectProgress),
     UpdateOnly(Box<crate::hid::HidDevice>),
     Done(Box<Result<ConnectResult, String>>),
     LeaseBusy,
@@ -5982,6 +6007,10 @@ pub(crate) const LAYOUT_TOP_RESERVED_H: f32 = 32.0_f32 + 4.0_f32 + 68.0_f32;
 pub(crate) const LAYOUT_BOTTOM_RESERVED_H: f32 = 76.0_f32;
 
 pub struct EntropyApp {
+    #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+    pub(super) mcp_inbox: Option<super::ak820_shared::Inbox>,
+    #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+    pub(super) mcp_pending: Option<super::ak820_shared::Pending>,
     #[cfg(target_os = "linux")]
     pub(super) portal_theme: Option<super::portal_theme::Subscription>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -6121,6 +6150,8 @@ pub struct EntropyApp {
     pub(super) test_device_scan_udev_access: Option<super::app_settings_ui::UdevAccess>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) device_scan_state: DeviceScanState,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) device_result_context: Option<egui::Context>,
     /// Persistent open HID device for real-time writes (Vial)
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) hid_device: Option<crate::device_session::DeviceSession>,
@@ -6384,6 +6415,7 @@ pub struct EntropyApp {
     pub(crate) alt_repeat_visible_count: usize,
     pub(crate) alt_repeat_pick_target: Option<AltRepeatPickField>,
     pub(crate) last_single_instance_signal: String,
+    pub(crate) next_instance_signal_check: f64,
     pub(crate) rgb_settings: RgbSettingsState,
     pub(crate) display_settings: DisplaySettingsState,
     pub(crate) layout_options_value: Option<u32>,

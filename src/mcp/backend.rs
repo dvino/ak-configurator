@@ -2,6 +2,8 @@
 use super::dto;
 #[path = "application.rs"]
 pub(super) mod application;
+#[path = "desktop.rs"]
+mod desktop;
 #[path = "keyboard.rs"]
 pub(super) mod keyboard;
 #[path = "maintenance.rs"]
@@ -20,6 +22,7 @@ use std::sync::{
 
 #[derive(Clone)]
 pub struct Backend {
+    desktop: bool,
     inner: Arc<Shared>,
 }
 struct Shared {
@@ -47,10 +50,12 @@ struct Cache {
 }
 type Job = Box<dyn FnOnce(&mut Engine, &Shared) + Send>;
 struct Engine {
+    desktop: Option<desktop::Desktop>,
     application: application::State,
     keyboard: keyboard::State,
     preferences: crate::app::ak820_preferences_api::Editor,
     annotations: crate::app::ak820_annotations_api::Editor,
+    keycodes: super::keycodes::Search,
     snapshot: Option<crate::app::ak820_snapshot::Snapshot>,
     update: Option<Arc<crate::ak820_update::Offer>>,
     lighting: super::lighting::Editor,
@@ -107,12 +112,20 @@ impl Backend {
         Self::with_access(mock, false, false)
     }
     pub fn with_access(mock: bool, control: bool, expose_bindings: bool) -> Self {
+        Self::create(mock, control, expose_bindings, None)
+    }
+    pub(super) fn create(
+        mock: bool,
+        control: bool,
+        expose_bindings: bool,
+        owner: Option<crate::app::ak820_shared::Owner>,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<Job>(1);
         let inner = Arc::new(Shared {
             expose_bindings,
             mock,
             control,
-            trace: if mock || control {
+            trace: if mock || control || owner.is_some() {
                 crate::hid::ReadOnlyHidSession::default()
             } else {
                 crate::hid::enforce_read_only_hid()
@@ -134,13 +147,19 @@ impl Backend {
             sender: Mutex::new(Some(sender)),
             worker: Mutex::new(None),
         });
+        let desktop = owner.is_some();
         let shared = inner.clone();
+        let handoff_runtime = (!desktop && !mock && !crate::isolated_runtime())
+            .then(tokio::runtime::Handle::try_current)
+            .and_then(Result::ok);
         let worker = std::thread::spawn(move || {
             let mut engine = Engine {
+                desktop: owner.map(desktop::Desktop::new),
                 application: Default::default(),
                 keyboard: Default::default(),
                 preferences: Default::default(),
                 annotations: Default::default(),
+                keycodes: Default::default(),
                 snapshot: None,
                 update: None,
                 lighting: Default::default(),
@@ -156,14 +175,49 @@ impl Backend {
                 #[cfg(test)]
                 test_owner: None,
             };
+            let mut handoff = None;
             while let Ok(job) = receiver.recv() {
                 let _control = (!shared.mock)
                     .then(|| super::boundary::ControlTrace::new(shared.trace.clone()));
                 job(&mut engine, &shared);
+                if let Some(runtime) = &handoff_runtime {
+                    let current = engine.session.as_deref();
+                    if handoff.as_ref().map(|(id, _): &(String, _)| id.as_str()) != current {
+                        handoff = None;
+                        if let (Some(id), Some(device)) = (current, engine.keyboard.device.as_ref())
+                        {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let weak = Arc::downgrade(&shared);
+                            let session = id.to_owned();
+                            let target = device.clone();
+                            runtime.spawn(super::ipc::handoff_server(
+                                target.clone(),
+                                rx,
+                                move || {
+                                    let weak = weak.clone();
+                                    let target = target.clone();
+                                    let session = session.clone();
+                                    async move {
+                                        let Some(inner) = weak.upgrade() else {
+                                            return false;
+                                        };
+                                        Backend {
+                                            inner,
+                                            desktop: false,
+                                        }
+                                        .yield_idle(target, session)
+                                        .await
+                                    }
+                                },
+                            ));
+                            handoff = Some((id.to_owned(), tx));
+                        }
+                    }
+                }
             }
         });
         *inner.worker.lock().unwrap() = Some(worker);
-        Self { inner }
+        Self { inner, desktop }
     }
     pub fn shutdown(&self) {
         // Close admission before signalling a running task. A concurrent submit
@@ -188,18 +242,116 @@ impl Backend {
             let _ = worker.join();
         }
     }
+    async fn yield_idle(&self, target: Device, session: String) -> bool {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let result = self
+            .work(move |e, s| {
+                let eligible = e.session.as_deref() == Some(&session)
+                    && !e.stopped
+                    && e.desktop.is_none()
+                    && e.keyboard.stream.is_none()
+                    && e.hid.as_ref().is_some_and(|h| {
+                        h.is_bound_to(&target)
+                            && h.ak820_update_source().is_some_and(|v| v.supports_editor())
+                    });
+                if !eligible || tx.is_closed() {
+                    return Value::Null;
+                }
+                let retirement = e.hid.as_ref().and_then(|h| h.retirement_handle());
+                let result = e.close(s, &session);
+                let _ = tx.send(retirement);
+                result
+            })
+            .await;
+        if result["status"] != "ok" {
+            return false;
+        }
+        match rx.await {
+            Ok(Some(retirement)) => {
+                retirement.wait_for_exit().await;
+                true
+            }
+            Ok(None) => cfg!(test),
+            Err(_) => false,
+        }
+    }
+
     fn result(&self, data: Value) -> Value {
         envelope(&self.inner, "ok", data, None)
     }
     fn error(&self, code: &str, message: &str) -> Value {
         envelope(&self.inner, "failed", Value::Null, Some((code, message)))
     }
+    pub(super) fn can_attach(&self) -> bool {
+        !self.inner.busy.load(Ordering::Acquire)
+            && self.inner.cached.lock().unwrap().session.is_none()
+    }
+
+    pub(super) fn owns_operation(&self, id: Option<&str>) -> bool {
+        id.is_some_and(|id| id.starts_with(&format!("op-{}-", self.inner.nonce)))
+    }
+
+    pub(super) fn disconnected(&self) -> Value {
+        self.error("SESSION_STALE", "Desktop connection lost. Check the last operation before rediscovering devices. No request was replayed.")
+    }
+
     // Cancellation detaches only this response. A submitted bounded worker
     // retains its owner; explicit operation.cancel and EOF control the worker.
     pub fn cancelled_request(&self) -> Value {
         envelope(&self.inner,"cancelled",json!({"response_detached":true,"worker_cancel_requested":false,"owner_released":false}),Some(("CANCELLED","Request response cancelled; worker retains ownership until completion. Use ak820_operation to cancel a tracked operation")))
     }
-    pub async fn call(&self, name: &str, args: Value) -> Value {
+    pub(super) async fn prepare_shared(
+        &self,
+        args: &mut serde_json::Map<String, Value>,
+    ) -> Result<(), Value> {
+        if args.contains_key("_render") {
+            return Err(self.error("INVALID_ARGUMENT", "Reserved parameter"));
+        }
+        if !self.inner.control
+            || !matches!(
+                args.get("command").and_then(|v| v["action"].as_str()),
+                Some("play" | "show_frame")
+            )
+        {
+            return Ok(());
+        }
+        let request: keyboard::Request = serde_json::from_value(Value::Object(args.clone()))
+            .map_err(|_| self.error("INVALID_ARGUMENT", "Invalid keyboard command"))?;
+        let mut reply = self
+            .work(move |e, s| match request.export_input(&e.lighting) {
+                Some(data) => envelope(s, "ok", data, None),
+                None => envelope(
+                    s,
+                    "failed",
+                    Value::Null,
+                    Some((
+                        "INVALID_LIGHTING",
+                        "Check the scene, revision and selected source",
+                    )),
+                ),
+            })
+            .await;
+        if reply["status"] != "ok" {
+            return Err(reply);
+        }
+        args.insert("_render".into(), reply["data"].take());
+        if serde_json::to_vec(args).map_or(true, |v| v.len() + 512 > super::strict_input::MAX_LINE)
+        {
+            return Err(self.error(
+                "INVALID_LIGHTING",
+                "Scene exceeds the desktop message limit",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn call(&self, name: &str, mut args: Value) -> Value {
+        if self.desktop && !super::ipc::device_tool(name, args.get("device_session_id").is_some()) {
+            return self.error(
+                "authorization_denied",
+                "Only keyboard tools are available on the desktop channel",
+            );
+        }
         macro_rules! parse {
             ($t:ty) => {
                 match serde_json::from_value::<$t>(args) {
@@ -215,8 +367,8 @@ impl Backend {
             "ak820_help" => self.help(parse!(maintenance::Help)),
             "ak820_keycodes" => {
                 let request = parse!(super::keycodes::Request);
-                self.work(move |_, s| {
-                    let mut reply = match super::keycodes::search(request) {
+                self.work(move |engine, s| {
+                    let mut reply = match engine.keycodes.search(request) {
                         Ok(data) => envelope(s, "ok", data, None),
                         Err(error) => {
                             envelope(s, "failed", Value::Null, Some(("INVALID_ARGUMENT", error)))
@@ -238,18 +390,26 @@ impl Backend {
                     .await
             }
             "ak820_keyboard" => {
-                let request = parse!(keyboard::Request);
+                let input = if self.desktop {
+                    args.as_object_mut().and_then(|o| o.remove("_render"))
+                } else {
+                    None
+                };
+                let mut request = parse!(keyboard::Request);
                 if !self.inner.control && !request.read_only() {
                     return self.error(
                         "authorization_denied",
                         "Device control requires --mcp-access=control",
                     );
                 }
+                if self.desktop && request.attach_input(input).is_none() {
+                    return self.error("INVALID_LIGHTING", "Missing or invalid render input");
+                }
                 if let Some(reply) = request.playback_control(&self.inner) {
                     return reply;
                 }
                 self.start_operation(request.stage(), request.timeout(), move |e, s| {
-                    e.keyboard_request(s, request)
+                    e.with_device(s, |e, s| e.keyboard_request(s, request))
                 })
             }
             "ak820_lighting" => {
@@ -437,7 +597,8 @@ impl Backend {
             },
             "ak820_read" => {
                 let p = parse!(dto::Read);
-                self.work(move |e, s| e.read(s, &p)).await
+                self.work(move |e, s| e.with_device(s, |e, s| e.read(s, &p)))
+                    .await
             }
             "ak820_tests" => match parse!(dto::Tests) {
                 dto::Tests::List {} => {
@@ -480,7 +641,7 @@ impl Backend {
                         return self.error("INVALID_ARGUMENT", "protocol.smoke requires a session");
                     };
                     self.work(move |e,s| {
-                    let status=e.read(s, &dto::Read {device_session_id, section:dto::Section::Storage,include_values:false,layer:None,slot:None,offset:None});
+                    let status=e.with_device(s, |e,s| e.read(s, &dto::Read {device_session_id, section:dto::Section::Storage,include_values:false,layer:None,slot:None,offset:None}));
                     if status["error"].is_object() { return status; }
                     let report_id=format!("report-{}-{}",s.nonce,s.sequence.fetch_add(1,Ordering::Relaxed));
                     let data=json!({"suite_id":"protocol.smoke","seed":seed,"checks":[{"id":"diagnostic_status","status":"PASS"},{"id":"physical_behavior","status":"SKIP","reason":"No physical fixture"}],"setters_sent":0,"full_acceptance":false,"report_id":report_id});
@@ -761,14 +922,21 @@ impl Engine {
             );
         }
         if self.generation == 0 || refresh {
-            #[cfg(test)]
-            let scanned = if let Some(io) = &self.test_io {
-                Ok(io.candidates.clone())
+            let scanned = if let Some(desktop) = &self.desktop {
+                desktop
+                    .owner
+                    .selected()
+                    .map(|device| device.into_iter().collect::<Vec<_>>())
             } else {
-                DeviceManager::scan_usb_devices()
+                #[cfg(test)]
+                if let Some(io) = &self.test_io {
+                    Ok(io.candidates.clone())
+                } else {
+                    DeviceManager::scan_usb_devices().map_err(|_| ())
+                }
+                #[cfg(not(test))]
+                DeviceManager::scan_usb_devices().map_err(|_| ())
             };
-            #[cfg(not(test))]
-            let scanned = DeviceManager::scan_usb_devices();
             let devices = match scanned {
                 Ok(v) => v,
                 Err(_) => {
@@ -857,6 +1025,9 @@ impl Engine {
                     )),
                 );
             };
+            if self.desktop.is_some() {
+                return self.open_desktop(s, device.clone(), full);
+            }
             #[cfg(test)]
             let opened = if let Some(io) = &mut self.test_io {
                 (io.open)(device).map(|(hid, owner)| (hid, Some(owner)))
@@ -866,9 +1037,9 @@ impl Engine {
             #[cfg(not(test))]
             let opened = HidDevice::open_fresh_for(device);
             #[cfg(test)]
-            let (hid, owner) = match opened { Ok(v) => v, Err(_) => return envelope(s,"failed",Value::Null,Some(("DEVICE_BUSY","Cannot acquire the selected HID owner; inspect permissions or another configurator"))) };
+            let (hid, owner) = match opened { Ok(v) => v, Err(_) => return envelope(s,"failed",Value::Null,Some(("DEVICE_BUSY","Cannot open the keyboard. Check USB permissions and refresh ak820_devices after the editor finishes connecting."))) };
             #[cfg(not(test))]
-            let hid = match opened { Ok(v) => v, Err(_) => return envelope(s,"failed",Value::Null,Some(("DEVICE_BUSY","Cannot acquire the selected HID owner; inspect permissions or another configurator"))) };
+            let hid = match opened { Ok(v) => v, Err(_) => return envelope(s,"failed",Value::Null,Some(("DEVICE_BUSY","Cannot open the keyboard. Check USB permissions and refresh ak820_devices after the editor finishes connecting."))) };
             {
                 let mut cache = s.cached.lock().unwrap();
                 for (_, operation) in &mut cache.operations {
@@ -1000,6 +1171,9 @@ impl Engine {
                 Some(("SESSION_STALE", "Unknown or closed session")),
             );
         }
+        if let Some(desktop) = &mut self.desktop {
+            desktop.generation = None;
+        }
         self.keyboard = Default::default();
         self.hid.take();
         #[cfg(test)]
@@ -1116,6 +1290,20 @@ impl Engine {
                     dto::Section::Macros => "macros",
                     _ => unreachable!(),
                 };
+                if self.desktop.is_some() && self.snapshot.is_some() {
+                    if self.keyboard.observed.is_none() {
+                        self.keyboard.observed = self.snapshot.take().map(|v| v.comparison_only());
+                    }
+                    if self.refresh_settings(s).is_err() {
+                        self.stop_session(s);
+                        return envelope(
+                            s,
+                            "failed",
+                            Value::Null,
+                            Some(("READBACK_MISMATCH", "Shared read failed")),
+                        );
+                    }
+                }
                 let Some(snapshot) = self.snapshot.as_ref() else {
                     return envelope(
                         s,
@@ -1125,7 +1313,7 @@ impl Engine {
                     );
                 };
                 let value = snapshot.section(name).expect("known snapshot section");
-                match (section, request.include_values) {
+                let response = match (section, request.include_values) {
                     (dto::Section::Macros, true) => {
                         let Some(page) =
                             snapshot.macro_page(request.slot.unwrap(), request.offset.unwrap_or(0))
@@ -1169,7 +1357,11 @@ impl Engine {
                         json!({"redacted":true,"count":value["entries"].as_array().map(Vec::len)})
                     }
                     _ => value,
+                };
+                if let Some(view) = self.keyboard.observed.as_mut() {
+                    view.acknowledge(snapshot, name, request.layer);
                 }
+                response
             }
             dto::Section::Storage | dto::Section::Connection => {
                 if s.mock {
@@ -1415,6 +1607,47 @@ mod tests {
         assert_eq!(op["progress"]["phase"], "cancelling");
         assert!(op["progress"].get("hold").is_none());
     }
+    #[test]
+    fn only_a_matching_idle_standalone_session_can_yield_to_the_editor() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let backend = Backend::with_access(false, true, false);
+            let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
+            let other = device.clone();
+            let (hid, recorder) =
+                HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::Beta7);
+            recorder.bind_device(device.clone());
+            backend
+                .work(move |e, s| {
+                    e.session = Some("old".into());
+                    e.hid = Some(hid);
+                    e.keyboard.device = Some(other);
+                    s.cached.lock().unwrap().session = Some(json!({"device_session_id":"old"}));
+                    Value::Null
+                })
+                .await;
+            let mut wrong = device.clone();
+            wrong.instance_token.push('2');
+            assert!(!backend.yield_idle(wrong, "old".into()).await);
+            assert!(!backend.yield_idle(device.clone(), "stale".into()).await);
+            backend.inner.busy.store(true, Ordering::Release);
+            assert!(!backend.yield_idle(device.clone(), "old".into()).await);
+            backend.inner.busy.store(false, Ordering::Release);
+            assert!(!backend.can_attach());
+            assert!(backend.yield_idle(device, "old".into()).await);
+            assert!(backend.can_attach());
+            assert_eq!(
+                backend.cached_session("old")["error"]["code"],
+                "SESSION_STALE"
+            );
+            assert!(recorder.requests().is_empty());
+            backend.shutdown();
+        });
+    }
+
     fn fixture_device(vid: u16, pid: u16) -> Device {
         Device {
             name: "fixture".into(),
@@ -1430,10 +1663,12 @@ mod tests {
     }
     fn fixture_engine(io: TestIo) -> Engine {
         Engine {
+            desktop: None,
             application: Default::default(),
             keyboard: Default::default(),
             preferences: Default::default(),
             annotations: Default::default(),
+            keycodes: Default::default(),
             snapshot: None,
             update: None,
             lighting: Default::default(),
@@ -1942,6 +2177,48 @@ mod tests {
                 .iter()
                 .any(|p| p[..6] == [prefix, 11, id, 0, lo, hi]));
         }
+    }
+
+    #[test]
+    fn concurrent_edits_require_an_explicit_read_of_the_changed_layer() {
+        let mut s = fixture_shared();
+        let scoped = Arc::get_mut(&mut s).unwrap();
+        scoped.mock = true;
+        scoped.control = true;
+        scoped.expose_bindings = true;
+        let mut e = fixture_engine(TestIo {
+            candidates: vec![],
+            open: Box::new(|_| panic!("no HID")),
+        });
+        e.generation = 1;
+        e.session = Some("test".into());
+        let synthetic = || crate::app::ak820_snapshot::synthetic(true).unwrap();
+        e.snapshot = Some(synthetic());
+        e.keyboard.observed = Some(synthetic().comparison_only());
+        let run = |e: &mut Engine, command: Value| {
+            let request = serde_json::from_value(
+                json!({"device_session_id":"test","session_generation":1,"command":command}),
+            )
+            .unwrap();
+            e.keyboard_request(&s, request)
+        };
+        assert_eq!(run(&mut e, json!({"action":"unlock"}))["status"], "ok");
+        let key =
+            |col, binding| json!({"kind":"key","layer":0,"row":0,"column":col,"binding":binding});
+        let external: crate::ak820_edit::Edit = serde_json::from_value(key(0, 7)).unwrap();
+        external.simulate(e.snapshot.as_mut().unwrap()).unwrap();
+        let apply = |e: &mut Engine, edit| run(e, json!({"action":"apply","edit":edit}));
+        assert_eq!(apply(&mut e, key(1, 4))["status"], "ok");
+        assert_eq!(apply(&mut e, key(1, 5))["status"], "ok");
+        for layer in [1, 0] {
+            assert_eq!(apply(&mut e, key(0, 6))["error"]["code"], "EDIT_CONFLICT");
+            assert!(external.value_in(e.snapshot.as_ref().unwrap()) == Some(external.clone()));
+            let request = serde_json::from_value(json!({"device_session_id":"test",
+                "section":"layout","include_values":true,"layer":layer}))
+            .unwrap();
+            assert_eq!(e.read(&s, &request)["status"], "ok");
+        }
+        assert_eq!(apply(&mut e, key(0, 6))["status"], "ok");
     }
 
     #[test]

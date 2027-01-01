@@ -48,10 +48,7 @@ pub(crate) fn current_defaults() -> Result<&'static [u8], String> {
         .get_or_init(|| {
             let source = catalog::first_previous();
             let offer = discovery::bundled(&source, true).map_err(|_| "Invalid update metadata")?;
-            let inputs = Inputs::read(
-                &offer,
-                include_bytes!("../assets/ak820/beta7-firmware-bundle.zip"),
-            )
+            let inputs = Inputs::read(&offer, crate::ak820_current::BUNDLE)
             .map_err(|_| "Invalid bundled release")?;
             let symbols = crate::ak820_image_pack::read_symbols(&inputs.map)?;
             let nvm = inputs.defaults(&offer.release.image, &symbols)?;
@@ -128,7 +125,7 @@ impl Failure {
             Self::Release(issue) => return issue.message(ru),
             Self::Unavailable => (
                 "No approved update for this keyboard.",
-                "Для этой клавиатуры нет доступного обновления.",
+                "Для этой клавиатуры нет обновления прошивки.",
             ),
             Self::Connection => (
                 "Check the USB connection and read the keyboard again.",
@@ -140,11 +137,11 @@ impl Failure {
             ),
             Self::Capture => (
                 "Could not verify the current settings. The update stopped.",
-                "Не удалось проверить настройки. Обновление остановлено.",
+                "Не удалось проверить настройки. Обновление прошивки остановлено.",
             ),
             Self::Preparation => (
                 "Could not prepare and verify the update. Nothing was written.",
-                "Не удалось проверить обновление. В память клавиатуры ничего не записано.",
+                "Не удалось проверить прошивку. В память клавиатуры ничего не записано.",
             ),
             Self::Safety => (
                 "Could not save and verify the backup. Check disk space.",
@@ -156,7 +153,7 @@ impl Failure {
             ),
             Self::Stopped => (
                 "The update stopped before writing. Check the keyboard connection.",
-                "Обновление остановлено до записи. Проверьте подключение клавиатуры.",
+                "Обновление прошивки остановлено до записи. Проверьте подключение клавиатуры.",
             ),
             Self::Handoff => (
                 "Bootloader connection failed before writing. Keep the backup and check the keyboard.",
@@ -164,7 +161,7 @@ impl Failure {
             ),
             Self::Unverified => (
                 "Could not verify the update. Keep the backup and check the keyboard.",
-                "Обновление не подтверждено. Сохраните копию и проверьте клавиатуру.",
+                "Обновление прошивки не подтверждено. Сохраните копию и проверьте клавиатуру.",
             ),
             Self::Timeout => (
                 "Time ran out before installation. Release both keys.",
@@ -172,7 +169,7 @@ impl Failure {
             ),
             Self::Cancelled => (
                 "Update cancelled before writing.",
-                "Обновление отменено до записи.",
+                "Обновление прошивки отменено до записи.",
             ),
         };
         if ru {

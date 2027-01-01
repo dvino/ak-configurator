@@ -524,6 +524,33 @@ fn palette_rejects_unavailable_profiles_partial_reads_and_invalid_values_before_
     assert!(log.requests().is_empty());
 }
 
+#[cfg(feature = "mcp")]
+#[test]
+fn shared_frame_gap_retains_the_original_direct_owner_only_during_revalidation() {
+    let (hid, log) = palette_device(None);
+    let cancel = AtomicBool::new(false);
+    let frame = [[42, 0, 0]; 82];
+    let Ak820RgbStreamResult::Applied(owner) =
+        hid.ak820_stream_rgb_frame(&frame, None, &cancel).unwrap()
+    else {
+        panic!("first frame must enter Direct");
+    };
+    hid.ak820_shared_frame_gap(true);
+    hid.ak820_enable_settings().unwrap();
+    hid.ak820_shared_frame_gap(false);
+    assert!(matches!(
+        hid.ak820_stream_rgb_frame(&frame, Some(&owner), &cancel).unwrap(),
+        Ak820RgbStreamResult::Applied(_)
+    ));
+    hid.ak820_enable_settings().unwrap();
+    let before = log.requests().len();
+    assert!(matches!(
+        hid.ak820_stream_rgb_frame(&frame, Some(&owner), &cancel).unwrap(),
+        Ak820RgbStreamResult::OwnershipLost
+    ));
+    assert_eq!(log.requests().len(), before);
+}
+
 #[test]
 fn rgb_stream_enters_direct_once_and_never_saves_frames() {
     let (hid, log) = palette_device(None);

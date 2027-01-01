@@ -16,6 +16,7 @@ fn main() {
     println!("cargo:rustc-env=ENTROPY_PUBLIC_VERSION={public_version}");
     record_source_revision(&public_version);
     key_legends_build::generate();
+    prepare_launch_images();
     println!("cargo:rerun-if-changed={WINDOWS_ICON_PATH}");
 
     // rmk-types takes its constants, the combo, morse and bulk sizes among
@@ -147,4 +148,18 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
     }
 
     None
+}
+
+// Keep PNG decoding and Lanczos downsampling off the first-frame path.
+fn prepare_launch_images() {
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    for (name, sizes) in [("logo", &[600u32][..]), ("icon", &[32, 64][..])] {
+        let path = format!("assets/ak-configurator-{name}.png");
+        println!("cargo:rerun-if-changed={path}");
+        let image = image::open(path).expect("valid application PNG").into_rgba8();
+        for &size in sizes {
+            let rgba = image::imageops::resize(&image, size, size, image::imageops::FilterType::Lanczos3);
+            std::fs::write(output.join(format!("{name}-{size}.rgba")), rgba.as_raw()).unwrap();
+        }
+    }
 }

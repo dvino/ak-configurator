@@ -188,6 +188,18 @@ pub(crate) fn supports_keycode_for_row(
         .as_ref()
         .and_then(|id| id.compact_controls_version)
         == Some(4);
+    if crate::ak820_current::EXPANDED_ACTIONS && classic
+        && row.identity.ihx_sha256 == crate::ak820_current::IHX_SHA256
+    {
+        match code {
+            0x7c10..=0x7c12 | 0x7c53..=0x7c57 | 0x7c70..=0x7c72 => {
+                return enabled("dynamic-macros")
+                    && matches!(source, KeycodeSource::Matrix | KeycodeSource::Encoder);
+            }
+            0x782b..=0x782d => return true,
+            _ => {}
+        }
+    }
     let additional_control = classic
         && (matches!(code, 0x7c7b | 0x52e0..=0x52e5)
             || (enabled("one-shot") && matches!(code, 0x5280..=0x5285 | 0x7c5a..=0x7c5c))

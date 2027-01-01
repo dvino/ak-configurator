@@ -11,6 +11,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(any(windows, test))]
+#[path = "windows_setup.rs"]
+mod windows_setup;
+
 const API: &str = "https://api.github.com/repos/dvino/ak-configurator/releases";
 const PAGE_SIZE: usize = 20;
 const PAGE_LIMIT: usize = 10;
@@ -42,12 +46,21 @@ impl Offer {
 #[derive(Debug)]
 pub(crate) struct VerifiedDownload {
     pub path: PathBuf,
+    #[cfg(windows)]
+    installer: Option<windows_setup::Prepared>,
 }
 impl VerifiedDownload {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(windows)]
+            installer: None,
+        }
+    }
     pub(crate) fn installer_instructions(&self, lang: crate::i18n::Language) -> &'static str {
         match (lang, cfg!(windows)) {
-            (crate::i18n::Language::Russian, true) => "Для переносной копии распакуйте архив в новую папку. Если вы использовали установщик, откройте «О версии» → «Что нового». Скачайте новый установщик (-setup.exe) и его .sha256. Сверьте SHA256 по инструкции INSTALL.ru.md. Перед заменой нажмите Ctrl+Q.",
-            (crate::i18n::Language::English, true) => "For a portable copy, extract the archive to a new folder. If you used Windows setup, open Release details → Release notes. Download the new installer (-setup.exe) and its .sha256 file. Check SHA256 as described in INSTALL.en.md. Press Ctrl+Q to quit before replacing the app.",
+            (crate::i18n::Language::Russian, true) => "Мастер установит приложение для текущего пользователя. Переносная копия останется без изменений.",
+            (crate::i18n::Language::English, true) => "Setup installs the app for the current user. A portable copy stays unchanged.",
             (crate::i18n::Language::Russian, false) => "Нажмите Ctrl+Q (⌘Q в macOS), чтобы закрыть редактор и помощник. Распакуйте архив в новую папку и следуйте инструкции в INSTALL.ru.md.",
             (crate::i18n::Language::English, false) => "Press Ctrl+Q (⌘Q on macOS) to quit the editor and helper. Extract the archive to a new folder and follow INSTALL.en.md.",
         }
@@ -146,13 +159,18 @@ pub(crate) fn download_sync(offer: Offer, cancel: &AtomicBool) -> Result<Verifie
     )?;
     recheck_offer(&offer, current.as_ref())?;
     cancelled(cancel)?;
-    let root = crate::cache_dir()
-        .ok_or("No application cache directory")?
-        .join("ak-configurator")
-        .join("app-updates");
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let response = request(&offer.url, cancel)?;
-    save_verified(response.into_reader(), &offer, &root, cancel)
+    #[cfg(windows)]
+    return windows_setup::prepare(request(&offer.url, cancel)?.into_reader(), &offer, cancel);
+    #[cfg(not(windows))]
+    {
+        let root = crate::cache_dir()
+            .ok_or("No application cache directory")?
+            .join("ak-configurator")
+            .join("app-updates");
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let response = request(&offer.url, cancel)?;
+        save_verified(response.into_reader(), &offer, &root, cancel)
+    }
 }
 #[derive(Deserialize)]
 struct Release {
@@ -516,13 +534,30 @@ fn check(channel: Channel, flag: &AtomicBool) -> Result<Option<Offer>, String> {
         META_LIMIT,
         flag,
     )?;
-    offer_from_index(
+    let archive = offer_from_index(
         &release,
         &bytes,
         std::env::consts::OS,
         std::env::consts::ARCH,
-    )
-    .map(Some)
+    )?;
+    #[cfg(windows)]
+    if is_newer(&archive) {
+        return windows_setup::select(
+            &release,
+            archive,
+            std::env::consts::ARCH,
+            |asset| {
+                bounded(
+                    request(&asset.browser_download_url, flag)?.into_reader(),
+                    META_LIMIT,
+                    flag,
+                )
+            },
+            windows_setup::authentic,
+        )
+        .map(Some);
+    }
+    Ok(Some(archive))
 }
 fn verify(bytes: &[u8], size: u64, hash: &str) -> Result<(), String> {
     if bytes.len() as u64 != size || format!("{:x}", Sha256::digest(bytes)) != hash {
@@ -530,6 +565,31 @@ fn verify(bytes: &[u8], size: u64, hash: &str) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+fn verify_file(
+    existing: &mut std::fs::File,
+    offer: &Offer,
+    flag: &AtomicBool,
+) -> Result<(), String> {
+    let mut hash = Sha256::new();
+    let mut count = 0u64;
+    let mut buffer = [0; 65536];
+    loop {
+        cancelled(flag)?;
+        let n = existing.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        count += n as u64;
+        if count > offer.size {
+            return Err("Existing application cache exceeds expected size".into());
+        }
+        hash.update(&buffer[..n]);
+    }
+    if count != offer.size || format!("{:x}", hash.finalize()) != offer.sha256 {
+        return Err("Existing application cache SHA256 mismatch".into());
+    }
+    Ok(())
 }
 fn save_verified(
     mut reader: impl Read,
@@ -548,32 +608,19 @@ fn save_verified(
     {
         return Err("Invalid application download identity".into());
     }
-    let destination = root.join(format!("{}-{}", offer.sha256, offer.name));
+    let destination = if cfg!(windows) && offer.name.ends_with("-setup.exe") {
+        root.join(&offer.name)
+    } else {
+        root.join(format!("{}-{}", offer.sha256, offer.name))
+    };
     if let Ok(metadata) = std::fs::symlink_metadata(&destination) {
         if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() != offer.size
         {
             return Err("Existing application cache object is invalid".into());
         }
         let mut existing = std::fs::File::open(&destination).map_err(|e| e.to_string())?;
-        let mut hash = Sha256::new();
-        let mut count = 0u64;
-        let mut buffer = [0; 65536];
-        loop {
-            cancelled(flag)?;
-            let n = existing.read(&mut buffer).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            count += n as u64;
-            if count > offer.size {
-                return Err("Existing application cache exceeds expected size".into());
-            }
-            hash.update(&buffer[..n]);
-        }
-        if count != offer.size || format!("{:x}", hash.finalize()) != offer.sha256 {
-            return Err("Existing application cache SHA256 mismatch".into());
-        }
-        return Ok(VerifiedDownload { path: destination });
+        verify_file(&mut existing, offer, flag)?;
+        return Ok(VerifiedDownload::new(destination));
     }
     let mut stage = tempfile::NamedTempFile::new_in(root).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
@@ -601,23 +648,7 @@ fn save_verified(
     }
     stage.as_file().sync_all().map_err(|e| e.to_string())?;
     stage.as_file_mut().rewind().map_err(|e| e.to_string())?;
-    let mut reread_hash = Sha256::new();
-    let mut reread_size = 0u64;
-    loop {
-        cancelled(flag)?;
-        let n = stage.read(&mut buf).map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
-        reread_size += n as u64;
-        if reread_size > offer.size {
-            return Err("Cached archive grew during verification".into());
-        }
-        reread_hash.update(&buf[..n]);
-    }
-    if reread_size != offer.size || format!("{:x}", reread_hash.finalize()) != offer.sha256 {
-        return Err("Cached archive verification failed".into());
-    }
+    verify_file(stage.as_file_mut(), offer, flag)?;
     cancelled(flag)?;
     // Never overwrite an existing cache object, including a symlink.
     stage.persist_noclobber(&destination).map_err(|e| {
@@ -626,7 +657,7 @@ fn save_verified(
             e.error
         )
     })?;
-    Ok(VerifiedDownload { path: destination })
+    Ok(VerifiedDownload::new(destination))
 }
 use std::io::Seek;
 
@@ -636,18 +667,15 @@ mod tests {
 
     #[test]
     fn verified_download_installer_instructions_match_ui_guides() {
-        let download = VerifiedDownload {
-            path: PathBuf::from("inert-archive"),
-        };
+        let download = VerifiedDownload::new(PathBuf::from("inert-archive"));
         let ru = download.installer_instructions(crate::i18n::Language::Russian);
         let en = download.installer_instructions(crate::i18n::Language::English);
-        assert!(
-            ru.contains("Ctrl+Q") && ru.contains("INSTALL.ru.md") && ru.contains("новую папку")
-        );
-        assert!(en.contains("Ctrl+Q") && en.contains("INSTALL.en.md") && en.contains("new folder"));
-        for text in [ru, en] {
-            assert_eq!(text.contains("-setup.exe"), cfg!(windows));
-            assert_eq!(text.contains(".sha256"), cfg!(windows));
+        if cfg!(windows) {
+            assert!(ru.contains("Мастер") && en.contains("Setup"));
+            assert!(ru.contains("Переносная") && en.contains("portable"));
+        } else {
+            assert!(ru.contains("Ctrl+Q") && ru.contains("INSTALL.ru.md"));
+            assert!(en.contains("Ctrl+Q") && en.contains("INSTALL.en.md"));
         }
     }
 

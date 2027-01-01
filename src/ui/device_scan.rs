@@ -1,5 +1,19 @@
 use super::*;
 
+// Publish before waking the root window. Progress still uses the normal
+// cadence so a fast USB stream cannot schedule a frame for every packet.
+pub(super) fn publish_device_result<T>(
+    tx: &mpsc::Sender<T>,
+    result: T,
+    ctx: Option<&egui::Context>,
+) {
+    if tx.send(result).is_ok() {
+        if let Some(ctx) = ctx {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
 const DEVICE_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 fn should_wait_for_manual_device_selection(status_msg: &str) -> bool {
@@ -261,6 +275,7 @@ impl EntropyApp {
             let _ = requests.send((usb_only, tx));
             return;
         }
+        let wake = self.device_result_context.clone();
         std::thread::spawn(move || {
             let result = if usb_only {
                 DeviceManager::scan_usb_devices()
@@ -281,7 +296,7 @@ impl EntropyApp {
                         .join(", ")
                 );
             }
-            let _ = tx.send(result);
+            publish_device_result(&tx, result, wake.as_ref());
         });
     }
 
@@ -305,7 +320,10 @@ impl EntropyApp {
                         );
                         *timeout_logged = true;
                     }
-                    ctx.request_repaint_after(std::time::Duration::from_millis(25));
+                    // A normal editor gets a worker wakeup. Keep a fallback
+                    // for worker failure, and retain polling for inert hosts.
+                    let fallback_ms = if self.device_result_context.is_some() { 250 } else { 25 };
+                    ctx.request_repaint_after(std::time::Duration::from_millis(fallback_ms));
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => Some((
@@ -663,6 +681,27 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::super::app_settings_ui::UdevAccess;
     use super::*;
+
+    #[test]
+    fn completion_wakes_only_a_live_receiver_after_publication() {
+        let ctx = egui::Context::default();
+        for _ in 0..4 {
+            crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |_| {}));
+        }
+        let (tx, rx) = mpsc::channel();
+        let (notice, wake) = mpsc::channel();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(rx)));
+        let observer = slot.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            let value = observer.lock().unwrap().as_ref().unwrap().try_recv().unwrap();
+            notice.send((info.viewport_id, info.delay, value)).unwrap();
+        });
+        publish_device_result(&tx, 7, Some(&ctx));
+        assert_eq!(wake.try_recv().unwrap(), (egui::ViewportId::ROOT, std::time::Duration::ZERO, 7));
+        drop(slot.lock().unwrap().take());
+        publish_device_result(&tx, 8, Some(&ctx));
+        assert!(wake.try_recv().is_err());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

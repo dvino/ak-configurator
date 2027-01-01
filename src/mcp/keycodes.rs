@@ -7,9 +7,9 @@ use crate::keycode::{find_keycode, keycode_label, keycode_tooltip};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::collections::HashMap;
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Target {
     #[default]
@@ -35,7 +35,8 @@ impl Target {
             Self::MacroTap => KeycodeSource::MacroTap,
             Self::MacroDown => KeycodeSource::MacroDown,
             Self::MacroUp => KeycodeSource::MacroUp,
-            Self::ComboInput | Self::OverrideTrigger => return (4..=0xa4).contains(&code),
+            Self::ComboInput => return crate::ak820_storage::combo_member(code),
+            Self::OverrideTrigger => return (4..=0xa4).contains(&code),
             Self::ComboOutput => return image.valid_combo([4, 5, 0, 0], code),
             Self::AltRepeat => return crate::ak820_storage::alt_code(code),
             Self::TapDance => {
@@ -141,75 +142,103 @@ impl Entry {
     }
 }
 
-fn candidates() -> &'static [Entry] {
-    static TABLE: OnceLock<Vec<Entry>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        // Build the union of destination domains, not just physical keys:
-        // generated outputs and Alternate Repeat have different rules.
-        (0..=u16::MAX)
-            .filter(|&value| {
-                [
-                    Target::Key,
-                    Target::Encoder,
-                    Target::MacroTap,
-                    Target::MacroDown,
-                    Target::MacroUp,
-                    Target::ComboInput,
-                    Target::ComboOutput,
-                    Target::AltRepeat,
-                    Target::TapDance,
-                    Target::OverrideTrigger,
-                    Target::OverrideReplacement,
-                ]
-                .into_iter()
-                .any(|target| target.accepts(value))
-            })
-            .map(Entry::new)
-            .collect()
-    })
+// The worker owns this cache. Codes depend only on the pinned firmware
+// contract. Format labels lazily, and retain just one ranked text result.
+#[derive(Default)]
+pub(super) struct Search {
+    domains: HashMap<Target, Vec<u16>>,
+    entries: HashMap<u16, Entry>,
+    ranked: Option<(Target, String, Vec<u16>)>,
 }
 
-pub(super) fn search(request: Request) -> Result<Value, &'static str> {
-    let limit = request.limit.unwrap_or(16);
-    if request.query.len() > 160 || !(1..=48).contains(&limit) {
-        return Err("Use a query of up to 160 bytes and a limit of 1 to 48");
-    }
-    let query = request.query.trim().to_lowercase();
-    let mut exact = request.keycode;
-    if let Some(hex) = query.strip_prefix("0x") {
-        if hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("Expected a hexadecimal keycode");
+fn domain(target: Target) -> Vec<u16> {
+    (0..=u16::MAX)
+        .filter(|&value| target.accepts(value))
+        .collect()
+}
+
+impl Search {
+    pub(super) fn search(&mut self, request: Request) -> Result<Value, &'static str> {
+        let limit = request.limit.unwrap_or(16);
+        if request.query.len() > 160 || !(1..=48).contains(&limit) {
+            return Err("Use a query of up to 160 bytes and a limit of 1 to 48");
         }
-        let value = u16::from_str_radix(hex, 16).map_err(|_| "Expected a hexadecimal keycode")?;
-        if exact.is_some_and(|code| code != value) {
-            return Err("The numeric and hexadecimal codes differ");
+        let query = request.query.trim().to_lowercase();
+        let mut exact = request.keycode;
+        if let Some(hex) = query.strip_prefix("0x") {
+            if hex.len() > 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Expected a hexadecimal keycode");
+            }
+            let value =
+                u16::from_str_radix(hex, 16).map_err(|_| "Expected a hexadecimal keycode")?;
+            if exact.is_some_and(|code| code != value) {
+                return Err("The numeric and hexadecimal codes differ");
+            }
+            exact = Some(value);
         }
-        exact = Some(value);
+        let target = request.target;
+        let direct;
+        let rows = if let Some(value) = exact {
+            // Numeric and hex requests never need to enumerate a domain.
+            direct = Some(value)
+                .filter(|&code| target.accepts(code))
+                .filter(|&code| {
+                    if query.is_empty() || query.starts_with("0x") {
+                        return true;
+                    }
+                    let entry = self.entries.entry(code).or_insert_with(|| Entry::new(code));
+                    query
+                        .split_whitespace()
+                        .all(|word| entry.search.contains(word))
+                });
+            direct.as_slice()
+        } else {
+            let codes = self.domains.entry(target).or_insert_with(|| domain(target));
+            if query.is_empty() {
+                codes.as_slice()
+            } else {
+                if !self
+                    .ranked
+                    .as_ref()
+                    .is_some_and(|(t, q, _)| *t == target && q == &query)
+                {
+                    let words: Vec<_> = query.split_whitespace().collect();
+                    // Codes are ascending, so stable buckets preserve the numeric tie break.
+                    let mut ranks: [Vec<u16>; 4] = Default::default();
+                    for &code in codes.iter() {
+                        let entry = self.entries.entry(code).or_insert_with(|| Entry::new(code));
+                        if words.iter().all(|word| entry.search.contains(word)) {
+                            ranks[entry.rank(&query) as usize].push(code);
+                        }
+                    }
+                    self.ranked = Some((target, query, ranks.into_iter().flatten().collect()));
+                }
+                self.ranked.as_ref().unwrap().2.as_slice()
+            }
+        };
+        let total = rows.len();
+        if request.offset > total {
+            return Err("Offset exceeds the number of matching bindings");
+        }
+        let end = (request.offset + limit).min(total);
+        let entries: Vec<_> = rows[request.offset..end]
+            .iter()
+            .map(|&code| {
+                self.entries
+                    .entry(code)
+                    .or_insert_with(|| Entry::new(code))
+                    .json()
+            })
+            .collect();
+        Ok(
+            json!({"target":request.target,"offset":request.offset,"total":total,"next":(end < total).then_some(end),"entries":entries}),
+        )
     }
-    let words: Vec<_> = query.split_whitespace().collect();
-    let mut rows: Vec<_> = candidates()
-        .iter()
-        .filter(|entry| exact.is_none_or(|value| entry.value == value))
-        .filter(|entry| {
-            query.starts_with("0x") || words.iter().all(|word| entry.search.contains(word))
-        })
-        .filter(|entry| request.target.accepts(entry.value))
-        .collect();
-    if !query.is_empty() {
-        rows.sort_by_cached_key(|entry| (entry.rank(&query), entry.value));
-    }
-    let total = rows.len();
-    if request.offset > total {
-        return Err("Offset exceeds the number of matching bindings");
-    }
-    let end = (request.offset + limit).min(total);
-    let entries: Vec<_> = rows[request.offset..end]
-        .iter()
-        .map(|row| row.json())
-        .collect();
-    Ok(
-        json!({"target":request.target,"offset":request.offset,"total":total,"next":(end < total).then_some(end),"entries":entries}),
-    )
+}
+
+#[cfg(test)]
+fn search(request: Request) -> Result<Value, &'static str> {
+    Search::default().search(request)
 }
 
 #[cfg(test)]
@@ -227,7 +256,7 @@ mod tests {
                 "{query}"
             );
         }
-        for action in crate::ak820_actions::CONTROLS {
+        for action in crate::ak820_actions::controls() {
             let row = &find(json!({"query":action.name}))["entries"][0];
             assert_eq!(row["keycode"], action.code);
             assert_eq!(row["description_ru"], action.words(Language::Russian).1);
@@ -250,7 +279,10 @@ mod tests {
             ("encoder", 0x5708, 0),
             ("macro_tap", 0x5700, 0),
             ("combo_output", 0xa9, 1),
-            ("combo_input", 0xa9, 0),
+            ("combo_input", 0xa9, u32::from(crate::ak820_current::EXPANDED_ACTIONS)),
+            ("combo_input", 0xdf, u32::from(crate::ak820_current::EXPANDED_ACTIONS)),
+            ("combo_input", 0x1cd, 0),
+            ("override_trigger", 0xa9, 0),
             ("tap_dance", 0xe1, 1),
             ("tap_dance", 0x5221, 1),
             ("tap_dance", 0x7c73, 1),
@@ -290,7 +322,7 @@ mod tests {
 
     #[test]
     fn discovery_contains_every_accepted_destination_code() {
-        let entries = candidates();
+        let mut search = Search::default();
         for target in [
             Target::Key,
             Target::Encoder,
@@ -304,17 +336,33 @@ mod tests {
             Target::OverrideTrigger,
             Target::OverrideReplacement,
         ] {
+            let page = search
+                .search(serde_json::from_value(json!({"target":target,"limit":1})).unwrap())
+                .unwrap();
+            let entries = &search.domains[&target];
+            assert_eq!(page["total"], entries.len());
+            assert!(entries.windows(2).all(|pair| pair[0] < pair[1]));
             for value in 0..=u16::MAX {
-                if target.accepts(value) {
-                    assert!(
-                        entries
-                            .binary_search_by_key(&value, |entry| entry.value)
-                            .is_ok(),
-                        "missing {value:04x} for {}",
-                        serde_json::to_string(&target).unwrap()
-                    );
-                }
+                assert_eq!(entries.binary_search(&value).is_ok(), target.accepts(value));
             }
+        }
+        assert!(search.entries.len() <= 11);
+    }
+
+    #[test]
+    fn cached_pages_stay_scoped_to_query_and_destination() {
+        let mut cache = Search::default();
+        for args in [
+            json!({"query":"a","limit":1}),
+            json!({"query":" A ","offset":1}),
+            json!({"query":"a","target":"combo_input"}),
+            json!({"query":"0x04"}),
+            json!({"query":"мышь"}),
+            json!({"query":"a","keycode":4}),
+            json!({"query":"a","offset":3}),
+        ] {
+            let request = || serde_json::from_value(args.clone()).unwrap();
+            assert_eq!(cache.search(request()), search(request()));
         }
     }
 }

@@ -63,7 +63,7 @@ fn drain_connect_task_messages(rx: &mpsc::Receiver<ConnectTaskMessage>) -> Conne
     let mut latest_progress = None;
     loop {
         match rx.try_recv() {
-            Ok(ConnectTaskMessage::Progress(message)) => latest_progress = Some(message),
+            Ok(ConnectTaskMessage::LatestProgress(slot)) => latest_progress = slot.take(),
             Ok(ConnectTaskMessage::Done(result)) => {
                 return ConnectTaskChannelState::Done(result);
             }
@@ -89,6 +89,12 @@ fn drain_connect_task_messages(rx: &mpsc::Receiver<ConnectTaskMessage>) -> Conne
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn progress_message(message: String) -> ConnectTaskMessage {
+        let (tx, rx) = mpsc::channel();
+        ConnectProgress::default().report(&tx, &message);
+        rx.try_recv().unwrap()
+    }
 
     // These tests drive the real start/poll/clear paths. The per-app launch seam
     // replaces only transport execution, so no HID open or discovery is needed.
@@ -547,7 +553,7 @@ mod tests {
         assert!(matches!(app.connect_state, ConnectState::Loading { .. }));
         // Verify the current receiver remains authoritative after the replacement.
         new_tx
-            .send(ConnectTaskMessage::Progress("B progress".to_owned()))
+            .send(progress_message("B progress".to_owned()))
             .unwrap();
         app.poll_connect(&ctx);
         assert_eq!(app.status_msg, "B progress");
@@ -661,7 +667,7 @@ mod tests {
             _ => panic!("expected loading"),
         };
         let status = app.status_msg.clone();
-        tx.send(ConnectTaskMessage::Progress(
+        tx.send(progress_message(
             "obsolete A progress".to_owned(),
         ))
         .unwrap();
@@ -683,7 +689,7 @@ mod tests {
         };
         expire_connection(&mut app, idle);
         if queued_progress {
-            tx.send(ConnectTaskMessage::Progress("still working".to_owned()))
+            tx.send(progress_message("still working".to_owned()))
                 .unwrap();
         }
         let generation = app.connection_generation;
@@ -783,7 +789,7 @@ mod tests {
         let (target, b_tx) = requests.try_recv().expect("queued B resumes at A timeout");
         assert_eq!(target.serial_number, "B");
         assert!(app.pending_device_connect.is_none());
-        b_tx.send(ConnectTaskMessage::Progress("B progress".to_owned()))
+        b_tx.send(progress_message("B progress".to_owned()))
             .unwrap();
         for _ in 0..3 {
             app.poll_connect(&ctx);
@@ -802,7 +808,7 @@ mod tests {
         assert!(app.retiring_connects.is_empty());
         assert!(requests.try_recv().is_err());
         assert!(tx
-            .send(ConnectTaskMessage::Progress("too late".to_owned()))
+            .send(progress_message("too late".to_owned()))
             .is_err());
         b_tx.send(ConnectTaskMessage::Done(Box::new(Ok(connection_result(
             "Current B",
@@ -1181,11 +1187,30 @@ mod tests {
     }
 
     #[test]
+    fn firmware_progress_is_bounded_and_refreshes_after_each_drain() {
+        let (tx, rx) = mpsc::channel();
+        let pending = ConnectProgress::default();
+        for _ in 0..1660 {
+            pending.report(&tx, "Checking firmware");
+        }
+        pending.report(&tx, "Reading settings");
+        let ConnectTaskMessage::LatestProgress(slot) = rx.try_recv().unwrap() else { panic!() };
+        assert!(rx.try_recv().is_err());
+        assert_eq!(slot.take().as_deref(), Some("Reading settings"));
+        pending.report(&tx, "Reading settings");
+        assert!(matches!(drain_connect_task_messages(&rx),
+            ConnectTaskChannelState::Progress(text) if text == "Reading settings"));
+        pending.report(&tx, "Done");
+        tx.send(ConnectTaskMessage::LeaseBusy).unwrap();
+        assert!(matches!(drain_connect_task_messages(&rx), ConnectTaskChannelState::LeaseBusy));
+    }
+
+    #[test]
     fn connect_progress_queue_keeps_only_the_latest_message() {
         let (tx, rx) = mpsc::channel();
-        tx.send(ConnectTaskMessage::Progress("first".to_owned()))
+        tx.send(progress_message("first".to_owned()))
             .unwrap();
-        tx.send(ConnectTaskMessage::Progress("latest".to_owned()))
+        tx.send(progress_message("latest".to_owned()))
             .unwrap();
 
         assert!(matches!(
@@ -1197,9 +1222,9 @@ mod tests {
     #[test]
     fn connect_done_bypasses_queued_progress_messages() {
         let (tx, rx) = mpsc::channel();
-        tx.send(ConnectTaskMessage::Progress("first".to_owned()))
+        tx.send(progress_message("first".to_owned()))
             .unwrap();
-        tx.send(ConnectTaskMessage::Progress("latest".to_owned()))
+        tx.send(progress_message("latest".to_owned()))
             .unwrap();
         tx.send(ConnectTaskMessage::Done(Box::new(Err(
             "finished".to_owned()

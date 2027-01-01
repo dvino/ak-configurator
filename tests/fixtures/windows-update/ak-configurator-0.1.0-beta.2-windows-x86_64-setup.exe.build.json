@@ -1,0 +1,26 @@
+{
+  "application_version": "0.1.0-beta.2",
+  "candidate_source_dirty": false,
+  "checkout_dirty": false,
+  "compiler_name": "ISCC.exe",
+  "compiler_sha256": "e0f9f1dc32032650c6629f6dee41eb6d20ba140e4e3c07c25d8a24f9ba781644",
+  "compiler_version": "7.1.1",
+  "format": "ak-configurator-windows-installer-build-1",
+  "input_executable_sha256": "00ad49561a948c4120ee2e435ebea8d8058a87f6fa69fc21fc94ffa0e7e46592",
+  "input_zip": "ak-configurator-0.1.0-beta.2-windows-x86_64.zip",
+  "input_zip_sha256": "4501b1c67f3211935471ffa4668569be27d75f41a20bbc893db00eea191df967",
+  "output": "ak-configurator-0.1.0-beta.2-windows-x86_64-setup.exe",
+  "output_sha256": "b357c13fa840039d78dc4b665bcf40f156c6c545b0d4339a033ed17a6a861d67",
+  "platform": "windows-x86_64",
+  "qualification": "local single-platform build; not full release qualification",
+  "setup_architecture": "x64",
+  "signing": {
+    "mode": "local-development",
+    "public_trust": false,
+    "setup_signature_verified": true,
+    "signed_uninstaller_requested": true,
+    "signer_thumbprint": "1D9596F961B7F24D9F66AE7BE2B1EA39FF1543C7"
+  },
+  "source_commit": "8a4edd35c2cb92e9aeb6d646142a9b6d8f5d6d14",
+  "start_menu_group_override": true
+}

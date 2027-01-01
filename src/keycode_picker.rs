@@ -555,7 +555,7 @@ mod tests {
         for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
             picker.language = language;
             let rows = picker.special_rows();
-            for action in crate::ak820_actions::CONTROLS {
+            for action in crate::ak820_actions::controls() {
                 let mut matching = rows.iter().filter(|row| row.action == PickerAction::Assign(action.code.into()));
                 let row = matching.next().expect("compact control");
                 assert!(matching.next().is_none());
@@ -567,6 +567,31 @@ mod tests {
         let other = KeycodePicker::default();
         assert!(other.ak820_control(0x7c14).is_none());
         assert_eq!(crate::keycode::find_keycode(0x7c14).unwrap().name, "QK_MAKE");
+    }
+
+    #[test]
+    fn combo_inputs_are_physical_and_do_not_extend_override_triggers() {
+        let image = crate::ak820::ImageContract::Beta7;
+        let picker = exact_ak820_picker(image);
+        let matrix = Ak820KeycodeSource::Matrix;
+        for code in [4u16, 0xa4, 0xa5, 0xc2, 0xc3, 0xcc, 0xcd, 0xdf, 0xe0, 0x1a5, 0x1cd] {
+            let ordinary = (4..=0xa4).contains(&code);
+            let accepted = ordinary || (crate::ak820_current::EXPANDED_ACTIONS
+                && matches!(code, 0xa5..=0xc2 | 0xcd..=0xdf));
+            let supports = |target, source| {
+                picker.ak820_binding_support(code.into(), target, source).is_supported()
+            };
+            assert_eq!(supports(BindingTarget::ComboTrigger, matrix), accepted, "{code:04x}");
+            assert_eq!(supports(BindingTarget::OverrideTrigger, matrix), ordinary, "{code:04x}");
+            assert!(!supports(BindingTarget::ComboTrigger, Ak820KeycodeSource::Encoder));
+            for slot in 0..4 {
+                let mut keys = [0; 4];
+                keys[slot] = code;
+                assert_eq!(image.valid_combo(keys, 0), accepted);
+                keys[(slot + 1) % 4] = code;
+                assert!(!image.valid_combo(keys, 0));
+            }
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod history;
 #[derive(Default)]
 pub(super) struct State {
     history: history::History,
+    pub(super) observed: Option<crate::app::ak820_snapshot::Snapshot>,
     pub(super) device: Option<crate::device::Device>,
     pub(super) stream: Option<Ak820RgbStream>,
     simulated_palette: Option<Palette>,
@@ -36,6 +37,9 @@ pub(crate) struct Request {
     device_session_id: String,
     session_generation: u64,
     command: Command,
+    #[serde(skip)]
+    #[schemars(skip)]
+    shared: Option<Box<SharedLighting>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -141,6 +145,78 @@ fn active_playback(slot: &mut Option<Playback>, now: Instant) -> Option<&mut Pla
         *slot = None;
     }
     slot.as_mut()
+}
+
+// A single immutable render input for this operation. Never copy preferences,
+// application discovery results or the client's undo history to the desktop.
+enum SharedLighting {
+    Frame(Frame),
+    Play(
+        crate::ak820_rgb_compositor::Scene,
+        crate::ak820_rgb_apps::Rules,
+    ),
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Transfer {
+    Frame(Vec<[u8; 3]>),
+    Play {
+        preset: String,
+        rules: crate::ak820_rgb_apps::Rules,
+    },
+}
+
+impl Request {
+    pub(super) fn export_input(&self, editor: &crate::mcp::lighting::Editor) -> Option<Value> {
+        let input = match &self.command {
+            Command::ShowFrame {
+                revision,
+                elapsed_ms,
+            } => Transfer::Frame(editor.frame(*revision, *elapsed_ms).ok()?.to_vec()),
+            Command::Play {
+                revision, source, ..
+            } => {
+                let (scene, rules) = editor.playback(*revision).ok()?;
+                Transfer::Play {
+                    preset: scene.encode_preset().ok()?,
+                    rules: if matches!(source, Source::Applications {}) {
+                        rules
+                    } else {
+                        Default::default()
+                    },
+                }
+            }
+            _ => return None,
+        };
+        serde_json::to_value(input).ok()
+    }
+
+    pub(super) fn attach_input(&mut self, input: Option<Value>) -> Option<()> {
+        let input = input
+            .map(serde_json::from_value::<Transfer>)
+            .transpose()
+            .ok()?;
+        let shared = match (&self.command, input) {
+            (Command::ShowFrame { .. }, Some(Transfer::Frame(colors))) => {
+                let frame: Frame = colors.try_into().ok()?;
+                crate::ak820_rgb::validate_frame(&frame).ok()?;
+                SharedLighting::Frame(frame)
+            }
+            (Command::Play { .. }, Some(Transfer::Play { preset, rules })) => {
+                rules.compile().ok()?;
+                SharedLighting::Play(
+                    crate::ak820_rgb_compositor::Scene::decode_preset(&preset).ok()?,
+                    rules,
+                )
+            }
+            (Command::ShowFrame { .. } | Command::Play { .. }, _) => return None,
+            (_, None) => return Some(()),
+            _ => return None,
+        };
+        self.shared = Some(Box::new(shared));
+        Some(())
+    }
 }
 
 impl Request {
@@ -387,6 +463,7 @@ impl Engine {
     }
     pub(super) fn clear_edit_history(&mut self) {
         self.keyboard.history.invalidate();
+        self.keyboard.observed = None;
     }
 
     pub(super) fn stop_session(&mut self, s: &Shared) {
@@ -436,7 +513,8 @@ impl Engine {
                 Command::Undo { .. } | Command::Redo { .. }
             );
         progress(s, stage, json!({}));
-        let result = check(s).and_then(|_| self.run_keyboard(s, request.command));
+        let result = check(s)
+            .and_then(|_| self.run_keyboard(s, request.command, request.shared.map(|v| *v)));
         let sent = boundary::attempts();
         let mut reply = match result {
             Ok(data) => envelope(s, "ok", data, None),
@@ -482,7 +560,24 @@ impl Engine {
         reply
     }
 
-    fn run_keyboard(&mut self, s: &Shared, command: Command) -> Result<Value> {
+    fn run_keyboard(
+        &mut self,
+        s: &Shared,
+        command: Command,
+        shared: Option<SharedLighting>,
+    ) -> Result<Value> {
+        if matches!(
+            &command,
+            Command::Apply {
+                edit: crate::ak820_edit::Edit::Rgb { .. }
+            } | Command::LoadPalette { .. }
+                | Command::ShowFrame { .. }
+                | Command::LightsOff {}
+                | Command::Play { .. }
+                | Command::RestoreEffect {}
+        ) {
+            self.require_idle_lighting()?;
+        }
         match command {
             Command::Apply { edit } => self.apply_edit(s, edit),
             Command::History {} => Ok(self.keyboard.history.status()),
@@ -531,10 +626,13 @@ impl Engine {
                 revision: rev,
                 elapsed_ms,
             } => {
-                let frame = self
-                    .lighting
-                    .frame(rev, elapsed_ms)
-                    .map_err(|_| revision())?;
+                let frame = match shared {
+                    Some(SharedLighting::Frame(frame)) => frame,
+                    _ => self
+                        .lighting
+                        .frame(rev, elapsed_ms)
+                        .map_err(|_| revision())?,
+                };
                 self.show(s, frame)
             }
             Command::Play {
@@ -542,7 +640,12 @@ impl Engine {
                 source,
                 duration_ms,
                 follow_layout,
-            } => self.play(s, Some((revision, source)), duration_ms, follow_layout),
+            } => self.play(
+                s,
+                Some((revision, source, shared)),
+                duration_ms,
+                follow_layout,
+            ),
             Command::FollowLayout { duration_ms } => self.play(s, None, duration_ms, true),
             Command::UpdateMusic { .. } | Command::RenewPlayback { .. } => Err(deny(
                 "PLAYBACK_INACTIVE",
@@ -550,6 +653,16 @@ impl Engine {
             )),
             Command::RestoreEffect {} => self.restore_effect(s),
         }
+    }
+
+    fn require_idle_lighting(&self) -> Result<()> {
+        if self.desktop.as_ref().is_some_and(|d| d.continuous) {
+            return Err(deny(
+                "DEVICE_BUSY",
+                "Stop desktop lighting playback before changing lighting",
+            ));
+        }
+        Ok(())
     }
 
     fn lock_command(&mut self, s: &Shared, command: Command) -> Result<Value> {
@@ -631,6 +744,9 @@ impl Engine {
         {
             settings["vial_lock"] = lock.clone();
         }
+        if let Some(desktop) = &mut self.desktop {
+            desktop.updates.lock = Some((unlocked && !in_progress, keys));
+        }
         if let Some(error) = stopped {
             return Err(error);
         }
@@ -649,6 +765,9 @@ impl Engine {
             self.keyboard.simulated_previous_mode = None;
             edit.simulate(self.snapshot.as_mut().ok_or_else(failed)?)
                 .map_err(|_| failed())?;
+            if let Some(desktop) = &mut self.desktop {
+                desktop.updates.preview = Some(edit);
+            }
             return Ok(
                 json!({"scope":if s.mock {"simulation"}else{"volatile"},"volatile":true,"readback":if s.mock {"model_only"}else{"verified"}}),
             );
@@ -659,14 +778,34 @@ impl Engine {
     pub(super) fn refresh_settings(&mut self, s: &Shared) -> std::result::Result<(), ()> {
         let device = self.keyboard.device.as_ref().ok_or(())?;
         let hid = self.hid.take().ok_or(())?;
-        let (owner, snapshot) =
-            crate::app::ak820_snapshot::load(device, hid, s.expose_bindings, || {
-                boundary::check().map_err(|_| "stopped".into())
-            })
-            .map_err(|_| ())?;
+        let check = || boundary::check().map_err(|_| "stopped".into());
+        let (owner, snapshot) = if let Some(desktop) = &mut self.desktop {
+            // A passive refresh must not retire the client's last frame.
+            // Restore still verifies the original token, mode and generation.
+            if self.keyboard.stream.is_some() {
+                hid.ak820_shared_frame_gap(true);
+            }
+            let (mut result, snapshot) =
+                crate::app::ak820_snapshot::load_shared(device, hid, s.expose_bindings, check)
+                    .map_err(|_| ())?;
+            let owner = result
+                .hid_device
+                .take()
+                .ok_or(())?
+                .into_vial()
+                .map_err(|_| ())?;
+            owner.ak820_shared_frame_gap(desktop.continuous);
+            desktop.updates.settings = Some(Box::new(result));
+            (owner, snapshot)
+        } else {
+            crate::app::ak820_snapshot::load(device, hid, s.expose_bindings, check)
+                .map_err(|_| ())?
+        };
         self.hid = Some(owner);
         self.snapshot = Some(snapshot);
-        self.keyboard.stream = None;
+        if self.desktop.is_none() {
+            self.keyboard.stream = None;
+        }
         Ok(())
     }
 
@@ -679,6 +818,16 @@ impl Engine {
     }
 
     fn set_cached_mode(&mut self, values: [u8; 6]) {
+        if let Some(desktop) = &mut self.desktop {
+            desktop.updates.preview = Some(crate::ak820_edit::Edit::Rgb {
+                effect: u16::from_le_bytes([values[0], values[1]]),
+                speed: values[2],
+                hue: values[3],
+                saturation: values[4],
+                brightness: values[5],
+                save: false,
+            });
+        }
         if let Some(rgb) = self.snapshot.as_mut().and_then(|v| v.section_mut("rgb")) {
             rgb["effect"] = json!(u16::from_le_bytes([values[0], values[1]]));
             for (name, value) in ["speed", "hue", "saturation", "brightness"]
@@ -775,7 +924,7 @@ impl Engine {
     fn play(
         &mut self,
         s: &Shared,
-        lighting: Option<(u64, Source)>,
+        lighting: Option<(u64, Source, Option<SharedLighting>)>,
         duration_ms: u64,
         follow_layout: bool,
     ) -> Result<Value> {
@@ -800,8 +949,11 @@ impl Engine {
         } else {
             None
         };
-        let mut lighting = if let Some((rev, source)) = lighting {
-            let (desktop, rules) = self.lighting.playback(rev).map_err(|_| revision())?;
+        let mut lighting = if let Some((rev, source, shared)) = lighting {
+            let (desktop, rules) = match shared {
+                Some(SharedLighting::Play(scene, rules)) => (scene, rules),
+                _ => self.lighting.playback(rev).map_err(|_| revision())?,
+            };
             let input = match source {
                 Source::Scene {} => Input::Scene,
                 Source::Applications {} => {
@@ -886,6 +1038,16 @@ impl Engine {
                 };
                 *active
             };
+            if !self.acquire_frame() {
+                return Err(deny(
+                    "DEVICE_BUSY",
+                    "Playback stopped because the editor is busy or the keyboard changed",
+                ));
+            }
+            check(s)?;
+            if lighting.is_some() {
+                self.require_idle_lighting()?;
+            }
             if active.duration > duration {
                 duration = active.duration;
                 boundary::extend_playback(start + duration + Duration::from_secs(10))
@@ -958,6 +1120,7 @@ impl Engine {
                 json!({"frames":count,"elapsed_ms":elapsed,"duration_ms":duration.as_millis(),
                     "playback_revision":active.revision,"music":active.music}),
             );
+            self.finish_frame();
             // No queued frames. A slow read consumes its own frame budget.
             let interval = if lighting.is_some() {
                 FRAME_INTERVAL_MS
@@ -1028,6 +1191,36 @@ impl Follower {
 #[cfg(test)]
 mod playback_tests {
     use super::*;
+    #[test]
+    fn shared_play_uses_the_exported_revision_and_rejects_mismatched_input() {
+        let mut editor = crate::mcp::lighting::Editor::default();
+        editor
+            .call(
+                serde_json::from_value(
+                    json!({"action":"set_preset","revision":0,"preset":"sunset"}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let request = |revision| {
+            serde_json::from_value::<Request>(json!({
+            "device_session_id":"test","session_generation":1,
+            "command":{"action":"play","revision":revision,"duration_ms":100,"source":{"kind":"scene"}}
+        })).unwrap()
+        };
+        assert!(request(0).export_input(&editor).is_none());
+        let mut play = request(1);
+        let input = play.export_input(&editor).unwrap();
+        assert!(play.attach_input(None).is_none());
+        assert!(play.attach_input(Some(json!({"Frame":[]}))).is_none());
+        play.attach_input(Some(input)).unwrap();
+        let SharedLighting::Play(scene, rules) = *play.shared.unwrap() else {
+            panic!()
+        };
+        assert_eq!(scene, editor.playback(1).unwrap().0);
+        assert!(rules.entries.is_empty());
+    }
+
     #[test]
     fn renewal_at_the_expiry_boundary_is_linearized_with_closing_the_lease() {
         let start = Instant::now();

@@ -345,15 +345,36 @@ pub(crate) fn alt_offset(index: usize) -> Result<usize, String> {
     Ok(ALT_REPEAT.start + ALT_REPEAT_SIZE * index)
 }
 
+pub(crate) fn combo_member(code: u16) -> bool {
+    if crate::ak820_current::EXPANDED_ACTIONS {
+        crate::ak820_next::combo_member(code)
+    } else {
+        (4..=0xa4).contains(&code)
+    }
+}
+
 /// Outputs run by both Tap Dance and Combo, with no second physical key.
 pub(crate) fn generated_output(code: u16) -> bool {
+    if crate::ak820_current::EXPANDED_ACTIONS {
+        return crate::ak820_next::generated_output(code);
+    }
     matches!(code,0|0xa8..=0xc2|0xcd..=0xdf|0x7c73|0x5000..=0x50bf)
         || (code < 0x2000 && matches!(code&0xff,4..=0xa4|0xe0..=0xe7))
         || ((0x5200..=0x527f).contains(&code) && (code & 31) < 6)
 }
 
 pub(crate) fn alt_code(code: u16) -> bool {
+    if crate::ak820_current::EXPANDED_ACTIONS {
+        return crate::ak820_next::alt_code(code);
+    }
     code == 0 || (code < 0x5000 && (4..=0xa4).contains(&(code & 255)))
+}
+
+pub(crate) fn override_output(code: u16) -> bool {
+    if crate::ak820_current::EXPANDED_ACTIONS {
+        return crate::ak820_next::override_output(code);
+    }
+    code < 0x2000 && alt_code(code)
 }
 
 pub(crate) fn alt_repeat(raw: &[u8]) -> Result<[u8; 6], String> {
@@ -379,8 +400,7 @@ pub(crate) fn key_override(raw: &[u8]) -> Result<[u8; 10], String> {
     let key = u16::from_le_bytes([bytes[0], bytes[1]]);
     let output = u16::from_le_bytes([bytes[2], bytes[3]]);
     if !(key == 0 || (4..=0xa4).contains(&key))
-        || output >= 0x2000
-        || !alt_code(output)
+        || !override_output(output)
         || bytes[9] & 0x40 != 0
     {
         return Err("Invalid Key Override entry".into());

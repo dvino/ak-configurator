@@ -40,6 +40,8 @@ SignedUninstaller=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 [CustomMessages]
+english.CloseConfigurator=Quit AK Configurator with Ctrl+Q, then retry.
+russian.CloseConfigurator=Закройте AK Configurator сочетанием Ctrl+Q и повторите попытку.
 english.LegacyFolder=This folder contains a legacy installation. Select another empty folder.
 russian.LegacyFolder=В этой папке находится старая установка. Выберите другую пустую папку.
 english.NonEmptyFolder=Select an empty folder for AK Configurator.
@@ -88,5 +90,8 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  Result := CheckInstallFolder;
+  if CheckForMutexes('Global\AKConfiguratorSingleInstance') then
+    Result := ExpandConstant('{cm:CloseConfigurator}')
+  else
+    Result := CheckInstallFolder;
 end;

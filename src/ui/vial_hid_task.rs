@@ -2273,7 +2273,7 @@ impl EntropyApp {
                 self.rgb_draft = None;
                 self.rgb_uncertain = Some(request.generation);
                 self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
-                    "Устройство или образ изменились. Прочитайте настройки снова."
+                    "Устройство или прошивка изменились. Прочитайте настройки снова."
                 } else {
                     "Device or image changed. Read settings again."
                 }
@@ -2330,7 +2330,7 @@ impl EntropyApp {
                 self.vial_unlocked = None;
                 self.stop_vial_unlock_with_status(
                     if self.app_settings.language == crate::i18n::Language::Russian {
-                        "Устройство или образ изменились. Состояние не подтверждено."
+                        "Устройство или прошивка изменились. Состояние не подтверждено."
                     } else {
                         "Device or image changed. State is unconfirmed."
                     },

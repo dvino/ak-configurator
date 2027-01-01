@@ -904,6 +904,19 @@ impl HidDevice {
         (device, recorder)
     }
 
+    // Only the desktop loan can carry this temporary policy. Never alter
+    // the process-wide read-only policy or an independently guarded handle.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn set_loan_guard(&mut self, session: &ReadOnlyHidSession, active: bool) {
+        if active {
+            assert!(self.read_only.is_none());
+            self.read_only = Some(session.clone());
+        } else if self.read_only.as_ref().is_some_and(|guard|
+            std::sync::Arc::ptr_eq(&guard.ledger, &session.ledger)) {
+            self.read_only = None;
+        }
+    }
+
     #[cfg(all(test, feature = "mcp"))]
     pub(crate) fn test_guarded(mut self, session: ReadOnlyHidSession) -> Self {
         self.read_only = Some(session);

@@ -371,8 +371,9 @@ impl KeycodePicker {
             || !self.ak820_source_supports(value, source)
         { return Support::Unsupported("Action is unavailable for this AK820 source"); }
         let allowed = match target {
-            BindingTarget::OverrideTrigger | BindingTarget::ComboTrigger => value == 0 || (4..=0xA4).contains(&value),
-            BindingTarget::OverrideReplacement => value == 0 || (value < 0x2000 && (4..=0xA4).contains(&(value & 255))),
+            BindingTarget::ComboTrigger => value == 0 || crate::ak820_storage::combo_member(value),
+            BindingTarget::OverrideTrigger => value == 0 || (4..=0xA4).contains(&value),
+            BindingTarget::OverrideReplacement => crate::ak820_storage::override_output(value),
             BindingTarget::ComboOutput => value == 0 || crate::ak820::valid_combo([4, 5, 0, 0], value) || (value == 0x7c73 && self.ak820_combo_caps_word) || (self.ak820_compact_controls() && (0x00a8..=0x00c2).contains(&value)),
             _ => true,
         };

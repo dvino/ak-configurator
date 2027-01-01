@@ -456,12 +456,22 @@ pub(crate) fn paint_centered_text_rotated(
     color: Color32,
     rotation: f32,
 ) {
+    let galley = painter.layout_no_wrap(text.to_string(), font_id, color);
+    paint_centered_galley(painter, center, galley, color, rotation);
+}
+
+fn paint_centered_galley(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+    rotation: f32,
+) {
     if rotation == 0.0 {
-        painter.text(center, egui::Align2::CENTER_CENTER, text, font_id, color);
+        let rect = egui::Align2::CENTER_CENTER.anchor_size(center, galley.size());
+        painter.galley(rect.min, galley, color);
         return;
     }
-
-    let galley = painter.layout_no_wrap(text.to_string(), font_id, color);
     let half = galley.size() * 0.5;
     let pos = center - rotated_offset(half.x, half.y, rotation);
     painter.add(egui::Shape::Text(
@@ -473,51 +483,23 @@ fn keycap_label_text_scale(rect: egui::Rect) -> f32 {
     ((rect.width().min(rect.height()) / 54.0) * 0.94).clamp(0.68, 1.18)
 }
 
-fn split_keycap_label(label: &str) -> (Option<String>, String) {
-    if label.contains('\n') {
-        let mut parts = label.splitn(2, '\n');
-        return (
-            parts.next().map(str::to_string),
-            parts.next().unwrap_or(label).to_string(),
-        );
+fn split_keycap_label(label: &str) -> (Option<&str>, &str) {
+    if let Some((top, bottom)) = label.split_once('\n') {
+        return (Some(top), bottom);
     }
-
-    if let Some(pos) = label.rfind('+').filter(|pos| *pos + 1 < label.len()) {
-        return (Some(label[..pos].to_string()), label[pos + 1..].to_string());
-    }
-
-    if let Some(pos) = label
-        .find('/')
-        .filter(|pos| *pos > 0 && *pos + 1 < label.len())
+    if let Some((top, bottom)) = label
+        .rsplit_once('+')
+        .filter(|(_, bottom)| !bottom.is_empty())
     {
-        return (Some(label[..pos].to_string()), label[pos + 1..].to_string());
+        return (Some(top), bottom);
     }
-
-    (None, label.to_string())
-}
-
-fn fitted_keycap_font_size(
-    painter: &egui::Painter,
-    text: &str,
-    base_size: f32,
-    available_width: f32,
-    min_size: f32,
-) -> f32 {
-    if text.trim().is_empty() {
-        return base_size;
+    if let Some((top, bottom)) = label
+        .split_once('/')
+        .filter(|(top, bottom)| !top.is_empty() && !bottom.is_empty())
+    {
+        return (Some(top), bottom);
     }
-
-    let galley = painter.layout_no_wrap(
-        text.to_string(),
-        FontId::proportional(base_size),
-        Color32::WHITE,
-    );
-    let width = galley.size().x.max(1.0);
-    if width <= available_width {
-        base_size
-    } else {
-        (base_size * available_width.max(1.0) / width).clamp(min_size, base_size)
-    }
+    (None, label)
 }
 
 fn draw_key_label_with_colors(
@@ -543,12 +525,49 @@ fn draw_key_label_with_colors(
             .translate(center)
     };
     let clipped = painter.with_clip_rect(text_clip_rect);
+    let center = rect.center();
+    let measure = |text: &str, base: f32, min: f32, color: Color32| {
+        // Reuse the measured layout when it fits. Measure every line before
+        // laying out smaller glyphs to keep the font atlas order unchanged.
+        let base = base * scale;
+        if text.trim().is_empty() {
+            return (None, base);
+        }
+        let galley = clipped.layout_no_wrap(text.to_owned(), FontId::proportional(base), color);
+        let width = galley.size().x.max(1.0);
+        if width <= available_width {
+            (Some(galley), base)
+        } else {
+            (
+                None,
+                (base * available_width / width).clamp(min * scale, base),
+            )
+        }
+    };
+    let paint = |text: &str, y: f32, (galley, size): (Option<_>, f32), color: Color32| {
+        let galley = galley.unwrap_or_else(|| {
+            clipped.layout_no_wrap(text.to_owned(), FontId::proportional(size), color)
+        });
+        let pos = center + rotated_offset(0.0, y * scale, rotation);
+        // A scissor change splits the mesh. Keep the row scissor if the
+        // glyphs fit, allowing for pixel snapping of the text and clip edges.
+        let bounds = galley.mesh_bounds.translate((pos - galley.size() * 0.5).to_vec2());
+        let target = if rotation == 0.0
+            && text_clip_rect.contains_rect(bounds.expand(1.5 / painter.pixels_per_point()))
+        {
+            painter
+        } else {
+            &clipped
+        };
+        paint_centered_galley(target, pos, galley, color, rotation);
+    };
     let (top, bottom) = split_keycap_label(label);
     let (top_size, bottom_size) = key_label_font_sizes(label);
 
-    let lines: Vec<&str> = label.split('\n').collect();
-    if let [top_str, middle, bottom_str] = lines.as_slice() {
-        let center = rect.center();
+    let mut lines = bottom.split('\n');
+    if let (Some(top_str), Some(middle), Some(bottom_str), None) =
+        (top, lines.next(), lines.next(), lines.next())
+    {
         let is_symbol_line = |line: &str| {
             let trimmed = line.trim();
             !trimmed.is_empty()
@@ -557,86 +576,25 @@ fn draw_key_label_with_colors(
                     .chars()
                     .all(|c| !c.is_alphanumeric() && !c.is_whitespace())
         };
-        let top_base = top_size.unwrap_or(8.3) * scale;
-        let middle_base = if is_symbol_line(middle) { 10.2 } else { 9.2 } * scale;
-        let bottom_base = bottom_size * scale;
-        let top_fit =
-            fitted_keycap_font_size(&clipped, top_str, top_base, available_width, 5.2 * scale);
-        let middle_fit =
-            fitted_keycap_font_size(&clipped, middle, middle_base, available_width, 5.6 * scale);
-        let bottom_fit = fitted_keycap_font_size(
-            &clipped,
-            bottom_str,
-            bottom_base,
-            available_width,
-            5.8 * scale,
-        );
-        paint_centered_text_rotated(
-            &clipped,
-            center + rotated_offset(0.0, -14.0 * scale, rotation),
-            top_str,
-            FontId::proportional(top_fit),
-            top_color,
-            rotation,
-        );
-        paint_centered_text_rotated(
-            &clipped,
-            center + rotated_offset(0.0, -scale, rotation),
-            middle,
-            FontId::proportional(middle_fit),
-            top_color,
-            rotation,
-        );
-        paint_centered_text_rotated(
-            &clipped,
-            center + rotated_offset(0.0, 12.0 * scale, rotation),
-            bottom_str,
-            FontId::proportional(bottom_fit),
-            bottom_color,
-            rotation,
-        );
-        return;
-    }
-
-    if let Some(top_str) = top {
-        let top_base = top_size.unwrap_or(9.0) * scale;
-        let bottom_base = bottom_size * scale;
-        let top_fit =
-            fitted_keycap_font_size(&clipped, &top_str, top_base, available_width, 5.8 * scale);
-        let bottom_fit =
-            fitted_keycap_font_size(&clipped, &bottom, bottom_base, available_width, 6.4 * scale);
-        let center = rect.center();
-        paint_centered_text_rotated(
-            &clipped,
-            center + rotated_offset(0.0, -7.0 * scale, rotation),
-            &top_str,
-            FontId::proportional(top_fit),
-            top_color,
-            rotation,
-        );
-        paint_centered_text_rotated(
-            &clipped,
-            center + rotated_offset(0.0, 6.0 * scale, rotation),
-            &bottom,
-            FontId::proportional(bottom_fit),
-            bottom_color,
-            rotation,
-        );
+        let top_fit = measure(top_str, top_size.unwrap_or(8.3), 5.2, top_color);
+        let middle_base = if is_symbol_line(middle) { 10.2 } else { 9.2 };
+        let middle_fit = measure(middle, middle_base, 5.6, top_color);
+        let bottom_fit = measure(bottom_str, bottom_size, 5.8, bottom_color);
+        paint(top_str, -14.0, top_fit, top_color);
+        paint(middle, -1.0, middle_fit, top_color);
+        paint(bottom_str, 12.0, bottom_fit, bottom_color);
+    } else if let Some(top_str) = top {
+        let top_fit = measure(top_str, top_size.unwrap_or(9.0), 5.8, top_color);
+        let bottom_fit = measure(bottom, bottom_size, 6.4, bottom_color);
+        paint(top_str, -7.0, top_fit, top_color);
+        paint(bottom, 6.0, bottom_fit, bottom_color);
     } else {
-        let base_size = if bottom == "↵" {
-            16.0 * scale
-        } else {
-            bottom_size * scale
-        };
-        let font_size =
-            fitted_keycap_font_size(&clipped, &bottom, base_size, available_width, 6.8 * scale);
-        paint_centered_text_rotated(
-            &clipped,
-            rect.center(),
-            &bottom,
-            FontId::proportional(font_size),
+        let base = if bottom == "↵" { 16.0 } else { bottom_size };
+        paint(
+            bottom,
+            0.0,
+            measure(bottom, base, 6.8, bottom_color),
             bottom_color,
-            rotation,
         );
     }
 }
@@ -703,6 +661,56 @@ pub(crate) fn draw_key_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unrotated_labels_with_margin_share_the_row_clip() {
+        let ctx = egui::Context::default();
+        for scale in [1.0, 1.25, 1.5] {
+            ctx.set_pixels_per_point(scale);
+            for (text, angle, width, share) in [
+                ("A", 0.0, 54.0, true),
+                ("A", 0.4, 54.0, false),
+                ("Long custom label", 0.0, 21.0, false),
+            ] {
+                let row = egui::Rect::from_min_size(egui::pos2(5., 5.), egui::vec2(220., 64.));
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let painter = ui.painter().with_clip_rect(row);
+                    let rect = egui::Rect::from_center_size(row.center(), egui::vec2(width, 54.));
+                    draw_key_label(&painter, rect, text, true, angle);
+                });
+                out.textures_delta.clear();
+                let shape = out.shapes.iter().find(|item| matches!(item.shape, egui::Shape::Text(_)))
+                    .expect("key label");
+                assert_eq!(shape.clip_rect == row, share, "{text} at {scale}");
+                assert!(row.contains_rect(shape.clip_rect));
+            }
+        }
+    }
+
+    #[test]
+    fn label_separators_preserve_empty_lines_and_modifier_groups() {
+        for (label, expected) in [
+            ("Ctrl+Alt+Ж", (Some("Ctrl+Alt"), "Ж")),
+            ("Hold Shift/A/B", (Some("Hold Shift"), "A/B")),
+            ("A/B+C", (Some("A/B"), "C")),
+            ("Ctrl+X\n!\nЖ", (Some("Ctrl+X"), "!\nЖ")),
+            ("\n", (Some(""), "")),
+            ("+", (None, "+")),
+            ("/A", (None, "/A")),
+            ("A/", (None, "A/")),
+            ("", (None, "")),
+        ] {
+            assert_eq!(split_keycap_label(label), expected, "{label:?}");
+        }
+    }
+
+    #[test]
+    fn label_sizes_keep_special_symbols_and_extra_lines() {
+        assert_eq!(key_label_font_sizes("↵"), (None, 16.0));
+        assert_eq!(key_label_font_sizes("Ф\n!"), (Some(9.0), 12.0));
+        assert_eq!(key_label_font_sizes("A\n\nЖ"), (Some(8.3), 10.4));
+        assert_eq!(key_label_font_sizes("A\nB\nC\n"), (Some(9.0), 11.0));
+    }
 
     #[test]
     fn reference_keycap_rect_preserves_unrotated_offsets_and_unclamped_sizes() {

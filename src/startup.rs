@@ -38,8 +38,7 @@ pub(crate) fn timings() -> serde_json::Value {
 struct LaunchGate {
     initially_hidden: bool,
     splash_frame: Option<u64>,
-    initialized: bool,
-    initialized_frame: Option<u64>,
+    first_editor_frame: Option<u64>,
 }
 
 impl LaunchGate {
@@ -60,16 +59,23 @@ impl LaunchGate {
     }
 
     fn editor_can_render(&self, frame: u64) -> bool {
-        self.initialized_frame
-            .is_some_and(|initialized| frame > initialized)
+        self.first_editor_frame.is_some_and(|first| frame >= first)
+    }
+
+    fn take_before_root_pass(&mut self, frame: u64) -> bool {
+        if self.initially_hidden || !self.take_initialization(frame) {
+            return false;
+        }
+        // The root Ui has not been built yet, so it will use the new style.
+        self.first_editor_frame = Some(frame);
+        true
     }
 
     fn take_initialization(&mut self, frame: u64) -> bool {
-        if !self.initialized
+        if self.first_editor_frame.is_none()
             && (self.initially_hidden || self.splash_frame.is_some_and(|previous| frame > previous))
         {
-            self.initialized = true;
-            self.initialized_frame = Some(frame);
+            self.first_editor_frame = Some(frame.saturating_add(1));
             true
         } else {
             false
@@ -99,10 +105,25 @@ impl StartupApp {
             inner: None,
         }
     }
+
+    fn initialize(&mut self, ctx: &egui::Context) {
+        mark("editor_initialization_started");
+        self.inner = Some(crate::initialize_gui(ctx, self.launch_minimized, self.launch_device.take()));
+        mark("editor_initialization_finished");
+    }
 }
 
 impl eframe::App for StartupApp {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // eframe calls this before begin_pass applies pending fonts and zoom.
+        // Never initialize from a child viewport or a repeated splash pass.
+        if self.inner.is_none()
+            && input.viewport_id == egui::ViewportId::ROOT
+            && self.gate.splash_frame.is_some()
+            && self.gate.take_before_root_pass(ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT))
+        {
+            self.initialize(ctx);
+        }
         if let Some(inner) = &mut self.inner {
             inner.raw_input_hook(ctx, input);
         }
@@ -112,10 +133,8 @@ impl eframe::App for StartupApp {
         // Visible launches wait for a later completed splash frame, including
         // repeated egui passes. Initially invisible Windows launches have no ui
         // callback and must initialize from logic to install tray/restore handlers.
-        if self.gate.take_initialization(ctx.cumulative_frame_nr()) {
-            mark("editor_initialization_started");
-            self.inner = Some(crate::initialize_gui(ctx, self.launch_minimized, self.launch_device.take()));
-            mark("editor_initialization_finished");
+        if self.inner.is_none() && self.gate.take_initialization(ctx.cumulative_frame_nr()) {
+            self.initialize(ctx);
             ctx.request_repaint();
         }
         if let Some(inner) = &mut self.inner {
@@ -143,17 +162,12 @@ impl eframe::App for StartupApp {
             return;
         }
         let texture = self.logo.get_or_insert_with(|| {
-            let image = image::load_from_memory_with_format(
-                include_bytes!("../assets/ak-configurator-logo.png"),
-                image::ImageFormat::Png,
-            )
-            .expect("bundled launch logo must be valid PNG")
-            .into_rgba8();
+            // 200 points at up to 3x scale, prepared by build.rs.
+            let rgba: &[u8; 600 * 600 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/logo-600.rgba"));
             root.ctx().load_texture(
                 "launch-logo",
                 egui::ColorImage::from_rgba_unmultiplied(
-                    [image.width() as usize, image.height() as usize],
-                    image.as_raw(),
+                    [600, 600], rgba,
                 ),
                 egui::TextureOptions::LINEAR,
             )
@@ -259,6 +273,21 @@ mod tests {
         assert!(gate.splash_submitted(0));
         assert!(!gate.take_initialization(0));
         assert!(gate.take_initialization(1));
+    }
+
+    #[test]
+    fn pre_pass_launch_uses_the_first_root_after_the_splash() {
+        let mut gate = LaunchGate::default();
+        assert!(!gate.take_before_root_pass(0));
+        assert!(gate.splash_submitted(0));
+        assert!(!gate.take_before_root_pass(0));
+        assert!(gate.take_before_root_pass(1));
+        assert!(!gate.take_initialization(1));
+        assert!(gate.editor_can_render(1));
+        assert!(!gate.take_before_root_pass(2));
+        let mut hidden = LaunchGate::new(true);
+        assert!(!hidden.take_before_root_pass(0));
+        assert!(hidden.take_initialization(0));
     }
 
     #[test]

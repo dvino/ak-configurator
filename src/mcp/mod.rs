@@ -2,6 +2,7 @@
 mod backend;
 pub(crate) mod boundary;
 mod dto;
+pub(crate) mod ipc;
 mod keycodes;
 mod lighting;
 mod mock;
@@ -50,18 +51,23 @@ pub fn run(raw_args: &[std::ffi::OsString]) -> anyhow::Result<()> {
             <= 1,
         "Only one MCP access policy may be selected"
     );
-    if !control || mock {
-        crate::hid::enforce_read_only_hid();
-    }
-    let backend = backend::Backend::with_access(mock, control, expose_bindings);
-    let shutdown = backend.clone();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let router = (!mock && !crate::isolated_runtime())
+        .then(|| std::sync::Arc::new(ipc::Router::new(control, expose_bindings)));
+    if !control || mock {
+        crate::hid::enforce_read_only_hid();
+    }
+    let backend = {
+        let _entered = runtime.enter();
+        backend::Backend::with_access(mock, control, expose_bindings)
+    };
+    let shutdown = backend.clone();
     let server = async move {
         let (input, output) = rmcp::transport::stdio_pipes();
         let transport = strict_input::transport(input, output);
-        let server = Adapter { backend }.serve(transport).await?;
+        let server = Adapter { backend, router }.serve(transport).await?;
         server.waiting().await?;
         Ok::<(), anyhow::Error>(())
     };
@@ -73,6 +79,7 @@ pub fn run(raw_args: &[std::ffi::OsString]) -> anyhow::Result<()> {
 }
 #[derive(Clone)]
 struct Adapter {
+    router: Option<std::sync::Arc<ipc::Router>>,
     backend: backend::Backend,
 }
 // Normalize generated schemas for clients that reject type arrays, Rust-specific
@@ -172,6 +179,15 @@ fn definition<T: schemars::JsonSchema>(
     tool
 }
 fn tools() -> Vec<Tool> {
+    cached_tools().to_vec()
+}
+
+fn cached_tools() -> &'static [Tool] {
+    static TOOLS: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
+    TOOLS.get_or_init(build_tools)
+}
+
+fn build_tools() -> Vec<Tool> {
     vec![
         definition::<crate::ak820_offline_project::mcp::Request>(
             "ak820_project",
@@ -180,7 +196,7 @@ fn tools() -> Vec<Tool> {
         ),
         definition::<crate::app::ak820_annotations_api::Request>(
             "ak820_annotations",
-            "Read and edit desktop layer, macro and rule labels, descriptions and Combo colors. Close the desktop app. All actions require --mcp-expose-bindings. Changes require control and the revision returned for that field. Local only. No keyboard access or paths.",
+            "Read and edit desktop layer, macro and rule labels, descriptions and Combo colors. Read saved values while the desktop is open. Quit it before edits. All actions require --mcp-expose-bindings. Changes require control and the revision returned for that field. Local only. No keyboard access or paths.",
             false,
         ),
         definition::<keycodes::Request>(
@@ -245,7 +261,7 @@ fn tools() -> Vec<Tool> {
         ),
         definition::<dto::Session>(
             "ak820_session",
-            "Open diagnostics or a verified full read, inspect its state, or close the exclusive session.",
+            "Open diagnostics or a verified full read, inspect the session or close it. Call ak820_devices after the editor connects to share its keyboard. Check data.shared in the open result. Read the affected section after EDIT_CONFLICT.",
             false,
         ),
         definition::<dto::Read>(
@@ -286,16 +302,23 @@ impl ServerHandler for Adapter {
         })
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|t| t.name == name)
+        cached_tools().iter().find(|t| t.name == name).cloned()
     }
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let args = Value::Object(request.arguments.unwrap_or_default());
+        let call = async {
+            if let Some(router) = &self.router {
+                router.call(&self.backend, request).await
+            } else {
+                let args = Value::Object(request.arguments.unwrap_or_default());
+                self.backend.call(&request.name, args).await
+            }
+        };
         let result = tokio::select! {
-            result = self.backend.call(&request.name, args) => result,
+            result = call => result,
             _ = context.ct.cancelled() => self.backend.cancelled_request(),
         };
         let failed = result["error"].is_object();
@@ -311,13 +334,28 @@ impl ServerHandler for Adapter {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        let mut resources: Vec<_> = self
+            .backend
+            .resources()
+            .into_iter()
+            .map(|(uri, name)| Resource::new(uri, name))
+            .collect();
+        if let Some(router) = &self.router {
+            if let Some(session) = router.session().await {
+                let remote = session
+                    .list_resources(None)
+                    .await
+                    .map_err(|_| ErrorData::internal_error("Desktop connection lost", None))?;
+                resources.extend(
+                    remote
+                        .resources
+                        .into_iter()
+                        .filter(|r| r.uri.starts_with("ak820://report/")),
+                );
+            }
+        }
         Ok(ListResourcesResult {
-            resources: self
-                .backend
-                .resources()
-                .into_iter()
-                .map(|(uri, name)| Resource::new(uri, name))
-                .collect(),
+            resources,
             ..Default::default()
         })
     }
@@ -326,9 +364,22 @@ impl ServerHandler for Adapter {
         request: ReadResourceRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        let value = self
-            .backend
-            .resource(&request.uri)
+        let local = self.backend.resource(&request.uri);
+        if local.is_none()
+            && (request.uri.starts_with("ak820://report/")
+                || request.uri.starts_with("ak820://trace/"))
+        {
+            if let Some(router) = &self.router {
+                if let Some(session) = router.session().await {
+                    return session
+                        .read_resource(request)
+                        .await
+                        .map(Into::into)
+                        .map_err(|_| ErrorData::invalid_params("Unknown desktop resource", None));
+                }
+            }
+        }
+        let value = local
             .ok_or_else(|| ErrorData::invalid_params("Unknown process-local resource", None))?;
         Ok(ReadResourceResult::new(vec![ResourceContents::text(
             serde_json::to_string(&value).expect("JSON"),

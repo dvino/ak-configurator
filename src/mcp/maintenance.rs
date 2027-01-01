@@ -324,7 +324,11 @@ impl Backend {
             Action::Restore(Some(_)) => "restoring",
             Action::Reset(Reset::Start) => "resetting",
             Action::Reset(Reset::ClearInterruptedMacros) => "clearing_macros",
-            _ => return self.work(move |e, s| e.maintenance(s, request)).await,
+            _ => {
+                return self
+                    .work(move |e, s| e.with_device(s, |e, s| e.maintenance(s, request)))
+                    .await
+            }
         };
         if !self.inner.control {
             return self.error(
@@ -338,7 +342,9 @@ impl Backend {
             Action::Restore(Some(_)) => Duration::from_secs(1800),
             _ => Duration::from_secs(300),
         };
-        self.start_operation(stage, timeout, move |e, s| e.maintenance(s, request))
+        self.start_operation(stage, timeout, move |e, s| {
+            e.with_device(s, |e, s| e.maintenance(s, request))
+        })
     }
 }
 
@@ -625,7 +631,17 @@ impl Engine {
         } else {
             self.require_session(&request.device_session_id, request.session_generation)
         };
-        let result = ready.and_then(|_| self.run_maintenance(s, &request.action));
+        let result = ready.and_then(|_| {
+            if self.desktop.as_ref().is_some_and(|d| d.continuous)
+                && !matches!(request.action, Action::Update(Update::Check))
+            {
+                return Err((
+                    "DEVICE_BUSY",
+                    "Stop desktop lighting playback before maintenance",
+                ));
+            }
+            self.run_maintenance(s, &request.action)
+        });
         let mut reply = match result {
             Ok(data) => envelope(s, "ok", data, None),
             Err(e) => envelope(

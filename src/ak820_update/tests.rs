@@ -750,20 +750,33 @@ fn changes_withdrawals_and_partial_listings_cannot_replace_the_displayed_release
 #[ignore = "provide an offline GitHub release list in AK820_PUBLIC_RELEASES"]
 fn published_release_api_replay_matches_embedded_beta7_and_native_assets() {
     let path = std::env::var_os("AK820_PUBLIC_RELEASES").unwrap();
-    let site = Site(BTreeMap::from([(
-        INDEX.to_string(),
-        std::fs::read(path).unwrap(),
-    )]));
+    // Supply the published files separately. Keep the captured index intact so
+    // a changed API digest cannot be hidden by generated test metadata.
+    let mut site = Site::new();
+    let mut stable = base_files();
+    stable.insert(CATALOG, include_bytes!("../../assets/ak820/stable-release-catalog.json").to_vec());
+    site.add(STABLE_TAG, stable);
+    site.0.insert(INDEX.to_string(), std::fs::read(path).unwrap());
     let releases = super::github::releases(&site).unwrap();
     let row = &releases[&version(BASE_TAG).unwrap()];
     assert_eq!(row.pin().unwrap(), base_pin());
+    let target = if let Some(release) = releases.get(&version(STABLE_TAG).unwrap()) {
+        assert_eq!(release.pin().unwrap(), stable_pin());
+        STABLE_TAG
+    } else {
+        BASE_TAG
+    };
     let temp = tempfile::tempdir().unwrap();
     let history = History(temp.path().into());
     for source in published_predecessors() {
         let offer = discover(&source, &ReleaseObservation::default(), &site, &history).unwrap();
         assert!(!offer.offline);
-        assert_eq!(offer.target(), BASE_TAG);
-        assert_eq!(offer.id(), bundled(&source, true).unwrap().id());
+        assert_eq!(offer.target(), target);
+        if target == BASE_TAG {
+            assert_eq!(offer.id(), bundled(&source, true).unwrap().id());
+        } else {
+            assert!(offer.release.image.same_build(&Source::current()));
+        }
         assert_eq!(offer.effect, SettingsEffect::Reset);
         assert!(offer.target_editable());
         assert!(offer.target_update_source_supported());
@@ -1546,6 +1559,28 @@ fn an_unchanged_publication_of_the_bundled_build_is_already_installed() {
     site.add("v0.7.0", future_files("v0.7.0", Value::Null, true));
     let next = discover(&Source::current(), &obs, &site, &history).unwrap();
     assert_eq!(next.effect, SettingsEffect::Preserve);
+}
+
+#[test]
+fn previous_stable_main_keeps_its_v4_boundary_without_settings_transfer() {
+    let source = Source::stable_update_source();
+    let catalog = parse_json(include_bytes!("../../assets/ak820/stable-release-catalog.json")).unwrap();
+    let approved = &catalog["flashing_authorized_images"][0];
+    assert_eq!(approved["code_sha256"], source.code);
+    assert_eq!(approved["ihx_sha256"], source.ihx);
+    assert_eq!(source.schema(), 0x082004);
+    assert_eq!(crate::ak820_storage::nvm_start(source.schema()), Some(0xd700));
+    assert!(!source.settings_compatible);
+    assert!(source.defaults().is_err());
+    assert!(!source.supports_editor());
+    let known = Source::pinned(&source.code).unwrap();
+    assert!(source.same_build(&known));
+    if known.supports_editor() {
+        assert_eq!(known.tag, "v0.6.0-beta.7");
+    } else {
+        assert_eq!(known, source);
+        assert_eq!(bundled(&known, true).unwrap().effect, SettingsEffect::Reset);
+    }
 }
 
 #[test]

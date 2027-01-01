@@ -127,11 +127,17 @@ impl Editor {
             }
             return Ok(response);
         }
+        let root = super::app_storage::storage_config_dir()
+            .ok_or("Local configuration directory unavailable")?
+            .join(crate::APP_ID);
+        let path = root.join(&key);
+        // Desktop writes use atomic replacement. Read exactly one saved snapshot
+        // without blocking the GUI. Only mutations may enter the commit path.
+        if matches!(req, Request::Read { .. }) {
+            let data = read_file(&path, target)?;
+            return process(&data, target, field, req).map(|(response, _)| response);
+        }
         super::with_mcp_settings_guard(|| {
-            let root = super::app_storage::storage_config_dir()
-                .ok_or("Local configuration directory unavailable")?
-                .join(crate::APP_ID);
-            let path = root.join(&key);
             let data = read_file(&path, target)?;
             let (response, updated) = process(&data, target, field, req)?;
             if let Some(data) = updated {
@@ -360,6 +366,30 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn desktop_owner_allows_saved_snapshots_but_blocks_changes() {
+        let _scope = super::super::ScopedTempConfig::new();
+        let _desktop = crate::desktop_lock().unwrap().unwrap();
+        let mut editor = Editor::default();
+        let read = || Request::Read { target: Target::Layer, field: Field::Name };
+        assert!(editor.call(read(), false, true, false).is_err());
+        super::super::save_layer_names(&["First".into()], DEVICE);
+        let first = editor.call(read(), false, false, true).unwrap();
+        assert_eq!(first["values"][0], "First");
+        let change = || Request::SetText {
+            target: Target::Layer, field: Field::Name, index: 0,
+            value: "MCP".into(), revision: first["revision"].as_str().unwrap().into(),
+        };
+        assert!(editor.call(change(), false, true, true).unwrap_err().contains("Close"));
+        super::super::save_layer_names(&["Second".into()], DEVICE);
+        let second = editor.call(read(), false, false, true).unwrap();
+        assert_eq!(second["values"][0], "Second");
+        assert_ne!(first["revision"], second["revision"]);
+        drop(_desktop);
+        assert!(editor.call(change(), false, true, true).unwrap_err().contains("changed"));
+    }
+
     #[test]
     fn mock_privacy_revision_and_field_preservation() {
         let mut editor = Editor::default();

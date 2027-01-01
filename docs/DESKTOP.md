@@ -70,6 +70,10 @@ Click a key or the knob to assign an action. **Advanced** contains macros, Combo
 
 When asked to unlock, hold **Esc and left Ctrl** together for three seconds. Releasing either key restarts the countdown. The regular editor prompt allows 15 seconds. **Stop waiting** cancels the prompt and checks that the keyboard has locked. Backup restore, factory reset and keyboard updates each request their own hold.
 
+### Using MCP
+
+On `desktop-dev` with MCP enabled, connect the keyboard in the editor. List devices through [MCP](MCP.md) and open a shared session. Verified MCP edits appear automatically in the editor. The About keyboard page shows “MCP · Shared editing”. MCP can edit key bindings while a desktop scene plays. Stop the scene in the editor before changing lighting through MCP.
+
 ## Backups and factory reset
 
 Open **Layout → Backups and reset**. Without a keyboard, **Layout → Backups** opens the local files in the main app. The separate demo has no access to this menu.
@@ -106,10 +110,10 @@ While the editor is closed, the enabled helper checks for firmware updates on co
 
 Open **Config → RGB**. Preview a built-in effect, then choose **Save to keyboard** to keep its parameters. [Scenes, music and OpenRGB](RGB-PLAN.md) run on the computer. Direct colors and streamed frames are temporary.
 
-## Updating the keyboard
+## Updating the firmware
 
 1. Connect the keyboard. With beta.5 or beta.6 the update page can offer the bundled beta.7 build. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
-2. Click **Update** once. The app stops playback, checks the files and saves a private copy. If the copy cannot be verified, the update stops.
+2. Click **Update firmware** (**Update** in 0.1.0) once. The app stops playback, checks the files and saves a private copy. If the copy cannot be verified, the update stops.
 3. Wait for the prompt. Hold Esc and left Ctrl together for three seconds. The keyboard reports the countdown. Releasing either key early restarts it. Keep the keyboard connected through verification.
 
 **Beta.5 or beta.6 → beta.7 resets keyboard settings because there is no backward compatibility.** App preferences, input-language indicator settings, offline projects and scene files stay on the computer. The separate full memory copy made before the update is private and is not an ordinary settings backup or a supported restore source. See [keyboard updates](KEYBOARD-UPDATE.md) for future versions, offline use and cancellation.
@@ -118,7 +122,9 @@ If a read times out, storage fails or readback differs, check the reported cause
 
 ## Update the app
 
-Open **Config → About the app**. By default the app looks for stable versions. If it says **No stable release yet**, turn on **Include prereleases** to see betas. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
+**Published 0.1.0.** Open **Config → About the app**. By default the app looks for stable versions. If it says **No stable release yet**, turn on **Include prereleases** to see betas. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
+
+**Windows on `desktop-dev` after 0.1.0.** **Download and verify** saves the `-setup.exe` in a separate `%TEMP%\AK-Configurator-…` folder. The app checks its size and SHA256 against release metadata and verifies the signed build report linking the installer to the archive for this version and architecture. Choose **Quit and install** and follow the wizard. Wait for any keyboard writes to finish first. Setup installs for the current user. A portable copy stays unchanged. To update that copy, download the ZIP from the release page.
 
 ## Save a technical report
 

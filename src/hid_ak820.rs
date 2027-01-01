@@ -55,6 +55,7 @@ pub(super) struct Ak820Session {
     interrupted_macros: Option<std::sync::Arc<crate::ak820_restore_plan::RestorePlan>>,
     failure: Option<String>,
     rgb_owner: Option<std::sync::Arc<()>>,
+    shared_frame_gap: bool,
 }
 impl Ak820Session {
     // When playback is stopped between frames, only this weakly scoped
@@ -1307,6 +1308,13 @@ impl HidDevice {
         result
     }
 
+    #[cfg(feature = "mcp")]
+    pub(crate) fn ak820_shared_frame_gap(&self, active: bool) {
+        if let Some(state) = &self.ak820 {
+            state.lock().unwrap_or_else(|e| e.into_inner()).shared_frame_gap = active;
+        }
+    }
+
     pub(crate) fn ak820_enable_settings(&self) -> Result<()> {
         let state = self.ak820.as_ref().context("Not an AK820 session")?;
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1314,7 +1322,9 @@ impl HidDevice {
             state.image.is_some() && state.failure.is_none() && state.interrupted_macros.is_none(),
             "AK820 image is not verified or macros require recovery"
         );
-        state.rgb_owner = None;
+        if !state.shared_frame_gap || !state.loaded {
+            state.rgb_owner = None;
+        }
         state.loaded = true;
         Ok(())
     }
@@ -1636,7 +1646,12 @@ impl HidDevice {
         }
         let write = validate_request(&p, state.image, state.permits_settings())?;
         if write {
-            state.rgb_owner = None;
+            // Only already validated, non-lighting requests may run in a frame gap.
+            if state.shared_frame_gap {
+                ensure!(matches!(p[0], 0x03 | 0x05 | 0x0F | 0xFD | 0xFE), "Lighting is active");
+            } else {
+                state.rgb_owner = None;
+            }
             ensure!(
                 state.image.is_some() && state.loaded,
                 "AK820 settings remain read-only until the complete device state is read"
@@ -1851,6 +1866,7 @@ impl HidDevice {
             interrupted_macros: None,
             failure: None,
             rgb_owner: None,
+            shared_frame_gap: false,
         })));
         (hid, recorder)
     }

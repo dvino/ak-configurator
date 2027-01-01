@@ -134,6 +134,8 @@ struct Slot {
     #[cfg(target_os = "windows")]
     helper_job: HelperJob,
     reaped: AtomicBool,
+    #[cfg(feature = "mcp")]
+    released: tokio::sync::Notify,
     worker_joined: AtomicBool,
     // Same queue as requests: an empty message wakes an idle IPC owner.
     wake: mpsc::SyncSender<Option<Job>>,
@@ -210,6 +212,19 @@ pub(super) struct HidProxy {
 pub(crate) struct HidRetirement(std::sync::Weak<Slot>);
 
 impl HidRetirement {
+    // The helper owns the OS lease. Drop only queues retirement.
+    #[cfg(feature = "mcp")]
+    pub(crate) async fn wait_for_exit(&self) {
+        if let Some(slot) = self.0.upgrade() {
+            // Tokio guarantees notify_waiters() from creation of Notified, even
+            // before the first poll. Create it before checking the exit flag.
+            let released = slot.released.notified();
+            if !slot.reaped.load(Ordering::Acquire) {
+                released.await;
+            }
+        }
+    }
+
     pub(crate) fn retire(&self) {
         if let Some(slot) = self.0.upgrade() {
             slot.retire();
@@ -314,6 +329,8 @@ impl HidProxy {
             #[cfg(target_os = "windows")]
             helper_job: HelperJob::new()?,
             reaped: AtomicBool::new(false),
+            #[cfg(feature = "mcp")]
+            released: Default::default(),
             worker_joined: AtomicBool::new(false),
             wake: requests.clone(),
             #[cfg(test)]
@@ -625,6 +642,8 @@ fn reaper() {
                         // Wakes an IPC owner that is idle waiting for requests.
                         slot.retire();
                         slot.reaped.store(true, Ordering::Release);
+                        #[cfg(feature = "mcp")]
+                        slot.released.notify_waiters();
                         *guard = None;
                     }
                 } else if slot.worker_joined.load(Ordering::Acquire) {
@@ -2048,6 +2067,32 @@ pub(super) mod tests {
             assert_eq!(helper.usb_send(&[value]).unwrap()[0], value);
         }
         drop(helpers);
+        empty_registry();
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_handoff_waits_for_the_actual_helper_to_exit() {
+        let _guard = serial_test();
+        let proxy = start("echo", "handoff");
+        let retired = proxy.retirement_handle();
+        let slot = proxy.slot.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let release = retired.wait_for_exit();
+            tokio::pin!(release);
+            assert!(tokio::time::timeout(Duration::from_millis(20), &mut release).await.is_err());
+            // A second waiter checks the flag now but only polls after the
+            // first waiter has confirmed notification from the reaper.
+            let delayed = slot.released.notified();
+            assert!(!slot.reaped.load(Ordering::Acquire));
+            drop(proxy);
+            tokio::time::timeout(Duration::from_secs(3), release).await.unwrap();
+            assert!(slot.reaped.load(Ordering::Acquire));
+            tokio::time::timeout(Duration::from_millis(100), delayed).await.unwrap();
+            // Late waiters must not depend on receiving another notification.
+            tokio::time::timeout(Duration::from_millis(100), retired.wait_for_exit()).await.unwrap();
+        });
         empty_registry();
     }
 

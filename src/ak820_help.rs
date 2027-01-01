@@ -6,6 +6,7 @@ pub(crate) struct Topic {
     pub id: String,
     pub title: String,
     pub body: String,
+    search_text: OnceLock<String>,
 }
 
 static EN_TOPICS: OnceLock<Vec<Topic>> = OnceLock::new();
@@ -20,11 +21,16 @@ pub(crate) fn topics(language: Language) -> &'static [Topic] {
 
 pub(crate) fn matching_topics(content: &[Topic], query: &str) -> Vec<usize> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    if words.is_empty() {
+        return (0..content.len()).collect();
+    }
     content
         .iter()
         .enumerate()
         .filter_map(|(index, topic)| {
-            let text = format!("{}\n{}", topic.title, topic.body).to_lowercase();
+            let text = topic.search_text.get_or_init(|| {
+                format!("{}\n{}", topic.title, topic.body).to_lowercase()
+            });
             words
                 .iter()
                 .all(|word| text.contains(word))
@@ -41,6 +47,7 @@ fn build_topics(ru: bool) -> Vec<Topic> {
             id: (*id).into(),
             title: if ru { *ru_title } else { *en_title }.into(),
             body: if ru { *russian } else { *en }.into(),
+            search_text: OnceLock::new(),
         })
         .collect()
 }
@@ -83,13 +90,13 @@ const CONTENT: &[(&str, &str, &str, &str, &str)] = &[
      "В демо откройте «Раскладка → Офлайн-проект». Нажмите «Сохранить» и укажите новое имя файла .ak820project.json. Чтобы вернуться к работе, нажмите «Открыть». Загрузку проекта можно отменить.\n\nПроект содержит раскладку, действия ручки, макросы, дополнительные действия и настройки поведения клавиш. Редактор открывает только подходящие проекты версии 4. Если в файле есть личные макросы, храните его в надёжном месте. Для сцен RGB используются отдельные файлы."),
     ("firmware-files", "Firmware files", "Файлы прошивки",
      "About the keyboard checks which firmware matches the device. Renaming a file or choosing a similar image cannot enable installation. The app does not offer a file picker for firmware.",
-     "Приложение проверяет, какое обновление подходит именно этой клавиатуре. Результат виден в разделе «О клавиатуре». Переименование файла не изменит результат проверки. Выбирать файл прошивки вручную не требуется."),
+     "Приложение проверяет, какая прошивка подходит именно этой клавиатуре. Результат виден в разделе «О клавиатуре». Переименование файла не изменит результат проверки. Выбирать файл прошивки вручную не требуется."),
     ("backups-restore", "Backup and restore", "Резервная копия и восстановление",
      "Open Layout → Backups and reset. Save backup reads and checks the keyboard settings. Choose a copy from the list or open its manifest.json, then select Restore backup. Keep the whole folder private. It can contain your macros and keyboard memory.\n\nReset keyboard returns keys, encoder, advanced actions and lighting to factory settings and clears all 16 saved macros. The firmware version stays the same. Before a reset or restore the app saves a copy of the current settings. Wait for the prompt, then hold Esc and left Ctrl together for three seconds. Keep the cable connected until verification finishes. Only matching backups can be restored.\n\nIf a macro upload was interrupted, choose Clear macros. This saves the memory snapshot and clears only the disabled macros after a new hold. To restore them, use an earlier backup.",
      "Откройте «Раскладка → Копии и сброс». Кнопка «Сохранить копию» читает и проверяет настройки клавиатуры. Для восстановления выберите копию из списка или откройте её файл manifest.json и нажмите «Восстановить копию». Храните папку целиком и не отправляйте её другим людям. В ней могут быть личные макросы и данные из памяти клавиатуры.\n\nКнопка «Сбросить настройки» возвращает заводские назначения клавиш и энкодера, дополнительные действия и подсветку, очищает все 16 макросов. Версия прошивки остаётся прежней. Перед сбросом и восстановлением приложение сохраняет текущие настройки. Дождитесь подсказки и удерживайте Esc и левый Ctrl вместе три секунды. Не отключайте кабель до конца проверки. Для восстановления годятся только совместимые копии.\n\nЕсли запись макросов прервалась, нажмите «Очистить макросы». Приложение сохранит снимок памяти и после нового удержания клавиш очистит только отключённые макросы. Чтобы вернуть их, понадобится более ранняя копия."),
-    ("firmware-install-recovery", "Updating the keyboard", "Обновление клавиатуры",
-     "The app checks for firmware updates when you connect and once a day. Open Layout → About the keyboard to see the current version and what will happen to your settings. The ten supported beta.5 builds and the single supported beta.6 build can update to the bundled beta.7 Main offline. There is no backward compatibility. Keyboard settings will be reset. Projects and the input language indicator settings on this computer stay in place. Check the Editor row before installing a newer version. If you see Editor and later updates, update the app before editing settings or installing the next firmware release.\n\nClick Update. Wait for the prompt, then hold Esc and left Ctrl together for three seconds. If either key is down already, release both first. Keep the keyboard connected until verification finishes. Cancel is available until the loader takes over. A previous unlock does not confirm the update.",
-     "Приложение ищет обновления прошивки при подключении и раз в сутки. В разделе «Раскладка → О клавиатуре» видно, какая версия установлена и что будет с настройками. С десяти поддерживаемых сборок beta.5 и одной сборки beta.6 можно перейти на встроенную сборку Main beta.7 без сети. Нет обратной совместимости. Настройки клавиатуры будут сброшены. Проекты и настройки индикатора языка на компьютере сохранятся. Перед установкой новой прошивки проверьте строку «Редактор». Если указано «Редактор и обновления», обновите приложение перед изменением настроек или следующим обновлением прошивки.\n\nНажмите «Обновить». Дождитесь подсказки и удерживайте Esc и левый Ctrl вместе три секунды. Если клавиши уже нажаты, сначала отпустите их. Не отключайте клавиатуру до конца проверки. Отменить обновление можно до передачи управления загрузчику. Предыдущая разблокировка не засчитывается."),
+    ("firmware-install-recovery", "Updating the firmware", "Обновление прошивки",
+     "The app checks for firmware updates when you connect and once a day. Open Layout → About the keyboard to see the current version and what will happen to your settings. The ten supported beta.5 builds and the single supported beta.6 build can update to the bundled beta.7 Main offline. There is no backward compatibility. Keyboard settings will be reset. Projects and the input language indicator settings on this computer stay in place. Check the Editor row before installing a newer version. If you see Editor and later updates, update the app before editing settings or installing the next firmware release.\n\nClick Update firmware. Wait for the prompt, then hold Esc and left Ctrl together for three seconds. If either key is down already, release both first. Keep the keyboard connected until verification finishes. Cancel is available until the loader takes over. A previous unlock does not confirm the update.",
+     "Приложение ищет обновления прошивки при подключении и раз в сутки. В разделе «Раскладка → О клавиатуре» видно, какая версия установлена и что будет с настройками. С десяти поддерживаемых сборок beta.5 и одной сборки beta.6 можно перейти на встроенную сборку Main beta.7 без сети. Нет обратной совместимости. Настройки клавиатуры будут сброшены. Проекты и настройки индикатора языка на компьютере сохранятся. Перед установкой новой прошивки проверьте строку «Редактор». Если указано «Редактор и обновления», обновите приложение перед изменением настроек или следующим обновлением прошивки.\n\nНажмите «Обновить прошивку». Дождитесь подсказки и удерживайте Esc и левый Ctrl вместе три секунды. Если клавиши уже нажаты, сначала отпустите их. Не отключайте клавиатуру до конца проверки. Отменить обновление прошивки можно до передачи управления загрузчику. Предыдущая разблокировка не засчитывается."),
     ("os-layout-helper", "Input language indicator", "Индикатор языка ввода",
      "Open Config → Input language. Switch between English and Russian and watch the first row. If it changes, enable the OS light. Try off for English and breathing for Russian. The app follows the system input language while running. The C and W lights work independently.\n\nIf the first row says Unavailable, check which language is active. The app needs a supported system source. On Linux, use X11, KDE, GNOME with IBus, Sway or Hyprland. On Sway, check that all keyboards use the same language. On Hyprland, check the main keyboard. Other languages leave the keyboard in control. Without updates, the keyboard resumes control within three seconds.",
      "Откройте «Настройки → Язык ввода». Переключитесь между английским и русским и проверьте первую строку. Если язык меняется, включите индикатор OS. Например, для английского оставьте его погашенным, для русского выберите пульсацию. Помощник отслеживает язык, пока приложение работает. Индикаторы C и W работают независимо.\n\nЕсли в первой строке «Недоступен», проверьте текущий язык и сеанс системы. В Linux доступны X11, KDE, GNOME с IBus, Sway и Hyprland. В Sway проверьте, что на всех клавиатурах выбран один язык. В Hyprland проверьте основную клавиатуру. При выборе другого языка индикатором управляет клавиатура. Когда приложение перестаёт передавать язык, клавиатура снова управляет индикатором через три секунды."),
@@ -167,6 +174,22 @@ const CONTENT: &[(&str, &str, &str, &str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_search_skips_indexing_for_empty_queries_and_preserves_order() {
+        for ru in [true, false] {
+            let content = build_topics(ru);
+            assert_eq!(matching_topics(&content, "  \n"), (0..content.len()).collect::<Vec<_>>());
+            assert!(content.iter().all(|topic| topic.search_text.get().is_none()));
+            for query in ["SHIFT", "Auto Shift", "КЛАВИШИ", "  КЛАВИШИ\tShift", "основная"] {
+                let expected = content.iter().enumerate().filter_map(|(i, topic)| {
+                    let text = format!("{}\n{}", topic.title, topic.body).to_lowercase();
+                    query.split_whitespace().all(|word| text.contains(&word.to_lowercase())).then_some(i)
+                }).collect::<Vec<_>>();
+                assert_eq!(matching_topics(&content, query), expected);
+            }
+        }
+    }
 
     #[test]
     fn current_modules_have_bilingual_searchable_help() {

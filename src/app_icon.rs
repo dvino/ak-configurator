@@ -5,6 +5,11 @@ use image::{imageops::FilterType, RgbaImage};
 static APP_ICON: OnceLock<RgbaImage> = OnceLock::new();
 
 pub(crate) fn rgba_icon(size: u32) -> Vec<u8> {
+    match size {
+        32 => return include_bytes!(concat!(env!("OUT_DIR"), "/icon-32.rgba")).to_vec(),
+        64 => return include_bytes!(concat!(env!("OUT_DIR"), "/icon-64.rgba")).to_vec(),
+        _ => {}
+    }
     let icon = APP_ICON.get_or_init(|| {
         image::load_from_memory_with_format(
             include_bytes!("../assets/ak-configurator-icon.png"),

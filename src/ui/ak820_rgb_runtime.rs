@@ -1050,6 +1050,11 @@ impl EntropyApp {
             .unwrap()
             .last_wall_tick = wall_now;
         ctx.request_repaint_after(Duration::from_millis(FRAME_INTERVAL_MS));
+        #[cfg(feature = "mcp")]
+        if self.mcp_pending.is_some() {
+            self.ak820_rgb_runtime.scheduler.pause();
+            return;
+        }
         let backup_open = ctx.data(|d| {
             d.get_temp::<bool>(egui::Id::unique(super::ak820_backup_inspection::OPEN_ID))
                 .unwrap_or(false)

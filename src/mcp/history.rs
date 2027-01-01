@@ -92,6 +92,25 @@ impl Saved {
     }
 }
 
+// Compare only the write footprint. Macro publication replaces every slot,
+// including when the client cannot view the previous macro contents.
+#[derive(PartialEq, Eq)]
+enum Baseline {
+    Field(Edit),
+    Macros([u8; 32]),
+    Rgb([u8; 8]),
+}
+
+impl Baseline {
+    fn capture(snapshot: &crate::app::ak820_snapshot::Snapshot, edit: &Edit) -> Result<Self> {
+        match edit {
+            Edit::Macros { .. } => Ok(Self::Macros(snapshot.macro_stamp)),
+            Edit::Rgb { .. } => Ok(Self::Rgb(snapshot.saved_rgb)),
+            _ => edit.value_in(snapshot).map(Self::Field).ok_or_else(failed),
+        }
+    }
+}
+
 impl Engine {
     fn prepare_edit(&mut self, s: &Shared) -> Result<()> {
         check(s)?;
@@ -115,6 +134,9 @@ impl Engine {
         }
         // The connected keyboard can change independently of this process.
         // Reconcile getters against NVM before recording or replaying an edit.
+        if self.keyboard.observed.is_none() {
+            self.keyboard.observed = self.snapshot.take().map(|view| view.comparison_only());
+        }
         self.refresh_settings(s).map_err(|_| failed())?;
         check(s)
     }
@@ -167,6 +189,9 @@ impl Engine {
     fn write_edit(&mut self, s: &Shared, target: &Saved) -> Result<Option<Saved>> {
         check(s)?;
         let edit = &target.edit;
+        if matches!(edit, Edit::Rgb { .. }) {
+            self.require_idle_lighting()?;
+        }
         if s.mock {
             let snapshot = self.snapshot.as_mut().ok_or_else(failed)?;
             if let Some(select) = target.select_before_off() {
@@ -214,6 +239,14 @@ impl Engine {
                 return Err(failed());
             }
         }
+        if let Some(view) = &mut self.keyboard.observed {
+            let current = self.snapshot.as_ref().ok_or_else(failed)?;
+            match edit {
+                Edit::Rgb { .. } => view.saved_rgb = current.saved_rgb,
+                Edit::Macros { .. } => view.macro_stamp = current.macro_stamp,
+                _ => edit.simulate(view).map_err(|_| failed())?,
+            }
+        }
         Ok(actual)
     }
 
@@ -225,7 +258,22 @@ impl Engine {
 
     pub(super) fn record_edit(&mut self, s: &Shared, edit: Edit) -> Result<Value> {
         let next = self.keyboard.history.next()?;
+        let observed = self
+            .keyboard
+            .observed
+            .as_ref()
+            .or(self.snapshot.as_ref())
+            .ok_or_else(failed)?;
+        let expected = Baseline::capture(observed, &edit)?;
         self.prepare_edit(s)?;
+        let current = Baseline::capture(self.snapshot.as_ref().ok_or_else(failed)?, &edit)?;
+        if current != expected {
+            self.keyboard.history.invalidate();
+            return Err(deny(
+                "EDIT_CONFLICT",
+                "The target changed since the previous snapshot. Read it again before editing",
+            ));
+        }
         let before = self.saved_value(s, &edit)?;
         let after = self.write_edit(
             s,
@@ -268,7 +316,7 @@ impl Engine {
         };
         self.prepare_edit(s)?;
         if self.saved_value(s, &expected.edit)?.as_ref() != Some(expected) {
-            self.clear_edit_history();
+            self.keyboard.history.invalidate();
             return Err(deny(
                 "HISTORY_STALE",
                 "The keyboard setting changed. Read settings again",
@@ -288,5 +336,39 @@ impl Engine {
         history.revision = next;
         let can_undo = !history.undo.is_empty();
         Ok(self.edit_result(s, can_undo))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_macros_and_saved_rgb_have_private_conflict_checks() {
+        let mut snapshot = crate::app::ak820_snapshot::synthetic(false).unwrap();
+        let macros = Edit::Macros {
+            slots: vec![vec![]; 16],
+        };
+        snapshot.set_macros(vec![vec![65], vec![66]]);
+        let before = Baseline::capture(&snapshot, &macros).ok().unwrap();
+        let public = snapshot.section("macros");
+        snapshot.set_macros(vec![vec![65], vec![67]]);
+        assert_eq!(public, snapshot.section("macros"));
+        assert!(snapshot.macro_slots().is_none());
+        assert!(Some(before) != Baseline::capture(&snapshot, &macros).ok());
+
+        let rgb = Edit::Rgb {
+            effect: 2,
+            speed: 10,
+            hue: 5,
+            saturation: 20,
+            brightness: 30,
+            save: false,
+        };
+        let saved = Baseline::capture(&snapshot, &rgb).ok().unwrap();
+        rgb.simulate(&mut snapshot).unwrap();
+        assert!(saved == Baseline::capture(&snapshot, &rgb).ok().unwrap());
+        snapshot.saved_rgb[1] ^= 1;
+        assert!(saved != Baseline::capture(&snapshot, &rgb).ok().unwrap());
     }
 }

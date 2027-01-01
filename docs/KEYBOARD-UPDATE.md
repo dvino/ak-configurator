@@ -1,13 +1,13 @@
 [Русский](ru/KEYBOARD-UPDATE.md)
 
-# Keyboard updates
+# Firmware updates
 
 This guide covers [desktop 0.1.0](INSTALL.md). The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
 
 **Already on beta.7? Update AK Configurator first. The stable firmware 0.6.0 contains the identical Main image; no keyboard reflash is necessary.**
 
 1. Connect the wired AK820. The update page opens automatically on beta.5 and beta.6. In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
-2. Click **Update**. The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.
+2. Click **Update firmware** (**Update** in 0.1.0). The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.
 3. At the prompt, hold **Esc and left Ctrl for three seconds**. Releasing either key early restarts the countdown. Keep the keyboard connected until you see the result.
 
 ## What happens to your settings

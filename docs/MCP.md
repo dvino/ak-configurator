@@ -12,11 +12,29 @@ The desktop executable can run a local MCP server with 19 tools. A single proces
 
 1. Use the absolute path to the executable from the [desktop archive](INSTALL.md) or [build with MCP](../BUILD.md). Keep the audio helper beside it in `audio`.
 2. Set the client arguments to `["--mcp-stdio"]`. This starts in read-only mode. Discovery of tools and resources opens no keyboard. In-memory edits and previews are available immediately.
-3. To change desktop preferences or control a device, explicitly launch with `["--mcp-stdio", "--mcp-access=control"]`. Use **Quit** in the desktop app before writing preferences or taking ownership of the same keyboard. Closing the window can leave the indicator helper running. Reopen it by launching the app again. Access cannot be elevated in a running process.
+3. To change desktop preferences or control a device, explicitly launch with `["--mcp-stdio", "--mcp-access=control"]`. Use **Quit** before writing desktop preferences. In 0.1.0, also quit before taking ownership of the same keyboard. Closing the window can leave the indicator helper running. Reopen it by launching the app again. Access cannot be elevated in a running process.
 
 Give control only to a trusted client. It can change local preferences, sign-in settings and logging, check GitHub for updates, use audio capture and start a local OpenRGB listener. It can also access private backup files and request keyboard operations. [Device checks](DESKTOP.md) and physical confirmation still apply. The MCP client cannot supply a raw packet, binary, address, path, unlock override or alternate target.
 
 `--mcp-expose-bindings` is a separate, optional flag in either mode. A client with this flag can request personal key assignments and macro contents. Only add it for a private session. Local project data supplied by the client, desktop preferences and saved application rules can also contain private information.
+
+### Running MCP alongside the editor on desktop-dev
+
+In MCP builds after 0.1.0, keep the server and editor open together. Keycode search, help, local projects and reading saved preferences need no keyboard connection. The server cannot see unsaved changes in the window.
+
+1. Start MCP and the editor under the same account in either order. Select the keyboard in the editor and wait for settings to load.
+2. Call `ak820_devices`. Use `ak820_session` with `action: "open"` and `load: "full"` for the selected keyboard. Check the operation result for `data.shared: true`.
+3. After editing in the window, call `ak820_read` for the changed section. Verified MCP writes appear automatically in the editor. Closing the MCP session leaves the editor connected.
+
+The editor keeps the USB connection. The processes use a local socket on Linux and macOS or a named pipe on Windows. The startup permissions for private reads and control still apply. Physical confirmation is still required. For `DEVICE_BUSY`, wait for the pending operation or stop lighting playback. After a keyboard reconnect, close the stale session and select the device again.
+
+During desktop playback, MCP reads settings and edits bindings between frames. The next frame may be delayed while an operation runs. Stop desktop playback before changing lighting through MCP, creating or restoring a backup, resetting the keyboard or installing firmware. Both `show_frame` and `play` use the requested revision of the MCP draft. For `INVALID_LIGHTING`, check the revision and the scene source.
+
+When MCP starts playback, the editor regains access between frames. Playback stops if the editor is busy, the device changes or another source takes over lighting. Check the state before restarting. The `restore_effect` command verifies ownership of the last frame even after a settings read.
+
+If standalone MCP already opened this keyboard, the editor asks the server for ownership. MCP closes an idle session and confirms the helper has exited. The editor verifies the firmware again. A handoff does not interrupt a write, physical confirmation or playback. Wait for any active operation to finish.
+
+After a handoff or a lost connection, call `ak820_devices` again and open a fresh session. The old ID is invalid. Project and lighting drafts stay in the MCP process. If the connection dropped, verify the last operation before writing again. MCP never replays writes. Quit both processes before updating the application.
 
 ## Try it without USB
 
@@ -49,7 +67,7 @@ For saved per-app scenes, use `load_app` with the rule `index`, edit the scene, 
 
 On Linux the name can include an application ID or window class to distinguish programs that use the same executable. On KDE, discovery pairs each window class with the executable verified locally for its process. Windows with no verifiable executable are skipped. Neither paths nor process IDs are returned to the MCP client. `apps` returns the `index` of each rule and an optional descriptive `name`. To preview that exact scene, pass its `index` to `preview_app` in place of `executable`. Omit both fields to preview the desktop.
 
-`ak820_annotations` supports `layer`, `macro`, `tap_dance`, `combo`, `key_override` and `alt_repeat` labels/descriptions, plus `combo` colors. Close the desktop app first. Read a target and field, then use its returned revision for `set_text`, `set_color` or `clear`. Values remain local. All annotation reads and changes require `--mcp-expose-bindings`; changes also need control access. These values can reveal personal configuration.
+`ak820_annotations` supports `layer`, `macro`, `tap_dance`, `combo`, `key_override` and `alt_repeat` labels/descriptions, plus `combo` colors. In 0.1.0, quit the desktop app first. On `desktop-dev`, saved annotations can be read with the editor open. Quit before editing them. Read a target and field, then use its returned revision for `set_text`, `set_color` or `clear`. Values remain local. All annotation reads and changes require `--mcp-expose-bindings`; changes also need control access. These values can reveal personal configuration.
 
 ### Key behavior
 
@@ -81,9 +99,11 @@ With control access, `{"action":"open_key_tester","confirm_open_window":true,"la
 
 The check reads up to ten pages of 20 releases, with a 2 MiB limit per page. After a full page it checks the next page even if the pagination link is missing. A full tenth page, an incomplete response, an invalid release identity or a repeated published tag stops the check with an error.
 
-If `update_available` is true, call `download` with the returned `offer_id`. Poll `ak820_operation` for both jobs. The app checks the release again and saves the file under `ak-configurator/app-updates` in the application cache. SHA256 is checked against the release metadata. This does not establish publisher identity. Installation is manual.
+**Published 0.1.0.** If `update_available` is true, call `download` with the returned `offer_id`. Poll `ak820_operation` for both jobs. The app checks the release again and saves the file under `ak-configurator/app-updates` in the application cache. SHA256 is checked against the release metadata. This does not establish publisher identity. Installation is manual.
 
 After a successful download, read `release_url` and `install_hint` in `data.result.data` of the `ak820_operation` status response. For an installation made with Windows setup, download the new `-setup.exe` and its `.sha256` file from that release. [Verify the installer](INSTALL.md) separately. This tool cannot update a keyboard.
+
+On Windows in `desktop-dev` after 0.1.0, `download` saves the verified installer in a separate temporary directory. The `cache_hint` field gives the path relative to `%TEMP%`. MCP never starts setup. Quit the app with **Ctrl+Q** and open the file manually. Linux and macOS keep the archive in the cache as in 0.1.0.
 
 ## Work with a keyboard
 
@@ -106,6 +126,8 @@ A full read checks the image and storage. Private sections return counts or leng
 Pass both session fields to each keyboard operation. For example, a `command` of `{"action":"unlock_status"}` reads the lock. `play` takes a lighting revision, a `source` with `kind` set to `scene`, `applications`, `spectrum_test`, `system_audio` or `open_rgb`, and a `duration_ms` of 100–3600000. Set `follow_layout` to `true` for the configured OS indicator during playback. The separate `follow_layout` action runs it alone. Stopping can leave a frame visible. Use `restore_effect` for an explicit verified return.
 
 For live audio playback, `update_music` takes the active playback `operation_id` and `playback_revision` from operation progress, plus updated display and color values. `renew_playback` uses the same identifiers and a new duration of 100–3600000 ms. Both return whether the change was queued; poll `ak820_operation` to confirm it was applied. A stale revision or inactive operation fails. These actions update the running playback and do not start a second capture.
+
+On `desktop-dev`, a saved `apply` checks the target against the session snapshot before writing. If the target changed, `EDIT_CONFLICT` clears the undo and redo history and leaves the keyboard unchanged. Read the affected section with `ak820_read` and review the change before submitting a new edit. Reading a private layout layer updates the comparison for that layer only. A macro edit replaces all slots. Lighting edits compare saved settings and ignore temporary previews.
 
 `history` returns only the history revision and undo/redo depths, not prior values. `undo` and `redo` require control, the current history revision and an unlocked, verified beta.7 session. Each checks that the current keyboard value still matches the expected history entry, applies one inverse or forward edit, then reads settings back before advancing history. A mismatch clears stale history and returns an error. Macro values are never included in history results; macro edits are undoable only with `--mcp-expose-bindings`. The same flag is required to read macro values.
 

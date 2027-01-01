@@ -222,4 +222,6 @@ impl EntropyApp {
 
 #[path = "ak820_install/page.rs"]
 mod page;
+#[cfg(feature = "mcp")]
+pub(super) use page::can_share_with_mcp;
 pub(crate) use page::{show_page, update_available};

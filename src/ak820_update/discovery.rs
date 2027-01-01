@@ -84,10 +84,10 @@ impl Issue {
     }
     pub fn message(self, ru: bool) -> &'static str {
         let (en, russian) = match self {
-            Self::Current => ("No updates available", "Нет доступных обновлений"),
+            Self::Current => ("No updates available", "Нет обновлений прошивки"),
             Self::Offline => (
                 "Could not check for updates",
-                "Не удалось проверить обновления",
+                "Не удалось проверить обновления прошивки",
             ),
             Self::Incomplete => (
                 "Release files are not ready",
@@ -97,14 +97,14 @@ impl Issue {
                 "Could not verify the release",
                 "Не удалось проверить файлы выпуска",
             ),
-            Self::Withdrawn => ("Release withdrawn", "Версия отозвана"),
+            Self::Withdrawn => ("Release withdrawn", "Прошивка отозвана"),
             Self::Changed => (
                 "Release changed. Check again.",
                 "Выпуск изменился. Проверьте ещё раз.",
             ),
             Self::Conflict => (
                 "This update is incompatible with your keyboard",
-                "Обновление несовместимо с клавиатурой",
+                "Прошивка несовместима с клавиатурой",
             ),
             Self::NewApp => (
                 "Update AK Configurator first",
@@ -112,11 +112,11 @@ impl Issue {
             ),
             Self::Ambiguous => (
                 "Conflicting release data for the same image",
-                "Сведения об одном образе в разных выпусках не совпадают",
+                "Сведения об одной прошивке в разных выпусках не совпадают",
             ),
             Self::Unknown => (
                 "Unrecognized keyboard version",
-                "Версия клавиатуры не распознана",
+                "Версия прошивки не распознана",
             ),
             Self::History => (
                 "Could not check saved release information",
@@ -197,10 +197,7 @@ impl Offer {
             let bytes = remote.download(fetch, BUNDLE)?;
             Inputs::read(self, &bytes)
         } else {
-            Inputs::read(
-                self,
-                include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip"),
-            )
+            Inputs::read(self, crate::ak820_current::BUNDLE)
         }
     }
     pub(super) fn preflight(
@@ -241,7 +238,7 @@ pub(super) fn bundled(source: &Source, offline: bool) -> Result<Offer, Issue> {
         offline,
         release,
         bundle: File {
-            size: include_bytes!("../../assets/ak820/beta7-firmware-bundle.zip").len() as u64,
+            size: crate::ak820_current::BUNDLE.len() as u64,
             sha256: catalog::BASE_BUNDLE.into(),
         },
         remote: None,

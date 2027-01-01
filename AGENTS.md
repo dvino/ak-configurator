@@ -2,8 +2,7 @@
 
 # Working on AK Configurator
 
-Follow the host's RTK instructions when available. Prefix shell commands with
-`rtk`; keep host-specific instruction paths in local configuration.
+Run shell commands directly. Keep host-specific instruction paths in local configuration.
 
 ## Project and branches
 

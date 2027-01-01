@@ -119,7 +119,7 @@ fn current_image_never_offers_a_legacy_update_or_profile_picker() {
         let mut h = harness(app);
         h.run();
         assert!(!update_available(h.state()));
-        assert!(h.query_by_label(tr(ru, "Update", "Обновить")).is_none());
+        assert!(h.query_by_label(tr(ru, "Update firmware", "Обновить прошивку")).is_none());
         assert!(h.query_by_label(tr(ru, "Profile", "Профиль")).is_none());
         assert!(h
             .query_by_label(tr(ru, "Prepare plan", "Подготовить план"))
@@ -166,7 +166,7 @@ fn previous_keyboard_warns_before_the_single_action_and_cannot_reuse_a_stale_off
         let mut h = harness(app);
         h.run();
         assert!(update_available(h.state()));
-        let update = tr(ru, "Update", "Обновить");
+        let update = tr(ru, "Update firmware", "Обновить прошивку");
         assert!(!h.get_by_label(update).accesskit_node().is_disabled());
         assert!(h
             .query_by_label(SettingsEffect::Reset.message(ru).trim_end_matches('.'))
@@ -201,13 +201,13 @@ fn previous_keyboard_survives_inventory_refresh_and_esc_without_a_layout() {
     h.run();
     h.key_press(egui::Key::Escape);
     h.run();
-    assert!(h.query_by_label("Обновить").is_some());
+    assert!(h.query_by_label("Обновить прошивку").is_some());
     assert!(h.state().layout.is_none());
     h.state_mut().apply_device_scan_result(Vec::new());
     h.run();
     assert!(!h.state().ak820_update_only());
     assert!(!update_available(h.state()));
-    assert!(h.query_by_label("Обновить").is_none());
+    assert!(h.query_by_label("Обновить прошивку").is_none());
     assert!(recorder.requests().is_empty());
 }
 
@@ -287,7 +287,7 @@ fn future_offer_stops_an_active_scene_once_and_never_uses_a_stale_returned_owner
     assert!(!h.state().ak820_install_runtime.waiting_for_owner());
     assert!(h.state().ak820_install_runtime.has_result());
     assert!(!h.state().ak820_install_runtime.owns_hid());
-    assert!(h.query_by_label("Обновить").is_none());
+    assert!(h.query_by_label("Обновить прошивку").is_none());
     assert!(recorder.requests().is_empty());
 }
 
@@ -319,7 +319,7 @@ fn future_offer_distinguishes_transfer_from_missing_proof() {
             h.run();
             assert!(h.query_by_label(label).is_some());
             assert!(h.query_by_label(warning).is_some(), "{warning}");
-            assert!(h.query_by_label(tr(ru, "Update", "Обновить")).is_some());
+            assert!(h.query_by_label(tr(ru, "Update firmware", "Обновить прошивку")).is_some());
             assert!(recorder.requests().is_empty());
         }
     }
@@ -344,7 +344,7 @@ fn check_failure_is_never_displayed_as_up_to_date() {
         let mut h = harness(app);
         h.run();
         assert!(!update_available(h.state()));
-        assert!(h.query_by_label("Обновить").is_none());
+        assert!(h.query_by_label("Обновить прошивку").is_none());
         let next = if issue == Issue::NewApp {
             "О приложении"
         } else {
@@ -395,7 +395,7 @@ fn an_editor_or_installer_that_needs_a_newer_app_links_to_the_app_updater() {
             }
             let mut h = harness(app);
             h.run();
-            assert!(h.query_by_label(tr(ru, "Update", "Обновить")).is_none());
+            assert!(h.query_by_label(tr(ru, "Update firmware", "Обновить прошивку")).is_none());
             h.get_by_label(tr(ru, "About the app", "О приложении"))
                 .click();
             h.run();
@@ -416,7 +416,7 @@ fn one_update_action_respects_connection_and_never_authenticates_from_ui_state()
         app.ak820_install_runtime.simulated_offer = true;
         let mut h = harness(app);
         h.run();
-        let label = tr(ru, "Update", "Обновить");
+        let label = tr(ru, "Update firmware", "Обновить прошивку");
         assert!(!h.get_by_label(label).accesskit_node().is_disabled());
         h.get_by_label(label).click();
         h.run();
@@ -687,7 +687,7 @@ fn confirmation_prompt_and_cancellation_follow_the_worker_stage() {
             let mut h = harness(app);
             h.run();
             let button = tr(ru, "Cancel", "Отмена");
-            assert!(h.query_by_label(tr(ru, "Update", "Обновить")).is_none());
+            assert!(h.query_by_label(tr(ru, "Update firmware", "Обновить прошивку")).is_none());
             assert_eq!(
                 h.query_by_label(update_stage(10, ru)).is_some(),
                 progress == 10
@@ -1668,4 +1668,197 @@ fn tour_practice_picker_assigns_esc_to_the_sample_only() {
         assert!(!h.state().tour_state.active);
         assert!(recorder.requests().is_empty());
     }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_sharing_keeps_the_editor_connected_in_both_languages() {
+    let _scope = ScopedTempConfig::new();
+    for lang in [Language::Russian, Language::English] {
+        let (app, recorder) = model(&egui::Context::default(), lang, ImageContract::Beta7);
+        let generation = app.connection_generation;
+        let mut h = harness(app);
+        h.run();
+        let label = tr(lang == Language::Russian, "Shared editing", "Совместное редактирование");
+        assert!(h.query_by_label_contains(label).is_some());
+        let app = h.state();
+        assert_eq!(generation, app.connection_generation);
+        assert!(app.hid_device.is_some() && app.ak820_connected_image.is_some());
+        assert!(recorder.requests().is_empty());
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_loan_never_interrupts_dirty_settings_unlock_or_firmware() {
+    let _scope = ScopedTempConfig::new();
+    let ctx = egui::Context::default();
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    assert!(can_share_with_mcp(&app, &ctx));
+    app.combo_dirty = true;
+    assert!(!can_share_with_mcp(&app, &ctx));
+    app.combo_dirty = false;
+    app.unlock_open = true;
+    assert!(!can_share_with_mcp(&app, &ctx));
+    app.unlock_open = false;
+    let cancel = model_progress(&mut app, 10);
+    assert!(!can_share_with_mcp(&app, &ctx));
+    assert!(!cancel.load(Ordering::SeqCst));
+    assert!(app.ak820_install_runtime.owns_hid());
+    assert!(recorder.requests().is_empty());
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn shared_loan_serializes_desktop_access_and_rejects_stale_returns() {
+    let _scope = ScopedTempConfig::new();
+    let ctx = egui::Context::default();
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    let device = app.device_manager.devices()[0].clone();
+    let generation = app.connection_generation;
+    let mut other = device.clone();
+    other.instance_token.push('2');
+    assert!(app.lend_to_mcp(&ctx, &other, None).is_none());
+    assert!(app.lend_to_mcp(&ctx, &device, Some(generation.wrapping_add(1))).is_none());
+    app.combo_dirty = true;
+    assert!(app.lend_to_mcp(&ctx, &device, None).is_none());
+    app.combo_dirty = false;
+    let loan = app.lend_to_mcp(&ctx, &device, None).unwrap();
+    assert_eq!(loan.generation, generation);
+    assert!(app.hid_device.is_none() && app.hid_user_action_busy());
+    assert!(app.hid_write_task_owner_active());
+    assert!(app.lend_to_mcp(&ctx, &device, None).is_none());
+    app.poll_mcp_loan(&ctx);
+    assert!(app.hid_device.is_none());
+    loan.completion.finish(loan.hid);
+    app.poll_mcp_loan(&ctx);
+    assert!(app.hid_device.is_some() && !app.hid_user_action_busy());
+    assert_eq!(app.connection_generation, generation);
+    let loan = app.lend_to_mcp(&ctx, &device, Some(generation)).unwrap();
+    app.connection_generation = generation.wrapping_add(1);
+    loan.completion.finish(loan.hid);
+    app.poll_mcp_loan(&ctx);
+    assert!(app.hid_device.is_none() && !app.hid_write_task_owner_active());
+    assert!(recorder.requests().is_empty());
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn desktop_reclaims_the_same_handle_from_a_worker_without_reopening_usb() {
+    let _scope = ScopedTempConfig::new();
+    let ctx = egui::Context::default();
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    let device = app.device_manager.devices()[0].clone();
+    let owner = app.mcp_owner(&ctx);
+    let worker = std::thread::spawn(move || {
+        let loan = owner.acquire(&device, None).unwrap();
+        assert!(loan.hid.is_bound_to(&device));
+        loan.completion.finish(loan.hid);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !worker.is_finished() {
+        assert!(std::time::Instant::now() < deadline);
+        app.poll_mcp_requests(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    worker.join().unwrap();
+    app.poll_mcp_requests(&ctx);
+    assert!(app.hid_device.is_some());
+    assert!(!app.hid_write_task_owner_active());
+    assert!(recorder.requests().is_empty());
+}
+
+#[cfg(all(feature = "mcp", target_os = "linux"))]
+#[test]
+fn shared_mcp_process_uses_the_desktop_owner_and_verified_readback() {
+    let _scope = ScopedTempConfig::new();
+    for control in [false, true] {
+        let ctx = egui::Context::default();
+        let (mut app, _) = model(&ctx, Language::English, ImageContract::Beta7);
+        let device = app.device_manager.devices()[0].clone();
+        let (hid, recorder) = crate::app::ak820_snapshot::shared_fixture(&device);
+        app.hid_device = Some(hid.into());
+        app.combo_term = None;
+        app.auto_shift_timeout = None;
+        app.auto_shift_timeout_text = "stale".into();
+        let owner = app.mcp_owner(&ctx);
+        let worker = std::thread::spawn(move || crate::mcp::ipc::run_peer(owner, control));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut edited = false;
+        let mut stopped_scene = false;
+        let mut saw_frame_gap = false;
+        while !worker.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            if control && !edited && app.mcp_pending.is_some() {
+                app.poll_mcp_loan(&ctx);
+                if let Some(hid) = app.hid_device.as_ref() {
+                    // A desktop write after open and before the next MCP loan.
+                    hid.set_keycode(0, 0, 0, 8).unwrap();
+                    let layout = app.layout.as_mut().unwrap();
+                    let key = layout.keys.iter().position(|k| k.row == 0 && k.col == 0).unwrap();
+                    layout.layers[0][key] = crate::keyboard::KeyBinding::Vial(8);
+                    app.ak820_rgb_scene_start(Default::default());
+                    assert!(app.ak820_rgb_continuous());
+                    edited = true;
+                }
+            } else {
+                app.poll_mcp_loan(&ctx);
+                if control && app.hid_device.is_some() {
+                    let sent = recorder.requests();
+                    if !stopped_scene && sent.iter().filter(|p| p[0] == 5).count() == 2 {
+                        assert!(app.ak820_rgb_continuous());
+                        app.ak820_rgb_scene_stop();
+                        stopped_scene = true;
+                    }
+                    if sent.iter().filter(|p| p[..2] == [7, 0x44]).count() == 11 {
+                        assert_eq!(app.rgb_settings.effect, 1);
+                        saw_frame_gap = true;
+                    }
+                }
+                app.poll_mcp_requests(&ctx);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        worker.join().unwrap();
+        app.poll_mcp_requests(&ctx);
+        assert!(app.hid_device.is_some());
+        let behavior = app.ak820_key_behavior_snapshot().unwrap();
+        assert_eq!(app.combo_term, Some(behavior.get(2).unwrap()));
+        assert_eq!(app.auto_shift_timeout, Some(behavior.get(4).unwrap()));
+        assert_eq!(app.auto_shift_timeout_text, behavior.get(4).unwrap().to_string());
+        assert_eq!(recorder.requests().iter().filter(|p| p[0] == 5).count(), 2 * usize::from(control));
+        if control {
+            assert!(stopped_scene && saw_frame_gap);
+            assert_eq!(app.rgb_settings.effect, 2);
+            let layout = app.layout.as_ref().unwrap();
+            let index = layout.keys.iter().position(|k| k.row == 0 && k.col == 0).unwrap();
+            assert_eq!(layout.layers[0][index].vial_keycode(), 7);
+        }
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn shared_lock_and_preview_return_without_replacing_saved_settings() {
+    let _scope = ScopedTempConfig::new();
+    let ctx = egui::Context::default();
+    let (mut app, recorder) = model(&ctx, Language::English, ImageContract::Beta7);
+    let device = app.device_manager.devices()[0].clone();
+    let generation = app.connection_generation;
+    let loan = app.lend_to_mcp(&ctx, &device, None).unwrap();
+    loan.completion.publish(loan.hid, crate::app::ak820_shared::Updates {
+        settings: None,
+        lock: Some((true, vec![(0, 0), (0, 5)])),
+        preview: Some(crate::ak820_edit::Edit::Rgb {
+            effect: 2, speed: 20, hue: 30, saturation: 40, brightness: 50, save: false,
+        }),
+    });
+    app.poll_mcp_requests(&ctx);
+    assert_eq!(app.vial_unlocked, Some(true));
+    assert_eq!(app.vial_unlock_keys, [(0, 0), (0, 5)]);
+    assert_eq!(app.rgb_settings.effect, 2);
+    assert_eq!(app.rgb_settings.brightness, 50);
+    assert_eq!(app.connection_generation, generation);
+    assert!(app.ak820_connected_image.as_ref().unwrap().key_behavior.is_some());
+    assert!(recorder.requests().is_empty());
 }

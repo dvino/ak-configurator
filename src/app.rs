@@ -16,6 +16,9 @@ mod ak820_report_ui;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ui/ak820_install.rs"]
 mod ak820_install;
+#[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+#[path = "ui/ak820_shared.rs"]
+pub(crate) mod ak820_shared;
 #[path = "ui/ak820_offline_extensions.rs"]
 pub(crate) mod ak820_offline_extensions;
 #[path = "ui/ak820_offline_files.rs"]

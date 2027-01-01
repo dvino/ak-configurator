@@ -88,3 +88,17 @@ The session check compares full 32-byte replies against the recorded requests. I
 - `scripts/package_ak820_candidate.py` bundles the application, helper, licenses, public metadata, guides and checksums. Links between guides work offline after installation. Tests compare all 20 documents, the audio rebuild guide and the license notices against the package’s `SHA256SUMS` after installation and upgrade. Links to other source files open the exact build revision on GitHub. The version and platform must match the runtime check. The app includes public [keyboard update inputs](docs/KEYBOARD-UPDATE.md). It prepares the final bytes locally using the verified device. The [offline model](docs/session-evidence/KEYBOARD-UPDATE.md) checks those bytes. See [installation](docs/INSTALL.md) and [current verification](docs/STATUS.md).
 
 Inherited Entropy packaging commands still refer to the upstream executable. Use the AK Configurator scripts for this branch.
+
+## Comparing startup time
+
+Use two trusted builds with `--runtime-smoke` and startup phase reporting on the same graphical desktop. On Windows, run this command from the project root.
+
+```powershell
+python scripts/benchmark_ak820_startup.py --baseline before/ak-configurator.exe --candidate after/ak-configurator.exe --pairs 20 --output startup.json
+```
+
+On pushes to `desktop-dev`, Windows CI compares each native architecture with the SHA-256-pinned 0.1.0 release. The `startup-windows-*` artifacts contain the first pair and 20 measured pairs. Both executables run beside the same Mesa software OpenGL DLL. The runner does not independently confirm driver selection. These measurements do not establish cold startup time on a hardware GPU.
+
+On Linux use a private D-Bus session and Xvfb with `AK820_RUNTIME_SMOKE_TRAY_FIXTURE=1`. Every launch uses temporary preferences. The first pair is recorded separately. Subsequent pairs alternate launch order. The report includes SHA-256 digests, phase durations in milliseconds, the median paired difference and its 95% bootstrap interval. Negative differences indicate faster startup. Supply the same executable twice to estimate noise. Use a new report file for each run.
+
+Timing ends at editor frame submission. It excludes screen presentation, loader time before process entry and real keyboard connection. The script leaves system and shader caches intact.

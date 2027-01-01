@@ -77,6 +77,19 @@ fn ready_for_click(app: &EntropyApp) -> bool {
             || (app.ak820_rgb_scene_owns_hid() && app.ak820_rgb_continuous()))
 }
 
+#[cfg(feature = "mcp")]
+pub(in crate::app) fn can_share_with_mcp(app: &EntropyApp, ctx: &egui::Context) -> bool {
+    user_can_request(app)
+        && (!app.ak820_rgb_scene_running() || app.ak820_rgb_continuous())
+        && !app.hid_write_lifecycle_busy()
+        && !borrowing(app)
+        && !app.ak820_install_runtime.waiting_for_owner()
+        && !app.ak820_install_runtime.has_result()
+        && !app.deferred_exit_has_pending_hid_writes()
+        && !crate::app::ak820_offline_files::is_busy(ctx)
+        && selected_verified(app).is_some()
+}
+
 fn request_update(app: &mut EntropyApp) {
     let Some(offer) = available_for(app) else {
         return;
@@ -113,8 +126,8 @@ fn begin(app: &mut EntropyApp) {
 
 pub(super) fn update_stage(progress: u32, ru: bool) -> &'static str {
     match progress {
-        p if cancelling(p) => tr(ru, "Cancelling…", "Отменяем обновление…"),
-        0 => tr(ru, "Verifying update files…", "Проверяем файлы обновления…"),
+        p if cancelling(p) => tr(ru, "Cancelling…", "Отменяем обновление прошивки…"),
+        0 => tr(ru, "Verifying firmware files…", "Проверяем файлы прошивки…"),
         1..=4 => tr(ru, "Checking the keyboard…", "Проверяем клавиатуру…"),
         5..=9 => tr(ru, "Saving the backup…", "Сохраняем резервную копию…"),
         10 => tr(
@@ -123,8 +136,8 @@ pub(super) fn update_stage(progress: u32, ru: bool) -> &'static str {
             "Удерживайте Esc и левый Ctrl 3 секунды",
         ),
         11..=19 => tr(ru, "Checking the keyboard…", "Проверяем клавиатуру…"),
-        20..=89 => tr(ru, "Installing the update…", "Устанавливаем обновление…"),
-        _ => tr(ru, "Verifying the update…", "Проверяем обновление…"),
+        20..=89 => tr(ru, "Installing firmware…", "Устанавливаем прошивку…"),
+        _ => tr(ru, "Verifying firmware…", "Проверяем прошивку…"),
     }
 }
 
@@ -173,7 +186,7 @@ fn device_rows(
                 true,
                 (list.row_content_width * 0.62).min(m.value(390.0)),
                 |ui| {
-                    let Some(url) = notes.filter(|_| name == tr(ru, "New version", "Новая версия"))
+                    let Some(url) = notes.filter(|_| name == tr(ru, "New firmware", "Новая прошивка"))
                     else {
                         return labeled_value(ui, name, value);
                     };
@@ -223,7 +236,7 @@ fn result_page(
 ) {
     let (title, details) = match result {
         Ok(()) => (
-            tr(ru, "Keyboard updated", "Клавиатура обновлена"),
+            tr(ru, "Firmware updated", "Прошивка обновлена"),
             if app
                 .ak820_install_runtime
                 .active
@@ -232,19 +245,19 @@ fn result_page(
             {
                 tr(
                     ru,
-                    "The update was verified. Keyboard settings were reset.",
-                    "Обновление проверено. Настройки клавиатуры сброшены.",
+                    "Firmware verified. Keyboard settings were reset.",
+                    "Прошивка проверена. Настройки клавиатуры сброшены.",
                 )
             } else {
                 tr(
                     ru,
-                    "The update was verified. Your settings were kept.",
-                    "Обновление проверено. Настройки сохранены.",
+                    "Firmware verified. Your settings were kept.",
+                    "Прошивка проверена. Настройки сохранены.",
                 )
             },
         ),
         Err(Failure::Cancelled) => (
-            tr(ru, "Update cancelled", "Обновление отменено"),
+            tr(ru, "Firmware update cancelled", "Обновление прошивки отменено"),
             tr(
                 ru,
                 "Nothing was written to the keyboard.",
@@ -252,7 +265,7 @@ fn result_page(
             ),
         ),
         Err(failure) => (
-            tr(ru, "Update stopped", "Обновление остановлено"),
+            tr(ru, "Firmware update stopped", "Обновление прошивки остановлено"),
             failure.message(ru),
         ),
     };
@@ -386,8 +399,8 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
             "AJAZZ AK820",
             tr(
                 ru,
-                "Connect the keyboard via USB to check the version",
-                "Подключите клавиатуру по USB, чтобы проверить версию",
+                "Connect the keyboard via USB to check the firmware version",
+                "Подключите клавиатуру по USB, чтобы проверить версию прошивки",
             ),
         ),
         None if needs_editor => (
@@ -402,8 +415,8 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
             "AJAZZ AK820",
             tr(
                 ru,
-                "This version supports updates only",
-                "Для этой версии доступно только обновление",
+                "Only firmware updates are available for this version",
+                "Доступно только обновление прошивки",
             ),
         ),
         _ => ("AJAZZ AK820", ""),
@@ -425,7 +438,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
         let macros = limits.macros.to_string();
         if let Some(version) = offer {
             rows.push((
-                tr(ru, "New version", "Новая версия"),
+                tr(ru, "New firmware", "Новая прошивка"),
                 version.trim_start_matches('v'),
             ));
             if progress.is_some() {
@@ -492,11 +505,15 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 rows.push((tr(ru, "RGB LEDs", "Светодиоды RGB"), &leds));
             }
             rows.push((
-                tr(ru, "Updates", "Обновления"),
+                tr(ru, "Firmware updates", "Обновления прошивки"),
                 issue
                     .map(|e| e.message(ru))
                     .unwrap_or_else(|| tr(ru, "Checking…", "Проверяем…")),
             ));
+        }
+        #[cfg(feature = "mcp")]
+        if !app.ak820_demo && progress.is_none() && !waiting && source.as_ref().is_some_and(|s| s.supports_editor()) {
+            rows.push(("MCP", tr(ru, "Shared editing", "Совместное редактирование")));
         }
         if rows.is_empty() {
             return;
@@ -517,7 +534,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
         if offer.is_none() && !retry {
             return;
         }
-        let size = egui::vec2(m.value(150.), m.settings_control_height());
+        let size = egui::vec2(m.value(210.).min(viewport.width()), m.settings_control_height());
         let action = fixed_settings_action_bar_rect(viewport, m, size, 1, 0.);
         allocate_ui_at_rect(ui, action, |ui| {
             if retry {
@@ -552,7 +569,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 let ready = ready_for_click(app);
                 if modern_primary_button_with_font(
                     ui,
-                    tr(ru, "Update", "Обновить"),
+                    tr(ru, "Update firmware", "Обновить прошивку"),
                     size,
                     size.x,
                     m.settings_control_font_size(),

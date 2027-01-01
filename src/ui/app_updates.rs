@@ -15,6 +15,8 @@ pub(crate) struct Runtime {
     download: Option<Job<VerifiedDownload>>,
     offer: Option<Offer>,
     downloaded: Option<VerifiedDownload>,
+    #[cfg(windows)]
+    install_requested: bool,
     error: Option<String>,
     cancelled: bool,
 }
@@ -37,6 +39,26 @@ fn relation(version: &str) -> Option<VersionRelation> {
 }
 
 impl Runtime {
+    #[cfg(windows)]
+    pub(crate) fn take_install_request(&mut self) -> bool {
+        std::mem::take(&mut self.install_requested)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn launch_installer(&mut self, lang: Language, blocked: bool) -> bool {
+        let Some(download) = &mut self.downloaded else { return false };
+        if blocked {
+            self.error = Some(label(lang, "Завершите текущую операцию и повторите попытку.", "Finish the current operation and try again.").into());
+            return false;
+        }
+        if let Err(error) = download.launch(lang) {
+            self.error = Some(error);
+            return false;
+        }
+        self.downloaded = None;
+        true
+    }
+
     pub(super) fn report_operation(&self) -> Option<crate::ak820_report::Operation> {
         use crate::ak820_report::Operation;
         if self.busy() {
@@ -135,11 +157,15 @@ impl Runtime {
         let current = if offline {
             label(lang, "Офлайн-демо", "Offline demo").to_owned()
         } else if self.download.is_some() {
-            label(lang, "Проверяем архив…", "Verifying archive…").to_owned()
+            label(lang, "Проверяем файл…", "Verifying file…").to_owned()
         } else if self.check.is_some() {
             tr_catalog(lang, "about.checking").to_owned()
         } else if self.downloaded.is_some() {
-            label(lang, "Архив проверен", "Archive verified").to_owned()
+            if cfg!(windows) {
+                label(lang, "Установщик проверен", "Installer verified").to_owned()
+            } else {
+                label(lang, "Архив проверен", "Archive verified").to_owned()
+            }
         } else if self.cancelled {
             label(lang, "Отменено", "Cancelled").to_owned()
         } else {
@@ -227,6 +253,11 @@ impl Runtime {
                 ui.ctx().copy_text(path);
             }
             ui.label(download.installer_instructions(lang));
+            #[cfg(windows)]
+            if button(ui, label(lang, "Закрыть и установить", "Quit and install")) {
+                self.install_requested = true;
+                ui.ctx().request_repaint();
+            }
         } else if let Some(offer) = self
             .offer
             .as_ref()
@@ -343,9 +374,7 @@ mod tests {
             let ctx = egui::Context::default();
             let mut state = Runtime {
                 error: Some("Network unavailable. ".repeat(25)),
-                downloaded: Some(VerifiedDownload {
-                    path: std::path::PathBuf::from("/long-cache-path/".repeat(15)),
-                }),
+                downloaded: Some(VerifiedDownload::new(std::path::PathBuf::from("/long-cache-path/".repeat(15)))),
                 ..Default::default()
             };
             let mut clip = egui::Rect::NOTHING;

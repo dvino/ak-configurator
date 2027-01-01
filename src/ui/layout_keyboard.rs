@@ -573,6 +573,21 @@ impl EntropyApp {
                 continue;
             }
 
+            // Keep each row in a bounded mesh. Allow for the antialiasing
+            // fringe and use the original clip for rotated keys and markers.
+            let row;
+            let painter = if key.rotation == 0.0
+                && combo_key_colors.get(*ki).is_none_or(|colors| colors.len() < 2)
+            {
+                let margin = 3.0 / painter.pixels_per_point();
+                row = painter.with_clip_rect(egui::Rect::from_x_y_ranges(
+                    painter.clip_rect().x_range(),
+                    draw_rect.y_range().expand(margin),
+                ));
+                &row
+            } else {
+                painter
+            };
             let mut faded_painter = painter.clone();
             faded_painter.set_opacity(0.22);
             let painter = if self.main_layout_key_dimmed(key) {

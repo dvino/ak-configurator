@@ -220,12 +220,15 @@ impl EntropyApp {
         crate::ui_style::set_accent(app_settings.accent_color.color());
         crate::smart_input::set_text_expander_config(
             app_settings.text_expander_enabled,
-            {
+            if app_settings.text_expander_enabled {
                 let mut rules = app_settings.text_expansion_rules.clone();
                 rules.extend(load_extra_text_expansion_rules(
                     &app_settings.text_expander_rule_files,
                 ));
                 rules
+            } else {
+                // Enabling expansion reloads the full rule set via save_text_expander_settings.
+                Vec::new()
             },
             parse_text_expander_blacklist(&app_settings.text_expander_app_blacklist),
         );
@@ -249,6 +252,10 @@ impl EntropyApp {
             layer_names: load_layer_names("default"),
             update_check: UpdateCheckState::Idle,
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.device_result_context = Some(ctx.clone());
+        }
         #[cfg(target_os = "linux")]
         if !crate::isolated_runtime() {
             app.portal_theme = Some(portal_theme::watch(ctx.clone()));
@@ -345,6 +352,10 @@ impl EntropyApp {
             import_backup_namespace,
             #[cfg(not(target_arch = "wasm32"))]
             hid_device: None,
+            #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+            mcp_inbox: None,
+            #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+            mcp_pending: None,
             #[cfg(not(target_arch = "wasm32"))]
             ak820_os_indicator_runtime: super::ak820_os_indicator::Runtime::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -602,6 +613,7 @@ impl EntropyApp {
             alt_repeat_visible_count: 1,
             alt_repeat_pick_target: None,
             last_single_instance_signal,
+            next_instance_signal_check: 0.0,
             rgb_settings: RgbSettingsState::default(),
             display_settings: DisplaySettingsState::default(),
             layout_options_value: None,
@@ -706,6 +718,8 @@ impl EntropyApp {
             test_device_scan_udev_access: None,
             #[cfg(not(target_arch = "wasm32"))]
             device_scan_state: DeviceScanState::Idle,
+            #[cfg(not(target_arch = "wasm32"))]
+            device_result_context: None,
         }
     }
 

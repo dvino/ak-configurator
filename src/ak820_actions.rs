@@ -18,7 +18,7 @@ impl Control {
     }
 }
 
-pub(crate) const CONTROLS: &[Control] = &[
+const CONTROLS: &[Control] = &[
     Control {
         code: 0x5221, name: "MO(1)",
         en: ("Fn", "Fn · Hold to activate layer 1 (MO(1))"),
@@ -101,9 +101,57 @@ pub(crate) const CONTROLS: &[Control] = &[
     },
 ];
 
+const EXPANDED: &[Control] = &[
+    Control {
+        code: 0x7c10, name: "AS_DOWN",
+        en: ("AutoShift\n−", "Decrease the Auto Shift timeout"),
+        ru: ("AutoShift\n−", "Уменьшить задержку Auto Shift"),
+    },
+    Control {
+        code: 0x7c11, name: "AS_UP",
+        en: ("AutoShift\n+", "Increase the Auto Shift timeout"),
+        ru: ("AutoShift\n+", "Увеличить задержку Auto Shift"),
+    },
+    Control {
+        code: 0x7c12, name: "AS_RPT",
+        en: ("AutoShift\nPrint", "Type the current Auto Shift timeout in the active window"),
+        ru: ("AutoShift\nПечать", "Напечатать текущую задержку Auto Shift в активном окне"),
+    },
+    Control {
+        code: 0x7c70, name: "DT_PRNT",
+        en: ("Tap term\nPrint", "Type the current tapping term in the active window"),
+        ru: ("Порог\nПечать", "Напечатать текущий порог удержания в активном окне"),
+    },
+    Control {
+        code: 0x7c71, name: "DT_UP",
+        en: ("Tap term\n+", "Increase the tapping term"),
+        ru: ("Порог\n+", "Увеличить порог удержания"),
+    },
+    Control {
+        code: 0x7c72, name: "DT_DOWN",
+        en: ("Tap term\n−", "Decrease the tapping term"),
+        ru: ("Порог\n−", "Уменьшить порог удержания"),
+    },
+];
+
+pub(crate) fn controls() -> impl Iterator<Item = &'static Control> {
+    let extra = if crate::ak820_current::EXPANDED_ACTIONS { EXPANDED } else { &[] };
+    CONTROLS.iter().chain(extra)
+}
+
 pub(crate) fn control(value: u16) -> Option<&'static Control> {
-    if value < 0x7c13 && value != 0x5221 {
+    if value < 0x7c10 && value != 0x5221 {
         return None;
     }
-    CONTROLS.iter().find(|c| c.code == value)
+    controls().find(|c| c.code == value)
+}
+
+#[cfg(test)]
+#[test]
+fn timing_controls_are_scoped_to_the_pinned_action_set() {
+    for action in EXPANDED {
+        assert_eq!(control(action.code).is_some(), crate::ak820_current::EXPANDED_ACTIONS);
+        assert!(crate::ak820_next::generated_output(action.code));
+        assert_ne!(action.words(Language::English).1, action.words(Language::Russian).1);
+    }
 }

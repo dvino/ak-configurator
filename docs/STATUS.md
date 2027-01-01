@@ -16,3 +16,35 @@ The ten beta.5 images and single beta.6 image are recognized for firmware update
 Check the [desktop guide](DESKTOP.md), [lighting guide](RGB-PLAN.md), and [MCP guide](MCP.md) for details. Build and automated verification instructions are in [BUILD.md](../BUILD.md).
 
 [Historical beta release reports](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.3/docs/STATUS.md) are retained for developers.
+
+## Preparing 0.2.0-beta.1
+
+This beta is planned alongside firmware 0.7.0-beta.1. **Upgrading from 0.6.0 (including the identical beta.7 image) will reset keyboard settings.** There is no automatic transfer. The schema remains `0x082004`, but the accepted actions have changed.
+
+The candidate model was checked separately from the editor. Run `python3 -B scripts/test_ak820_next_contract.py` from the repository root with the firmware sources and build audit in the adjacent `../ak820` checkout. To check a specific build, add `--candidate main.json` with its derived definition. Add `--output domains.json` to save counts and SHA-256 digests for every set. Each of 13 checks covered 65,536 codes for the 17-module candidate. Combo and Tap Dance outputs accept 7,248 values, each Alt Repeat field accepts 14,400 and Key Override replacements accept 5,431. Each of the four Combo inputs accepts 211 values. New inputs include unmodified system, media and mouse keys. Knob turns cannot trigger a Combo. Counts include empty values. Run `python3 -B scripts/test_prepare_ak820_beta0701.py` to check the importer with test data. Import requires both an explicit false settings compatibility flag and a migration policy restricted to the same image. The importer repacks the bundled IHX and map in memory with the trusted local packer and a private reference. An offline test reproduced the beta.7 CODE digest and rejected a different digest even when all supplied pins agreed on it. The final image, six desktop packages and physical keyboard behavior remain unverified.
+
+## Editor and MCP on desktop-dev
+
+On 1 January 2027, an isolated Linux x86_64 session under Xvfb ran the editor and a separate MCP process together with protocols 2025-11-25 and 2026-07-28. While the editor held its lock, the server read preferences, searched keycodes and returned saved annotations only with `--mcp-expose-bindings`. Annotation writes were blocked. Search results matched the previous implementation in 572 cases.
+
+On Linux x86_64, two processes exchanged MCP requests over a local socket. With the beta.7 model, read-only access rejected a write. After a desktop edit the server rejected a stale write, read the new binding and saved the next edit. The editor received the verified result. Physical hardware, Windows and macOS remain untested in this scenario. See the [MCP guide](MCP.md).
+
+With desktop playback active in the model, MCP changed a key binding. A frame from a stale draft returned `INVALID_LIGHTING` and a frame from the current revision returned `DEVICE_BUSY`. A separate test checked that revalidating settings between frames preserved Direct ownership. After reconnecting, MCP played the retained draft. Between frames the editor regained the keyboard and displayed Direct mode. After a settings read, MCP restored the original effect and the editor displayed it.
+
+A separate run started the built `--mcp-stdio` executable before the model editor. After a local connection drop, a fresh session preserved the project draft. The old ID was rejected and no write was replayed. The transport module alone passed cross-target compilation checks for Windows x86_64 and ARM64 and macOS x86_64 and ARM64. Those checks did not build or run the full app on those platforms.
+
+The idle standalone session yielded to the editor in a model. A busy session and a mismatched keyboard rejected the request. A separate child process test verified that handoff waits for helper exit. Xvfb rendered the English and Russian About keyboard pages. These checks do not establish physical USB handoff.
+
+## Editor startup on desktop-dev
+
+On Linux x86_64 with Xvfb and software rendering, 20 paired starts per shader cache condition measured the time until a sampled line of the editor display stabilized. The median fell from 265 to 254 ms with an empty cache and from 166 to 155 ms with a warm cache. Peak resident memory rose by about 0.6%. Measurements preceded integration with version 0.1.0. Windows and macOS results remain unverified.
+
+## Key labels on desktop-dev
+
+In a Linux x86_64 egui 0.37 test with 82 labels, median time for the UI pass fell from 48.84 to 31.08 µs. The paired median reduction was 36% (95% bootstrap interval 34.47–38.72%, 30 pairs). The renderer reuses the measured text layout when it fits and borrows label segments. Shapes matched in 36 combinations of size, scale, rotation and theme. The measurement excludes tessellation, display and keyboard communication.
+
+In the isolated Linux demo, sharing a clip rectangle across each row reduced main thread CPU time by a paired median of 6.3% during pointer movement (12 pairs, 95% bootstrap interval 1.8–9.3%). Long or rotated labels retain their own clipping. Six Xvfb screenshots matched at 100%, 125% and 150% in English and Russian. These software-rendered measurements do not establish an improvement on Windows.
+
+## Help search
+
+The editor and MCP share search over the same help topics. An empty query returns all topics without processing their text. The first nonempty query prepares lowercase text for the selected language. In a Linux x86_64 test with 38 topics and 30 pairs, median time for a repeated two-word search fell from 398 to 3.3 µs in Russian and from 73 to 1.6 µs in English. These timings exclude display and MCP message processing.

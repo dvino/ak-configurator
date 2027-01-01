@@ -112,6 +112,10 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn hid_write_task_owner_active(&self) -> bool {
+        #[cfg(feature = "mcp")]
+        if self.mcp_pending.is_some() {
+            return true;
+        }
         self.ak820_rgb_scene_owns_hid()
             || self.ak820_os_indicator_owns_hid()
             || self.ak820_install_runtime.owns_hid()
@@ -136,6 +140,10 @@ impl EntropyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn hid_user_action_busy(&self) -> bool {
+        #[cfg(feature = "mcp")]
+        if self.mcp_pending.is_some() {
+            return true;
+        }
         self.ak820_install_runtime.owns_hid()
             || self.layer_write_task.is_some()
             || self.combo_write_task.is_some()

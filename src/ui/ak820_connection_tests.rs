@@ -96,10 +96,19 @@ fn scripted_with(
     let modes: Vec<u8> = image.rgb_modes().to_vec();
     let counts = image.dynamic_counts();
     let mut nvm_passes = 0usize;
+    let mut direct = crate::ak820_rgb::direct::tests::Fake::default();
+    let mut mode = [2, 0, 42, 80, 200, 100];
     log.respond_by(move |p| {
         let mut r = [0u8; 32];
         match (p[0], p[1]) {
             (1, _) => r[..3].copy_from_slice(&[1, 0, 9]),
+            (4 | 5, 0) if alter == Some("shared") && p[2..4] == [0, 0] => {
+                if p[0] == 5 {
+                    nvm[0x40..0x42].copy_from_slice(&p[4..6]);
+                }
+                r[..4].copy_from_slice(&p[..4]);
+                r[4..6].copy_from_slice(&nvm[0x40..0x42]);
+            }
             (0xFE, 0) => {
                 r[..4].copy_from_slice(&6u32.to_le_bytes());
                 r[4..12].copy_from_slice(&crate::ak820::VIAL_UID.to_le_bytes());
@@ -193,7 +202,17 @@ fn scripted_with(
                 }
             }
             (8, 0x40) => r[..5].copy_from_slice(&[8, 0x40, 1, 0, 160]),
-            (8, 0x41) => r[..8].copy_from_slice(&[8, 0x41, 2, 0, 42, 80, 200, 100]),
+            (8, 0x41) => {
+                r[..2].copy_from_slice(&[8, 0x41]);
+                r[2..8].copy_from_slice(&mode);
+            }
+            (7, 0x41) if alter == Some("shared") => {
+                mode.copy_from_slice(&p[2..8]);
+                r = *p;
+            }
+            (7, _) | (8, 0x45..=0x47) if alter == Some("shared") => {
+                return Some(direct.send(p).map_err(|e| e.to_string()));
+            }
             (8, 0x42) => {
                 r.fill(0xFF);
                 r[..2].copy_from_slice(&[8, 0x42]);
@@ -222,7 +241,7 @@ fn scripted_with(
             (0xFD, 1) => r[..4].copy_from_slice(&[0xFD, 1, 1, 0xA8]),
             (0xFE, 5) => {
                 r.fill(0xFF);
-                r[..6].copy_from_slice(&[0, 0, 0, 0, 0, 5]);
+                r[..6].copy_from_slice(&[u8::from(alter == Some("shared")), 0, 0, 0, 0, 5]);
             }
             _ => return Some(Err(format!("unexpected beta7 request: {p:02x?}"))),
         }

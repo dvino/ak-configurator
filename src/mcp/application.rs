@@ -279,6 +279,12 @@ impl Engine {
                         )
                     }
                 })?;
+                #[cfg(windows)]
+                let download = {
+                    let mut download = download;
+                    download.keep_installer();
+                    download
+                };
                 Ok(download_receipt(&download, &release_url))
             }
         }
@@ -456,11 +462,18 @@ impl Drop for TesterWindow {
 }
 
 fn download_receipt(download: &verified::VerifiedDownload, release_url: &str) -> Value {
+    #[cfg(windows)]
+    let hint = format!(r"%TEMP%\{}\{}",
+        download.path.parent().and_then(std::path::Path::file_name)
+            .and_then(|name| name.to_str()).filter(|name| name.starts_with("AK-Configurator-")).unwrap_or("AK-Configurator-*"),
+        download.path.file_name().unwrap_or_default().to_string_lossy());
+    #[cfg(not(windows))]
+    let hint = "Find the archive in the platform application cache under ak-configurator/app-updates";
     json!({
         "downloaded": true,
         "integrity": "sha256_matches_release_metadata",
         "release_url": release_url,
-        "cache_hint": "Find the archive in the platform application cache under ak-configurator/app-updates",
+        "cache_hint": hint,
         "install_hint": download.installer_instructions(crate::i18n::Language::English),
     })
 }
@@ -494,9 +507,7 @@ mod tests {
 
     #[test]
     fn download_receipt_shares_the_guide_without_exposing_the_cache_path() {
-        let file = verified::VerifiedDownload {
-            path: "private-profile-folder/inert-archive".into(),
-        };
+        let file = verified::VerifiedDownload::new("private-profile-folder/inert-archive".into());
         let page = "https://github.com/dvino/ak-configurator/releases/tag/v99.0.0";
         let result = download_receipt(&file, page);
         assert_eq!(result["release_url"], page);

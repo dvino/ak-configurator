@@ -7,6 +7,7 @@ mod ak820_actions;
 mod ak820_backup_capture;
 mod ak820_backup_files;
 mod ak820_current;
+mod ak820_next;
 mod ak820_storage;
 #[cfg(feature = "mcp")]
 mod ak820_edit;

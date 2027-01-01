@@ -21,6 +21,8 @@ pub(super) const STABLE_CATALOG: &str =
     "0f4fc4bb84f9e4964063a8280d398ac70d14cd6a312f149e8e26b05270f11db8";
 const STABLE_CATALOG_BYTES: &[u8] =
     include_bytes!("../../assets/ak820/stable-release-catalog.json");
+const STABLE_CODE: &str = "4e023a36d3497eef22a4be20c8324516212b5cd4ca625c29adad6341fe9e31dc";
+const STABLE_IHX: &str = "f3e8c497a798fae2c953a73a880b589edf70401cd07cb5a23fcffa872cd32786";
 const BETA6_CODE: &str = "2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00";
 const BETA6_IHX: &str = "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a";
 const BETA6_CATALOG: &str = "0e37842b92d6b09868824395505d824d652899e622e0acda6d604ae2477e9eef";
@@ -165,13 +167,34 @@ impl Source {
         }
     }
 
+    // Only the two older releases have the shorter CODE region. Stable
+    // 0.6.0 still needs the v4 boundary when it becomes update-only.
     pub(crate) fn is_previous(code: &str) -> bool {
         code == BETA6_CODE || PREVIOUS_IMAGES.iter().any(|(packed, _)| *packed == code)
+    }
+
+    pub(super) fn stable_update_source() -> Self {
+        static ID: OnceLock<String> = OnceLock::new();
+        Self {
+            tag: STABLE_TAG.into(),
+            code: STABLE_CODE.into(),
+            ihx: STABLE_IHX.into(),
+            catalog: STABLE_CATALOG.into(),
+            build: ID.get_or_init(|| {
+                assert_eq!(sha256(STABLE_CATALOG_BYTES), STABLE_CATALOG);
+                build_id(STABLE_CATALOG_BYTES).expect("pinned stable catalog")
+            }).clone(),
+            settings_compatible: false,
+            defaults: None,
+        }
     }
 
     pub(crate) fn pinned(code: &str) -> Option<Self> {
         if Some(code) == current::PACKED_CODE_SHA256 {
             return Some(Self::current());
+        }
+        if code == STABLE_CODE {
+            return Some(Self::stable_update_source());
         }
         if code == BETA6_CODE {
             return Some(Self {
@@ -205,10 +228,7 @@ impl Source {
             catalog: BASE_CATALOG.into(),
             build: ID
                 .get_or_init(|| {
-                    build_id(include_bytes!(
-                        "../../assets/ak820/beta7-release-catalog.json"
-                    ))
-                    .expect("pinned release catalog")
+                    build_id(current::CATALOG).expect("pinned release catalog")
                 })
                 .clone(),
             settings_compatible: true,
@@ -254,18 +274,10 @@ pub(super) fn base_pin() -> &'static str {
     static PIN: OnceLock<String> = OnceLock::new();
     PIN.get_or_init(|| {
         release_pin(
-            File::measured(include_bytes!(
-                "../../assets/ak820/beta7-release-catalog.json"
-            )),
-            File::measured(include_bytes!(
-                "../../assets/ak820/beta7-firmware-matrix.json"
-            )),
-            File::measured(include_bytes!(
-                "../../assets/ak820/beta7-capability-catalog.json"
-            )),
-            File::measured(include_bytes!(
-                "../../assets/ak820/beta7-firmware-bundle.zip"
-            )),
+            File::measured(current::CATALOG),
+            File::measured(current::MATRIX),
+            File::measured(current::CAPABILITIES),
+            File::measured(current::BUNDLE),
         )
     })
 }
@@ -438,10 +450,7 @@ pub(super) fn required<'a>(
 fn reference_capabilities() -> &'static Value {
     static REFERENCE: OnceLock<Value> = OnceLock::new();
     REFERENCE.get_or_init(|| {
-        let catalog = parse_json(include_bytes!(
-            "../../assets/ak820/beta7-capability-catalog.json"
-        ))
-        .expect("pinned capability catalog");
+        let catalog = parse_json(current::CAPABILITIES).expect("pinned capability catalog");
         main_row(&catalog, "images")
             .expect("main capability row")
             .clone()
@@ -558,7 +567,7 @@ fn declared_defaults(modules: &mut Value, leader_ms: u16) -> Result<SettingsReco
 fn same_settings_contract(row: &Value, cap: &Value, modules: &Value) -> bool {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     let known = CONTRACT.get_or_init(|| {
-        parse_json(include_bytes!("../../assets/ak820/beta7-main.json"))
+        parse_json(current::DEFINITION)
             .expect("pinned editor contract")
     });
     let mut settings = row["settings_identity"].clone();
@@ -720,7 +729,8 @@ impl Published {
             return Err(Issue::Invalid);
         }
         if tag == STABLE_TAG
-            && (!image.same_build(&Source::current()) || !image.settings_compatible)
+            && (!image.same_build(&Source::stable_update_source())
+                || (current::PACKED_CODE_SHA256 == Some(STABLE_CODE) && !image.settings_compatible))
         {
             return Err(Issue::Invalid);
         }
@@ -754,9 +764,9 @@ impl Published {
     pub(super) fn bundled() -> Result<Self, Issue> {
         Self::verified(
             BASE_TAG,
-            include_bytes!("../../assets/ak820/beta7-release-catalog.json"),
-            include_bytes!("../../assets/ak820/beta7-firmware-matrix.json"),
-            include_bytes!("../../assets/ak820/beta7-capability-catalog.json"),
+            current::CATALOG,
+            current::MATRIX,
+            current::CAPABILITIES,
         )
     }
 

@@ -858,13 +858,15 @@ impl EntropyApp {
         // writable connection. Only the normal GUI connect owns its endpoint.
         let may_reopen = supplied_hid.is_none() && !self.headless && !dev.is_ak820();
 
+        let wake = self.device_result_context.clone();
         std::thread::spawn(move || {
             let mut open_failure = None;
+            let pending = ConnectProgress::default();
             let progress = |message: &str| -> Result<(), String> {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("Connect cancelled".to_owned());
                 }
-                let _ = tx.send(ConnectTaskMessage::Progress(message.to_owned()));
+                pending.report(&tx, message);
                 Ok(())
             };
             let editor = |result: ConnectResult| {
@@ -896,7 +898,20 @@ impl EntropyApp {
                     #[cfg(not(test))]
                     let opened = match supplied_hid.take() {
                         Some(hid) => Ok(hid),
-                        None => HidDevice::open_fresh_for(&dev),
+                        None => {
+                            let opened = HidDevice::open_fresh_for(&dev);
+                            #[cfg(feature = "mcp")]
+                            if !skip_rgb && opened.as_ref().is_err_and(|e|
+                                e.downcast_ref::<crate::hid_ownership::LeaseBusy>().is_some())
+                                && crate::mcp::ipc::claim_idle(&dev) {
+                                // Only an acknowledged idle handoff, before any device I/O.
+                                HidDevice::open_fresh_for(&dev)
+                            } else {
+                                opened
+                            }
+                            #[cfg(not(feature = "mcp"))]
+                            opened
+                        },
                     };
                     #[cfg(test)]
                     let opened =
@@ -1862,7 +1877,7 @@ impl EntropyApp {
             let message = result.unwrap_or_else(|error| {
                 open_failure.unwrap_or_else(|| ConnectTaskMessage::Done(Box::new(Err(error))))
             });
-            let _ = tx.send(message);
+            super::device_scan::publish_device_result(&tx, message, wake.as_ref());
         });
     }
 

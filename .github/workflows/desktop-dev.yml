@@ -315,6 +315,20 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Compare Windows startup against 0.1.0
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/desktop-dev'
+        timeout-minutes: 10
+        run: python scripts/benchmark_windows_ci.py --binary "${{ matrix.binary }}" --output "target/startup-${{ matrix.platform }}.json"
+
+      - name: Retain Windows startup pairs
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/desktop-dev'
+        uses: actions/upload-artifact@v7
+        with:
+          name: startup-${{ matrix.platform }}
+          path: target/startup-${{ matrix.platform }}.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Write SHA-256 manifest (Linux and macOS)
         if: runner.os != 'Windows'
         shell: bash

@@ -188,10 +188,10 @@ Repeat"
             ("Clear\nEEPROM".into(), 0x7C03, "Reset saved key assignments and settings to factory defaults and restart the keyboard".into()),
         ];
         if self.ak820_profile {
-            for action in crate::ak820_actions::CONTROLS {
+            for action in crate::ak820_actions::controls() {
                 let show = match action.code {
                     0x5221 => self.layer_count > 1,
-                    0x7c13..=0x7c15 => self.supports_auto_shift,
+                    0x7c10..=0x7c15 => self.supports_auto_shift,
                     0x7c5d..=0x7c5f => self.ak820_key_overrides_supported,
                     _ => self.ak820_compact_controls(),
                 };

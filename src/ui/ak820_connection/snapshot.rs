@@ -11,9 +11,49 @@ pub(crate) struct Snapshot {
     alt_repeat: Value,
     macros: Value,
     macro_data: Option<Vec<Vec<u8>>>,
+    // Internal comparison only. Neither value is exported through section().
+    pub(crate) saved_rgb: [u8; 8],
+    pub(crate) macro_stamp: [u8; 32],
+}
+
+fn macro_stamp(slots: &[Vec<u8>]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for slot in slots {
+        hash.update((slot.len() as u64).to_le_bytes());
+        hash.update(slot);
+    }
+    hash.finalize().into()
 }
 
 impl Snapshot {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn comparison_only(mut self) -> Self {
+        self.macro_data = None;
+        self
+    }
+
+    // A verification read must not silently acknowledge another editor's
+    // changes. Advance only the scope explicitly requested by this client.
+    #[cfg(feature = "mcp")]
+    pub(crate) fn acknowledge(&mut self, current: &Self, section: &str, layer: Option<usize>) {
+        match section {
+            "layout" if layer.is_some() => {
+                let index = layer.unwrap();
+                self.layout["layers"][index] = current.layout["layers"][index].clone();
+            }
+            "macros" => self.macro_stamp = current.macro_stamp,
+            "rgb" => self.saved_rgb = current.saved_rgb,
+            _ => {
+                if let (Some(target), Some(value)) =
+                    (self.section_mut(section), current.section(section))
+                {
+                    *target = value;
+                }
+            }
+        }
+    }
+
     pub(crate) fn section(&self, name: &str) -> Option<Value> {
         Some(
             match name {
@@ -52,6 +92,7 @@ impl Snapshot {
 
     pub(crate) fn set_macros(&mut self, data: Vec<Vec<u8>>) {
         let lengths: Vec<_> = data.iter().map(Vec::len).collect();
+        self.macro_stamp = macro_stamp(&data);
         self.macros = json!({"count":lengths.len(), "lengths":lengths});
         if self.macro_data.is_some() {
             self.macro_data = Some(data);
@@ -126,6 +167,8 @@ pub(crate) fn synthetic(expose: bool) -> Result<Snapshot, String> {
             json!({"trigger":0,"replacement":0,"layers":0,"trigger_mods":0,"negative_mod_mask":0,"suppressed_mods":0,"options":0}),
         ),
         macros: json!({"count":16,"lengths":vec![0;16]}),
+        saved_rgb: [0; 8],
+        macro_stamp: macro_stamp(&vec![vec![]; 16]),
         macro_data: expose.then(|| vec![vec![]; 16]),
     })
 }
@@ -144,8 +187,26 @@ pub(crate) fn load(
     expose: bool,
     check: impl Fn() -> Result<(), String>,
 ) -> Result<(crate::hid::HidDevice, Snapshot), String> {
+    let (mut result, snapshot) = load_shared(device, hid, expose, check)?;
+    let hid = result
+        .hid_device
+        .take()
+        .ok_or("snapshot_read_failed")?
+        .into_vial()
+        .map_err(|_| "snapshot_read_failed")?;
+    Ok((hid, snapshot))
+}
+
+// A single validated read supplies both clients. Keep the HID in the
+// desktop result until the owner explicitly hands it back.
+pub(crate) fn load_shared(
+    device: &crate::device::Device,
+    hid: crate::hid::HidDevice,
+    expose: bool,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<(super::ConnectResult, Snapshot), String> {
     let cancelled = std::cell::Cell::new(false);
-    let mut result = super::load_verified_ak820(device, hid, |_| {
+    let (result, saved_rgb) = super::load_verified_with_rgb(device, hid, |_| {
         check().map_err(|_| {
             cancelled.set(true);
             "cancelled".to_owned()
@@ -213,7 +274,7 @@ pub(crate) fn load(
     let qsid_rows = settings_rows(settings)?;
     let (unlocked, unlock_keys) = result
         .vial_unlock_status
-        .take()
+        .as_ref()
         .ok_or("snapshot_read_failed")?;
     let snapshot = Snapshot {
         layout: json!({"rows": layout.rows, "columns": layout.cols, "layers": layers}),
@@ -229,15 +290,22 @@ pub(crate) fn load(
         key_overrides: json!({"entries": override_rows}),
         alt_repeat: json!({"entries": alt_rows}),
         macros: json!({"count": macro_lengths.len(), "lengths": macro_lengths}),
-        macro_data: expose.then(|| std::mem::take(&mut result.macro_texts)),
+        saved_rgb,
+        macro_stamp: macro_stamp(&result.macro_texts),
+        macro_data: expose.then(|| result.macro_texts.clone()),
     };
-    let hid = result
-        .hid_device
-        .take()
-        .ok_or("snapshot_read_failed")?
-        .into_vial()
-        .map_err(|_| "snapshot_read_failed")?;
-    Ok((hid, snapshot))
+    Ok((result, snapshot))
+}
+
+#[cfg(test)]
+pub(crate) fn shared_fixture(
+    device: &crate::device::Device,
+) -> (crate::hid::HidDevice, crate::hid::TestHidRecorder) {
+    let (hid, log) = super::protocol_tests::beta7_scripted(Some("shared"));
+    log.bind_device(device.clone());
+    hid.test_set_update_source(crate::ak820_update::Source::current());
+    let (owner, _) = load(device, hid, false, || Ok(())).unwrap();
+    (owner, log)
 }
 
 #[cfg(test)]
@@ -326,6 +394,27 @@ mod tests {
         }
         assert_eq!(session.refused_requests().len(), forbidden.len());
         assert_eq!(log.requests().len(), before);
+    }
+
+    #[test]
+    fn one_verified_read_supplies_the_editor_and_redacted_client() {
+        let (hid, log) = super::super::protocol_tests::beta7_scripted(None);
+        let (result, snapshot) = load_shared(&device(), hid, false, || Ok(())).unwrap();
+        let calls = log.requests().len();
+        assert!(result.hid_device.is_some());
+        assert_eq!(result.macro_texts.len(), 16);
+        assert!(snapshot.macro_slots().is_none());
+        assert!(result.vial_unlock_status.is_some());
+        let layout = snapshot.section("layout").unwrap();
+        for (index, layer) in result.layout.layers.iter().enumerate() {
+            for (key, binding) in layer.iter().enumerate() {
+                assert_eq!(
+                    layout["layers"][index]["keys"][key]["binding"],
+                    binding.vial_keycode()
+                );
+            }
+        }
+        assert_eq!(calls, log.requests().len());
     }
 
     #[test]

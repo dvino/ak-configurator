@@ -99,7 +99,7 @@ pub fn key_label_font_sizes(label: &str) -> (Option<f32>, f32) {
         return (Some(top_size), 10.8);
     }
 
-    let lines: Vec<&str> = label.split('\n').collect();
+    let mut lines = label.split('\n');
     let is_symbol_line = |line: &str| {
         let trimmed = line.trim();
         !trimmed.is_empty()
@@ -109,8 +109,8 @@ pub fn key_label_font_sizes(label: &str) -> (Option<f32>, f32) {
                 .all(|c| !c.is_alphanumeric() && !c.is_whitespace())
     };
 
-    match lines.as_slice() {
-        [single] => {
+    match (lines.next(), lines.next(), lines.next(), lines.next()) {
+        (Some(single), None, None, None) => {
             let trimmed = single.trim();
             let size = if trimmed == "↵" {
                 16.0
@@ -123,12 +123,12 @@ pub fn key_label_font_sizes(label: &str) -> (Option<f32>, f32) {
             };
             (None, size)
         }
-        [top, bottom] => {
+        (Some(top), Some(bottom), None, None) => {
             let top_size = if is_symbol_line(top) { 10.5 } else { 9.0 };
             let bottom_size = if is_symbol_line(bottom) { 12.0 } else { 11.0 };
             (Some(top_size), bottom_size)
         }
-        [top, _, bottom] => {
+        (Some(top), _, Some(bottom), None) => {
             let top_size = if top.chars().count() > 13 { 7.4 } else { 8.3 };
             let bottom_size = if is_symbol_line(bottom) { 11.0 } else { 10.4 };
             (Some(top_size), bottom_size)

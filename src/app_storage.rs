@@ -475,7 +475,7 @@ pub(super) fn single_instance_signal_path() -> std::path::PathBuf {
     let dir = storage_config_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(crate::APP_ID);
-    std::fs::create_dir_all(&dir).ok();
+    // Only the notifying instance needs to create this directory.
     dir.join("single_instance_signal")
 }
 
@@ -1372,10 +1372,25 @@ pub(super) fn save_encoder_visibility(visibility: &[bool], device_id: &str) {
     }
 }
 
+// MCP readers can hold the previous file while the editor publishes a complete
+// new snapshot. Never truncate a file a concurrent reader may have open.
+fn publish_annotation(path: &std::path::Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    return std::fs::write(path, data);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::io::Write;
+        let parent = path.parent().ok_or_else(|| std::io::Error::other("Missing annotation directory"))?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(data.as_ref())?;
+        replace_local_file(file, path)
+    }
+}
+
 pub(super) fn save_layer_names(names: &[String], device_name: &str) {
     if let Ok(data) = serde_json::to_string(names) {
         let path = layer_names_path(device_name);
-        if let Err(e) = std::fs::write(&path, &data) {
+        if let Err(e) = publish_annotation(&path, &data) {
             log::warn!("save_layer_names failed at {:?}: {e}", path);
         } else {
             log::info!("save_layer_names ok → {:?}", path);
@@ -1405,7 +1420,7 @@ pub(super) fn load_tap_dance_names(device_name: &str) -> Vec<String> {
 pub(super) fn save_tap_dance_names(names: &[String], device_name: &str) {
     if let Ok(data) = serde_json::to_string(names) {
         let path = tap_dance_names_path(device_name);
-        if let Err(e) = std::fs::write(&path, &data) {
+        if let Err(e) = publish_annotation(&path, &data) {
             log::warn!("save_tap_dance_names failed at {:?}: {e}", path);
         } else {
             log::info!("save_tap_dance_names ok → {:?}", path);
@@ -1429,7 +1444,7 @@ pub(super) fn load_tap_dance_descriptions(device_name: &str) -> Vec<String> {
 
 pub(super) fn save_tap_dance_descriptions(descriptions: &[String], device_name: &str) {
     if let Ok(data) = serde_json::to_string(descriptions) {
-        if let Err(error) = std::fs::write(tap_dance_descriptions_path(device_name), data) {
+        if let Err(error) = publish_annotation(&tap_dance_descriptions_path(device_name), data) {
             log::warn!("save_tap_dance_descriptions failed: {error}");
         }
     }
@@ -1457,7 +1472,7 @@ pub(super) fn load_combo_names(device_name: &str) -> Vec<String> {
 pub(super) fn save_combo_names(names: &[String], device_name: &str) {
     if let Ok(data) = serde_json::to_string(names) {
         let path = combo_names_path(device_name);
-        if let Err(e) = std::fs::write(&path, &data) {
+        if let Err(e) = publish_annotation(&path, &data) {
             log::warn!("save_combo_names failed at {:?}: {e}", path);
         } else {
             log::info!("save_combo_names ok → {:?}", path);
@@ -1624,7 +1639,7 @@ impl EntropyApp {
             let path = rule_descriptions_path(feature, device);
             let saved = serde_json::to_vec(values)
                 .map_err(std::io::Error::other)
-                .and_then(|data| std::fs::write(&path, data));
+                .and_then(|data| publish_annotation(&path, data));
             if let Err(error) = saved {
                 log::warn!("Saving rule descriptions at {path:?} failed: {error}");
                 self.status_msg = error.to_string();
@@ -1661,7 +1676,7 @@ pub(super) fn load_combo_colors(device_name: &str) -> Vec<u32> {
 pub(super) fn save_combo_colors(colors: &[u32], device_name: &str) {
     if let Ok(data) = serde_json::to_string(colors) {
         let path = combo_colors_path(device_name);
-        if let Err(e) = std::fs::write(&path, &data) {
+        if let Err(e) = publish_annotation(&path, &data) {
             log::warn!("save_combo_colors failed at {:?}: {e}", path);
         } else {
             log::info!("save_combo_colors ok → {:?}", path);
@@ -1699,7 +1714,7 @@ pub(super) fn load_key_override_names(device_name: &str) -> Vec<String> {
 pub(super) fn save_key_override_names(names: &[String], device_name: &str) {
     if let Ok(data) = serde_json::to_string(names) {
         let path = key_override_names_path(device_name);
-        if let Err(e) = std::fs::write(&path, &data) {
+        if let Err(e) = publish_annotation(&path, &data) {
             log::warn!("save_key_override_names failed at {:?}: {e}", path);
         } else {
             log::info!("save_key_override_names ok → {:?}", path);
@@ -1737,7 +1752,7 @@ pub(super) fn load_alt_repeat_names(device_name: &str) -> Vec<String> {
 pub(super) fn save_alt_repeat_names(names: &[String], device_name: &str) {
     if let Ok(data) = serde_json::to_string(names) {
         let path = alt_repeat_names_path(device_name);
-        if let Err(e) = std::fs::write(&path, &data) {
+        if let Err(e) = publish_annotation(&path, &data) {
             log::warn!("save_alt_repeat_names failed at {:?}: {e}", path);
         } else {
             log::info!("save_alt_repeat_names ok → {:?}", path);
@@ -1785,7 +1800,7 @@ fn save_macro_metadata_to_path(
     metadata: &MacroMetadata,
 ) -> Result<(), String> {
     let data = serde_json::to_string(metadata).map_err(|error| error.to_string())?;
-    std::fs::write(path, data).map_err(|error| error.to_string())
+    publish_annotation(path, data).map_err(|error| error.to_string())
 }
 
 pub(super) fn save_macro_metadata(names: &[String], descriptions: &[String], device_name: &str) {
