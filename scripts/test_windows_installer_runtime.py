@@ -192,6 +192,14 @@ def execute(setup, report, signing_thumbprint=None, signtool=None, upgrade_fixtu
     shutil.rmtree(root)
 
 
+def create_junction(link, target, env):
+    # Windows normalizes os.environ keys to uppercase. A plain child env
+    # dictionary no longer has Windows' case-insensitive lookup.
+    cmd = Path(os.environ['SYSTEMROOT']) / 'System32' / 'cmd.exe'
+    subprocess.run([str(cmd), '/d', '/c', 'mklink', '/J', str(link), str(target)],
+                   check=True, env=env, timeout=30)
+
+
 def exercise_upgrades(root, setup, build, env, group_name, group_path, binary_hash):
     platform = build['platform']
     guard(root, root / 'upgrade')
@@ -249,9 +257,7 @@ def exercise_upgrades(root, setup, build, env, group_name, group_path, binary_ha
         # Keep identical bytes behind a junction to isolate path checks from hash checks.
         moved = root / ('audio-' + directory.name)
         audio.rename(moved)
-        subprocess.run([str(Path(env['SystemRoot']) / 'System32' / 'cmd.exe'),
-                        '/d', '/c', 'mklink', '/J', str(audio), str(moved)],
-                       check=True, env=env, timeout=30)
+        create_junction(audio, moved, env)
         try:
             refused(original)
         finally:

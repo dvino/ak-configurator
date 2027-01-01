@@ -33,6 +33,16 @@ class BootstrapTests(unittest.TestCase):
 
 
 class RuntimeGuardTests(unittest.TestCase):
+    def test_junction_command_accepts_normalized_windows_environment(self):
+        system = Path('Windows Root')
+        with mock.patch.dict(os.environ, {'SYSTEMROOT': str(system)}, clear=True), \
+                mock.patch.object(runtime.subprocess, 'run') as run:
+            env = dict(os.environ)
+            runtime.create_junction(Path('link folder'), Path('target folder'), env)
+        run.assert_called_once_with(
+            [str(system / 'System32' / 'cmd.exe'), '/d', '/c', 'mklink', '/J',
+             'link folder', 'target folder'], check=True, env=env, timeout=30)
+
     def test_existing_start_menu_group_is_refused(self):
         with tempfile.TemporaryDirectory() as temp, \
              mock.patch.object(runtime.uuid, 'uuid4', return_value=runtime.uuid.UUID(int=0)):
