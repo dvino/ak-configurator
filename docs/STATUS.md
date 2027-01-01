@@ -37,9 +37,11 @@ The idle standalone session yielded to the editor in a model. A busy session and
 
 ## Editor startup on desktop-dev
 
-On Linux x86_64 with Xvfb and software rendering, 20 paired starts per shader cache condition measured the time until a sampled line of the editor display stabilized. The median fell from 265 to 254 ms with an empty cache and from 166 to 155 ms with a warm cache. Peak resident memory rose by about 0.6%. Measurements preceded integration with version 0.1.0. Windows and macOS results remain unverified.
+On Linux x86_64 with Xvfb and software rendering, 20 paired starts per shader cache condition measured the time until a sampled line of the editor display stabilized. The median fell from 265 to 254 ms with an empty cache and from 166 to 155 ms with a warm cache. Peak resident memory rose by about 0.6%. Measurements preceded integration with version 0.1.0. This Linux measurement does not cover Windows or macOS.
 
-In two later Linux runs of 20 pairs per cache condition, loading settings while drawing the splash reduced median logo time by 2.5–3.0 ms. Peak resident memory rose by about 1.1%. With an empty shader cache, the 95th percentile for the full startup increased in both runs. The stabilized editor matched pixel for pixel at 100%, 125% and 150% scaling.
+In two later Linux runs of 20 pairs per cache condition, loading settings while drawing the splash reduced the median interval between the first and last changes to the sampled line by 2.5–3.0 ms. Peak resident memory rose by about 1.1%. With an empty shader cache, the 95th percentile for the full startup increased in both runs. The stabilized editor matched pixel for pixel at 100%, 125% and 150% scaling.
+
+[Windows CI](https://github.com/dvino/ak-configurator/actions/runs/53165990263) compared 0.1.0 with `ce84ea84` before background settings loading. Each architecture ran 20 alternating pairs in isolated demo mode with fresh settings. The first pair was recorded separately. Median time from process entry to submission of the first editor frame fell from 302 to 274 ms on x86_64 and from 371 to 341 ms on ARM64. The interval between splash and editor submissions fell from 131 to 123 ms and from 181 to 170 ms respectively. CI provided Mesa alongside the executable. The active driver, cold OS caches, physical GPU and actual screen presentation were not verified.
 
 ## Key labels on desktop-dev
 
