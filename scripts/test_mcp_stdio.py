@@ -261,16 +261,17 @@ def exercise(binary, version):
             assert result["data"]["entries"][0]["keycode"] == 0xa9
         assert client.tool("ak820_keycodes", {"query": "Fn"})["data"]["entries"][0]["keycode"] == 0x5221
         assert client.tool("ak820_keycodes", {"query": "AS_OFF"})["data"]["entries"][0]["keycode"] == 0x7c14
-        assert not client.tool("ak820_keycodes", {"target": "combo_input", "query": "KC_VOLU"})["data"]["entries"]
+        assert client.tool("ak820_keycodes", {"target": "combo_input", "query": "KC_VOLU"})["data"]["entries"][0]["keycode"] == 0xa9
+        assert not client.tool("ak820_keycodes", {"target": "combo_input", "keycode": 0x01cd})["data"]["entries"]
         for code in range(0x5700, 0x5708):
             result = client.tool("ak820_keycodes", {"target": "encoder", "keycode": code})
             assert [e["keycode"] for e in result["data"]["entries"]] == [code]
             assert not client.tool("ak820_keycodes", {"target": "macro_tap", "keycode": code})["data"]["entries"]
         for target in ("combo_output", "tap_dance"):
-            for code in range(0xcd, 0xe0):
+            for code in (*range(0xcd, 0xe0), 0x01cd, 0x01df, 0x7c13, 0x7c5b, 0x7c7b):
                 result = client.tool("ak820_keycodes", {"target": target, "keycode": code})
                 assert [e["keycode"] for e in result["data"]["entries"]] == [code]
-            for code in (0x01cd, 0x01df):
+            for code in (0x10cd, 0x10df):
                 assert not client.tool("ak820_keycodes", {"target": target, "keycode": code})["data"]["entries"]
         assert not client.tool("ak820_keycodes", {"keycode": 0x7c00})["data"]["entries"]
         client.tool("ak820_keycodes", {"limit": 49}, "INVALID_ARGUMENT")

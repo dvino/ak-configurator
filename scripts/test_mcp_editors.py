@@ -97,11 +97,12 @@ def exercise_editors(client):
     assert project("read", section="macros", offset=0, limit=1)["items"][0]["actions"] == [{"kind": "tap", "value": 4}]
     project("set_qsid", "INVALID_PROJECT", revision=5, qsid=65535, value=1)
     project("set_combo", "INVALID_PROJECT", revision=5, index=0, keys=[4, 5, 6, 4], output=6, name="", description="", color=0)
-    project("set_combo", "INVALID_PROJECT", revision=5, index=0, keys=[4, 5, 0, 0], output=0x01cd, name="", description="", color=0)
-    assert project("set_combo", revision=5, index=0, keys=[4, 5, 6, 7], output=0x5221, name="test", description="", color=0)["revision"] == 6
+    project("set_combo", "INVALID_PROJECT", revision=5, index=0, keys=[4, 5, 0, 0], output=0x10cd, name="", description="", color=0)
+    project("set_combo", "INVALID_PROJECT", revision=5, index=0, keys=[4, 0x01cd, 0, 0], output=6, name="", description="", color=0)
+    assert project("set_combo", revision=5, index=0, keys=[4, 0xa9, 0xcd, 0xdf], output=0x01cd, name="test", description="", color=0)["revision"] == 6
     assert project("set_qsid", revision=6, qsid=2, value=42)["revision"] == 7
-    project("set_tap_dance", "INVALID_PROJECT", revision=7, index=0, outputs=[0x1df, 0, 0, 0], term=200, name="test", description="")
-    assert project("set_tap_dance", revision=7, index=0, outputs=[4, 0xcd, 0xdf, 0], term=200, name="test", description="")["revision"] == 8
+    project("set_tap_dance", "INVALID_PROJECT", revision=7, index=0, outputs=[0x10df, 0, 0, 0], term=200, name="test", description="")
+    assert project("set_tap_dance", revision=7, index=0, outputs=[0x5221, 0xcd, 0xdf, 0x01df], term=200, name="test", description="")["revision"] == 8
     entry = {"trigger": 4, "replacement": 5, "layers": 1, "mods": 0, "negative": 0, "suppressed": 0, "options": 1}
     assert project("set_key_override", revision=8, index=0, entry=entry, name="test", description="")["revision"] == 9
     data = bytearray()
