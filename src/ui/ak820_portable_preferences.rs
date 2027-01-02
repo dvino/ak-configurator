@@ -53,10 +53,14 @@ pub(super) enum Error {
     Backup,
     Save,
     Unverified,
+    DemoUnsaved,
 }
 
 impl Error {
     pub(super) fn message(self, lang: crate::i18n::Language) -> &'static str {
+        if self == Self::DemoUnsaved {
+            return if lang == crate::i18n::Language::Russian { "Подсветка в файле отличается от текущей. Сначала экспортируйте изменённые настройки подсветки, затем повторите импорт." } else { "The file's lighting differs from the current settings. Export the changed lighting settings, then import again." };
+        }
         crate::i18n::tr_catalog(
             lang,
             match self {
@@ -67,6 +71,7 @@ impl Error {
                 Self::Backup => "entsettings.backup_error",
                 Self::Save => "entsettings.save_error",
                 Self::Unverified => "entsettings.save_unverified",
+                Self::DemoUnsaved => unreachable!(),
             },
         )
     }
@@ -109,7 +114,9 @@ impl Portable {
             return Err(Error::Invalid);
         }
         if let Some(rules) = &self.ak820_lighting {
-            rules.compile().map_err(|_| Error::Invalid)?;
+            rules
+                .validate_shared(self.ak820_library.as_deref())
+                .map_err(|_| Error::Invalid)?;
             if rules.desktop.is_some() && rules.desktop_scene().is_none() {
                 return Err(Error::Invalid);
             }
@@ -221,7 +228,11 @@ impl super::EntropyApp {
         ctx: &egui::Context,
         path: &Path,
     ) -> Result<PathBuf, Error> {
-        self.import_preferences_with(ctx, path, app_storage::save_settings_with_commit)
+        if !self.flush_demo_scene(ctx) { return Err(Error::Busy); }
+        let dirty = self.ak820_demo_lighting_is_dirty();
+        let result = self.import_preferences_with(ctx, path, app_storage::save_settings_with_commit);
+        if result.is_ok() && !dirty { self.acknowledge_demo_lighting(); }
+        result
     }
 
     fn import_preferences_with(
@@ -239,11 +250,26 @@ impl super::EntropyApp {
         }
         let mut incoming = Portable::read(path)?;
         if incoming.ak820_library.is_none() {
-            incoming.ak820_library = Some(self.app_settings.ak820_library.clone().unwrap_or_default());
+            incoming.ak820_library =
+                Some(self.app_settings.ak820_library.clone().unwrap_or_default());
+        }
+        // A matching import must leave the live editor and its undo history
+        // intact. Compare the complete fields, including their versions.
+        let preserve_lighting = self.ak820_demo_lighting_is_dirty();
+        if preserve_lighting && (incoming.ak820_lighting != self.app_settings.ak820_lighting
+            || incoming.ak820_library != Some(self.app_settings.ak820_library.clone().unwrap_or_default())
+            || incoming.ak820_music != self.app_settings.ak820_music)
+        {
+            return Err(Error::DemoUnsaved);
         }
         let current = serde_json::to_value(&self.app_settings).map_err(|_| Error::Backup)?;
-        let settings: AppSettings =
+        let mut settings: AppSettings =
             serde_json::from_value(incoming.merge(current)?).map_err(|_| Error::Invalid)?;
+        if preserve_lighting {
+            // An absent local library and the exported empty library are
+            // equivalent, but changing representation would alter the digest.
+            settings.ak820_library = self.app_settings.ak820_library.clone();
+        }
         let backup = Portable::from_settings(&self.app_settings)?.backup()?;
         let mut committed = None;
         let result = save(&settings, &mut |published| {
@@ -263,8 +289,10 @@ impl super::EntropyApp {
         if !self.app_settings.minimize_to_tray_on_close {
             self.tray_icon = None;
         }
-        self.reload_ak820_scene_preferences(ctx);
-        self.reload_ak820_music_preferences(ctx);
+        if !preserve_lighting {
+            self.reload_ak820_scene_preferences(ctx);
+            self.reload_ak820_music_preferences(ctx);
+        }
         ctx.request_repaint();
         result.map_err(|_| Error::Unverified)?;
         let saved = app_storage::read_settings_for_save(&app_storage::app_settings_path())
@@ -323,10 +351,44 @@ mod tests {
     }
 
     #[test]
+    fn shared_scene_import_requires_matching_library_and_preset() {
+        let mut settings = portable_example();
+        let saved = settings
+            .ak820_library
+            .as_ref()
+            .unwrap()
+            .find_scene("Dusk")
+            .unwrap()
+            .clone();
+        settings
+            .ak820_lighting
+            .as_mut()
+            .unwrap()
+            .bind_shared(
+                crate::ak820_rgb_apps::Target::named("game").unwrap(),
+                &saved,
+            )
+            .unwrap();
+        let bytes = Portable::from_settings(&settings)
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert!(Portable::decode(&bytes).is_ok());
+        let mut doc: Value = serde_json::from_slice(&bytes).unwrap();
+        doc["settings"]["ak820_library"]["scenes"][0]["name"] = json!("Other");
+        assert!(Portable::decode(&serde_json::to_vec(&doc).unwrap()).is_err());
+        doc["settings"]["ak820_library"]["scenes"][0]["name"] = json!("Dusk");
+        doc["settings"]["ak820_library"]["scenes"][0]["preset"] =
+            json!(Look::Game.scene().encode_preset().unwrap());
+        assert!(Portable::decode(&serde_json::to_vec(&doc).unwrap()).is_err());
+    }
+
+    #[test]
     fn only_editor_preferences_and_lighting_can_cross_the_file_boundary() {
         let mut settings = portable_example();
         settings.diagnostics_enabled = true;
         settings.ak820_os_indicator.enabled = true;
+        settings.ak820_os_indicator.sync_caps_word = true;
         settings.launch_at_startup = true;
         settings.text_expander_enabled = true;
         settings.ak820_backup_folder = Some("private-folder".into());
@@ -363,6 +425,7 @@ mod tests {
             assert_eq!(saved["future"], current["future"]);
             let local: AppSettings = serde_json::from_value(saved).unwrap();
             assert!(!local.ak820_os_indicator.enabled);
+            assert!(!local.ak820_os_indicator.sync_caps_word);
             assert!(
                 !local.launch_at_startup
                     && !local.diagnostics_enabled
@@ -422,15 +485,103 @@ mod tests {
     fn missing_library_preserves_local_groups_and_backup_can_restore_an_empty_library() {
         let settings = portable_example();
         let mut legacy = document();
-        legacy["settings"].as_object_mut().unwrap().remove("ak820_library");
+        legacy["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ak820_library");
         let incoming = Portable::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap();
         let current = serde_json::to_value(&settings).unwrap();
         let merged = incoming.merge(current.clone()).unwrap();
         assert_eq!(current["ak820_library"], merged["ak820_library"]);
-        let empty = Portable::from_settings(&AppSettings::default()).unwrap().encode().unwrap();
+        let empty = Portable::from_settings(&AppSettings::default())
+            .unwrap()
+            .encode()
+            .unwrap();
         let restored = Portable::decode(&empty).unwrap().merge(merged).unwrap();
         assert_eq!(restored["ak820_library"]["groups"], json!([]));
         assert_eq!(restored["ak820_library"]["scenes"], json!([]));
+    }
+
+    #[test]
+    fn native_demo_picker_delivers_preferences_via_the_regular_frame_loop() {
+        for case in ["matching", "different", "cancelled", "invalid"] {
+            let root = app_storage::ScopedTempConfig::new();
+            let ctx = egui::Context::default();
+            let mut app = crate::app::EntropyApp::new_ak820_demo_for_context(&ctx);
+            app.app_settings.language = Language::English;
+            app.app_settings.ak820_music = Some(Default::default());
+            let path = root.path().join("incoming.entsettings");
+            let mut incoming = Portable::from_settings(&app.app_settings).unwrap();
+            incoming.language = Language::Russian;
+            if case == "different" {
+                incoming.ak820_music = None;
+            }
+            if case == "invalid" {
+                std::fs::write(&path, b"not-json").unwrap();
+            } else {
+                incoming.save(&path).unwrap();
+            }
+            crate::app::file_dialog::set_test_dialog_result((case != "cancelled").then_some(path));
+            app.import_entsettings_dialog();
+            app.poll_file_dialog(&ctx);
+            assert_eq!(app.import_pending(), case != "cancelled");
+            for time in [1.0, 1.1, 1.2] {
+                let input = egui::RawInput { time: Some(time), ..Default::default() };
+                let _ = crate::app::discard_texture_deltas(ctx.run_ui(input, |ui| {
+                    eframe::App::logic(&mut app, ui.ctx(), &mut eframe::Frame::_new_kittest());
+                }));
+            }
+            assert!(!app.import_pending(), "{case}");
+            assert_eq!(app.import_report_open, case != "cancelled");
+            assert_eq!(app.app_settings.language == Language::Russian, case == "matching");
+            assert!(app.ak820_demo_lighting_is_dirty());
+            assert!(app.app_settings.ak820_music.is_some());
+            assert!(app.hid_device.is_none());
+        }
+    }
+
+    #[test]
+    fn dirty_demo_matching_import_stays_dirty_and_divergent_import_is_refused() {
+        let root = app_storage::ScopedTempConfig::new();
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EntropyApp::new_ak820_demo_for_context(&ctx);
+        app.app_settings.ak820_music = Some(Default::default());
+        assert!(app.ak820_demo_lighting_is_dirty());
+        let library_before = app.app_settings.ak820_library.clone();
+        let path = root.path().join("matching.entsettings");
+        let mut incoming = Portable::from_settings(&app.app_settings).unwrap();
+        incoming.language = Language::Russian;
+        incoming.save(&path).unwrap();
+        app.import_entsettings_from_path(&ctx, &path).unwrap();
+        assert_eq!(app.app_settings.language, Language::Russian);
+        assert!(app.ak820_demo_lighting_is_dirty());
+        assert_eq!(app.app_settings.ak820_library, library_before);
+
+        let different = root.path().join("different.entsettings");
+        let mut incoming = Portable::from_settings(&app.app_settings).unwrap();
+        incoming.ak820_music = None;
+        incoming.save(&different).unwrap();
+        let before = std::fs::read(app_storage::app_settings_path()).unwrap();
+        assert_eq!(app.import_ak820_preferences(&ctx, &different), Err(Error::DemoUnsaved));
+        assert_eq!(std::fs::read(app_storage::app_settings_path()).unwrap(), before);
+        assert!(app.ak820_demo_lighting_is_dirty());
+    }
+
+    #[test]
+    fn dirty_demo_matching_import_failure_never_acknowledges_lighting() {
+        let root = app_storage::ScopedTempConfig::new();
+        let ctx = egui::Context::default();
+        let mut app = crate::app::EntropyApp::new_ak820_demo_for_context(&ctx);
+        app.app_settings.ak820_music = Some(Default::default());
+        let path = root.path().join("matching.entsettings");
+        Portable::from_settings(&app.app_settings).unwrap().save(&path).unwrap();
+        assert_eq!(app.import_preferences_with(&ctx, &path, |_, _| anyhow::bail!("before publish")), Err(Error::Save));
+        assert!(app.ak820_demo_lighting_is_dirty());
+        assert_eq!(app.import_preferences_with(&ctx, &path, |settings, published| {
+            app_storage::save_settings_with_commit(settings, published)?;
+            anyhow::bail!("after publish")
+        }), Err(Error::Unverified));
+        assert!(app.ak820_demo_lighting_is_dirty());
     }
 
     #[test]

@@ -16,6 +16,8 @@ struct Rows<'a> {
     height: f32,
     metrics: ResponsiveMetrics,
     editable: bool,
+    query: String,
+    matches: usize,
     edits: Edits,
 }
 
@@ -35,8 +37,100 @@ fn topic(id: u16, bit: u16) -> &'static str {
     }
 }
 
+fn search_matches(query: &str, label: &str, tip: &str) -> bool {
+    let haystack = format!("{} {}", label.to_lowercase(), tip.to_lowercase());
+    query.split_whitespace().all(|word| haystack.contains(word))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExampleKey {
+    Letter,
+    Number,
+    Symbol,
+}
+
+impl ExampleKey {
+    fn exclusion(self) -> u16 {
+        match self {
+            Self::Letter => 16,
+            Self::Number => 8,
+            Self::Symbol => 4,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Letter => "A",
+            Self::Number => "1",
+            Self::Symbol => "−",
+        }
+    }
+
+    fn shifted(self, flags: u16, timeout: u16, duration: u16) -> bool {
+        flags & 1 != 0 && flags & self.exclusion() == 0 && duration >= timeout
+    }
+}
+
+// This is a local timing illustration. It never submits a key or edits a row.
+fn auto_shift_guide(ui: &mut egui::Ui, language: Language, flags: u16, timeout: u16) {
+    let t = |en, ru| text(language, en, ru);
+    egui::CollapsingHeader::new(t("How to set up Auto Shift", "Как настроить Auto Shift"))
+        .id_salt("ak820_auto_shift_guide")
+        .show(ui, |ui| {
+            ui.label(t(
+                "1. Enable Shift on hold. Increase the hold time if Shift triggers too often.",
+                "1. Включите Shift при удержании. Если Shift срабатывает слишком часто, увеличьте время удержания.",
+            ));
+            ui.label(t(
+                "2. Choose the key groups. Leave modifiers off for immediate shortcuts.",
+                "2. Выберите группы клавиш. Оставьте модификаторы выключенными, чтобы сочетания работали сразу.",
+            ));
+            ui.label(t(
+                "3. Choose whether a long press should repeat the key.",
+                "3. Выберите, нужен ли автоповтор при долгом нажатии.",
+            ));
+            ui.add_space(4.0);
+            let id = ui.make_persistent_id("auto_shift_example");
+            let (mut key, mut duration) = ui
+                .data(|d| d.get_temp::<(ExampleKey, u16)>(id))
+                .unwrap_or((ExampleKey::Letter, 100));
+            let ms = t("ms", "мс");
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(t("Try it", "Пример"));
+                for example in [ExampleKey::Letter, ExampleKey::Number, ExampleKey::Symbol] {
+                    ui.selectable_value(&mut key, example, example.label());
+                }
+                ui.label(format!("{} {timeout} {ms}", t("Threshold", "Порог")));
+            });
+            ui.add(
+                egui::Slider::new(&mut duration, 0..=timeout.saturating_add(100).max(1000))
+                    .text(t("Hold", "Нажатие"))
+                    .suffix(format!(" {ms}")),
+            );
+            ui.data_mut(|d| d.insert_temp(id, (key, duration)));
+            let shift = if key.shifted(flags, timeout, duration) { "Shift + " } else { "" };
+            ui.strong(format!("{}   {shift}{}", t("Output", "Результат"), key.label()));
+            if flags & 1 == 0 {
+                ui.label(t("Shift on hold is off.", "Shift при удержании выключен."));
+            } else if flags & key.exclusion() != 0 {
+                ui.label(t("This key group is excluded.", "Эта группа клавиш выключена."));
+            } else if timeout == 0 {
+                ui.label(t("At zero, Shift applies on the next check.", "При нуле Shift срабатывает при следующей проверке."));
+            }
+            ui.small(t(
+                "Local example only. No typing or changes. Repeat and modifiers are omitted. The computer layout determines the character.",
+                "Пример без ввода текста и изменения настроек. Повтор и модификаторы не учитываются. Символ зависит от раскладки компьютера.",
+            ));
+            ui.separator();
+        });
+}
+
 impl Rows<'_> {
     fn number(&mut self, ui: &mut egui::Ui, id: u16, label: &str, tip: &str) {
+        if !search_matches(&self.query, label, tip) {
+            return;
+        }
+        self.matches += 1;
         let Some((lo, hi)) = KeyboardSettings::bounds(id) else {
             return;
         };
@@ -86,6 +180,10 @@ impl Rows<'_> {
     }
 
     fn flag(&mut self, ui: &mut egui::Ui, id: u16, bit: u16, label: &str, tip: &str) {
+        if !search_matches(&self.query, label, tip) {
+            return;
+        }
+        self.matches += 1;
         let Ok(value) = self.draft.get(id) else {
             return;
         };
@@ -134,7 +232,16 @@ impl Rows<'_> {
         let labels: Vec<_> = (0..6).map(|i| i.to_string()).collect();
         let width = self.metrics.value(228.).min(self.width * 0.53);
         let layer = mask.trailing_zeros() as usize;
-        setting_row(
+        if search_matches(
+            &self.query,
+            t("Saved default layer", "Сохранённый основной слой"),
+            t(
+                "Click a layer to save and activate it",
+                "Выберите слой, чтобы сохранить и включить его",
+            ),
+        ) {
+            self.matches += 1;
+            setting_row(
             ui, self.width, self.height,
             t("Saved default layer", "Сохранённый основной слой"), true,
             t("Click a layer to save and activate it. After a temporary DF switch, click the saved layer again to return to it. The editor view stays on its own layer.",
@@ -158,15 +265,18 @@ impl Rows<'_> {
                 }
             },
         );
-        style::settings_list_group_heading(
-            ui,
-            self.width,
-            self.metrics.value(38.).min(self.height),
-            t(
-                "One Shot · Modifiers and layers",
-                "One Shot · Модификаторы и слои",
-            ),
-        );
+        }
+        if self.query.is_empty() {
+            style::settings_list_group_heading(
+                ui,
+                self.width,
+                self.metrics.value(38.).min(self.height),
+                t(
+                    "One Shot · Modifiers and layers",
+                    "One Shot · Модификаторы и слои",
+                ),
+            );
+        }
         self.flag(ui, storage::ONE_SHOT_ENABLED, 1,
             t("Apply to the next key", "Применять к следующей клавише"),
             t("Tap a modifier or layer and release it before pressing the next key. When off, hold it instead.",
@@ -440,16 +550,18 @@ impl Rows<'_> {
     fn auto_shift_keys(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
         let t = |en, ru| text(lang, en, ru);
-        style::settings_list_group_heading(
-            ui,
-            self.width,
-            self.metrics.value(38.).min(self.height),
-            if self.draft.get(3).is_ok_and(|flags| flags & 0x1c == 0x1c) {
-                t("Select key groups", "Выберите группы клавиш")
-            } else {
-                t("Apply to", "Применять к клавишам")
-            },
-        );
+        if self.query.is_empty() {
+            style::settings_list_group_heading(
+                ui,
+                self.width,
+                self.metrics.value(38.).min(self.height),
+                if self.draft.get(3).is_ok_and(|flags| flags & 0x1c == 0x1c) {
+                    t("Select key groups", "Выберите группы клавиш")
+                } else {
+                    t("Apply to", "Применять к клавишам")
+                },
+            );
+        }
         for (bit, label, tip) in [
             (
                 16,
@@ -477,7 +589,9 @@ impl Rows<'_> {
     fn special(&mut self, ui: &mut egui::Ui) {
         let lang = self.language;
         let t = |en, ru| text(lang, en, ru);
+        if search_matches(&self.query, t("Caps Word language", "Язык Caps Word"), t("Which characters extend an uppercase word. This does not change the computer’s input language.", "Какие символы продолжают слово, набранное заглавными буквами. Язык ввода на компьютере остаётся прежним.")) {
         if let Ok(value) = self.draft.get(storage::CAPS_WORD_LANGUAGE) {
+            self.matches += 1;
             let labels = [
                 t("English", "Английский").to_owned(),
                 t("Russian", "Русский").to_owned(),
@@ -496,15 +610,18 @@ impl Rows<'_> {
                 }
             });
         }
-        style::settings_list_group_heading(
-            ui,
-            self.width,
-            self.metrics.value(38.).min(self.height),
-            t(
-                "Grave Escape · Keep Esc with",
-                "Grave Escape · Сохранять Esc при нажатии",
-            ),
-        );
+        }
+        if self.query.is_empty() {
+            style::settings_list_group_heading(
+                ui,
+                self.width,
+                self.metrics.value(38.).min(self.height),
+                t(
+                    "Grave Escape · Keep Esc with",
+                    "Grave Escape · Сохранять Esc при нажатии",
+                ),
+            );
+        }
         for (bit, label) in [(1, "Alt"), (2, "Ctrl"), (4, "Win / Command"), (8, "Shift")] {
             self.flag(ui, 1, bit, label, t("Send Esc instead of the grave accent when this modifier is held.", "Когда модификатор зажат, клавиша Grave Escape отправляет Esc вместо обратной кавычки."));
         }
@@ -539,6 +656,10 @@ pub(super) fn show(
             ],
         ),
     };
+    let search_id = egui::Id::unique((page, "search"));
+    let mut query = ui
+        .data(|d| d.get_temp::<String>(search_id))
+        .unwrap_or_default();
     let labels: Vec<_> = labels.into_iter().map(str::to_owned).collect();
     let id = egui::Id::unique(page);
     let mut group = ui
@@ -547,20 +668,53 @@ pub(super) fn show(
         .min(labels.len() - 1);
     let metrics = ResponsiveMetrics::from_ctx(ui.ctx());
     let width = style::settings_page_list_width(ui).min(ui.available_width());
-    if let Some(selected) = style::settings_segmented_control(
-        ui,
-        id,
-        &labels,
-        group,
-        egui::vec2(
-            width.min(metrics.value(510.)),
-            metrics.settings_control_height(),
-        ),
-    ) {
+    let viewport = style::ResponsiveViewport::from_ctx(ui.ctx());
+    let search = |ui: &mut egui::Ui, query: &mut String, space: f32| {
+        ui.add(
+            egui::TextEdit::singleline(query)
+                .id(search_id)
+                .desired_width(space.max(1.))
+                .hint_text(t("Search settings…", "Поиск настроек…")),
+        );
+    };
+    let choose = |ui: &mut egui::Ui, space: f32| {
+        let mut selected = group;
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(&labels[group])
+            .width(space)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (index, label) in labels.iter().enumerate() {
+                    ui.selectable_value(&mut selected, index, label);
+                }
+            });
+        (selected != group).then_some(selected)
+    };
+    let selected = if viewport.short() && width >= 300. {
+        ui.horizontal(|ui| {
+            let group_width = (width * 0.46).min(metrics.value(260.));
+            search(ui, &mut query, width - group_width - ui.spacing().item_spacing.x - 12.);
+            choose(ui, group_width)
+        }).inner
+    } else {
+        search(ui, &mut query, width.min(280.));
+        if viewport.narrow() {
+            choose(ui, width.min(metrics.value(510.)))
+        } else {
+            style::settings_segmented_control(
+                ui, id, &labels, group,
+                egui::vec2(width.min(metrics.value(510.)), metrics.settings_control_height()),
+            )
+        }
+    };
+    if let Some(selected) = selected {
         group = selected;
+        query.clear();
         ui.data_mut(|d| d.insert_temp(id, group));
     }
-    ui.add_space(metrics.value(10.));
+    ui.data_mut(|d| d.insert_temp(search_id, query.clone()));
+    let query = query.trim().to_lowercase();
+    ui.add_space(metrics.value(if viewport.short() { 2. } else { 10. }));
     let spacing = ui.spacing().item_spacing.y;
     let available = ui.available_height() - metrics.value(6.);
     // Use two columns for longer sections in short windows.
@@ -570,8 +724,8 @@ pub(super) fn show(
         (SettingsTab::MouseKeys, _) | (SettingsTab::Magic, _) => (5., 0.),
         (_, 1) if split => (4., 0.),
         (_, 1) => (8., 0.),
-        (_, 2) if split => (5., 0.),
-        (_, 2) => (8., metrics.value(38.) + spacing),
+        (_, 2) if split => (5., metrics.value(26.) + spacing),
+        (_, 2) => (8., metrics.value(64.) + spacing),
         (_, 3) => (5., metrics.value(38.) + spacing),
         (_, 4) => (4., metrics.value(38.) + spacing),
         _ => (4., 0.),
@@ -586,6 +740,8 @@ pub(super) fn show(
         height,
         metrics,
         editable,
+        query,
+        matches: 0,
         edits: Edits::default(),
     };
     ui.vertical_centered(|ui| {
@@ -596,37 +752,67 @@ pub(super) fn show(
             .show(ui, |ui| {
                 rows.width = width.min(ui.available_width());
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                    match (tab, group) {
-                        (SettingsTab::MouseKeys, _) => rows.mouse(ui, group == 1),
-                        (SettingsTab::Magic, _) => rows.magic(ui, group == 1),
-                        (_, 1 | 2) if split => {
-                            ui.spacing_mut().item_spacing.x = metrics.value(28.);
-                            ui.columns(2, |columns| {
-                                rows.width = columns[0].available_width();
-                                if group == 1 {
-                                    rows.tapping(&mut columns[0]);
-                                } else {
-                                    rows.auto_shift(&mut columns[0]);
-                                }
-                                rows.width = columns[1].available_width();
-                                if group == 1 {
-                                    rows.combinations(&mut columns[1]);
-                                } else {
-                                    rows.auto_shift_keys(&mut columns[1]);
-                                }
-                            });
+                    if !rows.query.is_empty() {
+                        match tab {
+                            SettingsTab::MouseKeys => {
+                                rows.mouse(ui, false);
+                                rows.mouse(ui, true);
+                            }
+                            SettingsTab::Magic => {
+                                rows.magic(ui, false);
+                                rows.magic(ui, true);
+                            }
+                            _ => {
+                                rows.timings(ui);
+                                rows.tapping(ui);
+                                rows.combinations(ui);
+                                rows.auto_shift(ui);
+                                rows.auto_shift_keys(ui);
+                                rows.special(ui);
+                                rows.layers(ui);
+                            }
                         }
-                        (_, 1) => {
-                            rows.tapping(ui);
-                            rows.combinations(ui);
+                        if rows.matches == 0 {
+                            ui.label(t("No matching settings", "Настройки не найдены"));
                         }
-                        (_, 2) => {
-                            rows.auto_shift(ui);
-                            rows.auto_shift_keys(ui);
+                    } else {
+                        if !matches!(tab, SettingsTab::MouseKeys | SettingsTab::Magic) && group == 2 {
+                            if let (Ok(flags), Ok(timeout)) = (rows.draft.get(3), rows.draft.get(4)) {
+                                auto_shift_guide(ui, language, flags, timeout);
+                            }
                         }
-                        (_, 3) => rows.special(ui),
-                        (_, 4) => rows.layers(ui),
-                        _ => rows.timings(ui),
+                        match (tab, group) {
+                            (SettingsTab::MouseKeys, _) => rows.mouse(ui, group == 1),
+                            (SettingsTab::Magic, _) => rows.magic(ui, group == 1),
+                            (_, 1 | 2) if split => {
+                                ui.spacing_mut().item_spacing.x = metrics.value(28.);
+                                ui.columns(2, |columns| {
+                                    rows.width = columns[0].available_width();
+                                    if group == 1 {
+                                        rows.tapping(&mut columns[0]);
+                                    } else {
+                                        rows.auto_shift(&mut columns[0]);
+                                    }
+                                    rows.width = columns[1].available_width();
+                                    if group == 1 {
+                                        rows.combinations(&mut columns[1]);
+                                    } else {
+                                        rows.auto_shift_keys(&mut columns[1]);
+                                    }
+                                });
+                            }
+                            (_, 1) => {
+                                rows.tapping(ui);
+                                rows.combinations(ui);
+                            }
+                            (_, 2) => {
+                                rows.auto_shift(ui);
+                                rows.auto_shift_keys(ui);
+                            }
+                            (_, 3) => rows.special(ui),
+                            (_, 4) => rows.layers(ui),
+                            _ => rows.timings(ui),
+                        }
                     }
                 });
             });
@@ -637,6 +823,53 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_shift_example_respects_threshold_and_exclusions() {
+        for (key, exclude) in [(ExampleKey::Letter, 16), (ExampleKey::Number, 8), (ExampleKey::Symbol, 4)] {
+            assert!(!key.shifted(1, 175, 174));
+            assert!(key.shifted(1, 175, 175));
+            assert!(key.shifted(1, 0, 0));
+            assert!(!key.shifted(0, 0, 500));
+            assert!(!key.shifted(1 | exclude, 0, 500));
+            assert!(key.shifted(1 | (28 ^ exclude), 0, 500));
+        }
+    }
+
+    #[test]
+    fn auto_shift_guide_renders_in_both_languages() {
+        use egui_kittest::{kittest::Queryable, Harness};
+        for language in [Language::English, Language::Russian] {
+            let mut h = Harness::builder().with_context_setup(crate::install_editor_fonts)
+                .with_size(egui::vec2(400., 250.)).build_ui(|ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| auto_shift_guide(ui, language, 1, 75));
+            });
+            h.run();
+            h.get_by_label_contains("Auto Shift").click();
+            h.run();
+            h.set_size(egui::vec2(640., 420.));
+            h.run();
+            h.get_by_label_contains("Shift + A");
+            h.get_by_label("1").click();
+            h.run();
+            h.get_by_label_contains("Shift + 1");
+        }
+    }
+
+    #[test]
+    fn search_matches_localized_words_and_requires_all_terms() {
+        assert!(search_matches("интервал комбо", "Интервал комбо", ""));
+        assert!(search_matches(
+            "combo interval",
+            "Combo interval",
+            "Press keys"
+        ));
+        assert!(!search_matches(
+            "combo mouse",
+            "Combo interval",
+            "Press keys"
+        ));
+    }
 
     #[test]
     fn every_setting_opens_an_existing_local_article() {

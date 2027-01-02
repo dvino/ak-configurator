@@ -171,7 +171,12 @@ impl EntropyApp {
         preview: Option<crate::ak820_rgb_scheduler::Frame>,
         selected: Option<&[usize]>,
     ) -> Option<usize> {
-        let height = (ui.ctx().content_rect().height() - 439.).clamp(164., 274.);
+        let viewport = crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx());
+        let height = if viewport.short() {
+            (ui.clip_rect().height() - 48.).clamp(66., 192.)
+        } else {
+            (ui.ctx().content_rect().height() - 439.).clamp(164., 274.)
+        };
         self.ak820_paint_keyboard_sized(ui, id, preview, selected, height, 0, None)
     }
 

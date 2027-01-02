@@ -98,6 +98,15 @@ impl Bridge {
         self.port
     }
 
+    /// Observing connection state must not steal a frame from the renderer.
+    pub(crate) fn status(&self) -> Status {
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
+    }
+
     /// Takes at most one latest frame; no queue accumulates behind HID writes.
     pub(crate) fn poll(&self) -> Snapshot {
         let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -642,6 +651,18 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn observing_status_does_not_consume_a_single_frame() {
+        let bridge = Bridge::start(0).unwrap();
+        let value = [[32, 0, 9]; crate::ak820_rgb::LED_COUNT];
+        publish(&bridge.shared, Status::Connected, Some(value));
+        for _ in 0..3 {
+            assert_eq!(bridge.status(), Status::Connected);
+        }
+        assert_eq!(bridge.poll().frame, Some(value));
+        assert!(bridge.poll().frame.is_none());
     }
 
     #[test]

@@ -13,7 +13,6 @@ enum AppSettingsRow {
     Group(&'static str),
     Language,
     AccentColor,
-    FooterLink,
     KeyLegend(AppLegendRow),
     ShiftedNumberSymbols,
     LayerHoverPreview,
@@ -47,7 +46,6 @@ fn app_settings_rows(
         Group("app_sections.interface"),
         Language,
         AccentColor,
-        FooterLink,
         Group("app_sections.key_legends"),
         KeyLegend(AppLegendRow::Primary),
         KeyLegend(AppLegendRow::Secondary),
@@ -405,18 +403,35 @@ impl EntropyApp {
             show_update_notifications,
             !crate::app::app_updates_managed_by_flatpak(),
         );
+        let viewport = crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx());
+        let compact = viewport.short() && self.uses_ak820_interface();
+        let (heading, description) = if compact {
+            // The breadcrumb already names this page.
+            ("", "")
+        } else {
+            (
+                crate::i18n::tr(lang, TrKey::AppSettingsTitle),
+                crate::i18n::tr(lang, TrKey::AppSettingsDescription),
+            )
+        };
         settings_page(
             ui,
             content_rect,
-            crate::i18n::tr(lang, TrKey::AppSettingsTitle),
-            crate::i18n::tr(lang, TrKey::AppSettingsDescription),
+            heading,
+            description,
             |ui| {
-                let list = allocate_adaptive_settings_list_viewport(
-                    ui,
-                    "app_settings",
-                    metrics,
-                    rows.len(),
-                    settings_action_bar_reserve(metrics, metrics.size(168.0, 32.0)),
+                let button_gap = metrics.value(10.0);
+                let mut button_size = metrics.size(168.0, 32.0);
+                button_size.x = button_size.x.min(((ui.available_width() - button_gap) / 2.).max(1.));
+                let reserve = settings_action_bar_reserve(metrics, button_size);
+                let row_height = if compact {
+                    ((ui.available_height() - reserve) * 0.5)
+                        .floor().clamp(metrics.value(36.), metrics.value(42.))
+                } else {
+                    metrics.settings_row_height()
+                };
+                let list = super::settings_viewport::allocate_adaptive_settings_list_viewport_with_row_height(
+                    ui, "app_settings", metrics, rows.len(), reserve, row_height,
                 );
 
                 crate::ui_style::allocate_ui_at_rect(ui, list.content_rect, |ui| {
@@ -438,8 +453,6 @@ impl EntropyApp {
 
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let button_size = metrics.size(168.0, 32.0);
-                    let button_gap = metrics.value(10.0);
                     let actions_rect = fixed_settings_action_bar_rect(
                         list.viewport,
                         metrics,
@@ -1001,6 +1014,9 @@ impl EntropyApp {
                     if diagnostics_enabled != was_enabled {
                         let success = crate::diagnostics::set_enabled(diagnostics_enabled);
                         self.app_settings.diagnostics_enabled = crate::diagnostics::is_enabled();
+                        if success && self.app_settings.diagnostics_enabled {
+                            self.device_manager.reset_scan_summary();
+                        }
                         let status = if !success {
                             "ui.diagnostics_failed_status"
                         } else if self.app_settings.diagnostics_enabled {
@@ -1009,33 +1025,6 @@ impl EntropyApp {
                             "ui.diagnostics_disabled_status"
                         };
                         self.status_msg = crate::i18n::tr_catalog(lang, status).into();
-                        save_app_settings(&self.app_settings);
-                    }
-                }
-                FooterLink => {
-                    let mut show_signature = self.app_settings.show_made_by_signature;
-                    crate::ui_style::settings_list_row_with_tooltip(
-                        ui,
-                        content_width,
-                        row_height,
-                        crate::i18n::tr_catalog(lang, "ui.show_made_by_signature_label"),
-                        true,
-                        tooltip(crate::i18n::tr_catalog(
-                            lang,
-                            "ui.show_made_by_signature_tooltip",
-                        )),
-                        switch_width,
-                        |ui| {
-                            let _ = crate::ui_style::settings_switch_sized_stable(
-                                ui,
-                                "app_settings_show_made_by_signature",
-                                &mut show_signature,
-                                switch_size,
-                            );
-                        },
-                    );
-                    if show_signature != self.app_settings.show_made_by_signature {
-                        self.app_settings.show_made_by_signature = show_signature;
                         save_app_settings(&self.app_settings);
                     }
                 }

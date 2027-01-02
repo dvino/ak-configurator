@@ -105,6 +105,13 @@ enum Command {
 enum Source {
     Scene {},
     Applications {},
+    /// Play a mixed scene. Include exactly the external sources it uses.
+    Layered {
+        #[serde(default)]
+        applications: bool,
+        audio: Option<Options>,
+        openrgb_port: Option<u16>,
+    },
     SpectrumTest {
         #[serde(default)]
         options: Options,
@@ -173,14 +180,21 @@ impl Request {
             Command::ShowFrame {
                 revision,
                 elapsed_ms,
-            } => Transfer::Frame(editor.frame(*revision, *elapsed_ms).ok()?.to_vec()),
+            } => Transfer::Frame(editor.device_frame(*revision, *elapsed_ms).ok()?.to_vec()),
             Command::Play {
                 revision, source, ..
             } => {
                 let (scene, rules) = editor.playback(*revision).ok()?;
                 Transfer::Play {
                     preset: scene.encode_preset().ok()?,
-                    rules: if matches!(source, Source::Applications {}) {
+                    rules: if matches!(
+                        source,
+                        Source::Applications {}
+                            | Source::Layered {
+                                applications: true,
+                                ..
+                            }
+                    ) {
                         rules
                     } else {
                         Default::default()
@@ -630,7 +644,7 @@ impl Engine {
                     Some(SharedLighting::Frame(frame)) => frame,
                     _ => self
                         .lighting
-                        .frame(rev, elapsed_ms)
+                        .device_frame(rev, elapsed_ms)
                         .map_err(|_| revision())?,
                 };
                 self.show(s, frame)
@@ -939,10 +953,10 @@ impl Engine {
                 .preferences
                 .indicator(s.mock)
                 .map_err(|_| deny("PREFERENCES_UNAVAILABLE", "Cannot load indicator settings"))?;
-            if !settings.enabled {
+            if !settings.active() {
                 return Err(deny(
                     "INDICATOR_DISABLED",
-                    "Enable the layout indicator in preferences first",
+                    "Enable an input language option in preferences first",
                 ));
             }
             Some(Follower::new(settings, s.mock, self.generation))
@@ -955,7 +969,57 @@ impl Engine {
                 _ => self.lighting.playback(rev).map_err(|_| revision())?,
             };
             let input = match source {
+                Source::Scene {} if desktop.feeds().any() => {
+                    return Err(deny(
+                        "INVALID_LIGHTING",
+                        "Use layered playback and confirm the scene inputs",
+                    ))
+                }
                 Source::Scene {} => Input::Scene,
+                Source::Layered {
+                    applications,
+                    audio,
+                    openrgb_port,
+                } => {
+                    use crate::ak820_rgb_source::{Grants, LiveFeeds};
+                    if s.mock {
+                        return Err(deny(
+                            "SIMULATION_ONLY",
+                            "Live inputs are disabled in the simulator",
+                        ));
+                    }
+                    if applications && rules.entries.is_empty() {
+                        return Err(deny("INVALID_LIGHTING", "Assign an application first"));
+                    }
+                    let book = applications
+                        .then(|| rules.compile())
+                        .transpose()
+                        .map_err(|_| revision())?;
+                    let needs = book
+                        .as_ref()
+                        .map_or_else(|| desktop.feeds(), |rules| rules.feeds(&desktop));
+                    let grants = Grants {
+                        audio,
+                        port: openrgb_port,
+                    };
+                    if !needs.any() || !grants.permits(needs) {
+                        return Err(deny(
+                            "INVALID_LIGHTING",
+                            "Confirm exactly the inputs used by the layers",
+                        ));
+                    }
+                    let feeds = LiveFeeds::start(needs, &grants)
+                        .map_err(|_| deny("SOURCE_UNAVAILABLE", "Cannot start layered inputs"))?;
+                    match book {
+                        Some(rules) => Input::Applications {
+                            rules,
+                            feeds: Some(feeds),
+                            demo: false,
+                            active: None,
+                        },
+                        None => Input::Layered(feeds),
+                    }
+                }
                 Source::Applications {} => {
                     if rules.entries.is_empty() {
                         return Err(deny(
@@ -963,8 +1027,16 @@ impl Engine {
                             "Assign at least one app before starting",
                         ));
                     }
+                    let rules = rules.compile().map_err(|_| revision())?;
+                    if !s.mock && rules.feeds(&desktop).any() {
+                        return Err(deny(
+                            "INVALID_LIGHTING",
+                            "Use layered playback and confirm the application inputs",
+                        ));
+                    }
                     Input::Applications {
-                        rules: rules.compile().map_err(|_| revision())?,
+                        rules,
+                        feeds: None,
                         demo: s.mock,
                         active: None,
                     }
@@ -1077,7 +1149,7 @@ impl Engine {
             last_wall = wall;
             let elapsed = now.duration_since(start).as_millis() as u64;
             if let Some(follower) = &mut follower {
-                let mode = follower.pending(elapsed);
+                let mode = follower.pending(elapsed, || self.preferences.indicator(s.mock))?;
                 check(s)?;
                 if now.elapsed() > limit {
                     return Err(deny("PLAYBACK_PAUSED", "Input language sample expired"));
@@ -1170,19 +1242,37 @@ impl Follower {
             updates: 0,
         }
     }
-    fn pending(&mut self, elapsed: u64) -> Option<crate::ak820_os_indicator::Mode> {
+    fn pending(
+        &mut self,
+        elapsed: u64,
+        read_settings: impl FnOnce() -> std::result::Result<IndicatorSettings, String>,
+    ) -> Result<Option<crate::ak820_os_indicator::Lease>> {
         let layout = match &mut self.detector {
             Some(detector) => detector.current(),
             None => Some("en"),
         };
-        let Some(mode) = self.settings.mode(layout) else {
+        let Some(lease) = self.settings.lease(layout) else {
             self.scheduler.pause();
-            return None;
+            return Ok(None);
         };
-        self.available = true;
-        self.scheduler.due(elapsed, mode).then_some(mode)
+        self.available |= layout.is_some();
+        if !self.scheduler.due(elapsed, lease) {
+            return Ok(None);
+        }
+        // Check after potentially blocking detection. Never renew a revoked
+        // lease or adopt permissions granted after this playback began.
+        let current = read_settings().map_err(|_| {
+            deny("PREFERENCES_UNAVAILABLE", "Cannot confirm input language settings")
+        })?;
+        if self.settings != current || !current.active() {
+            return Err(deny(
+                "INDICATOR_SETTINGS_CHANGED",
+                "Input language settings changed. Restart playback to use them",
+            ));
+        }
+        Ok(Some(lease))
     }
-    fn sent(&mut self, elapsed: u64, mode: crate::ak820_os_indicator::Mode) {
+    fn sent(&mut self, elapsed: u64, mode: crate::ak820_os_indicator::Lease) {
         self.scheduler.completed(elapsed, mode, true);
         self.updates += 1;
     }
@@ -1191,6 +1281,62 @@ impl Follower {
 #[cfg(test)]
 mod playback_tests {
     use super::*;
+    #[test]
+    fn follower_renews_only_with_unchanged_input_consent() {
+        let original = IndicatorSettings {
+            enabled: true,
+            sync_caps_word: true,
+            ..Default::default()
+        };
+        let mut f = Follower::new(original.clone(), true, 1);
+        let Ok(Some(initial)) = f.pending(0, || Ok(original.clone())) else { panic!() };
+        f.sent(0, initial);
+        assert!(matches!(f.pending(100, || panic!("idle sample must not read the file")), Ok(None)));
+        let mut changed = original.clone();
+        changed.sync_caps_word = false;
+        assert!(f.pending(1000, || Ok(changed.clone())).is_err());
+        assert!(f.pending(1000, || Err("read failed".into())).is_err());
+        changed.enabled = false;
+        assert!(f.pending(1000, || Ok(changed)).is_err());
+        assert_eq!(f.updates, 1);
+    }
+
+    #[test]
+    fn layered_wire_input_is_strict_and_defaults_application_control_off() {
+        let parse = |source| serde_json::from_value::<Source>(source);
+        assert!(matches!(parse(json!({"kind":"layered"})), Ok(Source::Layered {
+            applications: false, audio: None, openrgb_port: None
+        })));
+        assert!(matches!(parse(json!({"kind":"layered","applications":true,"openrgb_port":6742})),
+            Ok(Source::Layered { applications: true, openrgb_port: Some(6742), .. })));
+        for invalid in [
+            json!({"kind":"layered","applications":"true"}),
+            json!({"kind":"layered","openrgb_port":65536}),
+            json!({"kind":"layered","audio":{ "unexpected":true }}),
+            json!({"kind":"layered","unexpected":true}),
+            json!({"kind":"open_rgb"}),
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_layered_play_exports_application_rules_only_when_requested() {
+        let mut editor = crate::mcp::lighting::Editor::default();
+        editor.call(serde_json::from_value(json!({"action":"bind_app","revision":0,
+            "executable":"game.exe","preset":"game"})).unwrap()).unwrap();
+        for applications in [false, true] {
+            let request: Request = serde_json::from_value(json!({
+                "device_session_id":"test","session_generation":1,
+                "command":{"action":"play","revision":1,"duration_ms":100,
+                    "source":{"kind":"layered","applications":applications}}
+            })).unwrap();
+            let input: Transfer = serde_json::from_value(request.export_input(&editor).unwrap()).unwrap();
+            let Transfer::Play { rules, .. } = input else { panic!() };
+            assert_eq!(rules.entries.len(), usize::from(applications));
+        }
+    }
+
     #[test]
     fn shared_play_uses_the_exported_revision_and_rejects_mismatched_input() {
         let mut editor = crate::mcp::lighting::Editor::default();

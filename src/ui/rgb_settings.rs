@@ -411,15 +411,13 @@ impl EntropyApp {
         settings_page(
             ui,
             content_rect,
-            if scene_available && content_rect.height()<415. {""} else if scene_available {
-                if lang==crate::i18n::Language::Russian {"Подсветка"} else {"Lighting"}
-            }else{crate::i18n::tr(lang, crate::i18n::Key::RgbTitle)},
+            if scene_available { "" } else { crate::i18n::tr(lang, crate::i18n::Key::RgbTitle) },
             if scene_available {""} else {crate::i18n::tr(lang, crate::i18n::Key::RgbDescription)},
             |ui| {
                 if !scene_available {
                     self.preserve_device_editor_during_hid_loan(ui);
                 }
-                let content_width=if scene_available {ui.available_width().min(752.)}else{ui.available_width()};
+                let content_width = if scene_available { ui.available_width().min(1120.) } else { ui.available_width() };
                 ui.allocate_ui_with_layout(egui::vec2(content_width,ui.available_height()),egui::Layout::top_down(egui::Align::Center),|ui|{
                     ui.set_width(content_width);
                     if scene_available {
@@ -457,31 +455,48 @@ impl EntropyApp {
                     ]);
                 }
                 section_index = rgb_section_for_availability(section_index, scene_available);
-                ui.horizontal(|ui| {
-                    let nav_width = (ui.available_width() - 107.0).max(120.0);
-                    use crate::ui_icons::Icon;
-                    let icons = [Icon::Lightbulb, Icon::Layers, Icon::AudioLines, Icon::Cable, Icon::AppWindow];
-                    if let Some(index) = crate::ui_style::icon_segmented_control(
-                        ui,
-                        "rgb_page_section_tabs",
-                        &labels,
-                        &icons[..labels.len()],
-                        section_index,
-                        Vec2::new(nav_width, 36.0),
-                    ) {
-                        section_index = index;
-                    }
-                    let help = if lang == crate::i18n::Language::Russian {
-                        "Справка"
-                    } else {
-                        "Help"
-                    };
-                    if crate::ui_style::icon_button(ui, Icon::CircleHelp, help, Vec2::new(97.0, 36.0), true)
-                        .clicked()
-                    {
-                        super::ak820_help_ui::open_section(ui.ctx(), "lighting-palettes");
-                    }
-                });
+                #[cfg(not(target_arch = "wasm32"))]
+                let locked = scene_available && self.lighting_path(
+                    ui, &mut section_index, &labels, lang == crate::i18n::Language::Russian,
+                );
+                #[cfg(target_arch = "wasm32")]
+                let locked = false;
+                // At high zoom the same five destinations open from the path.
+                if !scene_available || !crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx()).short() {
+                    ui.horizontal(|ui| {
+                        if locked { ui.disable(); }
+                        let small_help = ui.available_width() < 688.;
+                        let help_width = if small_help { 34. } else { 97. };
+                        let h = if crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx()).short() { 28. } else { 36. };
+                        let nav_width = (ui.available_width() - ui.spacing().item_spacing.x - help_width).max(120.);
+                        use crate::ui_icons::Icon;
+                        let icons = [Icon::Lightbulb, Icon::Layers, Icon::AudioLines, Icon::Cable, Icon::AppWindow];
+                        if let Some(index) = crate::ui_style::icon_segmented_control(
+                            ui,
+                            "rgb_page_section_tabs",
+                            &labels,
+                            &icons[..labels.len()],
+                            section_index,
+                            Vec2::new(nav_width, h),
+                        ) {
+                            section_index = index;
+                        }
+                        let help = if lang == crate::i18n::Language::Russian {
+                            "Справка"
+                        } else {
+                            "Help"
+                        };
+                        let size = Vec2::new(help_width, h);
+                        let response = if small_help {
+                            crate::ui_style::icon_only_button(ui, Icon::CircleHelp, help, size, true)
+                        } else {
+                            crate::ui_style::icon_button(ui, Icon::CircleHelp, help, size, true)
+                        };
+                        if response.clicked() {
+                            super::ak820_help_ui::open_section(ui.ctx(), "lighting-palettes");
+                        }
+                    });
+                }
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(section_id, section_index));
 
@@ -494,10 +509,14 @@ impl EntropyApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.ak820_rgb_scene_running() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(self.ak820_rgb_input_label(lang == crate::i18n::Language::Russian).unwrap_or_default())
-                            .strong(),
-                        );
+                        let label = self.ak820_rgb_input_label(lang == crate::i18n::Language::Russian).unwrap_or_default();
+                        let compact = ui.available_width() < 520.;
+                        let buttons = if self.ak820_rgb_can_restore() {
+                            if compact { 168.0 } else { 330.0 }
+                        } else { 120.0 };
+                        let width = (ui.available_width() - buttons).max(86.0);
+                        ui.add_sized([width,32.0], egui::Label::new(RichText::new(&label).strong()).truncate())
+                            .on_hover_text(label);
                         let stop = if lang == crate::i18n::Language::Russian {
                             "Остановить"
                         } else {
@@ -514,22 +533,28 @@ impl EntropyApp {
                             } else {
                                 "Stop and restore effect"
                             };
-                            if crate::ui_style::icon_button(
-                                ui,
-                                crate::ui_icons::Icon::RotateCcw,
-                                restore,
-                                Vec2::new(196.0, 32.0),
-                                true,
-                            )
-                            .clicked()
-                            {
+                            let restore_button = if compact {
+                                crate::ui_style::icon_only_button(ui, crate::ui_icons::Icon::RotateCcw,
+                                    restore, Vec2::new(36., 32.), true)
+                            } else {
+                                crate::ui_style::icon_button(ui, crate::ui_icons::Icon::RotateCcw,
+                                    restore, Vec2::new(196., 32.), true)
+                            };
+                            if restore_button.clicked() {
                                 self.ak820_rgb_stop_and_restore();
                             }
                         }
                     });
                 }
 
-                egui::ScrollArea::vertical()
+                // Keep the tabs and playback state stable when the scene inspector
+                // opens. Compact forms still read as a single centered column.
+                let body_width = if scene_available && section_index != 1 {
+                    content_width.min(752.)
+                } else { content_width };
+                ui.allocate_ui_with_layout(egui::vec2(body_width, ui.available_height()), egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.set_width(body_width);
+                    egui::ScrollArea::vertical()
                     .id_salt(("rgb_page_scroll", section_index))
                     .show(ui, |ui| {
                         if !self.rgb_settings.supported {
@@ -613,6 +638,7 @@ impl EntropyApp {
                             });
                         }
                     });
+                });
                 });
             },
         );

@@ -85,15 +85,9 @@ pub struct Device {
     pub firmware: FirmwareProtocol,
 }
 
-fn describe_devices(devices: &[Device]) -> String {
-    let vial = devices
-        .iter()
-        .filter(|device| device.firmware == FirmwareProtocol::Vial)
-        .count();
-    let rynk = devices
-        .iter()
-        .filter(|device| device.firmware == FirmwareProtocol::Rynk)
-        .count();
+pub(crate) const SCAN_SUMMARY_TARGET: &str = "ak_configurator::device::counts";
+
+fn describe_devices(vial: usize, rynk: usize) -> String {
     match (vial, rynk) {
         (0, 0) => "Found 0 device(s)".to_string(),
         (_, 0) => format!("Found {vial} Vial device(s)"),
@@ -701,33 +695,35 @@ pub(crate) fn test_usb_device(port: &str, hidraw: u8, product_id: u16) -> Device
 /// Scans for connected Vial HID keyboard devices.
 pub struct DeviceManager {
     devices: Vec<Device>,
+    last_scan_counts: Option<(usize, usize)>,
 }
 
 impl DeviceManager {
     pub(crate) fn empty() -> Self {
         Self {
             devices: Vec::new(),
+            last_scan_counts: None,
         }
     }
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
-        Self { devices: vec![] }
+        Self::empty()
     }
 
     pub fn new() -> Self {
         if crate::isolated_runtime() {
-            return Self { devices: vec![] };
+            return Self::empty();
         }
         // Unit tests must never enumerate the host's real HID devices.
         #[cfg(test)]
         {
-            Self { devices: vec![] }
+            Self::empty()
         }
 
         #[cfg(not(test))]
         #[cfg(not(target_os = "macos"))]
         {
-            let mut manager = Self { devices: vec![] };
+            let mut manager = Self::empty();
             manager.scan();
             manager
         }
@@ -736,7 +732,7 @@ impl DeviceManager {
         // which can re-enter winit while its event handler is still active.
         #[cfg(all(not(test), target_os = "macos"))]
         {
-            Self { devices: vec![] }
+            Self::empty()
         }
     }
 
@@ -783,21 +779,7 @@ impl DeviceManager {
             #[cfg(target_os = "macos")]
             let _hid_lock = crate::hid::macos_hid_operation_lock();
             let api = hidapi::HidApi::new().map_err(|error| format!("HID scan failed: {error}"))?;
-            let mut sm62_interfaces = 0usize;
-            let mut sm62_vial_interfaces = 0usize;
             for info in api.device_list() {
-                if info.vendor_id() == ERGOHAVEN_VENDOR_ID && info.product_id() == SM62_PRODUCT_ID {
-                    sm62_interfaces += 1;
-                    let vial_interface = info.usage_page() == 0xFF60 && info.usage() == 0x61;
-                    if vial_interface {
-                        sm62_vial_interfaces += 1;
-                    }
-                    log::info!(
-                    "SM62 HID scan: usage_page=0x{:04X} usage=0x{:04X} interface={} vial={} path={}",
-                    info.usage_page(), info.usage(), info.interface_number(),
-                    vial_interface, info.path().to_string_lossy()
-                );
-                }
                 // Filter: Vial usage page 0xFF60, usage 0x61
                 if info.usage_page() == 0xFF60 && info.usage() == 0x61 {
                     let path = info.path().to_string_lossy().to_string();
@@ -820,12 +802,6 @@ impl DeviceManager {
                 }
             }
 
-            if sm62_interfaces > 0 && sm62_vial_interfaces == 0 {
-                log::warn!(
-                    "SM62 USB interfaces are present, but none expose the Vial usage 0xFF60:0x0061"
-                );
-            }
-
             #[cfg(target_os = "linux")]
             {
                 deduplicate_kernel_bluetooth_devices(&mut devices);
@@ -843,12 +819,10 @@ impl DeviceManager {
         #[cfg(not(target_arch = "wasm32"))]
         {
             match Self::scan_devices() {
-                Ok(devices) => self.devices = devices,
+                Ok(devices) => self.replace_devices(devices),
                 Err(error) => log::warn!("{error}"),
             }
         }
-
-        log::info!("{}", describe_devices(&self.devices));
     }
 
     #[cfg(all(test, not(target_os = "macos")))]
@@ -857,8 +831,27 @@ impl DeviceManager {
     }
 
     pub fn replace_devices(&mut self, devices: Vec<Device>) {
+        if let Some((vial, rynk)) = self.update_devices(devices) {
+            log::info!(target: SCAN_SUMMARY_TARGET, "{}", describe_devices(vial, rynk));
+        }
+    }
+
+    pub(crate) fn reset_scan_summary(&mut self) {
+        self.last_scan_counts = None;
+    }
+
+    // Only the diagnostic is deduplicated. A replacement keyboard can have the
+    // same protocol and path but a different OS enumeration token.
+    fn update_devices(&mut self, devices: Vec<Device>) -> Option<(usize, usize)> {
+        let mut counts = (0, 0);
+        for device in &devices {
+            match device.firmware {
+                FirmwareProtocol::Vial => counts.0 += 1,
+                FirmwareProtocol::Rynk => counts.1 += 1,
+            }
+        }
         self.devices = devices;
-        log::info!("{}", describe_devices(&self.devices));
+        (self.last_scan_counts.replace(counts) != Some(counts)).then_some(counts)
     }
 
     pub fn devices(&self) -> &[Device] {
@@ -917,10 +910,6 @@ fn merge_bluez_vial_devices(devices: &mut Vec<Device>, bluez_devices: Vec<Device
                     || device.uses_bluez_gatt_transport()
                     || normalized_bluetooth_identity(&device.serial_number) != bluez_identity
             });
-            log::info!(
-                "Using direct BlueZ GATT for paired Bluetooth device {}",
-                bluez_device.name
-            );
         }
         devices.push(bluez_device);
     }
@@ -981,6 +970,43 @@ mod tests {
             instance_token: path.to_owned(),
             firmware: FirmwareProtocol::Vial,
         }
+    }
+
+    #[test]
+    fn scan_summary_is_per_manager_and_never_suppresses_inventory_changes() {
+        let mut manager = DeviceManager::empty();
+        assert_eq!(manager.update_devices(vec![]), Some((0, 0)));
+        assert_eq!(manager.update_devices(vec![]), None);
+        let mut a = test_device("Usb", "port");
+        assert_eq!(manager.update_devices(vec![a.clone()]), Some((1, 0)));
+        a.instance_token = "reconnected".into();
+        assert_eq!(manager.update_devices(vec![a.clone()]), None);
+        assert_eq!(manager.devices()[0].instance_token, "reconnected");
+        let mut b = test_device("Usb", "other");
+        b.firmware = FirmwareProtocol::Rynk;
+        assert_eq!(manager.update_devices(vec![b.clone()]), Some((0, 1)));
+        assert_eq!(manager.update_devices(vec![a.clone(), b.clone()]), Some((1, 1)));
+        assert_eq!(manager.update_devices(vec![b.clone(), a.clone()]), None);
+        assert_eq!(manager.devices()[0].path, "other");
+        manager.reset_scan_summary();
+        assert_eq!(manager.update_devices(vec![a, b]), Some((1, 1)));
+        assert_eq!(manager.update_devices(vec![]), Some((0, 0)));
+        assert_eq!(DeviceManager::empty().update_devices(vec![]), Some((0, 0)));
+    }
+
+    #[test]
+    fn unchanged_three_device_scan_reports_once_until_diagnostics_restart() {
+        let mut manager = DeviceManager::empty();
+        let scan = || ["one", "two", "three"].map(|path| test_device("Usb", path)).to_vec();
+        let mut messages = vec![];
+        for i in 0..100 {
+            if i == 50 { manager.reset_scan_summary(); }
+            if let Some((vial, rynk)) = manager.update_devices(scan()) {
+                messages.push((i, describe_devices(vial, rynk)));
+            }
+        }
+        assert_eq!(messages, [(0, "Found 3 Vial device(s)".into()),
+                              (50, "Found 3 Vial device(s)".into())]);
     }
 
     #[test]

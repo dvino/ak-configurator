@@ -57,6 +57,59 @@ fn wave(ui: &mut egui::Ui, v: &mut Advanced, ru: bool) {
         )
         .labelled_by(name.id);
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().slider_width = 115.;
+        let mut angle = v.wave_angle.unwrap_or(0);
+        let mut width = v.wave_width.unwrap_or(100);
+        let caption = ui.label(if ru { "Угол" } else { "Angle" });
+        if ui
+            .add(egui::Slider::new(&mut angle, -180..=180).suffix("°"))
+            .labelled_by(caption.id)
+            .changed()
+        {
+            v.wave_angle = (angle != 0).then_some(angle);
+        }
+        let caption = ui.label(if ru { "Ширина" } else { "Width" });
+        if ui
+            .add(egui::Slider::new(&mut width, 25..=400).suffix("%"))
+            .labelled_by(caption.id)
+            .changed()
+        {
+            v.wave_width = (width != 100).then_some(width);
+        }
+    });
+}
+
+fn insert_stop(v: &mut Advanced, layer: &Layer) {
+    if v.gradient_colors.len() >= 3 {
+        return;
+    }
+    if v.gradient_positions.is_empty() {
+        let from = v.gradient_colors.last().copied().unwrap_or(layer.color.0);
+        v.gradient_colors
+            .push(std::array::from_fn(|i| from[i].midpoint(layer.color2.0[i])));
+        return;
+    }
+    // Preserve existing positions by splitting the widest gap.
+    let mut points = vec![0];
+    points.extend_from_slice(&v.gradient_positions);
+    points.push(255);
+    let i = points
+        .windows(2)
+        .enumerate()
+        .max_by_key(|(_, p)| p[1] - p[0])
+        .unwrap()
+        .0;
+    let left = if i == 0 {
+        layer.color.0
+    } else {
+        v.gradient_colors[i - 1]
+    };
+    let right = v.gradient_colors.get(i).copied().unwrap_or(layer.color2.0);
+    v.gradient_colors
+        .insert(i, std::array::from_fn(|c| left[c].midpoint(right[c])));
+    v.gradient_positions
+        .insert(i, points[i].midpoint(points[i + 1]));
 }
 
 fn gradient(ui: &mut egui::Ui, v: &mut Advanced, layer: &Layer, ru: bool) {
@@ -91,13 +144,65 @@ fn gradient(ui: &mut egui::Ui, v: &mut Advanced, layer: &Layer, ru: bool) {
             112.,
             v.gradient_colors.len() < 3,
         ) {
-            let from = v.gradient_colors.last().copied().unwrap_or(layer.color.0);
-            let stop = std::array::from_fn(|i| from[i].midpoint(layer.color2.0[i]));
-            v.gradient_colors.push(stop);
+            insert_stop(v, layer);
         }
     });
     if let Some(i) = remove {
         v.gradient_colors.remove(i);
+        if !v.gradient_positions.is_empty() {
+            v.gradient_positions.remove(i);
+        }
+    }
+    if !v.gradient_colors.is_empty() {
+        let mut custom = !v.gradient_positions.is_empty();
+        if ui
+            .checkbox(
+                &mut custom,
+                if ru {
+                    "Положения цветов"
+                } else {
+                    "Custom positions"
+                },
+            )
+            .changed()
+        {
+            let count = v.gradient_colors.len();
+            v.gradient_positions = if custom {
+                (1..=count).map(|i| (255 * i / (count + 1)) as u8).collect()
+            } else {
+                Vec::new()
+            };
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().slider_width = 96.;
+            for i in 0..v.gradient_positions.len() {
+                let left = if i == 0 {
+                    1
+                } else {
+                    v.gradient_positions[i - 1] + 1
+                };
+                let right = v.gradient_positions.get(i + 1).copied().unwrap_or(255) - 1;
+                let label = ui.label(if ru {
+                    format!("Цвет {}", i + 2)
+                } else {
+                    format!("Color {}", i + 2)
+                });
+                ui.add(
+                    egui::Slider::new(&mut v.gradient_positions[i], left..=right)
+                        .custom_formatter(|n, _| format!("{:.1}%", n * 100. / 255.))
+                        .custom_parser(|s| {
+                            let n = s
+                                .trim()
+                                .trim_end_matches('%')
+                                .replace(',', ".")
+                                .parse::<f64>()
+                                .ok()?;
+                            n.is_finite().then_some((n * 255. / 100.).round())
+                        }),
+                )
+                .labelled_by(label.id);
+            }
+        });
     }
 }
 
@@ -130,6 +235,15 @@ fn rain(ui: &mut egui::Ui, v: &mut Advanced, ru: bool) {
             .changed()
         {
             v.rain_trail = (length != 48).then_some(length);
+        }
+        let mut fade = v.rain_fade.unwrap_or(0);
+        let caption = ui.label(if ru { "Затухание" } else { "Fade" });
+        if ui
+            .add(egui::Slider::new(&mut fade, 0..=100).suffix("%"))
+            .labelled_by(caption.id)
+            .changed()
+        {
+            v.rain_fade = (fade != 0).then_some(fade);
         }
     });
 }
@@ -172,10 +286,13 @@ fn breathing(ui: &mut egui::Ui, v: &mut Advanced, period_ms: u32, ru: bool) {
             &mut hold,
             0..=254 - rise,
         );
-        let values = envelope(rise, hold);
-        let end = if ru { "Затухание" } else { "Release" };
-        ui.label(format!("{end} · {} {unit}", ms(values[2])));
-        v.breathing = Some(values);
+        let mut release = envelope(rise, hold)[2];
+        slider(
+            if ru { "Затухание" } else { "Release" },
+            &mut release,
+            1..=255 - rise,
+        );
+        v.breathing = Some([rise, 255 - rise - release, release]);
     });
 }
 
@@ -228,7 +345,7 @@ pub(super) fn panel(ui: &mut egui::Ui, id: egui::Id, layer: &mut Layer, ru: bool
             Effect::Gradient => gradient(ui, &mut v, layer, ru),
             Effect::Rain => rain(ui, &mut v, ru),
             Effect::Breathing => breathing(ui, &mut v, layer.period_ms, ru),
-            Effect::Solid => {}
+            Effect::Solid | Effect::OpenRgb | Effect::Spectrum | Effect::Bass => {}
         }
         if layer.advanced.as_ref() != Some(&v) {
             store(layer, v);
@@ -239,6 +356,20 @@ pub(super) fn panel(ui: &mut egui::Ui, id: egui::Id, layer: &mut Layer, ru: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn insert_stop_preserves_placed_colors_and_splits_an_available_gap() {
+        let mut a = Advanced {
+            gradient_colors: vec![[25; 3], [47; 3]],
+            gradient_positions: vec![1, 254],
+            ..Default::default()
+        };
+        insert_stop(&mut a, &Layer::default());
+        assert_eq!(a.gradient_positions, vec![1, 127, 254]);
+        assert_eq!(a.gradient_colors, vec![[25; 3], [36; 3], [47; 3]]);
+        let saved = a.clone();
+        insert_stop(&mut a, &Layer::default());
+        assert_eq!(a, saved);
+    }
     #[test]
     fn change_effect_retains_only_blending_and_plain_layers_return_to_v2() {
         let mut layer = Layer {

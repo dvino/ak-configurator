@@ -511,7 +511,21 @@ impl EntropyApp {
             FileDialogAction::ImportEntlayout => self.begin_entlayout_import(path),
             FileDialogAction::ExportEntlayout => self.write_entlayout_export(&path),
             FileDialogAction::ImportEntsettings => self.begin_entsettings_import(path),
-            FileDialogAction::ExportEntsettings => self.write_entsettings_export(&path),
+            FileDialogAction::ExportEntsettings => {
+                if self.flush_demo_scene(ctx) {
+                    self.write_entsettings_export(&path);
+                } else {
+                    let ru = self.app_settings.language == crate::i18n::Language::Russian;
+                    self.report_import_failure(
+                        "ui.export_app_settings",
+                        if ru {
+                            "Не удалось включить изменения сцены. Проверьте подсветку перед экспортом."
+                        } else {
+                            "Could not include the scene draft. Check Lighting before exporting."
+                        }.to_owned(),
+                    );
+                }
+            }
             FileDialogAction::ExportLayoutImage => self.write_layout_image_export(path),
             FileDialogAction::ExportPictograms => {
                 self.status_msg =

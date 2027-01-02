@@ -174,12 +174,12 @@ impl ksni::Tray for EntropyTray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        [22, 32, 48]
+        crate::app_icon::TRAY
             .into_iter()
-            .map(|size| ksni::Icon {
-                width: size as i32,
-                height: size as i32,
-                data: argb_from_rgba(&crate::app_icon::rgba_icon(size)),
+            .map(|icon| ksni::Icon {
+                width: icon.size as i32,
+                height: icon.size as i32,
+                data: argb_from_rgba(icon.rgba),
             })
             .collect()
     }
@@ -342,8 +342,14 @@ mod tests {
             argb_from_rgba(&[1, 2, 3, 4, 5, 6, 7, 8]),
             [4, 1, 2, 3, 8, 5, 6, 7]
         );
-        for icon in tray(Language::English).icon_pixmap() {
-            assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+        let icons = tray(Language::English).icon_pixmap();
+        assert_eq!(icons.len(), crate::app_icon::TRAY.len());
+        for (icon, source) in icons.iter().zip(crate::app_icon::TRAY) {
+            assert_eq!((icon.width, icon.height), (source.size as i32, source.size as i32));
+            assert_eq!(icon.data.len(), source.rgba.len());
+            for (argb, rgba) in icon.data.chunks_exact(4).zip(source.rgba.chunks_exact(4)) {
+                assert_eq!(argb, [rgba[3], rgba[0], rgba[1], rgba[2]]);
+            }
         }
     }
 }

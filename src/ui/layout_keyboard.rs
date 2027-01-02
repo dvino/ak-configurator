@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::keyboard::KeyBinding;
 
 type EncoderGroup = (u8, egui::Rect, Option<(usize, u16)>, Option<(usize, u16)>);
 
@@ -40,6 +42,32 @@ fn encoder_section_rects(
 #[cfg(test)]
 mod encoder_section_tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn other_layers_report_cached_states_without_fabricating_values() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+        app.app_settings.language = crate::i18n::Language::English;
+        app.layout.as_mut().unwrap().set_keycode(1, 0, 1);
+        app.layout.as_mut().unwrap().set_keycode(2, 0, 0);
+        let text = app.other_layer_assignments(app.layout.as_ref().unwrap(), 0, false);
+        assert!(text.contains("Transparent (inherits)"));
+        assert!(text.contains("No action (blocks)"));
+        app.ak820_demo = false;
+        app.deferred_device_load = crate::app::DeferredDeviceLoadState::complete(6);
+        app.deferred_device_load.set_layer_status(1, crate::app::DeferredLoadStatus::Loading);
+        app.deferred_device_load.set_layer_status(2, crate::app::DeferredLoadStatus::NotLoaded);
+        let text = app.other_layer_assignments(app.layout.as_ref().unwrap(), 0, false);
+        assert!(text.contains("Loading…"));
+        assert!(text.contains("Not read"));
+        // The remaining default layers can legitimately be transparent.
+        let layout = app.layout.as_ref().unwrap();
+        assert_eq!(app.ak820_assignment_caption(layout, 1, 0, false, false), "Loading…");
+        assert_eq!(app.ak820_assignment_caption(layout, 2, 0, false, true), "Not read");
+        app.deferred_device_load.mark_import_layer_unconfirmed(1);
+        assert_eq!(app.ak820_assignment_caption(app.layout.as_ref().unwrap(), 1, 0, false, true), "Unconfirmed");
+    }
 
     #[test]
     fn press_section_occupies_center_band_without_changing_outer_bounds() {
@@ -199,6 +227,61 @@ fn layout_override_trigger_matches(
 }
 
 impl EntropyApp {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn ak820_binding_caption(&self, layout: &KeyboardLayout, binding: KeyBinding) -> String {
+        let label = self.keycode_picker.ak820_label(binding.vial_keycode()).unwrap_or_else(||
+            key_binding_label_with_macro_names(binding, &layout.custom_keycodes, &self.layer_names,
+                &self.keycode_picker.macro_names, &self.keycode_picker.tap_dance_names,
+                self.app_settings.key_legend_layout));
+        if label.trim().is_empty() { format!("0x{:04X}", binding.vial_keycode()) } else { label.replace('\n', " ") }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn ak820_assignment_caption(
+        &self, layout: &KeyboardLayout, layer: usize, index: usize, encoder: bool, compact: bool,
+    ) -> String {
+        let ru = self.app_settings.language == crate::i18n::Language::Russian;
+        if !self.ak820_demo && self.deferred_device_load.import_layer_unconfirmed(layer) {
+            if ru { "Не подтверждено" } else { "Unconfirmed" }.to_owned()
+        } else if !self.ak820_demo && !self.deferred_device_load.layer_status(layer).ready() {
+            match self.deferred_device_load.layer_status(layer) {
+                crate::app::DeferredLoadStatus::Loading => if ru { "Загрузка…" } else { "Loading…" },
+                crate::app::DeferredLoadStatus::Failed(_) => if ru { "Ошибка чтения" } else { "Read failed" },
+                _ => if ru { "Не прочитано" } else { "Not read" },
+            }.to_owned()
+        } else {
+            let binding = if encoder {
+                layout.encoder_layers.get(layer).and_then(|values| values.get(index)).copied().map(KeyBinding::Vial)
+            } else {
+                layout.layers.get(layer).and_then(|values| values.get(index)).copied()
+            };
+            match binding {
+                None => if ru { "Нет данных" } else { "No data" }.to_owned(),
+                Some(binding) if binding.is_transparent() && compact => if ru { "Насл." } else { "TRNS" }.to_owned(),
+                Some(binding) if binding.is_no() && compact => if ru { "Нет" } else { "Off" }.to_owned(),
+                Some(binding) if binding.is_transparent() => if ru { "Прозрачно (наследуется)" } else { "Transparent (inherits)" }.to_owned(),
+                Some(binding) if binding.is_no() => if ru { "Нет действия (блокирует)" } else { "No action (blocks)" }.to_owned(),
+                Some(binding) => self.ak820_binding_caption(layout, binding),
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn other_layer_assignments(&self, layout: &KeyboardLayout, index: usize, encoder: bool) -> String {
+        if !self.keycode_picker.ak820_profile || self.application_layout_editor_active {
+            return String::new();
+        }
+        let ru = self.app_settings.language == crate::i18n::Language::Russian;
+        let mut text = if ru { "\nДругие слои" } else { "\nOther layers" }.to_owned();
+        for layer in 0..6 {
+            if layer == self.selected_layer { continue; }
+            let name = self.ak820_layer_caption(layer);
+            let state = self.ak820_assignment_caption(layout, layer, index, encoder, false);
+            text.push_str(&format!("\n{name}  ·  {state}"));
+        }
+        text
+    }
+
     fn matrix_hover_text(&self, layout: &KeyboardLayout, key: usize) -> String {
         use crate::keyboard::KeyBinding;
         let binding = layout.get_key_binding(self.selected_layer, key);
@@ -222,6 +305,8 @@ impl EntropyApp {
                 tip.push_str(&format!("\nWith only layers 0 and {layer} active, this key uses layer 0 ({name})."));
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        tip.push_str(&self.other_layer_assignments(layout, key, false));
         tip
     }
 
@@ -467,6 +552,11 @@ impl EntropyApp {
                 continue;
             }
             let binding = layout.get_key_binding(self.selected_layer, *ki);
+            if self.keycode_picker.ak820_profile && !self.application_layout_editor_active {
+                response.widget_info(|| egui::WidgetInfo::labeled(
+                    egui::Role::Button, ui.is_enabled(), self.matrix_hover_text(layout, *ki),
+                ));
+            }
             if response.hovered() {
                 hovered_key = Some(*ki);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -499,9 +589,11 @@ impl EntropyApp {
                     if self.app_settings.layer_hover_preview {
                         self.hover_layer = Some(preview_layer_idx);
                     }
-                    let tip = self.layout_binding_hover_text(
+                    let mut tip = self.layout_binding_hover_text(
                         binding, &layout.custom_keycodes, true, !self.app_settings.layer_hover_preview,
                     );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    tip.push_str(&self.other_layer_assignments(layout, *ki, false));
                     if !tip.is_empty() {
                         *response = response.clone().on_hover_text(tip);
                     }
@@ -671,13 +763,15 @@ impl EntropyApp {
                         self.app_settings.key_legend_layout,
                         fallback_binding,
                     );
-                    draw_key_label_dimmed(
+                    if self.keycode_picker.ak820_profile && !self.application_layout_editor_active {
+                        draw_compact_key_label(painter, draw_rect, &label, dark, key.rotation.to_radians(), true);
+                    } else { draw_key_label_dimmed(
                         painter,
                         draw_rect,
                         &label,
                         dark,
                         key.rotation.to_radians(),
-                    );
+                    ); }
                 }
             } else if binding.is_no() {
                 paint_layout_keycap(painter, draw_rect, key.rotation, bg, key_border_stroke);
@@ -697,7 +791,21 @@ impl EntropyApp {
                     self.app_settings.key_legend_layout,
                     binding,
                 );
-                draw_key_label(painter, draw_rect, &label, dark, key.rotation.to_radians());
+                if self.keycode_picker.ak820_profile && !self.application_layout_editor_active {
+                    draw_compact_key_label(painter, draw_rect, &label, dark, key.rotation.to_radians(), false);
+                } else {
+                    draw_key_label(painter, draw_rect, &label, dark, key.rotation.to_radians());
+                }
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.application_layout_editor_active && self.keycode_picker.ak820_profile {
+                let pos = draw_rect.right_top() + egui::vec2(-4.0, 4.0);
+                if self.pending_assignment_at(layer, *ki, false) {
+                    painter.circle_stroke(pos, 3.0, Stroke::new(1.5, app_accent()));
+                } else if self.assignment_changed_in_history(layer, *ki, false) {
+                    painter.circle_filled(pos, 2.5, app_accent());
+                }
             }
 
             if let Some(colors) = combo_colors {
@@ -855,12 +963,14 @@ impl EntropyApp {
             if top_resp.hovered() {
                 if let Some((visual_idx, kc)) = cw {
                     hovered_encoder_keycode = Some(*kc);
-                    let tip = self.layout_binding_hover_text(
+                    let mut tip = self.layout_binding_hover_text(
                         layout.get_encoder_binding(self.selected_layer, *visual_idx),
                         &layout.custom_keycodes,
                         false,
                         true,
                     );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    tip.push_str(&self.other_layer_assignments(layout, *visual_idx, true));
                     let _ = top_resp
                         .clone()
                         .on_hover_text(tip);
@@ -918,12 +1028,14 @@ impl EntropyApp {
             if bottom_resp.hovered() {
                 if let Some((visual_idx, kc)) = ccw {
                     hovered_encoder_keycode = Some(*kc);
-                    let tip = self.layout_binding_hover_text(
+                    let mut tip = self.layout_binding_hover_text(
                         layout.get_encoder_binding(self.selected_layer, *visual_idx),
                         &layout.custom_keycodes,
                         false,
                         true,
                     );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    tip.push_str(&self.other_layer_assignments(layout, *visual_idx, true));
                     let _ = bottom_resp
                         .clone()
                         .on_hover_text(tip);
@@ -1013,6 +1125,24 @@ impl EntropyApp {
                 .circle_filled(center, fill_radius, bottom_fill);
             painter.circle_stroke(center, radius, outline);
 
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.application_layout_editor_active && self.keycode_picker.ak820_profile {
+                for (entry, y, is_encoder) in [
+                    (cw.map(|(i, _)| i), center.y - radius * 0.65, true),
+                    (ccw.map(|(i, _)| i), center.y + radius * 0.65, true),
+                    (press_slot, center.y, false),
+                ] {
+                    if let Some(index) = entry {
+                        let pos = egui::pos2(center.x + radius * 0.55, y);
+                        if self.pending_assignment_at(layer, index, is_encoder) {
+                            painter.circle_stroke(pos, 3.0, Stroke::new(1.5, app_accent()));
+                        } else if self.assignment_changed_in_history(layer, index, is_encoder) {
+                            painter.circle_filled(pos, 2.5, app_accent());
+                        }
+                    }
+                }
+            }
+
             let has_press_button = press_slot.is_some();
             let (top_label, top_dimmed) = cw
                 .map(|(visual_idx, kc)| encoder_label(layer, visual_idx, kc))
@@ -1020,6 +1150,7 @@ impl EntropyApp {
             let (bottom_label, bottom_dimmed) = ccw
                 .map(|(visual_idx, kc)| encoder_label(layer, visual_idx, kc))
                 .unwrap_or_else(|| (String::new(), false));
+            let compact_encoder = self.keycode_picker.ak820_profile && !self.application_layout_editor_active;
             let top_font = if has_press_button {
                 egui::FontId::proportional(
                     if top_label.chars().count() > 9 {
@@ -1054,8 +1185,20 @@ impl EntropyApp {
                     } * font_scale,
                 )
             };
+            let fit_font = |text: &str, font: FontId, max_width: f32, max_height: f32| {
+                if !compact_encoder { return font; }
+                let size = painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size();
+                FontId::proportional(font.size * (max_width / size.x.max(1.0)).min(max_height / size.y.max(1.0)).min(1.0))
+            };
+            let band_height = radius * if has_press_button { 0.52 } else { 0.58 };
+            let top_font = fit_font(&top_label, top_font, radius * 1.5, band_height);
+            let bottom_font = fit_font(&bottom_label, bottom_font, radius * 1.5, band_height);
             let top_label_y = center.y - radius * if has_press_button { 0.70 } else { 0.30 };
             let bottom_label_y = center.y + radius * if has_press_button { 0.70 } else { 0.30 };
+            if compact_encoder {
+                top_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, top_label.clone()));
+                bottom_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, bottom_label.clone()));
+            }
             let top_text_color = if top_dimmed {
                 encoder_dim_text_color
             } else if top_selected {
@@ -1178,6 +1321,7 @@ impl EntropyApp {
                         8.2
                     } * font_scale,
                 );
+                let press_font = fit_font(&press_label, press_font, press_text_rect.width() * 0.9, press_text_rect.height() * 0.8);
                 painter.with_clip_rect(press_text_rect).text(
                     press_text_rect.center(),
                     egui::Align2::CENTER_CENTER,

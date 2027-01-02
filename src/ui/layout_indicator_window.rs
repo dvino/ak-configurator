@@ -109,7 +109,10 @@ fn set_macos_window_opacity_by_title(title: &str, opacity: f32) {
     };
     let opacity = clamp_sticky_layout_opacity(opacity) as f64;
     unsafe {
-        let _: () = msg_send![window, setAlphaValue: opacity];
+        let current: f64 = msg_send![window, alphaValue];
+        if (current - opacity).abs() > 1.0 / 1024.0 {
+            let _: () = msg_send![window, setAlphaValue: opacity];
+        }
     }
 }
 
@@ -445,8 +448,13 @@ fn sticky_layout_should_bring_window_forward(
 
 impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sticky_layout_polling(&self) -> bool {
+        self.app_settings.sticky_layout_window && self.layout.is_some() && self.can_sample_matrix()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn poll_sticky_layout_background(&mut self, ctx: &egui::Context) {
-        if !self.app_settings.sticky_layout_window || self.is_matrix_locked() {
+        if !self.sticky_layout_polling() {
             return;
         }
 
@@ -621,6 +629,10 @@ impl EntropyApp {
             .as_ref()
             .map(|layout| self.sync_sticky_layout_layer_state(layout))
             .unwrap_or(0);
+        // Tap-dance timeouts can change the layer without a new matrix edge.
+        if sticky_layer != self.sticky_layout_active_layer {
+            ctx.request_repaint_of(sticky_layout_viewport_id());
+        }
         self.sticky_layout_active_layer = sticky_layer;
         let layer_names = if application_layout_active {
             self.application_layout_active_layer_names()

@@ -17,6 +17,10 @@ enum EffectInput {
     Wave,
     Breathing,
     Rain,
+    Spectrum,
+    Bass,
+    #[serde(rename = "openrgb")]
+    OpenRgb,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -51,6 +55,9 @@ impl From<LayerInput> for Layer {
                 EffectInput::Wave => Effect::Wave,
                 EffectInput::Breathing => Effect::Breathing,
                 EffectInput::Rain => Effect::Rain,
+                EffectInput::Spectrum => Effect::Spectrum,
+                EffectInput::Bass => Effect::Bass,
+                EffectInput::OpenRgb => Effect::OpenRgb,
             },
             color: Rgb(v.color),
             color2: Rgb(v.color2),
@@ -148,7 +155,17 @@ pub(super) enum Request {
         revision: u64,
         preset: String,
     },
+    /// Export the uncomposited base palette, even when layers are present.
     ExportPalette {},
+    /// Export the local preview at the requested time as a flat palette.
+    /// External inputs use synthetic data. This never opens a device.
+    ExportFrame {
+        revision: u64,
+        elapsed_ms: u64,
+        local_minute: u16,
+    },
+    /// Edit a flat palette or add a removable solid top layer over effects.
+    /// A full stack is rejected before any layer can be changed.
     SetColors {
         revision: u64,
         indices: Vec<usize>,
@@ -346,11 +363,15 @@ impl Editor {
         self.rules.compile().map_err(str::to_owned)?;
         Ok((self.scene.clone(), self.rules.clone()))
     }
-    pub(super) fn frame(
+    pub(super) fn device_frame(
         &self,
         revision: u64,
         elapsed_ms: u64,
     ) -> Result<crate::ak820_rgb_scheduler::Frame, String> {
+        self.check(revision)?;
+        if self.scene.feeds().any() {
+            return Err("Use layered playback for scenes with audio or OpenRGB inputs".into());
+        }
         let now = chrono::Local::now();
         self.frame_at(
             revision,
@@ -593,7 +614,18 @@ impl Editor {
                 if executable.contains(['/', '\\']) {
                     return Err("use the application name without a path".into());
                 }
-                let index = next.bind(Target::named(&executable)?, preset, &self.scene)?;
+                let target = Target::named(&executable)?;
+                if next
+                    .entries
+                    .iter()
+                    .any(|entry| entry.target.same(&target) && entry.shared_scene.is_some())
+                {
+                    return Err(
+                        "detach the shared scene in the application before editing this rule"
+                            .into(),
+                    );
+                }
+                let index = next.bind(target, preset, &self.scene)?;
                 next.compile()?;
                 let mut result = self.update(revision, self.scene.clone())?;
                 self.rules = next;
@@ -656,20 +688,22 @@ impl Editor {
                     })
                     .transpose()?;
                 let index = index.or_else(|| rules.resolve(simulated.as_ref()));
-                let colors = if let Some((editing, _, _)) = &self.app_origin {
+                let (colors, synthetic) = if let Some((editing, _, _)) = &self.app_origin {
                     if index == Some(*editing) {
-                        self.frame_at(revision, elapsed_ms, local_minute)?
+                        (self.frame_at(revision, elapsed_ms, local_minute)?, self.scene.feeds().any())
                     } else {
                         let desktop = self
                             .rules
                             .desktop_scene()
                             .unwrap_or_else(|| Look::Aurora.scene());
-                        rules.frame(&desktop, index, elapsed_ms, local_minute)?
+                        (rules.frame(&desktop, index, elapsed_ms, local_minute)?,
+                         rules.selected(&desktop, index)?.feeds().any())
                     }
                 } else {
-                    rules.frame(&self.scene, index, elapsed_ms, local_minute)?
+                    (rules.frame(&self.scene, index, elapsed_ms, local_minute)?,
+                     rules.selected(&self.scene, index)?.feeds().any())
                 };
-                Ok(json!({"revision":revision,"active":index,"colors":colors.to_vec()}))
+                Ok(json!({"revision":revision,"active":index,"colors":colors.to_vec(),"synthetic_inputs":synthetic}))
             }
             Request::Read {} | Request::Export {} => {
                 let preset = self.scene.encode_preset().map_err(str::to_owned)?;
@@ -678,6 +712,12 @@ impl Editor {
                     json!({"revision": self.revision, "preset": value,"can_undo":!self.undo.is_empty(),"can_redo":!self.redo.is_empty(),
                         "editing_app":self.app_origin.as_ref().map(|(index,_,_)|index)}),
                 )
+            }
+            Request::ExportFrame { revision, elapsed_ms, local_minute } => {
+                let frame = self.frame_at(revision, elapsed_ms, local_minute)?;
+                let preset = Palette::from_frame(frame)?.encode_preset()?;
+                let value: Value = serde_json::from_str(&preset).map_err(|e| e.to_string())?;
+                Ok(json!({"revision": self.revision, "preset": value, "synthetic_inputs":self.scene.feeds().any()}))
             }
             Request::ExportPalette {} => {
                 let preset = self.scene.base.encode_preset().map_err(str::to_owned)?;
@@ -760,7 +800,8 @@ impl Editor {
                 elapsed_ms,
                 local_minute,
             } => Ok(
-                json!({"revision": revision, "colors": self.frame_at(revision, elapsed_ms, local_minute)?.to_vec()}),
+                json!({"revision": revision, "colors": self.frame_at(revision, elapsed_ms, local_minute)?.to_vec(),
+                       "synthetic_inputs": self.scene.feeds().any()}),
             ),
             Request::PreviewAudio {
                 revision,
@@ -1073,6 +1114,31 @@ mod tests {
         assert!(editor.call(request(json!({"action":"preview_audio","revision":0,"local_minute":0,"bars":[],"display":"pulse","color":[1,2,3]}))).is_err());
         assert_eq!(editor.revision, 0);
     }
+    #[test]
+    fn fixed_colors_do_not_erase_effects_and_local_frame_exports_reimport_exactly() {
+        let mut editor = Editor::default();
+        for look in Look::ALL {
+            editor.scene = look.scene();
+            let original = editor.scene.clone();
+            let rev = editor.revision;
+            let source = editor.frame_at(rev, 730, 765).unwrap();
+            let flat = editor.call(request(json!({"action":"export_frame","revision":rev,"elapsed_ms":730,"local_minute":765}))).unwrap();
+            assert_eq!(editor.revision, rev);
+            assert_eq!(flat["synthetic_inputs"], original.feeds().any());
+            assert_eq!(Palette::decode_preset(&flat["preset"].to_string()).unwrap().rgb_frame().unwrap(), source);
+            assert!(source.iter().flatten().any(|&v| v != 0));
+            editor.call(request(json!({"action":"set_colors","revision":rev,"indices":[0,1],"color":[255,0,0]}))).unwrap();
+            assert_eq!(original.base, editor.scene.base);
+            assert_eq!(original.layers, editor.scene.layers[..original.layers.len()]);
+            assert!(editor.call(request(json!({"action":"export_frame","revision":rev,"elapsed_ms":730,"local_minute":765}))).is_err());
+            editor.scene.layers.resize(16, Layer::default());
+            let full = editor.scene.clone();
+            assert!(editor.call(request(json!({"action":"set_colors","revision":rev+1,"indices":[2],"color":[0,0,0]}))).is_err());
+            assert_eq!(editor.revision, rev+1);
+            assert_eq!(editor.scene, full);
+        }
+    }
+
     #[test]
     fn mapping_roundtrip_and_preview() {
         let mut editor = Editor::default();

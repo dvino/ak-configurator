@@ -34,11 +34,22 @@ fn theme_application_required(
 pub(super) fn audit_app_visuals(dark_mode: bool) -> egui::Visuals { app_visuals(dark_mode) }
 
 fn app_visuals(dark_mode: bool) -> egui::Visuals {
+    app_visuals_for_accent(dark_mode, app_accent())
+}
+
+fn app_visuals_for_accent(dark_mode: bool, accent: Color32) -> egui::Visuals {
     let mut visuals = if dark_mode {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
+    let ink = crate::ui_style::body_ink(dark_mode);
+    visuals.widgets.noninteractive.fg_stroke.color = ink;
+    visuals.widgets.inactive.fg_stroke.color = ink;
+    visuals.widgets.hovered.fg_stroke.color = ink;
+    visuals.widgets.active.fg_stroke.color = ink;
+    visuals.widgets.open.fg_stroke.color = ink;
+    visuals.weak_text_color = Some(app_muted_text(dark_mode));
     visuals.panel_fill = app_panel_fill(dark_mode);
     visuals.window_fill = app_window_fill(dark_mode);
     visuals.faint_bg_color = if dark_mode {
@@ -47,9 +58,9 @@ fn app_visuals(dark_mode: bool) -> egui::Visuals {
         app_panel_fill(false)
     };
     visuals.extreme_bg_color = if dark_mode {
-        Color32::from_rgb(24, 24, 24)
+        Color32::from_rgb(21, 23, 30)
     } else {
-        Color32::from_rgb(235, 235, 235)
+        Color32::from_rgb(232, 234, 241)
     };
     visuals.widgets.noninteractive.bg_fill = if dark_mode {
         app_window_fill(true)
@@ -65,25 +76,20 @@ fn app_visuals(dark_mode: bool) -> egui::Visuals {
     visuals.widgets.hovered.bg_stroke = Stroke::new(
         1.0_f32,
         if dark_mode {
-            app_accent()
+            accent
         } else {
             Color32::from_rgb(230, 230, 233)
         },
     );
-    visuals.widgets.active.bg_fill = app_accent();
-    visuals.widgets.active.weak_bg_fill = app_accent();
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, app_accent());
-    visuals.selection.bg_fill =
-        Color32::from_rgba_unmultiplied(82, 82, 86, if dark_mode { 140 } else { 72 });
-    visuals.selection.stroke = Stroke::new(
-        1.0_f32,
-        if dark_mode {
-            Color32::from_rgb(245, 245, 245)
-        } else {
-            Color32::from_rgb(38, 38, 40)
-        },
-    );
-    visuals.hyperlink_color = app_accent();
+    let selected = crate::ui_style::selected_fill_for_accent(dark_mode, accent);
+    let focus = crate::ui_style::focus_color_for_accent(dark_mode, accent);
+    visuals.widgets.active.bg_fill = selected;
+    visuals.widgets.active.weak_bg_fill = selected;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, focus);
+    visuals.selection.bg_fill = selected;
+    visuals.selection.stroke = Stroke::new(1.5, focus);
+    visuals.text_cursor.stroke = Stroke::new(1.5, focus);
+    visuals.hyperlink_color = accent;
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     visuals
 }
@@ -115,8 +121,9 @@ fn connection_replaces_layout_canvas(connect_state: &ConnectState, layout_loaded
 }
 
 impl EntropyApp {
-    fn sync_main_theme(&mut self, root_ui: &mut egui::Ui) {
-        let ctx = root_ui.ctx();
+    // egui keeps separate styles per theme. Resolve the user's preference before
+    // installing the initial style, including on the very first frame.
+    fn resolve_main_theme(&mut self, ctx: &egui::Context) {
         ctx.options_mut(|options| {
             options.theme_preference = self.app_settings.theme_preference;
             options.fallback_theme = egui::Theme::Light;
@@ -126,6 +133,11 @@ impl EntropyApp {
             options.sync_window_theme = false;
         });
         self.dark_mode = ctx.theme() == egui::Theme::Dark;
+    }
+
+    fn sync_main_theme(&mut self, root_ui: &mut egui::Ui) {
+        let ctx = root_ui.ctx();
+        self.resolve_main_theme(ctx);
         #[cfg(target_os = "linux")]
         if self.last_applied_theme.map(|(dark, _)| dark) != Some(self.dark_mode) {
             let theme = if self.dark_mode {
@@ -199,9 +211,14 @@ impl EntropyApp {
         let connect_pending = matches!(self.connect_state, ConnectState::Loading { .. });
         let update_check_pending = self.app_update_runtime.busy()
             || crate::app::firmware_update_check_pending(&self.firmware_update_check);
-        let layout_indicator_interval = self
-            .app_settings
-            .sticky_layout_window
+        let sticky_polling = self.sticky_layout_polling();
+        if !sticky_polling
+            && !(self.main_menu_tab == MainMenuTab::Settings
+                && self.settings_tab == SettingsTab::MatrixTester)
+        {
+            self.matrix_worker.stop();
+        }
+        let layout_indicator_interval = sticky_polling
             .then(|| self.matrix_tester_poll_interval())
             .into_iter()
             .chain(self.ak820_os_indicator_repaint_interval())
@@ -874,47 +891,50 @@ impl EntropyApp {
         if !self.import_pending() || self.unlock_open || self.vial_unlock_polling {
             return;
         }
-        let screen_rect = ctx.content_rect();
-        egui::Area::new(egui::Id::unique("import_progress_backdrop"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen_rect.min)
+        let width = (ctx.content_rect().width() - 56.0).clamp(100.0, 390.0);
+        let style = ctx.global_style();
+        egui::Modal::new(egui::Id::unique("import_progress_window"))
+            .frame(crate::ui_style::modal_window_frame(&style, style.visuals.dark_mode))
             .show(ctx, |ui| {
-                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
-                ui.interact(
-                    rect,
-                    egui::Id::unique("import_progress_backdrop_blocker"),
-                    egui::Sense::click_and_drag(),
-                );
-                ui.painter().rect_filled(
-                    rect,
-                    0.0,
-                    Color32::from_black_alpha(crate::ui_style::modal_backdrop_alpha(
-                        ctx.global_style().visuals.dark_mode,
-                    )),
-                );
+                ui.set_width(width);
+                ui.add(egui::Label::new(RichText::new(&self.import_progress_title).strong()).wrap());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(20.0));
+                    ui.add(egui::Label::new(RichText::new(&self.import_progress_body).size(12.0)).wrap());
+                });
             });
+    }
 
-        let mut open = true;
-        crate::ui_style::centered_modal_window(
-            ctx,
-            &self.import_progress_title,
-            egui::Id::unique("import_progress_window"),
-            &mut open,
-            Vec2::new(420.0, 150.0),
-        )
-        .show(ctx, |ui| {
-            crate::ui_style::modal_content(
-                ui,
-                crate::ui_style::ModalLayout::new(360.0).with_top_padding(14.0),
-                |ui| {
-                    ui.horizontal_centered(|ui| {
-                        ui.add(egui::Spinner::new().size(20.0));
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(&self.import_progress_body).size(12.0));
-                    });
-                },
-            );
-        });
+    fn draw_import_report(&mut self, ctx: &egui::Context) {
+        if !self.import_report_open {
+            return;
+        }
+        let screen = ctx.content_rect().size();
+        let short = self.import_report_body.lines().take(4).count() <= 3;
+        let width = (screen.x - 56.0).clamp(100.0, if short { 480.0 } else { 600.0 });
+        // The text may include a long path or a full list of import details.
+        // Keep the title and dismissal action pinned across window/scale changes.
+        let height = (screen.y - 128.0).clamp(32.0, if short { 104.0 } else { 410.0 });
+        let style = ctx.global_style();
+        let modal = egui::Modal::new(egui::Id::unique("import_report_window"))
+            .frame(crate::ui_style::modal_window_frame(&style, style.visuals.dark_mode))
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.add(egui::Label::new(RichText::new(&self.import_report_title).strong()).truncate());
+                ui.separator();
+                let (content, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+                crate::ui_style::import_summary_content(ui, content, &self.import_report_body);
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    crate::ui_style::modern_button(
+                        ui, "OK", crate::ui_style::modal_action_button_size(), true,
+                    ).clicked()
+                }).inner
+            });
+        if modal.inner || modal.should_close() {
+            self.import_report_open = false;
+        }
     }
 
     /// What a Rynk board would not take from an `.entlayout`, and the choice
@@ -2405,22 +2425,63 @@ mod tests {
     }
 
     #[test]
+    fn accent_visuals_keep_selection_and_focus_readable() {
+        fn contrast(a: Color32, b: Color32) -> f32 {
+            let luminance = |color| {
+                let c = egui::Rgba::from(color);
+                0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+            };
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        for dark in [false, true] {
+            for accent in [
+                Color32::from_rgb(196, 132, 144),
+                Color32::from_rgb(20, 120, 210),
+                Color32::BLACK,
+                Color32::WHITE,
+                app_surface_fill(dark),
+            ] {
+                let visuals = app_visuals_for_accent(dark, accent);
+                let selected = visuals.selection.bg_fill;
+                let focus = visuals.widgets.active.bg_stroke.color;
+                assert_eq!(selected, crate::ui_style::selected_fill_for_accent(dark, accent));
+                assert_eq!(visuals.widgets.active.bg_fill, selected);
+                assert!(contrast(selected, visuals.selection.stroke.color) >= 4.5);
+                assert!(contrast(focus, selected) >= 3.0);
+                assert!(contrast(focus, app_surface_fill(dark)) >= 4.5);
+                assert!(contrast(visuals.text_color(), app_surface_fill(dark)) >= 4.5);
+                assert!(contrast(visuals.text_color(), selected) >= 4.5);
+                assert!(contrast(app_muted_text(dark), app_panel_fill(dark)) >= 4.5);
+            }
+        }
+        assert_ne!(
+            app_visuals_for_accent(false, Color32::from_rgb(196, 132, 144)).selection.bg_fill,
+            app_visuals_for_accent(false, Color32::from_rgb(20, 120, 210)).selection.bg_fill,
+        );
+    }
+
+    #[test]
     fn startup_theme_is_active_before_the_first_root_ui_is_created() {
         for dark_mode in [false, true] {
             let mut app = EntropyApp::new_inert_for_test();
-            app.dark_mode = dark_mode;
-            let ctx = egui::Context::default();
-            ctx.set_visuals(if dark_mode {
-                egui::Visuals::light()
+            app.app_settings.theme_preference = if dark_mode {
+                egui::ThemePreference::Dark
             } else {
-                egui::Visuals::dark()
-            });
+                egui::ThemePreference::Light
+            };
+            let ctx = egui::Context::default();
+            ctx.set_theme(if dark_mode { egui::Theme::Light } else { egui::Theme::Dark });
             app.apply_initial_ui_theme(&ctx);
+            assert_eq!(ctx.theme() == egui::Theme::Dark, dark_mode);
+            assert_eq!(ctx.global_style().visuals.selection.bg_fill, app_visuals(dark_mode).selection.bg_fill);
             let mut checked = false;
             let _ = crate::app::discard_texture_deltas(ctx.run_ui(egui::RawInput::default(), |root_ui| {
+                app.sync_main_theme(root_ui);
                 egui::CentralPanel::default().show(root_ui, |ui| {
                     assert_eq!(ui.visuals().dark_mode, dark_mode);
                     assert_eq!(ui.visuals().panel_fill, app_panel_fill(dark_mode));
+                    assert_eq!(ui.visuals().selection.bg_fill, app_visuals(dark_mode).selection.bg_fill);
                     checked = true;
                 });
             }));
@@ -2589,52 +2650,23 @@ impl EntropyApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         let rect = ui.max_rect();
+        let view = crate::ui_style::ResponsiveViewport::new(rect.size());
+        let compact = view.compact();
+        let x = rect.left() + if compact { view.inset() } else { 16.0 };
+        let y = rect.bottom() - if view.short() { 25.0 } else { 28.0 };
+        let theme_w = if view.narrow() { 92.0 } else { 217.0 };
+        let theme_x = rect.right() - theme_w - 10.0;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // At the minimum width, the centered key hints occupy the old
-            // status position. Keep the status above the left signature so
-            // neither label obscures the other.
-            let compact = rect.width() < 1_040.0;
             let status = egui::Rect::from_min_size(
-                if compact {
-                    egui::pos2(rect.left() + 16.0, rect.bottom() - 52.0)
-                } else {
-                    egui::pos2(rect.left() + 310.0, rect.bottom() - 28.0)
-                },
-                egui::vec2(if compact { 260.0 } else { rect.width() - 540.0 }, 20.0),
+                egui::pos2(x, y),
+                egui::vec2((theme_x - x - 8.0).max(0.0), 20.0),
             );
             crate::ui_style::allocate_ui_at_rect(ui, status, |ui| self.draw_ak820_status(ui));
         }
-        if self.app_settings.show_made_by_signature {
-            let signature = egui::Rect::from_min_size(
-                egui::pos2(rect.left() + 16.0, rect.bottom() - 28.0),
-                egui::vec2(300.0, 20.0),
-            );
-            crate::ui_style::allocate_ui_at_rect(ui, signature, |ui| {
-                ui.set_opacity(opacity);
-                if opacity <= 0.96 {
-                    ui.disable();
-                }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(
-                        RichText::new(match self.app_settings.language {
-                            crate::i18n::Language::Russian => "На основе",
-                            crate::i18n::Language::English => "Based on",
-                        })
-                            .size(12.0)
-                            .color(app_muted_text(self.dark_mode)),
-                    );
-                    ui.add(egui::Hyperlink::from_label_and_url(
-                        RichText::new("Entropy").size(12.0),
-                        "https://github.com/ergohaven/entropy",
-                    ));
-                });
-            });
-        }
         let theme = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 227.0, rect.bottom() - 28.0),
-            egui::vec2(217.0, 20.0),
+            egui::pos2(theme_x, y),
+            egui::vec2(theme_w, 20.0),
         );
         crate::ui_style::allocate_ui_at_rect(ui, theme, |ui| {
             ui.set_opacity(opacity);
@@ -2661,6 +2693,7 @@ impl EntropyApp {
     /// Apply the editor theme before its first root Ui inherits the context style.
     /// Also reused by normal rendering when the user changes the theme/accent.
     pub(crate) fn apply_initial_ui_theme(&mut self, ctx: &egui::Context) {
+        self.resolve_main_theme(ctx);
         let accent_color = self.app_settings.accent_color;
         if theme_application_required(self.last_applied_theme, self.dark_mode, accent_color) {
             ctx.set_visuals(app_visuals(self.dark_mode));
@@ -2737,13 +2770,19 @@ impl eframe::App for EntropyApp {
             self.update_native_background(ctx, ctx.input(|i| i.time), false, false);
             return;
         }
+        #[cfg(all(not(test), not(target_arch = "wasm32")))]
+        super::ak820_offline_files::poll_project_worker(self, ctx);
         // Application-only update jobs also run in the offline keyboard demo.
         // Poll before its device-work early return; starting a job remains explicit.
         #[cfg(not(target_arch = "wasm32"))]
         self.app_update_runtime.poll(&mut self.update_check);
         #[cfg(windows)]
         if self.app_update_runtime.take_install_request() {
-            let blocked = super::ak820_offline_files::is_busy(ctx)
+            if self.unsaved_edits_prevent_install(ctx) {
+                self.app_update_runtime.report_unsaved_edits(self.app_settings.language);
+                return;
+            }
+            let blocked = self.file_operation_blocks_quit(ctx)
                 || self.unlock_open
                 || self.vial_unlock_polling
                 || self.hid_write_lifecycle_busy()
@@ -2765,7 +2804,25 @@ impl eframe::App for EntropyApp {
             #[cfg(all(not(target_arch = "wasm32"), not(target_os = "linux")))]
             self.cache_parent_window_handles(frame);
             #[cfg(not(target_arch = "wasm32"))]
-            self.tick_ak820_rgb_scene(ctx);
+            {
+                // A demo has no device queue, discovery, tray handoff or
+                // application-layout worker. Native file dialogs and OS
+                // close requests still need the same foreground decisions.
+                if self.pending_entsettings_import_path.is_some()
+                    && self.pending_entlayout_import_path.is_none()
+                {
+                    self.handle_pending_imports(ctx, ctx.input(|i| i.time));
+                }
+                if ctx.input(|i| i.viewport().close_requested())
+                    && !self.force_close_requested
+                    && (self.file_operation_blocks_quit(ctx)
+                        || self.guard_unsaved_scene_quit(ctx)
+                        || super::ak820_offline_files::guard_quit(self, ctx))
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+                self.tick_ak820_rgb_scene(ctx);
+            }
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -3198,59 +3255,7 @@ impl eframe::App for EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.draw_import_progress_overlay(ctx);
 
-        if self.import_report_open {
-            let screen_rect = ctx.content_rect();
-            egui::Area::new(egui::Id::unique("import_report_backdrop"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(screen_rect.min)
-                .show(ctx, |ui| {
-                    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
-                    ui.interact(
-                        rect,
-                        egui::Id::unique("import_report_backdrop_blocker"),
-                        egui::Sense::click_and_drag(),
-                    );
-                    ui.painter().rect_filled(
-                        rect,
-                        0.0,
-                        Color32::from_black_alpha(crate::ui_style::modal_backdrop_alpha(
-                            ctx.global_style().visuals.dark_mode,
-                        )),
-                    );
-                });
-
-            let mut open = self.import_report_open;
-            let mut close_clicked = false;
-            crate::ui_style::centered_modal_window(
-                ctx,
-                &self.import_report_title,
-                egui::Id::unique("import_report_window"),
-                &mut open,
-                Vec2::new(680.0, 620.0),
-            )
-            .show(ctx, |ui| {
-                ui.set_min_size(Vec2::new(660.0, 560.0));
-                let rect = ui.max_rect();
-                let content_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + 34.0, rect.top() + 18.0),
-                    egui::pos2(rect.right() - 34.0, rect.bottom() - 74.0),
-                );
-                let button_size = crate::ui_style::modal_action_button_size();
-                let button_rect = egui::Rect::from_center_size(
-                    egui::pos2(rect.center().x, rect.bottom() - 34.0),
-                    button_size,
-                );
-
-                crate::ui_style::import_summary_content(ui, content_rect, &self.import_report_body);
-
-                crate::ui_style::allocate_ui_at_rect(ui, button_rect, |ui| {
-                    if crate::ui_style::modern_button(ui, "OK", button_size, true).clicked() {
-                        close_clicked = true;
-                    }
-                });
-            });
-            self.import_report_open = open && !close_clicked;
-        }
+        self.draw_import_report(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.draw_entlayout_losses_prompt(ctx);
 
@@ -3337,6 +3342,17 @@ impl eframe::App for EntropyApp {
         }
         if let Some(backdrop) = backdrop {
             backdrop.paint(picker_cover);
+        }
+
+        // The assignment picker owns the viewport backdrop. Put these controls
+        // on its foreground layer so the selected assignment remains actionable.
+        #[cfg(not(target_arch = "wasm32"))]
+        if picker_cover.is_positive() && self.keycode_picker.ak820_profile
+            && !self.application_layout_editor_active && self.main_menu_tab == MainMenuTab::Keyboard
+            && (self.selected_key.is_some() || self.selected_encoder.is_some())
+            && self.keycode_picker.picker_phase() == Some(crate::keycode_picker::PickerPhase::Action)
+        {
+            self.draw_assignment_context(ctx, picker_cover);
         }
 
         if self.combo_pick_target.is_some()
@@ -3434,6 +3450,78 @@ mod ak820_footer_window_tests {
     use egui_kittest::{kittest::Queryable, Harness};
 
     #[test]
+    fn report_keeps_its_action_visible_after_resize_for_both_short_and_long_results() {
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
+            let ctx = egui::Context::default();
+            let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+            app.app_settings.language = language;
+            app.import_report_open = true;
+            app.import_report_title = "Импорт настроек приложения".into();
+            app.import_report_body = format!("Preferences saved\n{}.entsettings", "x".repeat(220));
+            let mut h = Harness::builder().with_size(egui::vec2(1200., 700.)).build_ui_state(
+                |ui, app: &mut EntropyApp| app.draw_import_report(ui.ctx()),
+                app,
+            );
+            for long in [false, true] {
+                if long {
+                    h.state_mut().import_report_body = "Report\nKeys:\n• F1\n• F2\n".repeat(60);
+                }
+                for size in [egui::vec2(1200., 700.), egui::vec2(400., 250.),
+                             egui::vec2(800., 500.), egui::vec2(400., 250.)] {
+                    h.set_size(size);
+                    h.step();
+                    h.run();
+                    let ok = h.get_by_label("OK").rect();
+                    assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(ok),
+                        "{ok:?} outside {size:?}");
+                }
+            }
+            h.get_by_label("OK").hover();
+            h.run();
+            h.get_by_label("OK").click();
+            h.run();
+            assert!(!h.state().import_report_open);
+            h.state_mut().import_report_open = true;
+            h.step();
+            h.run();
+            h.key_press(egui::Key::Escape);
+            h.run();
+            assert!(!h.state().import_report_open);
+        }
+    }
+
+    #[test]
+    fn entropy_link_is_only_on_about_regardless_of_the_legacy_preference() {
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
+            for size in [egui::vec2(400., 250.), egui::vec2(800., 500.), egui::vec2(1200., 700.)] {
+                for legacy in [false, true] {
+                    let ctx = egui::Context::default();
+                    let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+                    app.app_settings.language = language;
+                    app.app_settings.show_made_by_signature = legacy;
+                    let mut h = Harness::builder().with_size(size).build_ui_state(
+                        |ui, app: &mut EntropyApp| {
+                            let ctx = ui.ctx().clone();
+                            app.draw_canvas_footer(ui, &ctx);
+                            if app.settings_tab == SettingsTab::AboutEntropy {
+                                let rect = ui.max_rect().shrink(8.);
+                                app.draw_about_entropy_page(ui, rect);
+                            }
+                        },
+                        app,
+                    );
+                    h.run();
+                    assert!(h.query_by_label_contains("Entropy").is_none());
+                    h.state_mut().settings_tab = SettingsTab::AboutEntropy;
+                    h.run();
+                    assert_eq!(h.query_all_by_label_contains("Entropy").count(), 1);
+                    assert!(h.query_by_label_contains("GPL-3.0-or-later").is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn demo_macro_editor_never_requests_physical_unlock() {
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut app = EntropyApp::new_ak820_demo(&cc);
@@ -3503,7 +3591,7 @@ mod ak820_footer_window_tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod ak820_navigation_tests {
     use super::*;
-    use egui_kittest::{kittest::Queryable, Harness};
+    use egui_kittest::{kittest::{NodeT, Queryable}, Harness};
 
     #[test]
     fn disconnected_layout_menu_offers_local_backups_without_device_actions() {
@@ -3602,7 +3690,11 @@ mod ak820_navigation_tests {
         harness.run();
         harness.get_by_label("App Settings").click();
         harness.run();
-        harness.get_by_label("English").click();
+        // The disabled primary legend and the active language selector
+        // can both be visible after removing the old footer preference.
+        harness.query_all_by_label("English")
+            .find(|node| !node.accesskit_node().is_disabled())
+            .expect("enabled language selector").click();
         harness.run();
         harness.get_by_label("Русский").click();
         harness.run();

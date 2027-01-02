@@ -43,7 +43,7 @@ fn report() -> Result<serde_json::Value, String> {
         crate::ak820_current::matrix(),
         crate::ak820_current::limits(),
     );
-    let icon = crate::app_icon::egui_icon(32);
+    let icon = crate::app_icon::SMALL.egui();
     if icon.rgba.len() != 32 * 32 * 4 || icon.width != 32 || icon.height != 32 {
         return Err("Invalid bundled application icon".into());
     }

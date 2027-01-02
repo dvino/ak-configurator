@@ -509,9 +509,38 @@ fn draw_key_label_with_colors(
     top_color: Color32,
     bottom_color: Color32,
     rotation: f32,
+    compact: bool,
 ) {
-    let scale = keycap_label_text_scale(rect);
-    let clip_rect = rect.shrink2(egui::vec2(4.0, 3.0) * scale);
+    let label = if compact && rect.width() < 36.0 {
+        match label {
+            "Page\nUp" => "PgUp",
+            "Page\nDown" => "PgDn",
+            "Delete" => "Del",
+            "Caps\nLock" => "Caps",
+            other => other,
+        }
+    } else {
+        label
+    };
+    let (top, bottom) = split_keycap_label(label);
+    // Keep the legibility of a single legend independent of the amount
+    // of room a dual- or triple-function key would need.
+    let scale = if compact {
+        let line_height = match top {
+            None => 19.0,
+            Some(_) if bottom.contains('\n') => 43.0,
+            Some(_) => 32.0,
+        };
+        (rect.height() / line_height).clamp(0.08, 1.12)
+    } else {
+        keycap_label_text_scale(rect)
+    };
+    let inset = if compact {
+        egui::vec2((rect.width() * 0.06).min(3.0), (rect.height() * 0.04).min(2.0))
+    } else {
+        egui::vec2(4.0, 3.0) * scale
+    };
+    let clip_rect = rect.shrink2(inset);
     let available_width = clip_rect.width().max(1.0);
     // The glyphs rotate with the key, so their scissor must cover the rotated
     // inner rectangle too. Keep fitting against the original local width.
@@ -540,7 +569,7 @@ fn draw_key_label_with_colors(
         } else {
             (
                 None,
-                (base * available_width / width).clamp(min * scale, base),
+                (base * available_width / width).clamp(if compact { 1.0_f32.min(base) } else { min * scale }, base),
             )
         }
     };
@@ -561,7 +590,6 @@ fn draw_key_label_with_colors(
         };
         paint_centered_galley(target, pos, galley, color, rotation);
     };
-    let (top, bottom) = split_keycap_label(label);
     let (top_size, bottom_size) = key_label_font_sizes(label);
 
     let mut lines = bottom.split('\n');
@@ -623,7 +651,7 @@ pub(crate) fn draw_key_label_dimmed(
     rotation: f32,
 ) {
     let color = inherited_key_label_color(dark);
-    draw_key_label_with_colors(painter, rect, label, color, color, rotation);
+    draw_key_label_with_colors(painter, rect, label, color, color, rotation, false);
 }
 
 pub(crate) fn number_row_shifted_label(
@@ -655,12 +683,50 @@ pub(crate) fn draw_key_label(
     } else {
         Color32::from_rgb(26, 26, 30)
     };
-    draw_key_label_with_colors(painter, rect, label, top_color, main_color, rotation);
+    draw_key_label_with_colors(painter, rect, label, top_color, main_color, rotation, false);
+}
+
+// The AK editor may fit an entire keyboard into a very small logical viewport.
+// Keep its two-line legends proportional without changing other layout consumers.
+pub(crate) fn draw_compact_key_label(
+    painter: &egui::Painter, rect: egui::Rect, label: &str, dark: bool,
+    rotation: f32, dimmed: bool,
+) {
+    let top = if dimmed { inherited_key_label_color(dark) } else if dark {
+        Color32::from_rgb(130, 130, 145)
+    } else { Color32::from_rgb(130, 130, 150) };
+    let main = if dimmed { top } else if dark {
+        Color32::from_rgb(239, 233, 232)
+    } else { Color32::from_rgb(26, 26, 30) };
+    draw_key_label_with_colors(painter, rect, label, top, main, rotation, true);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_dual_legends_stay_inside_small_keycaps() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(12.0, 12.0));
+        for label in ["A", "#\n3", "Ctrl", "Caps\nLock", "Page\nDown"] {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                draw_compact_key_label(ui.painter(), rect, label, false, 0.0, false);
+            });
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            }).collect();
+            assert!(!text.is_empty(), "{label}");
+            if label == "A" {
+                assert!(text[0].visual_bounding_rect().height() >= 5.0);
+            }
+            for shape in text {
+                assert!(rect.contains_rect(shape.visual_bounding_rect()), "{label}: {:?}", shape.visual_bounding_rect());
+            }
+        }
+    }
 
     #[test]
     fn only_unrotated_labels_with_margin_share_the_row_clip() {

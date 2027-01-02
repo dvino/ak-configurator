@@ -2,7 +2,7 @@ use super::application_layout_runtime::app_layout_text;
 use super::*;
 
 pub(super) const MAIN_MENU_BATTERY_RESERVED_H: f32 = 34.0;
-const LAYER_NAME_LIMIT: usize = 12;
+pub(super) const LAYER_NAME_LIMIT: usize = 12;
 const LAYER_TITLE_FONT_SIZE: f32 = 39.0;
 
 fn layer_title_prefix(number: &str, name: &str) -> String {
@@ -123,6 +123,31 @@ fn layer_name_text_color(dark_mode: bool, hovered: bool) -> Color32 {
 }
 
 impl EntropyApp {
+    /// Numeric defaults are stored as-is. Friendly captions are local to the
+    /// AK820 UI, and a renamed or unmapped Fn layer never inherits a stale name.
+    pub(super) fn ak820_layer_caption(&self, layer: usize) -> String {
+        let number = layer.to_string();
+        if let Some(name) = self.layer_names.get(layer).map(|name| name.trim())
+            .filter(|name| !name.is_empty() && *name != number)
+        {
+            return format!("{number} · {name}");
+        }
+        let ru = self.app_settings.language == crate::i18n::Language::Russian;
+        if layer == 0 {
+            return if ru { "0 · База" } else { "0 · Base" }.to_owned();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if layer == 1
+            && (self.ak820_demo || (self.deferred_device_load.layer_status(0).ready()
+                 && !self.deferred_device_load.import_layer_unconfirmed(0)))
+            && self.layout.as_ref().and_then(|layout| layout.layers.first())
+                .is_some_and(|keys| keys.contains(&crate::keyboard::KeyBinding::Vial(0x5221)))
+        {
+            return "1 · Fn".to_owned();
+        }
+        if ru { format!("Слой {layer}") } else { format!("Layer {layer}") }
+    }
+
     pub(super) fn show_main_menu_application_layout_switcher(&self) -> bool {
         self.application_layout_editor_active
             && self
@@ -322,7 +347,7 @@ impl EntropyApp {
                 .unwrap_or_else(|| selected.to_string());
             let number = selected.to_string();
             let center_x = ui.max_rect().center().x;
-            let bar_y = top_base_y + main_tabs_h + 24.0;
+            let bar_y = top_base_y + main_tabs_h + if layer_bar_h < 68.0 { 4.0 } else { 24.0 };
             let mid_y = bar_y + layer_bar_h / 2.0;
             let name_rect =
                 egui::Rect::from_center_size(egui::pos2(center_x, mid_y), Vec2::new(170.0, 52.0));
@@ -334,7 +359,68 @@ impl EntropyApp {
             let text_color = layer_name_text_color(self.dark_mode, false);
             let mut layer_name_hovered = None;
 
-            if self.editing_layer == Some(selected) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let ak820_row = !self.application_layout_editor_active
+                && layer_count == 6 && self.keycode_picker.ak820_profile;
+            #[cfg(target_arch = "wasm32")]
+            let ak820_row = false;
+
+            if ak820_row && self.editing_layer.is_none() {
+                let spacing = 4.0;
+                let width = ((ui.max_rect().width() - 24.0 - 5.0 * spacing) / 6.0).clamp(1.0, 110.0);
+                let row_width = 6.0 * width + 5.0 * spacing;
+                let left = center_x - row_width / 2.0;
+                let mut hovered = false;
+                for layer in 0..6 {
+                    let caption = self.ak820_layer_caption(layer);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let count = self.assignment_change_count(layer);
+                    #[cfg(target_arch = "wasm32")]
+                    let count = 0;
+                    let caption = if count > 0 { format!("{caption} · {count}") } else { caption };
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left + layer as f32 * (width + spacing), mid_y - 15.0),
+                        Vec2::new(width, 30.0));
+                    let fill = if layer == selected {
+                        crate::ui_style::selected_fill_for_accent(self.dark_mode, app_accent())
+                    } else { ui.visuals().widgets.inactive.bg_fill };
+                    let base_font = ui.style().text_styles[&egui::TextStyle::Button].clone();
+                    let measured = ui.painter().layout_no_wrap(caption.clone(), base_font.clone(), Color32::WHITE).size().x;
+                    let usable = (width - 2.0 * ui.spacing().button_padding.x - 3.0).max(1.0);
+                    let size = (base_font.size * (usable / measured.max(1.0)).min(1.0)).max(10.0);
+                    let font = FontId::proportional(size);
+                    let response = ui.put(rect, egui::Button::new(egui::RichText::new(&caption).font(font)).fill(fill).truncate())
+                        .on_hover_text(if self.app_settings.language == crate::i18n::Language::Russian {
+                            format!("{caption} · изменений: {count} · нажмите выбранный слой для переименования")
+                        } else { format!("{caption} · changes: {count} · activate selected layer to rename") });
+                    hovered |= response.hovered();
+                    if response.clicked() && layer != selected {
+                        self.selected_layer = layer;
+                        self.jump_back_stack.clear();
+                    }
+                    if response.clicked() && layer == selected && !self.editing_layout_visibility {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if layer_name_edit_is_available(
+                            layer_name_hover_is_available(self.hid_user_action_busy(), self.deferred_device_load.layer_status(selected).ready()),
+                            self.vial_hid_background_layer_active(),
+                        ) {
+                            self.editing_layer = Some(selected);
+                            self.editing_layer_device_key = self.application_layout_device_key();
+                            self.editing_layer_generation = Some(self.connection_generation);
+                            self.editing_layer_text = raw_name.clone();
+                            self.editing_layer_layout_id = None;
+                        }
+                    }
+                }
+                if hovered {
+                    let scroll = ui.input(|i| i.raw.events.iter().find_map(|event| match event {
+                        egui::Event::MouseWheel { delta, .. } => Some(delta.y), _ => None,
+                    }).unwrap_or(0.0));
+                    let next = layer_after_wheel(selected, layer_count, scroll);
+                    if next != selected { self.selected_layer = next; self.jump_back_stack.clear(); }
+                }
+                layer_name_hovered = Some(hovered);
+            } else if self.editing_layer == Some(selected) {
                 // Limit input to 12 chars
                 if let Some((end, _)) = self.editing_layer_text.char_indices().nth(LAYER_NAME_LIMIT)
                 {
@@ -576,36 +662,6 @@ impl EntropyApp {
                 layer_name_hovered = Some(name_hovered);
             }
 
-            // Keep direct navigation out of the title and arrow hit areas. On a
-            // narrow viewport the existing arrows and wheel remain available.
-            #[cfg(not(target_arch = "wasm32"))]
-            if !self.application_layout_editor_active
-                && layer_count == 6
-                && self.keycode_picker.ak820_profile
-                && self.editing_layer.is_none()
-            {
-                let button_width = 25.0;
-                let spacing = 3.0;
-                let start_x = center_x + name_rect.width() / 2.0 + 16.0 + 24.0 + 20.0;
-                let end_x = start_x + 6.0 * button_width + 5.0 * spacing;
-                if end_x <= ui.max_rect().right() {
-                    for layer in 0..6 {
-                        let rect = egui::Rect::from_min_size(
-                            egui::pos2(start_x + layer as f32 * (button_width + spacing), mid_y - 14.0),
-                            Vec2::new(button_width, 28.0),
-                        );
-                        let response = ui.put(
-                            rect,
-                            egui::Button::selectable(layer == selected, ["0", "1", "2", "3", "4", "5"][layer]),
-                        );
-                        if response.clicked() && layer != selected {
-                            self.selected_layer = layer;
-                            self.jump_back_stack.clear();
-                        }
-                    }
-                }
-            }
-
             self.draw_main_menu_battery_status(ui, center_x, mid_y);
             let battery_status_h = if self.main_menu_reserves_battery_status_space() {
                 MAIN_MENU_BATTERY_RESERVED_H
@@ -618,7 +674,13 @@ impl EntropyApp {
             } else {
                 false
             };
-            if let Some(layer_name_hovered) = layer_name_hovered {
+            // The compact footer uses a single row. Hover details on keys
+            // and layers remain available without drawing over the board.
+            if let Some(layer_name_hovered) = layer_name_hovered.filter(|_| {
+                !self.keycode_picker.ak820_profile
+                    || self.application_layout_editor_active
+                    || !crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx()).compact()
+            }) {
                 self.draw_layout_bottom_hints(
                     ui,
                     center_x,
@@ -643,6 +705,25 @@ mod tests {
     };
 
     #[test]
+    fn default_captions_follow_cached_fn_and_custom_names_without_renaming_layers() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+        app.app_settings.language = crate::i18n::Language::English;
+        assert_eq!(app.ak820_layer_caption(0), "0 · Base");
+        assert_eq!(app.ak820_layer_caption(1), "1 · Fn");
+        assert_eq!(app.ak820_layer_caption(2), "Layer 2");
+        for key in &mut app.layout.as_mut().unwrap().layers[0] {
+            if *key == crate::keyboard::KeyBinding::Vial(0x5221) {
+                *key = crate::keyboard::KeyBinding::Vial(0);
+            }
+        }
+        app.app_settings.language = crate::i18n::Language::Russian;
+        assert_eq!(app.ak820_layer_caption(1), "Слой 1");
+        app.layer_names[1] = "Работа".into();
+        assert_eq!(app.ak820_layer_caption(1), "1 · Работа");
+    }
+
+    #[test]
     fn ak820_layer_buttons_select_all_six_positions_without_editing_the_keymap() {
         use egui_kittest::{kittest::Queryable, Harness};
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -658,7 +739,7 @@ mod tests {
             );
         h.run_steps(3);
         for layer in [5, 1, 4, 2, 3, 0] {
-            h.get_by_role_and_label(egui::accesskit::Role::Button, &layer.to_string()).click();
+            h.get_by_role_and_label(egui::accesskit::Role::Button, &h.state().ak820_layer_caption(layer)).click();
             h.run_steps(3);
             assert_eq!(h.state().selected_layer, layer);
         }

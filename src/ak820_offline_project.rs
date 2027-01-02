@@ -16,6 +16,41 @@ pub(crate) mod mcp;
 type Result<T> = std::result::Result<T, String>;
 const FORMAT: &str = "ak820-local-offline-example-project";
 const MAX_JSON: usize = 2 * 1024 * 1024;
+
+const MAX_INCOMPATIBLE_SHOWN: usize = 12;
+#[derive(Debug)]
+pub(crate) struct IncompatibleAssignment {
+    pub layer: usize,
+    pub location: AssignmentLocation,
+    pub code: u16,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AssignmentLocation {
+    Matrix(usize),
+    Encoder(usize),
+}
+#[derive(Debug)]
+pub(crate) enum ImportDiagnostic {
+    Invalid(String),
+    Incompatible {
+        total: usize,
+        shown: Vec<IncompatibleAssignment>,
+    },
+}
+impl From<String> for ImportDiagnostic {
+    fn from(value: String) -> Self {
+        Self::Invalid(value)
+    }
+}
+impl std::fmt::Display for ImportDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::Incompatible { .. } => f.write_str("Keycode is unsupported for profile/source"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Project {
@@ -152,10 +187,13 @@ fn id(raw: &str) -> Result<ProfileId> {
 pub(crate) fn profile_id(raw: &[u8]) -> Result<ProfileId> {
     id(&parse(raw)?.profile_id)
 }
+fn code_allowed(profile: ProfileId, code: u16, source: KeycodeSource) -> bool {
+    profile == ProfileId::Main && crate::ak820::ImageContract::CurrentMain.assignable(code, source)
+}
+
 fn check_code(profile: ProfileId, code: u16, source: KeycodeSource) -> Result<()> {
     require(
-        profile == ProfileId::Main
-            && crate::ak820::ImageContract::CurrentMain.assignable(code, source),
+        code_allowed(profile, code, source),
         "Keycode is unsupported for profile/source",
     )
 }
@@ -319,7 +357,50 @@ impl Records {
     }
 }
 impl Project {
-    fn validate(&self, template: &Ak820OfflineProfileProject) -> Result<()> {
+    // Give positional diagnostics only for an otherwise valid project for the
+    // exact current image. Its indices now refer to the known physical layout.
+    fn validate(
+        &self,
+        template: &Ak820OfflineProfileProject,
+    ) -> std::result::Result<OfflineExtensions, ImportDiagnostic> {
+        let extensions = self.validate_contents(template)?;
+        let mut total = 0;
+        let mut shown = Vec::new();
+        for (layers, source) in [
+            (&self.layers, KeycodeSource::Matrix),
+            (&self.encoders, KeycodeSource::Encoder),
+        ] {
+            for (layer, values) in layers.iter().enumerate() {
+                for (index, &code) in values.iter().enumerate() {
+                    if code_allowed(template.profile, code, source) {
+                        continue;
+                    }
+                    total += 1;
+                    if shown.len() < MAX_INCOMPATIBLE_SHOWN {
+                        let location = if source == KeycodeSource::Matrix {
+                            AssignmentLocation::Matrix(index)
+                        } else {
+                            AssignmentLocation::Encoder(index)
+                        };
+                        shown.push(IncompatibleAssignment {
+                            layer,
+                            location,
+                            code,
+                        });
+                    }
+                }
+            }
+        }
+        if total > 0 {
+            return Err(ImportDiagnostic::Incompatible { total, shown });
+        }
+        Ok(extensions)
+    }
+
+    fn validate_contents(
+        &self,
+        template: &Ak820OfflineProfileProject,
+    ) -> Result<OfflineExtensions> {
         let profile = id(&self.profile_id)?;
         require(profile == template.profile, "Template profile differs")?;
         require(
@@ -376,15 +457,9 @@ impl Project {
         }
         for layer in &self.layers {
             require(layer.len() == 83, "Invalid matrix layer length")?;
-            for &k in layer {
-                check_code(profile, k, KeycodeSource::Matrix)?;
-            }
         }
         for layer in &self.encoders {
             require(layer.len() == 2, "Invalid encoder layer length")?;
-            for &k in layer {
-                check_code(profile, k, KeycodeSource::Encoder)?;
-            }
         }
         let mut remaining = storage::MACRO_BYTES - self.macros.len();
         for m in &self.macros {
@@ -425,18 +500,16 @@ impl Project {
                     .any(|mode| *mode != 0 && *mode == self.rgb.last_enabled_effect),
             "Invalid saved RGB values",
         )?;
+        let records = self
+            .extensions
+            .as_ref()
+            .ok_or("Typed records do not match profile schema")?;
+        let nvm = records.candidate(profile)?;
         require(
-            self.extensions.is_some(),
-            "Typed records do not match profile schema",
+            Some(settings(&records.settings)?.get(2)?) == self.combo_term,
+            "Combo term differs from QMK settings",
         )?;
-        if let Some(records) = &self.extensions {
-            records.candidate(profile)?;
-            require(
-                Some(settings(&records.settings)?.get(2)?) == self.combo_term,
-                "Combo term differs from QMK settings",
-            )?;
-        }
-        Ok(())
+        OfflineExtensions::from_nvm(&nvm)
     }
 }
 /// Export only saved example fields; caller retains any unsaved editor draft.
@@ -526,7 +599,7 @@ pub(crate) fn export_project(p: &Ak820OfflineProfileProject) -> Result<Vec<u8>> 
             .map(|e| Records::from_nvm(e.nvm()))
             .transpose()?,
     };
-    doc.validate(p)?;
+    doc.validate(p).map_err(|error| error.to_string())?;
     let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
     require(bytes.len() <= MAX_JSON, "Project exceeds size limit")?;
     Ok(bytes)
@@ -535,10 +608,17 @@ pub(crate) fn export_project(p: &Ak820OfflineProfileProject) -> Result<Vec<u8>> 
 /// The returned value is an offline example and confers no live authorization.
 pub(crate) fn import_project(
     raw: &[u8],
-    mut template: Ak820OfflineProfileProject,
+    template: Ak820OfflineProfileProject,
 ) -> Result<Ak820OfflineProfileProject> {
+    import_project_diagnostic(raw, template).map_err(|error| error.to_string())
+}
+
+pub(crate) fn import_project_diagnostic(
+    raw: &[u8],
+    mut template: Ak820OfflineProfileProject,
+) -> std::result::Result<Ak820OfflineProfileProject, ImportDiagnostic> {
     let doc = parse(raw)?;
-    doc.validate(&template)?;
+    let extensions = doc.validate(&template)?;
     template.layout.layers = doc
         .layers
         .into_iter()
@@ -575,19 +655,55 @@ pub(crate) fn import_project(
     template.rgb_settings.hue = doc.rgb.hue;
     template.rgb_settings.saturation = doc.rgb.saturation;
     template.rgb_settings.last_enabled_effect = doc.rgb.last_enabled_effect;
-    template.extensions = doc
-        .extensions
-        .map(|r| {
-            r.candidate(template.profile)
-                .and_then(|n| OfflineExtensions::from_nvm(&n))
-        })
-        .transpose()?;
+    template.extensions = Some(extensions);
     Ok(template)
 }
 
 #[cfg(test)]
 mod current_tests {
     use super::*;
+    #[test]
+    fn incompatible_assignments_are_bounded_and_other_errors_take_precedence() {
+        let template = || crate::app::ak820_local_project_template().unwrap();
+        let raw = export_project(&template()).unwrap();
+        let mut doc = parse(&raw).unwrap();
+        let matrix = (0..=u16::MAX)
+            .find(|&code| check_code(ProfileId::Main, code, KeycodeSource::Matrix).is_err())
+            .unwrap();
+        let encoder = (0..=u16::MAX)
+            .find(|&code| check_code(ProfileId::Main, code, KeycodeSource::Encoder).is_err())
+            .unwrap();
+        let original_layer = doc.layers[0].clone();
+        for code in &mut doc.layers[0][..13] {
+            *code = matrix;
+        }
+        doc.encoders[1][0] = encoder;
+        let raw = serde_json::to_vec(&doc).unwrap();
+        match import_project_diagnostic(&raw, template()) {
+            Err(ImportDiagnostic::Incompatible { total, shown }) => {
+                assert_eq!(total, 14);
+                assert_eq!(shown.len(), MAX_INCOMPATIBLE_SHOWN);
+                assert!(matches!(shown[0].location, AssignmentLocation::Matrix(0)));
+            }
+            other => panic!("unexpected diagnostic: {:?}", other.err()),
+        }
+        doc.layers[0][1..13].copy_from_slice(&original_layer[1..13]);
+        let raw = serde_json::to_vec(&doc).unwrap();
+        match import_project_diagnostic(&raw, template()) {
+            Err(ImportDiagnostic::Incompatible { shown, .. }) => assert!(shown.iter().any(
+                |entry| matches!(entry.location, AssignmentLocation::Encoder(0))
+                    && entry.code == encoder
+            )),
+            other => panic!("unexpected diagnostic: {:?}", other.err()),
+        }
+        doc.rgb.brightness = 255;
+        let raw = serde_json::to_vec(&doc).unwrap();
+        assert!(matches!(
+            import_project_diagnostic(&raw, template()),
+            Err(ImportDiagnostic::Invalid(_))
+        ));
+    }
+
     #[test]
     fn current_ak820_project_requires_matching_macro_steps_and_bytes() {
         let template = || crate::app::ak820_local_project_template().unwrap();

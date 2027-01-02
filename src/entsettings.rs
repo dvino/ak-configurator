@@ -72,6 +72,7 @@ impl EntropyApp {
                 .and_then(|settings| settings.save(path))
             {
                 Ok(()) => {
+                    self.acknowledge_demo_lighting();
                     self.import_report_title =
                         crate::i18n::tr_catalog(lang, "ui.export_app_settings").into();
                     self.import_report_body = crate::i18n::tr_catalog_format(
@@ -139,8 +140,9 @@ impl EntropyApp {
     ) -> Result<String> {
         let lang = self.app_settings.language;
         let backup_path = if self.uses_ak820_interface() {
-            self.import_ak820_preferences(ctx, path)
-                .map_err(|error| anyhow::anyhow!(error.message(lang)))?
+            let backup = self.import_ak820_preferences(ctx, path)
+                .map_err(|error| anyhow::anyhow!(error.message(lang)))?;
+            backup
         } else {
             let data = std::fs::read_to_string(path)
                 .with_context(|| entsettings_read_error(lang, path))?;
@@ -172,6 +174,7 @@ impl EntropyApp {
         settings.ak820_recovery_manifests.clear();
         settings.ak820_release_observation = Default::default();
         settings.ak820_os_indicator.enabled = false;
+        settings.ak820_os_indicator.sync_caps_word = false;
         settings.ui_scale = clamp_ui_scale(settings.ui_scale);
         settings.text_expander_rule_files =
             normalize_text_expander_rule_files(&settings.text_expander_rule_files);
@@ -526,6 +529,7 @@ mod tests {
         exported.settings.ak820_backup_folder = Some(root.path().join("foreign"));
         exported.settings.ak820_recovery_manifests.insert("foreign".into());
         exported.settings.ak820_os_indicator.enabled = true;
+        exported.settings.ak820_os_indicator.sync_caps_word = true;
         exported.settings.ak820_os_indicator.layouts.clear();
         app.apply_entsettings_with_paths(&egui::Context::default(), exported, &paths).unwrap();
         let saved = read_settings_for_save(&paths.app_settings).unwrap().unwrap();
@@ -533,6 +537,7 @@ mod tests {
             assert_eq!(local.ak820_backup_folder, Some(root.path().join("local")));
             assert!(local.ak820_release_observation.blocked);
             assert!(!local.ak820_os_indicator.enabled);
+            assert!(!local.ak820_os_indicator.sync_caps_word);
             assert_eq!(local.ak820_os_indicator.layouts, disk.ak820_os_indicator.layouts);
             assert_eq!(local.ak820_recovery_manifests, disk.ak820_recovery_manifests);
         }

@@ -829,7 +829,7 @@ impl EntropyApp {
             &[("version", env!("CARGO_PKG_VERSION"))],
         );
         settings_page(ui, content_rect, "AK Configurator", &subtitle, |ui| {
-            let width = crate::ui_style::settings_page_list_width(ui);
+            let width = crate::ui_style::settings_page_list_width(ui).min(ui.available_width());
             let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
             egui::ScrollArea::vertical()
                 .id_salt("about_app_content")
@@ -842,9 +842,14 @@ impl EntropyApp {
                         self.app_update_runtime.draw(ui, lang, &mut self.update_check, self.ak820_demo);
                     }
                     ui.add_space(metrics.value(20.0));
-                    ui.weak(match lang {
-                        Language::Russian => "На основе Entropy · GPL-3.0-or-later",
-                        Language::English => "Based on Entropy · GPL-3.0-or-later",
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        ui.weak(match lang {
+                            Language::Russian => "На основе",
+                            Language::English => "Based on",
+                        });
+                        ui.hyperlink_to("Entropy", "https://github.com/ergohaven/entropy");
+                        ui.weak("· GPL-3.0-or-later");
                     });
                     ui.collapsing(tr_catalog(lang, "about.licenses"), |ui| {
                         ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {

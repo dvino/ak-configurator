@@ -490,7 +490,8 @@ fn lighting_tabs_allow_preview_without_writes_or_a_foreground_window() {
                 h.get_by_label(label).click();
                 h.run_steps(4);
                 assert_eq!(
-                    h.get_by_label(label).accesskit_node().toggled(),
+                    h.query_all_by_label(label)
+                        .find_map(|node| node.accesskit_node().toggled()),
                     Some(egui::accesskit::Toggled::True),
                     "{label}"
                 );
@@ -700,7 +701,7 @@ fn lighting_library_reveals_comparison_in_the_small_inspector() {
         app.app_settings.ak820_library = Some(Arc::new(library));
         let mut h = harness(app);
         h.run_steps(3);
-        for button in ["RGB", tr(ru, "Scenes", "Сцены"), tr(ru, "Library", "Библиотека")] {
+        for button in [tr(ru, "Lighting", "Подсветка"), tr(ru, "Scenes", "Сцены"), tr(ru, "Library", "Библиотека")] {
             h.get_by_role_and_label(egui::accesskit::Role::Button, button).click();
             h.run_steps(4);
         }
@@ -738,7 +739,7 @@ fn lighting_preview_supports_paint_undo_and_advanced_tools_at_minimum_size() {
         app.app_settings.language = lang;
         let mut h = harness(app);
         h.run_steps(3);
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "RGB").click();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, tr(ru, "Lighting", "Подсветка")).click();
         h.run_steps(3);
         assert!(h.state().main_menu_tab == MainMenuTab::Settings);
         assert!(h.state().settings_tab == SettingsTab::Rgb);
@@ -789,8 +790,13 @@ fn lighting_preview_supports_paint_undo_and_advanced_tools_at_minimum_size() {
             (tr(ru, "Quiet hours", "Ночной режим"), Role::Switch, tr(ru, "Dim lighting", "Приглушать свет")),
             (tr(ru, "Files", "Файлы"), Role::Label, tr(ru, "Scene with effects", "Сцена с эффектами")),
         ] {
-            h.get_by_label(label).click();
+            h.get_by_role_and_label(Role::Button, label).click();
             h.run_steps(3);
+            if label == layers {
+                // Compact view opens the stack first, with properties on demand.
+                h.get_by_role_and_label(Role::Button, tr(ru, "Properties", "Свойства")).click();
+                h.run_steps(3);
+            }
             h.get_by_role_and_label(role, action);
             let toolbar = h.get_by_label(pin).rect();
             assert!(toolbar.bottom() < 417., "toolbar below the page in {label}: {toolbar:?}");
@@ -1420,7 +1426,7 @@ fn setting_help_is_visible_across_all_groups_in_a_compact_window() {
                 MainMenuTab::Settings,
                 SettingsTab::OsIndicator,
                 "",
-                &[3][..],
+                if crate::ak820_current::CAPS_WORD_SYNC { &[4][..] } else { &[3][..] },
             ),
         ] {
             let (mut app, recorder) = model(&egui::Context::default(), lang, ImageContract::CurrentMain);

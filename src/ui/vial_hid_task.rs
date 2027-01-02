@@ -1,5 +1,41 @@
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+type MatrixPoll = Box<dyn FnOnce() + Send + 'static>;
+
+/// The app lends a single session to a single in-flight task. Between samples
+/// this worker holds only the receiver, never the keyboard or the last frame.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(super) struct MatrixWorker(Option<std::sync::mpsc::SyncSender<MatrixPoll>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MatrixWorker {
+    pub(super) fn stop(&mut self) {
+        self.0 = None;
+    }
+
+    fn submit(&mut self, poll: MatrixPoll) {
+        use std::sync::mpsc::TrySendError;
+        let first = match &self.0 {
+            Some(queue) => match queue.try_send(poll) {
+                Ok(()) => return,
+                // Both errors return the original, unexecuted operation.
+                Err(TrySendError::Disconnected(poll) | TrySendError::Full(poll)) => poll,
+            },
+            None => poll,
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<MatrixPoll>(1);
+        std::thread::spawn(move || {
+            first();
+            for next in receiver {
+                next();
+            }
+        });
+        self.0 = Some(sender);
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "universal_geometry_hid_diagnostic_tests.rs"]
 mod universal_geometry_hid_diagnostic_tests;
@@ -1362,6 +1398,13 @@ fn run_vial_hid_operation(
 }
 
 impl EntropyApp {
+    pub(super) fn pending_assignment_at(&self, layer: usize, index: usize, encoder: bool) -> bool {
+        self.vial_hid_task.as_ref().is_some_and(|task| {
+            task.generation == self.connection_generation && matches!(task.operation,
+                VialHidOperation::Ak820Assignment { change, .. } if change.targets(layer, index, encoder))
+        })
+    }
+
     // A handle borrowed by a same-session worker is still a connection, not
     // a disconnect. Never lend that readiness to another selected instance.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1883,7 +1926,7 @@ impl EntropyApp {
         #[cfg(test)]
         let config_root = super::app_storage::test_config_root();
         let event_pause = hid_device.pause_application_event_polling();
-        std::thread::spawn(move || {
+        let work = move || {
             let _event_pause = event_pause;
             // A console export runs a whole app here, which reads settings.
             #[cfg(test)]
@@ -1962,7 +2005,12 @@ impl EntropyApp {
                 generation,
             });
             repaint_ctx.request_repaint();
-        });
+        };
+        if matches!(task_operation, VialHidOperation::Matrix { .. }) {
+            self.matrix_worker.submit(Box::new(work));
+        } else {
+            std::thread::spawn(work);
+        }
         self.vial_hid_task = Some(VialHidTask {
             target: self
                 .selected_device
@@ -2591,8 +2639,8 @@ impl EntropyApp {
                     } => *remember_ever_pressed,
                     _ => false,
                 };
-                self.finish_matrix_tester_poll(pressed, remember_ever_pressed);
-                if self.app_settings.sticky_layout_window {
+                let changed = self.finish_matrix_tester_poll(pressed, remember_ever_pressed);
+                if changed && self.app_settings.sticky_layout_window {
                     ctx.request_repaint_of(
                         super::layout_indicator_window::sticky_layout_viewport_id(),
                     );
@@ -5020,6 +5068,51 @@ mod tests {
         let requests = recorder.requests();
         assert_eq!(&requests[0][..2], &[0xFE, 0x05]);
         assert_eq!(&requests[1][..2], &[0xFE, 0x06]);
+    }
+
+    #[test]
+    fn matrix_worker_reuses_one_thread_and_stops_without_losing_a_submitted_sample() {
+        let mut worker = MatrixWorker::default();
+        let mut previous = None;
+        for i in 0..256 {
+            let (send, receive) = std::sync::mpsc::channel();
+            worker.submit(Box::new(move || {
+                send.send((i, std::thread::current().id())).unwrap();
+            }));
+            if i == 255 {
+                worker.stop();
+            }
+            let (value, id) = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(i, value);
+            assert_eq!(previous.get_or_insert(id), &id);
+            assert!(receive.recv_timeout(Duration::from_secs(3)).is_err());
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        worker.submit(Box::new(move || send.send(std::thread::current().id()).unwrap()));
+        assert_ne!(previous, receive.recv_timeout(Duration::from_secs(3)).ok());
+    }
+
+    #[test]
+    fn sticky_indicator_schedules_matrix_timer_only_while_it_can_sample() {
+        let mut app = EntropyApp::new_inert_for_test();
+        app.app_settings.sticky_layout_window = true;
+        assert!(!app.sticky_layout_polling());
+        app.firmware = FirmwareProtocol::Vial;
+        app.layout = Some(single_key_layout(0x0004));
+        assert!(!app.sticky_layout_polling());
+        app.vial_unlocked = Some(true);
+        assert!(app.sticky_layout_polling());
+        app.vial_unlock_polling = true;
+        assert!(!app.sticky_layout_polling());
+        app.vial_unlock_polling = false;
+        app.unlock_open = true;
+        assert!(!app.sticky_layout_polling());
+        app.unlock_open = false;
+        app.ak820_demo = true;
+        assert!(!app.sticky_layout_polling());
+        app.ak820_demo = false;
+        app.app_settings.sticky_layout_window = false;
+        assert!(!app.sticky_layout_polling());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::super::file_browser::{
     read_sized_file, write_new_file, BrowserMode, BrowserResult, FileBrowser,
 };
 use super::*;
-use crate::ak820_rgb::{direct::Snapshot, RGB_MAX_BRIGHTNESS};
+use crate::ak820_rgb::direct::Snapshot;
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use tools::tool;
@@ -85,14 +85,7 @@ fn io(kind: Kind, path: &Path, bytes: Option<&str>) -> Outcome {
 }
 
 fn preview_palette(frame: Frame) -> Option<Palette> {
-    crate::ak820_rgb::validate_frame(&frame).ok()?;
-    // Invert the palette scaling exactly for every bounded channel.
-    Some(Palette {
-        colors: frame.map(|rgb| {
-            Rgb(rgb.map(|c| (u16::from(c) * 255).div_ceil(u16::from(RGB_MAX_BRIGHTNESS)) as u8))
-        }),
-        brightness: RGB_MAX_BRIGHTNESS,
-    })
+    Palette::from_frame(frame).ok()
 }
 
 impl Pending {
@@ -102,6 +95,7 @@ impl Pending {
         ru: bool,
         scene: &Scene,
         generation: u64,
+        unsaved: bool,
     ) -> Option<Option<Outcome>> {
         let Ok(mut stage) = self.stage.lock() else {
             return Some(Some(Outcome::IoError));
@@ -191,20 +185,22 @@ impl Pending {
                 } else {
                     format!("{changed} of 82 base colors will change. Layers {from} → {to}. Brightness {old} → {new} of 160. Quiet hours {quiet}.")
                 });
-                ui.weak(if ru {
-                    "Текущая сцена будет заменена на компьютере. Изменение можно отменить."
-                } else {
-                    "This replaces the scene on this computer. You can undo the change."
+                ui.weak(match (unsaved, ru) {
+                    (true, true) => "Текущая сцена не сохранена. Отмените импорт, чтобы сохранить её, или замените черновик. Отмена правки вернёт его в редактор.",
+                    (true, false) => "The current scene is unsaved. Cancel the import to save it, or replace the draft. Undo will restore the draft in the editor.",
+                    (false, true) => "Импорт заменит сцену в редакторе. Изменение можно отменить.",
+                    (false, false) => "Import replaces the scene in the editor. You can undo the change.",
                 });
                 let mut result = None;
                 ui.horizontal_wrapped(|ui| {
                     if tool(ui, Icon::Replace,
-                        if ru {
-                            "Заменить сцену"
-                        } else {
-                            "Replace scene"
+                        match (unsaved, ru) {
+                            (true, true) => "Заменить черновик",
+                            (true, false) => "Replace draft",
+                            (false, true) => "Заменить сцену",
+                            (false, false) => "Replace scene",
                         },
-                        150.,
+                        if unsaved { 184. } else { 150. },
                         true,
                     ) {
                         result = Some(Some(Outcome::Accepted(next.clone())));
@@ -267,7 +263,9 @@ impl Editor {
 
     pub(super) fn files_panel(&mut self, app: &mut EntropyApp, ui: &mut egui::Ui, ru: bool) {
         if let Some(mut job) = self.file.take() {
-            let Some(result) = job.poll(ui, ru, &self.scene, app.connection_generation) else {
+            let Some(result) = job.poll(
+                ui, ru, &self.scene, app.connection_generation, self.pending_save || self.save_error,
+            ) else {
                 self.file = Some(job);
                 return;
             };
@@ -275,7 +273,12 @@ impl Editor {
                 return;
             };
             let text = match result {
-                Outcome::Saved => ("Файл сохранён.", "File saved."),
+                Outcome::Saved => {
+                    if job.kind == Kind::Scene && job.scene == self.scene && app.connection_generation == job.generation {
+                        app.acknowledge_demo_scene(&job.scene);
+                    }
+                    ("Файл сохранён.", "File saved.")
+                },
                 Outcome::Occupied => (
                     "Файл уже есть. Выберите другое имя.",
                     "File already exists. Choose another name.",
@@ -301,7 +304,11 @@ impl Editor {
                     "Stop scene playback before importing.",
                 ),
                 Outcome::Accepted(scene) => {
-                    // The surrounding editor records one undo entry for this change.
+                    // Explicit draft replacement authorizes saving the new scene once.
+                    // The surrounding editor records the outgoing draft for Undo.
+                    if scene != self.scene {
+                        self.save_error = false;
+                    }
                     self.scene = scene;
                     self.reset_selection();
                     ("Сцена загружена.", "Scene loaded.")
@@ -344,9 +351,9 @@ impl Editor {
         let valid = self.scene.validate().is_ok();
         if app.ak820_rgb_scene_running() {
             ui.weak(if ru {
-                "Для импорта остановите показ сцены."
+                "Сцена и основа относятся к рабочему столу. Видимый кадр учитывает текущую программу и источники. Для импорта остановите показ."
             } else {
-                "Stop scene playback before importing."
+                "Scene and base exports use the desktop editor. The visible frame includes the current app and inputs. Stop playback to import."
             });
         }
         let mut start = None;
@@ -560,6 +567,35 @@ mod tests {
             assert_eq!(e.scene, original);
             assert!(e.undo.is_empty() && e.redo.is_empty() && !e.pending_save);
             assert_eq!(e.file_note.is_some(), !cancel);
+        }
+    }
+
+    #[test]
+    fn replacing_an_unsaved_scene_needs_a_draft_choice_and_keeps_undo() {
+        for replace in [false, true] {
+            let original = Look::Game.scene();
+            let next = Scene::default();
+            let mut h = file_review(original.clone(), Outcome::Scene(next.clone()));
+            let mut draft = editor(&h);
+            draft.save_error = true;
+            draft.pending_save = true;
+            h.ctx.data_mut(|d| d.insert_temp(h.state().ak820_editor_id(), draft));
+            h.run_steps(3);
+            h.get_by_label("Replace draft");
+            if replace {
+                h.get_by_label("Replace draft").click();
+            } else {
+                h.get_by_label("Cancel").click();
+            }
+            h.run_steps(3);
+            let mut after = editor(&h);
+            if replace {
+                assert_eq!(after.scene, next);
+                assert!(after.undo_scene());
+            } else {
+                assert!(after.save_error && after.pending_save);
+            }
+            assert_eq!(after.scene, original);
         }
     }
 

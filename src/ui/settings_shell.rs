@@ -1,5 +1,14 @@
 use super::*;
 
+fn settings_content_rect(viewport: egui::Rect, content_top: f32, responsive: crate::ui_style::ResponsiveViewport) -> egui::Rect {
+    let inset = responsive.inset();
+    let bottom = (viewport.bottom() - responsive.footer_height()).max(content_top);
+    egui::Rect::from_min_max(
+        egui::pos2(viewport.left() + inset, content_top),
+        egui::pos2((viewport.right() - inset).max(viewport.left() + inset), bottom),
+    )
+}
+
 impl EntropyApp {
     fn restored_modules_tab(&self, layout: &KeyboardLayout) -> SettingsTab {
         if self.modules_page_retired_for_universal_symbols()
@@ -51,10 +60,7 @@ impl EntropyApp {
         let stable_rect = viewport;
         let stable_hint_center_x = stable_rect.center().x;
         let stable_hint_bottom = stable_rect.bottom();
-        let content_rect = egui::Rect::from_min_max(
-            egui::pos2(stable_rect.left() + 20.0, content_top),
-            egui::pos2(stable_rect.right() - 20.0, stable_hint_bottom - 76.0),
-        );
+        let content_rect = settings_content_rect(stable_rect, content_top, crate::ui_style::ResponsiveViewport::from_ctx(ctx));
 
         self.observe_feature_editor(ctx);
         self.retain_feature_tutorial_for_page();
@@ -250,6 +256,9 @@ impl EntropyApp {
         bottom: f32,
         combo_keycap_hovered: bool,
     ) {
+        if crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx()).compact() {
+            return;
+        }
         let hint_color = if ui.visuals().dark_mode {
             Color32::from_gray(100)
         } else {
@@ -445,6 +454,19 @@ impl EntropyApp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn responsive_settings_content_stays_inside_viewport() {
+        for size in [egui::vec2(1200.0, 700.0), egui::vec2(800.0, 500.0), egui::vec2(640.0, 400.0), egui::vec2(533.0, 333.0), egui::vec2(400.0, 250.0)] {
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let responsive = crate::ui_style::ResponsiveViewport::new(size);
+            let content = settings_content_rect(viewport, 100.0, responsive);
+            assert!(content.left() >= viewport.left() && content.right() <= viewport.right());
+            assert!(content.top() >= viewport.top());
+            assert!(content.bottom() <= viewport.bottom() - responsive.footer_height() + 0.01);
+            assert!(content.height() > 0.0);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn historical_linux_setup_navigation_renders_without_starting_installation() {
@@ -484,6 +506,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(labels.contains(&"OS indicator on the keyboard"), "{labels:?}");
+        assert_eq!(
+            labels.contains(&"Match Caps Word to input language"),
+            crate::ak820_current::CAPS_WORD_SYNC,
+            "{labels:?}"
+        );
         assert!(labels.contains(&"When English is detected"));
         assert!(labels.contains(&"When Russian is detected"));
         assert!(labels.contains(&"LED off"));

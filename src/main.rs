@@ -100,6 +100,8 @@ mod qmk_hid_host;
 mod rmk_native;
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime_safety;
+#[cfg(not(target_arch = "wasm32"))]
+mod console;
 #[cfg(target_os = "linux")]
 mod runtime_smoke_linux;
 mod rynk;
@@ -437,6 +439,10 @@ fn initial_window_size() -> [f32; 2] {
 fn main() -> eframe::Result<()> {
     startup::mark_process_entry();
     #[cfg(not(target_arch = "wasm32"))]
+    if let Some(code) = console::run_if_requested(std::env::args_os()) {
+        std::process::exit(code);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     let _isolated_storage = match runtime_safety::initialize(std::env::args_os()) {
         Ok(storage) => storage,
         Err(error) => {
@@ -498,7 +504,8 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_arch = "wasm32")]
     let launch_device: Option<String> = None;
 
-    diagnostics::init(diagnostics::settings_file_enabled());
+    let quiet = std::env::args_os().skip(1).any(|arg| arg == "--quiet" || arg == "-q");
+    diagnostics::init(diagnostics::settings_file_enabled(), quiet);
     let mut launch_minimized = launch_minimized_from_args(std::env::args_os());
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -580,7 +587,7 @@ fn run_native_gui(launch_minimized: bool, launch_device: Option<String>) -> efra
     let viewport = egui::ViewportBuilder::default()
         .with_title(APP_TITLE)
         .with_app_id(desktop_app_id())
-        .with_icon(app_icon::egui_icon(64))
+        .with_icon(app_icon::WINDOW.egui())
         .with_inner_size(initial_window_size())
         .with_min_inner_size([800.0, 500.0]);
     #[cfg(target_os = "windows")]

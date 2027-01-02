@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "where_used.rs"]
+mod where_used;
+
 pub(super) struct LayoutTopTabsState {
     pub(super) lang: crate::i18n::Language,
     pub(super) device_tab_rect: Option<egui::Rect>,
@@ -16,6 +20,7 @@ struct LayoutTopTabMetrics {
     widths: [f32; 4],
     total_width: f32,
     icons: bool,
+    icon_only: bool,
 }
 
 fn top_tab_direct_navigation_target(tab: MainMenuTab) -> Option<MainMenuTab> {
@@ -60,13 +65,25 @@ fn layout_top_tab_metrics(
             widths,
             total_width,
             icons,
+            icon_only: false,
         });
         if available_width <= 0.0 || total_width <= available_width {
             break;
         }
     }
 
-    selected.expect("top tab metrics attempts are non-empty")
+    let metrics = selected.expect("top tab metrics attempts are non-empty");
+    if available_width > 0.0 && metrics.total_width > available_width {
+        let count = labels.iter().flatten().count();
+        let gap = 2.0;
+        let width = ((available_width - gap * count.saturating_sub(1) as f32) / count.max(1) as f32).max(1.0);
+        return LayoutTopTabMetrics {
+            font_size: 12.0, gap, widths: labels.map(|label| if label.is_some() { width } else { 0.0 }),
+            total_width: width * count as f32 + gap * count.saturating_sub(1) as f32,
+            icons: true, icon_only: true,
+        };
+    }
+    metrics
 }
 
 fn navigation_text(dark: bool, enabled: bool, emphasized: bool) -> Color32 {
@@ -108,7 +125,10 @@ impl EntropyApp {
                 crate::i18n::tr(lang, TrKey::MainTabLayout),
                 "main_menu.layout_tooltip",
             ),
-            (None, crate::i18n::tr(lang, TrKey::RgbTitle), ""),
+            (None, match lang {
+                crate::i18n::Language::Russian => "Подсветка",
+                crate::i18n::Language::English => "Lighting",
+            }, ""),
             (
                 Some(MainMenuTab::Advanced),
                 crate::i18n::tr(lang, TrKey::MainTabAdvanced),
@@ -133,12 +153,13 @@ impl EntropyApp {
         let zoom_width = 108.0;
         let zoom_left_top = egui::pos2(viewport.right() - 18.0 - zoom_width, tabs_y);
         let side_gap = 12.0;
-        let safe_left = redo_rect.right() + side_gap;
+        let safe_left = redo_rect.right() + if self.keycode_picker.ak820_profile { 28.0 } else { 0.0 } + side_gap;
         let safe_right = zoom_left_top.x - side_gap;
         let safe_width = (safe_right - safe_left).max(0.0);
         let metrics = layout_top_tab_metrics(ui, tab_labels, safe_width);
         let tab_font_size = metrics.font_size;
         let tab_icons = metrics.icons;
+        let icon_only = metrics.icon_only;
         let tab_gap = metrics.gap;
         let tab_widths = metrics.widths;
         let total_w = metrics.total_width;
@@ -222,9 +243,9 @@ impl EntropyApp {
                 };
                 egui::WidgetInfo::selected(egui::Role::Button, enabled, is_active, name)
             });
-            if !hint.is_empty() && !suppress_tooltips && !self.top_dropdown_open(ctx) {
-                resp.clone()
-                    .on_hover_text(crate::i18n::tr_catalog(lang, hint));
+            if !suppress_tooltips && !self.top_dropdown_open(ctx) {
+                if icon_only && hint.is_empty() { resp.clone().on_hover_text(label); }
+                else if !hint.is_empty() { resp.clone().on_hover_text(crate::i18n::tr_catalog(lang, hint)); }
             }
             match tab {
                 Some(MainMenuTab::Keyboard) => {
@@ -267,7 +288,7 @@ impl EntropyApp {
                     egui::StrokeKind::Inside,
                 );
             }
-            let label_width = top_menu_text_width(ui, label, tab_font_size);
+            let label_width = if icon_only { 0.0 } else { top_menu_text_width(ui, label, tab_font_size) };
             let icon_space = if tab_icons { 19.0 } else { 0.0 };
             let content_left = slot_rect.center().x - (label_width + icon_space) / 2.0;
             if tab_icons {
@@ -284,13 +305,13 @@ impl EntropyApp {
                     text_color,
                 );
             }
-            let label_rect = ui.painter().text(
+            let label_rect = if icon_only { slot_rect } else { ui.painter().text(
                 egui::pos2(content_left + icon_space, slot_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(tab_font_size),
                 text_color,
-            );
+            ) };
             if is_active {
                 let underline = egui::Rect::from_center_size(
                     slot_rect.center_bottom() - egui::vec2(0., 1.),
@@ -310,6 +331,14 @@ impl EntropyApp {
         }
 
         self.draw_ui_scale_controls(ui, zoom_left_top);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.keycode_picker.ak820_profile && self.main_menu_tab == MainMenuTab::Keyboard && !rgb_active {
+            let rect = egui::Rect::from_min_size(egui::pos2(redo_rect.right(), tabs_y), Vec2::new(28.0, tab_height));
+            let enabled = can_navigate && ui.is_enabled();
+            self.draw_changed_assignments(ui, rect, enabled);
+        }
+
 
         #[cfg(not(target_arch = "wasm32"))]
         let undo_enabled = !self.undo_stack.is_empty()
@@ -460,8 +489,8 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             for labels in [
-                ["Layout", "RGB", "Advanced", "Config"],
-                ["Раскладка", "RGB", "Дополнительно", "Настройки"],
+                ["Layout", "Lighting", "Advanced", "Config"],
+                ["Раскладка", "Подсветка", "Дополнительно", "Настройки"],
             ] {
                 // 800 px viewport, allowing 150 px for undo and 138 px for zoom.
                 let metrics = layout_top_tab_metrics(ui, labels.map(Some), 512.0);
@@ -470,6 +499,25 @@ mod tests {
             }
         })
         .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn navigation_fits_small_logical_viewports_in_both_languages() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for width in [400.0_f32, 533.0, 640.0, 800.0, 1200.0] {
+                // Undo, redo, changed assignments, zoom and their gaps.
+                let available = width - 24.0 - 84.0 - 12.0 - 108.0 - 18.0 - 12.0;
+                for labels in [
+                    ["Layout", "Lighting", "Advanced", "Config"],
+                    ["Раскладка", "Подсветка", "Дополнительно", "Настройки"],
+                ] {
+                    let metrics = layout_top_tab_metrics(ui, labels.map(Some), available);
+                    assert!(metrics.total_width <= available + 0.01);
+                    assert!(metrics.widths.iter().all(|width| *width > 0.0));
+                }
+            }
+        }).drop_without_applying_deltas();
     }
 
     #[test]

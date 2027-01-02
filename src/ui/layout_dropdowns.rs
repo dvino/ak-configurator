@@ -25,7 +25,7 @@ impl EntropyApp {
             ctx,
             lang,
             device_tab_rect,
-            device_tab_hovered,
+            device_tab_hovered && breadcrumb_menu_active(ctx).is_none(),
             advanced_tab_hovered,
             settings_tab_hovered,
         );

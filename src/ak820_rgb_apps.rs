@@ -16,15 +16,21 @@ pub(crate) enum Look {
     Sunset,
     Tide,
     Rain,
+    PolarNight,
+    ReadingRoom,
+    Studio,
 }
 
 impl Look {
-    pub(crate) const ALL: [Self; 5] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Game,
         Self::Aurora,
         Self::Sunset,
         Self::Tide,
         Self::Rain,
+        Self::PolarNight,
+        Self::ReadingRoom,
+        Self::Studio,
     ];
     pub(crate) fn label(self, ru: bool) -> &'static str {
         match (self, ru) {
@@ -38,11 +44,24 @@ impl Look {
             (Self::Tide, false) => "Tide",
             (Self::Rain, true) => "Дождь",
             (Self::Rain, false) => "Rain",
+            (Self::PolarNight, true) => "Полярная ночь",
+            (Self::PolarNight, false) => "Polar Night",
+            (Self::ReadingRoom, true) => "Читальный зал",
+            (Self::ReadingRoom, false) => "Reading Room",
+            (Self::Studio, true) => "Музыка + OpenRGB",
+            (Self::Studio, false) => "Music + OpenRGB",
         }
     }
 
     pub(crate) fn scene(self) -> Scene {
         let (effect, a, b, period_ms, axis) = match self {
+            Self::PolarNight => {
+                return Self::sample(include_str!("../assets/ak820/scenes/polar-night.json"))
+            }
+            Self::ReadingRoom => {
+                return Self::sample(include_str!("../assets/ak820/scenes/reading-room.json"))
+            }
+            Self::Studio => return Self::studio(),
             Self::Aurora => (
                 Effect::Wave,
                 [12, 228, 190],
@@ -113,6 +132,35 @@ impl Look {
                     ..Default::default()
                 });
             }
+        }
+        scene
+    }
+
+    fn sample(text: &str) -> Scene {
+        Scene::decode_preset(text).expect("bundled AK820 scene must match the editor schema")
+    }
+
+    fn studio() -> Scene {
+        let mut scene = Self::Game.scene();
+        for (name, keys, effect, color) in [
+            ("F1–F12", 0x3a..=0x45, Effect::Spectrum, [44, 252, 206]),
+            ("Space", 0x2c..=0x2c, Effect::Bass, [255, 108, 78]),
+            ("OpenRGB", 0x4f..=0x52, Effect::OpenRgb, [255; 3]),
+        ] {
+            let mask = SLOT_MAP
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| keys.contains(&base_keycodes()[usize::from(**slot)]))
+                .map(|(i, _)| i)
+                .collect();
+            scene.layers.push(Layer {
+                name: name.into(),
+                mask,
+                effect,
+                color: Rgb(color),
+                color2: Rgb([12, 12, 38]),
+                ..Layer::default()
+            });
         }
         scene
     }
@@ -352,12 +400,26 @@ pub(crate) struct Binding {
     pub(crate) look: Option<Look>,
     /// A copy of the user's scene, independent of subsequent edits.
     custom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_scene: Option<String>,
+}
+
+fn scene_caption(look: Option<Look>, shared: Option<&str>, ru: bool) -> &str {
+    shared
+        .or_else(|| look.map(|v| v.label(ru)))
+        .unwrap_or(if ru { "Копия" } else { "Copy" })
 }
 
 impl Binding {
+    pub(crate) fn caption(&self, ru: bool) -> &str {
+        scene_caption(self.look, self.shared_scene.as_deref(), ru)
+    }
     pub(crate) fn scene(&self) -> Result<Scene, &'static str> {
         if !self.target.valid() {
             return Err("invalid application identity");
+        }
+        if self.shared_scene.is_some() && (self.look.is_some() || self.custom.is_none()) {
+            return Err("invalid shared scene binding");
         }
         match (&self.look, &self.custom) {
             (Some(look), None) => Ok(look.scene()),
@@ -381,9 +443,58 @@ impl Rules {
             .entries
             .get_mut(index)
             .ok_or("unknown application binding")?;
+        if binding.shared_scene.is_some() {
+            return Err("detach the shared scene before editing this application");
+        }
         binding.look = None;
         binding.custom = Some(encoded);
         Ok(())
+    }
+    pub(crate) fn validate_shared(
+        &self,
+        library: Option<&crate::ak820_rgb_library::Library>,
+    ) -> Result<(), &'static str> {
+        self.compile()?;
+        if let Some(library) = library {
+            library.validate()?;
+        }
+        for binding in &self.entries {
+            if let Some(name) = &binding.shared_scene {
+                let saved = library
+                    .ok_or("missing shared scene library")?
+                    .find_scene(name)
+                    .ok_or("missing shared scene")?;
+                if binding.scene()? != saved.scene()? {
+                    return Err("shared scene preset mismatch");
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn bind_shared(
+        &mut self,
+        target: Target,
+        saved: &crate::ak820_rgb_library::SavedScene,
+    ) -> Result<usize, &'static str> {
+        let index = self.bind(target, None, &saved.scene()?)?;
+        self.entries[index].shared_scene = Some(saved.name().to_owned());
+        Ok(index)
+    }
+    pub(crate) fn update_shared(&mut self, name: &str, scene: &Scene) -> Result<(), &'static str> {
+        let encoded = scene.encode_preset()?;
+        for binding in &mut self.entries {
+            if binding.shared_scene.as_deref() == Some(name) {
+                binding.custom = Some(encoded.clone());
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn detach_shared(&mut self, name: &str) {
+        for binding in &mut self.entries {
+            if binding.shared_scene.as_deref() == Some(name) {
+                binding.shared_scene = None;
+            }
+        }
     }
     pub(crate) fn desktop_scene(&self) -> Option<Scene> {
         Scene::decode_preset(self.desktop.as_deref()?).ok()
@@ -403,6 +514,7 @@ impl Rules {
             target,
             look,
             custom,
+            shared_scene: None,
         };
         binding.scene()?;
         let i = self
@@ -437,28 +549,64 @@ impl Rules {
         for binding in &self.entries {
             if scenes
                 .iter()
-                .any(|(target, _): &(Target, Scene)| target.same(&binding.target))
+                .any(|item: &CompiledScene| item.target.same(&binding.target))
             {
                 return Err("ambiguous application rules");
             }
-            scenes.push((binding.target.clone(), binding.scene()?));
+            scenes.push(CompiledScene {
+                target: binding.target.clone(),
+                scene: binding.scene()?,
+                look: binding.look,
+                shared: binding.shared_scene.clone(),
+            });
         }
         Ok(Playback { scenes })
     }
 }
 
+#[derive(Clone)]
+struct CompiledScene {
+    target: Target,
+    scene: Scene,
+    look: Option<Look>,
+    shared: Option<String>,
+}
+
 /// All scenes are decoded once, before the first frame goes to the scheduler.
 /// Ambiguous or unavailable foreground data always selects the desktop.
+#[derive(Clone)]
 pub(crate) struct Playback {
-    scenes: Vec<(Target, Scene)>,
+    scenes: Vec<CompiledScene>,
 }
 impl Playback {
+    /// Only explicit playback may start these sources. Compute the union once
+    /// so switching the foreground window cannot open any new source.
+    pub(crate) fn feeds(&self, desktop: &Scene) -> crate::ak820_rgb_compositor::Feeds {
+        self.scenes
+            .iter()
+            .fold(desktop.feeds(), |f, item| f.union(item.scene.feeds()))
+    }
+    pub(crate) fn selected<'a>(
+        &'a self,
+        desktop: &'a Scene,
+        active: Option<usize>,
+    ) -> Result<&'a Scene, &'static str> {
+        match active {
+            None => Ok(desktop),
+            Some(i) => self
+                .scenes
+                .get(i)
+                .map(|item| &item.scene)
+                .ok_or("unknown application binding"),
+        }
+    }
+
     pub(crate) fn resolve(&self, app: Option<&DetectedApplication>) -> Option<usize> {
         let app = app.filter(|a| text_ok(&a.executable))?;
         let mut best = 0;
         let mut found = None;
-        for (i, (target, _)) in self.scenes.iter().enumerate() {
-            let score = target.score(app);
+        for (i, item) in self.scenes.iter().enumerate() {
+            let score = item.target.score(app);
             if score > best {
                 best = score;
                 found = Some(i);
@@ -469,9 +617,12 @@ impl Playback {
         found
     }
     pub(crate) fn active_name(&self, active: usize) -> Option<&str> {
-        self.scenes
-            .get(active)
-            .map(|(target, _)| target.short_name())
+        self.scenes.get(active).map(|item| item.target.short_name())
+    }
+
+    pub(crate) fn active_caption(&self, active: usize, ru: bool) -> Option<&str> {
+        let item = self.scenes.get(active)?;
+        Some(scene_caption(item.look, item.shared.as_deref(), ru))
     }
 
     /// The overlay uses the same ceiling as the scene below it, even
@@ -483,7 +634,7 @@ impl Playback {
             Some(i) => self
                 .scenes
                 .get(i)
-                .map_or(0, |(_, scene)| cap.min(scene.brightness_at(minute))),
+                .map_or(0, |item| cap.min(item.scene.brightness_at(minute))),
         }
     }
 
@@ -497,7 +648,11 @@ impl Playback {
         let Some(i) = active else {
             return desktop.render(elapsed, minute);
         };
-        let (_, scene) = self.scenes.get(i).ok_or("unknown application binding")?;
+        let scene = &self
+            .scenes
+            .get(i)
+            .ok_or("unknown application binding")?
+            .scene;
         // Never allow an application switch to override the user's night cap.
         scene.render_capped(elapsed, minute, desktop.brightness_at(minute))
     }
@@ -512,6 +667,106 @@ mod tests {
             executable: exe.into(),
             window_title: "PRIVATE WINDOW TITLE".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bundled_examples_and_explicit_mixed_layers_round_trip() {
+        for (look, count, brightness) in [(Look::PolarNight, 7, 160), (Look::ReadingRoom, 8, 132)] {
+            let scene = look.scene();
+            assert_eq!(scene.layers.len(), count);
+            assert_eq!(scene.base.brightness, brightness);
+            assert!(!scene.feeds().any());
+            assert!(scene.encode_preset().unwrap().contains("\"version\":2"));
+            assert_eq!(
+                Scene::decode_preset(&scene.encode_preset().unwrap()).unwrap(),
+                scene
+            );
+        }
+        let scene = Look::Studio.scene();
+        assert_eq!(
+            scene.layers[5..]
+                .iter()
+                .map(|l| l.mask.len())
+                .collect::<Vec<_>>(),
+            [12, 1, 4]
+        );
+        let feeds = scene.feeds();
+        assert!(feeds.audio && feeds.openrgb);
+        let text = scene.encode_preset().unwrap();
+        assert_eq!(Scene::decode_preset(&text).unwrap(), scene);
+        assert!(Scene::decode_preset(&text.replace("\"version\":3", "\"version\":2")).is_err());
+    }
+
+    #[test]
+    fn shared_scene_update_detach_and_validation() {
+        use crate::ak820_rgb_library::Library;
+        let mut library = Library::default();
+        let first = Look::Game.scene();
+        let next = Look::Sunset.scene();
+        library.add_scene("Shared", &first).unwrap();
+        let saved = library.find_scene("Shared").unwrap().clone();
+        let mut rules = Rules::default();
+        rules
+            .bind_shared(Target::named("one").unwrap(), &saved)
+            .unwrap();
+        rules
+            .bind(Target::named("two").unwrap(), None, &first)
+            .unwrap();
+        assert_eq!(rules.entries[0].shared_scene.as_deref(), Some("Shared"));
+        assert_eq!(rules.entries[1].shared_scene, None);
+        assert!(rules.validate_shared(None).is_err());
+        assert!(rules.validate_shared(Some(&library)).is_ok());
+        assert!(rules.set_scene(0, &next).is_err());
+        library.update_scene(&saved, &next).unwrap();
+        assert!(rules.validate_shared(Some(&library)).is_err());
+        rules.update_shared("Shared", &next).unwrap();
+        assert!(rules.validate_shared(Some(&library)).is_ok());
+        assert_eq!(rules.entries[0].scene().unwrap(), next);
+        assert_eq!(rules.entries[1].scene().unwrap(), first);
+        assert!(library.update_scene(&saved, &first).is_err());
+        let current = library.find_scene("Shared").unwrap().clone();
+        rules.detach_shared("Shared");
+        library.remove_scene(&current).unwrap();
+        library.add_scene("Shared", &first).unwrap();
+        assert!(rules.validate_shared(Some(&library)).is_ok());
+        assert_eq!(rules.entries[0].scene().unwrap(), next);
+    }
+    #[test]
+    fn forged_shared_associations_and_old_rules() {
+        let mut rules = Rules::default();
+        rules
+            .bind(Target::named("one").unwrap(), None, &Look::Game.scene())
+            .unwrap();
+        let json = serde_json::to_string(&rules).unwrap();
+        assert!(!json.contains("shared_scene"));
+        assert_eq!(serde_json::from_str::<Rules>(&json).unwrap(), rules);
+        rules.entries[0].shared_scene = Some("missing".into());
+        assert!(rules
+            .validate_shared(Some(&crate::ak820_rgb_library::Library::default()))
+            .is_err());
+    }
+    #[test]
+    fn compiled_rule_labels_follow_the_playback_snapshot() {
+        let mut rules = Rules::default();
+        let target = Target::named("game").unwrap();
+        rules
+            .bind(target.clone(), Some(Look::Tide), &Look::Game.scene())
+            .unwrap();
+        let playback = rules.compile().unwrap();
+        assert_eq!(playback.active_caption(0, true), Some("Прилив"));
+        rules.set_scene(0, &Look::Game.scene()).unwrap();
+        assert_eq!(rules.entries[0].caption(false), "Copy");
+        assert_eq!(playback.active_caption(0, false), Some("Tide"));
+        assert_eq!(playback.active_caption(1, false), None);
+    }
+
+    fn compiled(target: Target, scene: Scene) -> CompiledScene {
+        CompiledScene {
+            target,
+            scene,
+            look: None,
+            shared: None,
         }
     }
 
@@ -532,7 +787,10 @@ mod tests {
             brightness: 28,
         });
         let p = Playback {
-            scenes: vec![(Target::from_app(&app("/games/game")).unwrap(), game)],
+            scenes: vec![compiled(
+                Target::from_app(&app("/games/game")).unwrap(),
+                game,
+            )],
         };
         assert_eq!(p.active_name(0), Some("game"));
         assert_eq!(p.brightness_at(&desktop, Some(0), 750), 80);
@@ -576,7 +834,7 @@ mod tests {
         let writer_target = Target::from_app(&writer).unwrap();
         let editor_target = Target::from_app(&editor).unwrap();
         let playback = Playback {
-            scenes: vec![(writer_target.clone(), Look::Game.scene())],
+            scenes: vec![compiled(writer_target.clone(), Look::Game.scene())],
         };
         assert_eq!(playback.resolve(Some(&writer)), Some(0));
         assert_eq!(playback.resolve(Some(&editor)), None);
@@ -591,8 +849,8 @@ mod tests {
             assert_eq!(discovered.score(&editor), 0);
             let playback = Playback {
                 scenes: vec![
-                    (discovered, Look::Tide.scene()),
-                    (writer_target.clone(), Look::Game.scene()),
+                    compiled(discovered, Look::Tide.scene()),
+                    compiled(writer_target.clone(), Look::Game.scene()),
                 ],
             };
             for class in ["electron", "org.writer"] {

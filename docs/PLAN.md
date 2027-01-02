@@ -8,6 +8,10 @@ See [requirements](REQUIREMENTS.md), [compatibility](STATUS.md) and [build instr
 
 ## Current work
 
+- Keep first installation on a wired AK820 available from verified OEM firmware. Offer a separate local factory copy at a path chosen by the user. Skipping it must not block installation. Require a fresh read of the supported board and all inputs, prepare the permanent image with factory settings, and verify it after writing. Do not infer ownership of a recovery file from the USB port.
+- Before a reset-only update, explain the loss of settings. Offer a readable, local settings report for manual or agent-assisted reconstruction. Let the user choose a new file, cancel, or explicitly continue without saving. Keep the report distinct from an importable project and an exact-image recovery archive. Do not send it to an agent automatically.
+- Retest the changes adapted from [Entropy](https://github.com/ergohaven/entropy), including discovery output, CLI help, Auto Shift, project diagnostics, icon preparation and the layout indicator. Keep the credit in About. Recheck the macOS window and Windows terminal on their respective platforms.
+
 - Prepare the 0.2.0-beta.2 prerelease. Coordinate Vial-QMK actions, Direct and settings with firmware 0.7.0-beta.2. Verify the exact image, editor and MCP support and each authorized transition. Matching schemas alone cannot authorize transfer. Build and verify all six packages, instructions, checksums and the update index.
 - Check Windows upgrades from 0.1.0 and 0.2.0-beta.1 on both architectures. For each version cover registered upgrades, in-place ZIP updates, conversion to an installed copy, settings file preservation and rejection of changed files and links. Review instructions and manual steps separately before publication.
 - Check automatic handoff from standalone MCP on hardware. Linux models cover both startup orders, edit conflicts, editing between lighting frames and recovery after a dropped connection. Windows and macOS still need runtime checks.
@@ -29,13 +33,37 @@ The 1 January 2027 review used the Linux demo at `19e27c61` (0.2.0-beta.1). Reco
 
 - Keys and knob directions support undo and redo. Pending writes show the proposed action. The layout and history change only after verification on the same keyboard. Menus, tabs and controls share icons with labels or tooltips.
 - Brush and eraser change layer membership. Undo reverses a whole stroke. Select keys with a rectangle, duplicate a layer, sample a color without changing the selection, enter HEX or reuse one of six recent colors. Scrubbing and solo affect only the preview.
-- The local library holds 16 groups and 12 scenes. Mark favorites, compare all 82 colors and see matching app rules before deletion. Rules keep independent copies. Ordinary scenes keep format 2. Advanced effects use format 3 with validation in the editor and MCP.
+- The local library holds 16 groups and 12 scenes. Mark favorites, compare all 82 colors and see matching app rules before deletion. By default, each rule keeps its own copy. A rule can also link to a shared scene. Ordinary scenes keep format 2. Advanced effects use format 3 with validation in the editor and MCP.
 - Require the exact final firmware before enabling automatic hints. Reuse the status read before sending a frame. When a frame matches the last verified one, check ownership, mode and generation before skipping the upload. A stalled input, invalid response or lost ownership stops the stream. Verify those cases separately from physical timing.
 - Draw each RGB key and its outline together. Keep the existing order for icons. Compare static, moving and paused scenes after the change. See [the window measurements](STATUS.md#rgb-key-outlines).
 - Check all twelve older update sources on beta.1 and repack beta.1 separately as the next reset source. Require the exact new target for the thirteenth transition. Keep the positive Direct transport test separate until that image is qualified.
 - Use AK820 labels for the four final consumer usages, Tri Layer, matrix presets and session controls. Offer modifier-only combinations and the remaining keyboard usages. Match exact hexadecimal searches to visible actions. Reuse tab rows and index their text once per picker state.
 - Use the same macro encoding in the editor, saved projects and MCP. Reject a difference between the steps and stored bytes before replacing a project. Check every allowed tap, press and release, the 16 slot terminators and the 4096-byte limit. Keep the delay within the two-byte range. Avoid extra copies of the edited slot and the entire macro buffer when checking a paste.
 - Skip background painting only where the opaque part of the current picker covers it. Check search and return to the layout after resizing to 800 × 500. Measure the delay until results appear separately from CPU load.
+- Follow the English or Russian input layout for Caps Word with a separate opt-in. Reuse the background helper and the existing FD02 timer. Test all LED modes, unsupported layouts, timeouts and the keyboard's local language. Enable the tagged v2 command only for the exact qualified successor.
+- Verify all 50 proposed macro taps and seven additional Space Cadet outputs for combos and Tap Dance against the final image. Keep the existing press and release limits. The trial maps grant no device access.
+- Check that the layout, lighting, action picker and settings reflow on window resize and zoom. At 800 × 500 and 100–200%, keep every command reachable. Preserve the active layer and draft when the properties panel opens or collapses.
+
+### Original mockup checklist
+
+Use this list to check the packaged desktop app in English and Russian. A local demo proves only the controls it exercises. Track measurements and pending device checks separately in STATUS.
+
+| Area | Acceptance check |
+| --- | --- |
+| Visual style | Keep the keyboard in focus. Use one configured accent for selected layers, sliders, tabs and controls. Match icons, spacing, focus and disabled states in both themes at 800 × 500 and 1200 × 700. |
+| Navigation | Open the parent section from the breadcrumbs with the pointer and keyboard. Cover nested Advanced and Settings pages, the scene library and selected layer. Test a long name and the collapsed path. A navigation click must preserve edits. |
+| Offline project | Check Save, Discard and Cancel on close and replacement. Revert to the original assignment. Keep the project open after a failed or cancelled save or when newer edits arrive. Do not start a Windows upgrade over unsaved work. |
+| Assignment references | Find an action across layers and in the related editors. Keep physical positions separate. Check a single restore, undo after restore and the initial value after 130 edits. Invalidate stale history after a bulk change, reconnect or import. |
+| Playback and export | Distinguish the editable desktop scene, the current application rule and the last confirmed device frame. Show the effective brightness, the reason for switching and which file each export writes. Cover single steps, no input, disconnect and a single OpenRGB frame. |
+| Examples | Include Polar Night, Reading Room and Music + OpenRGB. Test the original format 2 files, local previews, a shared update, a detached copy and a restart with saved preferences. |
+| Layout | Open RGB directly. Jump to six named layers. Inspect a key or knob direction on the other layers, distinguish inherited, blocked and unread entries. Show pending edits separately from confirmed changes. Check undo, redo, search and explicit key capture. |
+| Where changes apply | Distinguish files and scenes on the computer, temporary playback and verified keyboard settings. Keep the scope visible at the action, including in the demo. |
+| Layer editor | Hide, reorder, duplicate and blend layers, adjust opacity, brush, erase and select a rectangle. Verify the eyedropper, HEX, groups and one undo per stroke. Recolor WASD without losing any underlying mask. |
+| Effects and files | Test gradient stops, wave direction, rain trail and fade, breathing phases, pause, scrub and solo. Export the visible 82 colors separately from the base palette, including when the base is black. |
+| Library | Show thumbnails and favorites. Keep the default independent copy. Offer a shared scene, show affected apps on update, preserve copies on change and avoid dangling links on delete or import. |
+| Live sources | Mix a spectrum on F1–F12, bass on Space and OpenRGB on the arrows with the rest of the scene. Require deliberate activation for system audio and the local listener. The preview and the demo use synthetic data. Apply brightness and the night cap once. |
+| Active layers | Verify local Fn preview, continuous Direct and built-in lighting. Let only one side draw the hints. Avoid per-layer palettes. Individual Direct colors remain volatile, including after saving the mode. |
+| Performance | Measure idle and animated redraws, frame composition, picker search, allocation and repeated-frame suppression. Check reuse of the transport thread and single ownership of the handle, including stop, source failure and reconnect. |
 
 ### Firmware decision
 

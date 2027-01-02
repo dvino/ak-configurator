@@ -272,10 +272,19 @@ impl EntropyApp {
                 .input(|i| i.pointer.hover_pos())
                 .map(|pos| hover_bridge_rect.contains(pos))
                 .unwrap_or(false);
-            let show_dropdown = !egui::Popup::is_any_open(ui.ctx())
-                && !device_tab_hovered
-                && !advanced_tab_hovered
-                && (settings_tab_hovered || (was_open && pointer_over_bridge));
+            let pinned = breadcrumb_menu_open(
+                ui.ctx(),
+                BreadcrumbMenu::Settings,
+                (self.main_menu_tab, self.settings_tab),
+                dropdown_rect,
+            );
+            let show_dropdown = breadcrumb_menu_active(ui.ctx())
+                .is_none_or(|active| active == BreadcrumbMenu::Settings)
+                && !egui::Popup::is_any_open(ui.ctx())
+                && (pinned
+                    || (!device_tab_hovered
+                        && !advanced_tab_hovered
+                        && (settings_tab_hovered || (was_open && pointer_over_bridge))));
 
             if show_dropdown {
                 let rgb_available = show_rgb_item;
@@ -732,6 +741,9 @@ impl EntropyApp {
                     },
                 )
                 .inner;
+                if settings_clicked {
+                    self.close_hover_top_dropdowns(ui.ctx());
+                }
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(
                         dropdown_id,

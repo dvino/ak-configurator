@@ -68,7 +68,7 @@ impl Controls {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 34.;
             ui.add_enabled_ui(!running || music, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let displays = [Display::Spectrum, Display::Pulse, Display::Bass];
                     let names = displays.map(|d| display_label(d, ru).to_string());
                     let selected = displays
@@ -187,7 +187,8 @@ impl Controls {
                         "Sensitivity"
                     };
                     if crate::ui_style::icon_button(
-                        ui, crate::ui_icons::Icon::SlidersHorizontal,
+                        ui,
+                        crate::ui_icons::Icon::SlidersHorizontal,
                         text,
                         egui::vec2(160., 32.),
                         !app.ak820_rgb_scene_running(),
@@ -318,7 +319,8 @@ impl Controls {
                     self.input_colors.fill(self.input_rgb);
                 }
                 if super::ak820_rgb_palette::tools::tool(
-                    ui, crate::ui_icons::Icon::Eraser,
+                    ui,
+                    crate::ui_icons::Icon::Eraser,
                     if ru { "Очистить" } else { "Clear" },
                     102.,
                     true,
@@ -413,7 +415,124 @@ impl Controls {
         });
     }
 }
+#[derive(Clone)]
+struct LayeredRequest {
+    scene: Scene,
+    apps: Option<crate::ak820_rgb_apps::Playback>,
+    grants: crate::ak820_rgb_source::Grants,
+    generation: u64,
+    seen: u64,
+}
+
+fn request_id() -> egui::Id {
+    egui::Id::unique("ak820-layered-input-confirmation")
+}
+
 impl EntropyApp {
+    /// Invoked by an explicit Start in Scenes or Apps. All data is frozen for
+    /// the confirmation. Importing or previewing a scene cannot reach here.
+    pub(super) fn request_rgb_playback(
+        &mut self,
+        ctx: &egui::Context,
+        scene: Scene,
+        apps: Option<crate::ak820_rgb_apps::Playback>,
+        preview: Option<usize>,
+    ) {
+        let feeds = apps
+            .as_ref()
+            .map_or_else(|| scene.feeds(), |rules| rules.feeds(&scene));
+        if !feeds.any() || self.ak820_demo {
+            if let Some(apps) = apps {
+                self.ak820_rgb_apps_start(scene, apps, preview);
+            } else if !feeds.any() {
+                self.ak820_rgb_scene_start(scene);
+            }
+            return;
+        }
+        if self.headless || !self.ak820_rgb_controls_ready() || scene.validate().is_err() {
+            return;
+        }
+        let controls = ctx
+            .data(|d| d.get_temp::<Controls>(self.ak820_music_preferences_id()))
+            .unwrap_or_else(|| Controls::new(self));
+        let request = LayeredRequest {
+            scene,
+            apps,
+            grants: crate::ak820_rgb_source::Grants {
+                audio: feeds.audio.then_some(controls.options),
+                port: feeds.openrgb.then_some(controls.port),
+            },
+            generation: self.connection_generation,
+            seen: ctx.cumulative_frame_nr(),
+        };
+        ctx.data_mut(|d| d.insert_temp(request_id(), Some(request)));
+        ctx.request_repaint();
+    }
+
+    pub(super) fn confirm_rgb_playback(&mut self, ctx: &egui::Context, ru: bool, apps: bool) {
+        let id = request_id();
+        let Some(mut pending) = ctx
+            .data_mut(|d| d.remove_temp::<Option<LayeredRequest>>(id))
+            .flatten()
+        else {
+            return;
+        };
+        let frame = ctx.cumulative_frame_nr();
+        if self.ak820_demo
+            || self.headless
+            || pending.generation != self.connection_generation
+            || self.ak820_rgb_scene_running()
+            || !self.ak820_rgb_controls_ready()
+            || apps != pending.apps.is_some()
+            || frame.saturating_sub(pending.seen) > 1
+        {
+            return;
+        }
+        pending.seen = frame;
+        let modal = egui::Modal::new(id).show(ctx, |ui| {
+            ui.set_max_width(408.);
+            ui.heading(if ru { "Включить источники сцены?" } else { "Start scene inputs?" });
+            if pending.apps.is_some() {
+                ui.label(if ru {
+                    "Источники нужны для рабочего стола и правил программ. Они останутся включены при смене окна."
+                } else {
+                    "These inputs serve the desktop and application rules. They stay active when you switch windows."
+                });
+            }
+            if pending.grants.audio.is_some() {
+                ui.label(if ru {
+                    "CAVA получит системный звук. Записи и отправки звука нет."
+                } else {
+                    "CAVA will read system audio. Audio is never recorded or transmitted."
+                });
+            }
+            if let Some(port) = pending.grants.port {
+                ui.label(if ru {
+                    format!("OpenRGB примет цвета от локальной программы на 127.0.0.1:{port}.")
+                } else {
+                    format!("OpenRGB will accept colors from a local application on 127.0.0.1:{port}.")
+                });
+            }
+            ui.weak(if ru {
+                "Изменить параметры можно в разделах «Музыка» и OpenRGB. «Остановить» отключит источники."
+            } else {
+                "Change input settings in Music and OpenRGB. Stop closes all inputs."
+            });
+            ui.horizontal(|ui| (
+                ui.button(if ru { "Отмена" } else { "Cancel" }).clicked(),
+                lighting_primary(ui, if ru { "Включить" } else { "Start" }, 124., true),
+            )).inner
+        });
+        if modal.inner.0 || modal.should_close() {
+            return;
+        }
+        if modal.inner.1 {
+            self.ak820_rgb_layered_start(pending.scene, pending.apps, pending.grants);
+        } else {
+            ctx.data_mut(|d| d.insert_temp(id, Some(pending)));
+        }
+    }
+
     fn ak820_music_preferences_id(&self) -> egui::Id {
         egui::Id::unique(("ak820_rgb_input_controls", self.ak820_demo))
     }

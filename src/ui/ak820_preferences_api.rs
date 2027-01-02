@@ -64,6 +64,9 @@ pub(crate) enum Request {
         close_to_tray_behavior: Option<CloseBehavior>,
         #[serde(default)]
         indicator_enabled: Option<bool>,
+        /// Volatile Caps Word language override. Independent of indicator_enabled.
+        #[serde(default)]
+        sync_caps_word: Option<bool>,
         #[serde(default)]
         indicator_english: Option<IndicatorMode>,
         #[serde(default)]
@@ -322,7 +325,9 @@ impl Editor {
                     crate::qmk_hid_host::Ak820LayoutDetector::new().current()
                 };
                 Ok(json!({"language":language,"available":language.is_some(),
-                    "enabled":settings.enabled,"mode":settings.mode(language),"synthetic":mock}))
+                    "enabled":settings.enabled,"mode":settings.mode(language),"synthetic":mock,
+                    "sync_caps_word":settings.sync_caps_word && crate::ak820_current::CAPS_WORD_SYNC,
+                    "sync_caps_word_supported":crate::ak820_current::CAPS_WORD_SYNC}))
             }
         }
     }
@@ -488,7 +493,7 @@ impl Editor {
             let settings: super::AppSettings =
                 serde_json::from_slice(bytes).map_err(|_| "Invalid local preferences")?;
             let rules = settings.ak820_lighting.unwrap_or_default();
-            rules.compile()?;
+            rules.validate_shared(settings.ak820_library.as_deref())?;
             if rules.desktop.is_some() && rules.desktop_scene().is_none() {
                 return Err("Invalid saved desktop scene".into());
             }
@@ -524,6 +529,11 @@ impl Editor {
                 return Err("Local preferences changed. Read them again".into());
             }
             process(bytes, Request::Read {})?;
+            let settings: super::AppSettings =
+                serde_json::from_slice(bytes).map_err(|_| "Invalid local preferences")?;
+            change
+                .rules
+                .validate_shared(settings.ak820_library.as_deref())?;
             let mut raw: Value =
                 serde_json::from_slice(bytes).map_err(|_| "Invalid local preferences")?;
             raw["ak820_lighting"] =
@@ -621,6 +631,7 @@ fn process(data: &[u8], req: Request) -> Result<(Value, Option<Vec<u8>>), String
         ui_scale,
         close_to_tray_behavior,
         indicator_enabled,
+        sync_caps_word,
         indicator_english,
         indicator_russian,
         accent,
@@ -643,6 +654,7 @@ fn process(data: &[u8], req: Request) -> Result<(Value, Option<Vec<u8>>), String
             && ui_scale.is_none()
             && close_to_tray_behavior.is_none()
             && indicator_enabled.is_none()
+            && sync_caps_word.is_none()
             && indicator_english.is_none()
             && indicator_russian.is_none()
             && accent.is_none()
@@ -749,9 +761,18 @@ fn process(data: &[u8], req: Request) -> Result<(Value, Option<Vec<u8>>), String
             obj.insert("close_to_tray_behavior".into(), json!(behavior));
             obj.insert("minimize_to_tray_on_close".into(), json!(legacy));
         }
-        if indicator_enabled.is_some() || indicator_english.is_some() || indicator_russian.is_some()
+        if indicator_enabled.is_some()
+            || sync_caps_word.is_some()
+            || indicator_english.is_some()
+            || indicator_russian.is_some()
         {
             let mut indicator = settings.ak820_os_indicator;
+            if let Some(sync) = sync_caps_word {
+                if sync && !crate::ak820_current::CAPS_WORD_SYNC {
+                    return Err("Caps Word input sync requires the matching AK820 firmware".into());
+                }
+                indicator.sync_caps_word = sync;
+            }
             if let Some(v) = indicator_enabled {
                 indicator.enabled = v;
             }
@@ -802,6 +823,8 @@ fn process(data: &[u8], req: Request) -> Result<(Value, Option<Vec<u8>>), String
             "reduce_guided_motion": settings.reduce_guided_motion,
             "diagnostics_enabled": settings.diagnostics_enabled,
             "ui_scale": settings.ui_scale, "close_to_tray_behavior": settings.close_to_tray_behavior,
+            "sync_caps_word": settings.ak820_os_indicator.sync_caps_word && crate::ak820_current::CAPS_WORD_SYNC,
+            "sync_caps_word_supported": crate::ak820_current::CAPS_WORD_SYNC,
             "indicator": {
                 "enabled": settings.ak820_os_indicator.enabled,
                 "english": settings.ak820_os_indicator.layouts.get("en"),
@@ -901,6 +924,7 @@ mod tests {
             ui_scale: None,
             close_to_tray_behavior: None,
             indicator_enabled: None,
+            sync_caps_word: None,
             indicator_english: None,
             indicator_russian: None,
             accent: None,
@@ -915,6 +939,34 @@ mod tests {
             diagnostics_enabled: None,
         }
     }
+    #[test]
+    fn caps_word_preference_is_independent_and_requires_image_support() {
+        let data = default_data();
+        let (original, _) = process(&data, Request::Read {}).unwrap();
+        assert_eq!(original["sync_caps_word"], false);
+        assert_eq!(original["sync_caps_word_supported"], crate::ak820_current::CAPS_WORD_SYNC);
+        let update = |revision: &Value, sync: bool| {
+            serde_json::from_value(json!({
+                "action": "set", "revision": revision, "sync_caps_word": sync
+            })).unwrap()
+        };
+        let result = process(&data, update(&original["revision"], true));
+        if !crate::ak820_current::CAPS_WORD_SYNC {
+            assert!(result.is_err());
+            return;
+        }
+        let (_, updated) = result.unwrap();
+        let updated = updated.unwrap();
+        let (saved, _) = process(&updated, Request::Read {}).unwrap();
+        assert_eq!(saved["sync_caps_word"], true);
+        assert_eq!(saved["indicator"], original["indicator"]);
+        assert!(process(&updated, update(&original["revision"], false)).is_err());
+        let (_, cleared) = process(&updated, update(&saved["revision"], false)).unwrap();
+        let (read, _) = process(&cleared.unwrap(), Request::Read {}).unwrap();
+        assert_eq!(read["sync_caps_word"], false);
+        assert_eq!(read["indicator"], original["indicator"]);
+    }
+
     #[test]
     fn revisions_prevent_stale_updates_and_unknown_fields_survive() {
         let mut value: Value = serde_json::from_slice(&default_data()).unwrap();

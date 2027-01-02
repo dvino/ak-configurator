@@ -63,6 +63,19 @@ impl Default for Palette {
 }
 
 impl Palette {
+    /// Invert the bounded palette scaling exactly. No second application of
+    /// scene brightness, quiet hours or compositing on reimport.
+    pub(crate) fn from_frame(frame: [[u8; 3]; LED_COUNT]) -> Result<Self, &'static str> {
+        validate_frame(&frame)?;
+        Ok(Self {
+            colors: frame.map(|rgb| {
+                Rgb(rgb.map(|c| (u16::from(c) * 255).div_ceil(u16::from(RGB_MAX_BRIGHTNESS)) as u8))
+            }),
+            brightness: RGB_MAX_BRIGHTNESS,
+        })
+    }
+
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.brightness > RGB_MAX_BRIGHTNESS {
             return Err("brightness exceeds firmware limit");

@@ -112,8 +112,12 @@ pub(crate) fn draw_theme_selector_labels(
         let active = app_accent();
         let inactive = app_muted_text(dark_mode);
         let mut clicked = None;
+        let icons_only = ui.available_width() < 200.0;
+        if icons_only {
+            ui.spacing_mut().item_spacing.x = 4.0;
+        }
         for (index, &choice) in options.iter().enumerate() {
-            if index != 0 {
+            if index != 0 && !icons_only {
                 ui.add(
                     egui::Label::new(RichText::new("|").size(12.0).color(inactive))
                         .selectable(false),
@@ -146,7 +150,7 @@ pub(crate) fn draw_theme_selector_labels(
                 color,
             );
             let (rect, resp) = ui.allocate_exact_size(
-                egui::vec2(19.0 + galley.size().x, 20.0),
+                egui::vec2(if icons_only { 26.0 } else { 19.0 + galley.size().x }, 20.0),
                 egui::Sense::click(),
             );
             resp.widget_info(|| {
@@ -167,15 +171,19 @@ pub(crate) fn draw_theme_selector_labels(
             }
             icon.paint(
                 ui,
-                egui::pos2(rect.left() + 7.0, rect.center().y),
+                if icons_only { rect.center() } else { egui::pos2(rect.left() + 7.0, rect.center().y) },
                 14.0,
                 color,
             );
-            ui.painter().galley(
-                egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
-                galley,
-                color,
-            );
+            if icons_only {
+                resp.clone().on_hover_text(label);
+            } else {
+                ui.painter().galley(
+                    egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+            }
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }

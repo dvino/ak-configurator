@@ -16,6 +16,58 @@ pub(super) fn settings_dropdown_open_id() -> egui::Id {
     egui::Id::unique("settings_dropdown_open")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BreadcrumbMenu {
+    Advanced,
+    Settings,
+}
+
+fn breadcrumb_menu_id() -> egui::Id {
+    egui::Id::unique("breadcrumb_open_menu")
+}
+
+pub(super) fn open_breadcrumb_menu(
+    ctx: &egui::Context,
+    menu: BreadcrumbMenu,
+    page: (MainMenuTab, SettingsTab),
+) {
+    ctx.data_mut(|d| d.insert_temp(breadcrumb_menu_id(), (menu, page)));
+}
+
+pub(super) fn breadcrumb_menu_active(ctx: &egui::Context) -> Option<BreadcrumbMenu> {
+    ctx.data(|d| {
+        d.get_temp::<(BreadcrumbMenu, (MainMenuTab, SettingsTab))>(breadcrumb_menu_id())
+            .map(|state| state.0)
+    })
+}
+
+pub(super) fn breadcrumb_menu_open(
+    ctx: &egui::Context,
+    menu: BreadcrumbMenu,
+    page: (MainMenuTab, SettingsTab),
+    rect: egui::Rect,
+) -> bool {
+    let state = ctx
+        .data(|d| d.get_temp::<(BreadcrumbMenu, (MainMenuTab, SettingsTab))>(breadcrumb_menu_id()));
+    let Some((active, origin)) = state else {
+        return false;
+    };
+    if origin != page
+        || ctx.input(|i| {
+            i.key_pressed(egui::Key::Escape)
+                || (active == menu
+                    && i.pointer.any_click()
+                    && i.pointer.interact_pos().is_some_and(|p| !rect.contains(p)))
+        })
+    {
+        ctx.data_mut(|d| {
+            d.remove::<(BreadcrumbMenu, (MainMenuTab, SettingsTab))>(breadcrumb_menu_id())
+        });
+        return false;
+    }
+    active == menu
+}
+
 pub(super) fn top_dropdown_frame(dark: bool) -> egui::Frame {
     egui::Frame::new()
         .fill(app_surface_fill(dark))
@@ -45,7 +97,17 @@ pub(super) fn show_top_dropdown<R>(
                     ui.ctx().data_mut(|data| {
                         data.remove::<TopMenuGroup>(top_menu_block_id(ui));
                     });
-                    add_contents(ui)
+                    if crate::ui_style::ResponsiveViewport::from_ctx(ctx).tiny() {
+                        let space = ctx.content_rect().bottom() - pos.y - 20.;
+                        egui::ScrollArea::vertical()
+                            .id_salt(id.with("short-menu"))
+                            .max_height(space.max(72.))
+                            .auto_shrink([true, true])
+                            .show(ui, add_contents)
+                            .inner
+                    } else {
+                        add_contents(ui)
+                    }
                 })
                 .inner
         })
@@ -377,6 +439,7 @@ pub(super) fn adaptive_top_icon_dropdown_width<'a>(
 impl EntropyApp {
     pub(super) fn close_hover_top_dropdowns(&self, ctx: &egui::Context) {
         ctx.data_mut(|d| {
+            d.remove::<(BreadcrumbMenu, (MainMenuTab, SettingsTab))>(breadcrumb_menu_id());
             d.insert_temp(device_dropdown_open_id(), false);
             d.insert_temp(device_layer_operations_submenu_open_id(), false);
             d.insert_temp(advanced_dropdown_open_id(), false);
@@ -442,6 +505,33 @@ mod tests {
             .drop_without_applying_deltas();
         }
         rect
+    }
+
+    #[test]
+    fn breadcrumb_menu_tracks_page_and_can_be_closed() {
+        let ctx = egui::Context::default();
+        let page = (MainMenuTab::Advanced, SettingsTab::Macros);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0));
+        open_breadcrumb_menu(&ctx, BreadcrumbMenu::Advanced, page);
+        assert!(breadcrumb_menu_open(
+            &ctx,
+            BreadcrumbMenu::Advanced,
+            page,
+            rect
+        ));
+        assert!(!breadcrumb_menu_open(
+            &ctx,
+            BreadcrumbMenu::Settings,
+            page,
+            rect
+        ));
+        assert!(!breadcrumb_menu_open(
+            &ctx,
+            BreadcrumbMenu::Advanced,
+            (MainMenuTab::Advanced, SettingsTab::Combo),
+            rect
+        ));
+        assert!(breadcrumb_menu_active(&ctx).is_none());
     }
 
     #[test]

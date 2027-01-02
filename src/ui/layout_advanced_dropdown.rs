@@ -25,6 +25,14 @@ impl EntropyApp {
                 self.keycode_picker.supports_macro && self.keycode_picker.macro_count > 0;
             let tap_dance_supported = self.keycode_picker.supports_tap_dance
                 && !self.keycode_picker.tap_dance_entries.is_empty();
+            let macro_visible = macro_supported || self.keycode_picker.ak820_profile;
+            let tap_dance_visible = tap_dance_supported || self.keycode_picker.ak820_profile;
+            let combo_visible = combo_supported || self.keycode_picker.ak820_profile;
+            let unavailable = app_layout_text(
+                lang,
+                "Данные ещё загружаются или функция не поддерживается текущей прошивкой.",
+                "Data is still loading or this firmware does not support the feature.",
+            );
             let key_override_supported = !self.key_override_entries.is_empty();
             let alt_repeat_supported =
                 self.keycode_picker.ak820_profile && !self.alt_repeat_entries.is_empty();
@@ -34,7 +42,8 @@ impl EntropyApp {
             let auto_shift_supported = !self.keycode_picker.ak820_profile
                 && (self.auto_shift_timeout.is_some() || self.supported_qmk_settings.contains(&4));
             #[cfg(not(target_arch = "wasm32"))]
-            let key_behavior_supported = (self.ak820_demo && self.ak820_offline_extensions.is_some())
+            let key_behavior_supported = (self.ak820_demo
+                && self.ak820_offline_extensions.is_some())
                 || self.ak820_key_behavior_snapshot().is_some();
             #[cfg(target_arch = "wasm32")]
             let key_behavior_supported = false;
@@ -43,9 +52,9 @@ impl EntropyApp {
             let host_item_count = if show_host_tools { 2 } else { 0 };
             let advanced_item_count = host_item_count
                 + show_application_layouts_item as usize
-                + macro_supported as usize
-                + tap_dance_supported as usize
-                + combo_supported as usize
+                + macro_visible as usize
+                + tap_dance_visible as usize
+                + combo_visible as usize
                 + auto_shift_supported as usize
                 + key_override_supported as usize
                 + alt_repeat_supported as usize
@@ -59,13 +68,13 @@ impl EntropyApp {
                 advanced_menu_labels.push(crate::i18n::tr_catalog(lang, "text_expander.title"));
                 advanced_menu_labels.push(crate::i18n::tr_catalog(lang, "typing_trainer.title"));
             }
-            if macro_supported {
+            if macro_visible {
                 advanced_menu_labels.push(crate::i18n::tr_catalog(lang, "macro_editor.title"));
             }
-            if tap_dance_supported {
+            if tap_dance_visible {
                 advanced_menu_labels.push(crate::i18n::tr_catalog(lang, "tap_dance_editor.title"));
             }
-            if combo_supported {
+            if combo_visible {
                 advanced_menu_labels.push(crate::i18n::tr(lang, TrKey::ComboTitle));
             }
             if auto_shift_supported {
@@ -103,11 +112,20 @@ impl EntropyApp {
                 .input(|i| i.pointer.hover_pos())
                 .map(|pos| hover_bridge_rect.contains(pos))
                 .unwrap_or(false);
-            let show_dropdown = !egui::Popup::is_any_open(ui.ctx())
+            let pinned = breadcrumb_menu_open(
+                ui.ctx(),
+                BreadcrumbMenu::Advanced,
+                (self.main_menu_tab, self.settings_tab),
+                dropdown_rect,
+            );
+            let show_dropdown = breadcrumb_menu_active(ui.ctx())
+                .is_none_or(|active| active == BreadcrumbMenu::Advanced)
+                && !egui::Popup::is_any_open(ui.ctx())
                 && advanced_item_count > 0
-                && !device_tab_hovered
-                && !settings_tab_hovered
-                && (advanced_tab_hovered || (was_open && pointer_over_bridge));
+                && (pinned
+                    || (!device_tab_hovered
+                        && !settings_tab_hovered
+                        && (advanced_tab_hovered || (was_open && pointer_over_bridge))));
 
             if show_dropdown {
                 let item_width = dropdown_rect.width() - 16.0;
@@ -163,39 +181,45 @@ impl EntropyApp {
                         if dividers[0] {
                             top_dropdown_divider(ui, item_width);
                         }
-                        let macro_resp = macro_supported.then(|| {
-                            top_dropdown_icon_item(
-                                ui,
-                                item_width,
-                                TopMenuIcon::Macros,
-                                crate::i18n::tr_catalog(lang, "macro_editor.title"),
-                                true,
-                                self.main_menu_tab == MainMenuTab::Advanced
-                                    && self.settings_tab == SettingsTab::Macros,
-                            )
-                        });
-                        let tap_dance_resp = tap_dance_supported.then(|| {
-                            top_dropdown_icon_item(
-                                ui,
-                                item_width,
-                                TopMenuIcon::TapDance,
-                                crate::i18n::tr_catalog(lang, "tap_dance_editor.title"),
-                                true,
-                                self.main_menu_tab == MainMenuTab::Advanced
-                                    && self.settings_tab == SettingsTab::TapDance,
-                            )
-                        });
-                        let combo_resp = combo_supported.then(|| {
-                            top_dropdown_icon_item(
-                                ui,
-                                item_width,
-                                TopMenuIcon::Combo,
-                                crate::i18n::tr(lang, TrKey::ComboTitle),
-                                true,
-                                self.main_menu_tab == MainMenuTab::Advanced
-                                    && self.settings_tab == SettingsTab::Combo,
-                            )
-                        });
+                        let macro_resp =
+                            macro_visible.then(|| {
+                                top_dropdown_icon_item(
+                                    ui,
+                                    item_width,
+                                    TopMenuIcon::Macros,
+                                    crate::i18n::tr_catalog(lang, "macro_editor.title"),
+                                    macro_supported,
+                                    self.main_menu_tab == MainMenuTab::Advanced
+                                        && self.settings_tab == SettingsTab::Macros,
+                                )
+                                .on_hover_text(if macro_supported { "" } else { unavailable })
+                            });
+                        let tap_dance_resp =
+                            tap_dance_visible.then(|| {
+                                top_dropdown_icon_item(
+                                    ui,
+                                    item_width,
+                                    TopMenuIcon::TapDance,
+                                    crate::i18n::tr_catalog(lang, "tap_dance_editor.title"),
+                                    tap_dance_supported,
+                                    self.main_menu_tab == MainMenuTab::Advanced
+                                        && self.settings_tab == SettingsTab::TapDance,
+                                )
+                                .on_hover_text(if tap_dance_supported { "" } else { unavailable })
+                            });
+                        let combo_resp =
+                            combo_visible.then(|| {
+                                top_dropdown_icon_item(
+                                    ui,
+                                    item_width,
+                                    TopMenuIcon::Combo,
+                                    crate::i18n::tr(lang, TrKey::ComboTitle),
+                                    combo_supported,
+                                    self.main_menu_tab == MainMenuTab::Advanced
+                                        && self.settings_tab == SettingsTab::Combo,
+                                )
+                                .on_hover_text(if combo_supported { "" } else { unavailable })
+                            });
                         let auto_shift_resp = auto_shift_supported.then(|| {
                             top_dropdown_icon_item(
                                 ui,
@@ -358,6 +382,9 @@ impl EntropyApp {
                     },
                 )
                 .inner;
+                if advanced_clicked {
+                    self.close_hover_top_dropdowns(ui.ctx());
+                }
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(
                         dropdown_id,

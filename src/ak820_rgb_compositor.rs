@@ -15,7 +15,45 @@ pub(crate) enum Effect {
     Wave,
     Breathing,
     Rain,
+    Spectrum,
+    Bass,
+    OpenRgb,
 }
+
+/// External sources are requested only for contributing, enabled layers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Feeds {
+    pub(crate) audio: bool,
+    pub(crate) openrgb: bool,
+}
+impl Feeds {
+    pub(crate) fn any(self) -> bool {
+        self.audio || self.openrgb
+    }
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            audio: self.audio || other.audio,
+            openrgb: self.openrgb || other.openrgb,
+        }
+    }
+}
+
+/// A missing live sample leaves the lower layers visible. Demo samples are
+/// supplied separately and can never fill a gap in a live stream.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Signals<'a> {
+    pub(crate) bars: Option<&'a crate::ak820_rgb_audio::Bars>,
+    pub(crate) openrgb: Option<&'a [[u8; 3]; LED_COUNT]>,
+}
+impl Effect {
+    pub(crate) fn feeds(self) -> Feeds {
+        Feeds {
+            audio: matches!(self, Self::Spectrum | Self::Bass),
+            openrgb: self == Self::OpenRgb,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Axis {
     Horizontal,
@@ -42,12 +80,24 @@ pub(crate) struct Advanced {
     pub wave_reverse: bool,
     /// Wave phase in 1/512 of a cycle.
     pub wave_phase: u16,
-    /// Equally spaced intermediate gradient stops.
+    /// Clockwise rotation relative to the selected axis, in degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wave_angle: Option<i16>,
+    /// Spatial wavelength relative to the original wave, 25..=400 percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wave_width: Option<u16>,
+    /// Positions from 1 to 254. An empty list keeps equally spaced stops.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gradient_positions: Vec<u8>,
+    /// Intermediate gradient stops.
     pub gradient_colors: Vec<[u8; 3]>,
     /// Number of alternating rain lanes (1..=16).
     pub rain_density: Option<u8>,
     /// Rain trail length in 1/256 of the axis (1..=255).
     pub rain_trail: Option<u8>,
+    /// How far to bend the linear fade towards a quadratic fade, 1..=100 percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rain_fade: Option<u8>,
     /// Fractions of the period; attack and release must be nonzero and sum with hold to 255.
     pub breathing: Option<[u8; 3]>,
 }
@@ -151,27 +201,63 @@ impl PaletteData {
     }
 }
 
+impl Layer {
+    fn needs_v3(&self) -> bool {
+        self.advanced.is_some() || self.effect.feeds().any()
+    }
+}
+
 impl Scene {
-    /// A fixed color takes precedence on the chosen physical keys. Remove
-    /// only those keys from effect masks so no other pixel changes.
-    pub(crate) fn paint(&mut self, indices: &[usize], color: Rgb) -> Result<(), &'static str> {
+    pub(crate) fn feeds(&self) -> Feeds {
+        self.layers
+            .iter()
+            .filter(|l| l.enabled && l.opacity != 0 && !l.mask.is_empty())
+            .fold(Feeds::default(), |feeds, l| feeds.union(l.effect.feeds()))
+    }
+
+    fn checked_mask(indices: &[usize]) -> Result<Vec<usize>, &'static str> {
         if indices.is_empty() || indices.len() > LED_COUNT {
             return Err("selection must contain 1..82 LED indices");
         }
-        let mut selected = [false; LED_COUNT];
-        for &i in indices {
-            if i >= LED_COUNT || selected[i] {
-                return Err("invalid or duplicate LED index");
+        let mut mask = indices.to_vec();
+        mask.sort_unstable();
+        if mask.last().is_some_and(|&i| i >= LED_COUNT)
+            || mask.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err("invalid or duplicate LED index");
+        }
+        Ok(mask)
+    }
+
+    /// Keep a fixed color removable and leave every underlying effect intact.
+    pub(crate) fn pin(
+        &mut self,
+        indices: &[usize],
+        color: Rgb,
+        ru: bool,
+    ) -> Result<usize, &'static str> {
+        let mask = Self::checked_mask(indices)?;
+        let index = self.layers.len();
+        if index >= MAX_LAYERS {
+            return Err("Scene has 16 layers");
+        }
+        self.layers.push(Layer {
+            name: if ru { "Закреплённый цвет" } else { "Pinned color" }.into(),
+            mask,
+            color,
+            ..Layer::default()
+        });
+        Ok(index)
+    }
+
+    #[cfg(any(feature = "mcp", test))]
+    pub(crate) fn paint(&mut self, indices: &[usize], color: Rgb) -> Result<(), &'static str> {
+        if self.layers.is_empty() {
+            for i in Self::checked_mask(indices)? {
+                self.base.colors[i] = color;
             }
-            selected[i] = true;
-        }
-        for &i in indices {
-            self.base.colors[i] = color;
-        }
-        for layer in &mut self.layers {
-            layer
-                .mask
-                .retain(|i| !selected.get(*i).copied().unwrap_or(false));
+        } else {
+            self.pin(indices, color, false)?;
         }
         Ok(())
     }
@@ -203,18 +289,32 @@ impl Scene {
                     return Err("empty advanced configuration");
                 }
                 if a.wave_phase >= 512
-                    || ((a.wave_reverse || a.wave_phase != 0) && l.effect != Effect::Wave)
+                    || a.wave_angle.is_some_and(|v| !(-180..=180).contains(&v))
+                    || a.wave_width.is_some_and(|v| !(25..=400).contains(&v))
+                    || ((a.wave_reverse
+                        || a.wave_phase != 0
+                        || a.wave_angle.is_some()
+                        || a.wave_width.is_some())
+                        && l.effect != Effect::Wave)
                 {
                     return Err("invalid wave options");
                 }
                 if a.gradient_colors.len() > 3
                     || (!a.gradient_colors.is_empty() && l.effect != Effect::Gradient)
+                    || (!a.gradient_positions.is_empty()
+                        && (a.gradient_positions.len() != a.gradient_colors.len()
+                            || a.gradient_positions.first() == Some(&0)
+                            || a.gradient_positions.last() == Some(&255)
+                            || a.gradient_positions.windows(2).any(|p| p[0] >= p[1])))
                 {
                     return Err("invalid gradient stops");
                 }
                 if a.rain_density.is_some_and(|v| !(1..=16).contains(&v))
                     || a.rain_trail == Some(0)
-                    || ((a.rain_density.is_some() || a.rain_trail.is_some())
+                    || a.rain_fade.is_some_and(|v| !(1..=100).contains(&v))
+                    || ((a.rain_density.is_some()
+                        || a.rain_trail.is_some()
+                        || a.rain_fade.is_some())
                         && l.effect != Effect::Rain)
                 {
                     return Err("invalid rain options");
@@ -273,6 +373,44 @@ impl Scene {
         limit: u8,
         solo: Option<usize>,
     ) -> Result<[[u8; 3]; LED_COUNT], &'static str> {
+        let feeds = match solo {
+            Some(i) => self
+                .layers
+                .get(i)
+                .ok_or("unknown preview layer")?
+                .effect
+                .feeds(),
+            None => self.feeds(),
+        };
+        let bars = feeds
+            .audio
+            .then(|| crate::ak820_rgb_audio::demo_bars(elapsed_ms));
+        let example = feeds.openrgb.then(|| {
+            std::array::from_fn(|i| {
+                let phase = ((elapsed_ms / 7 + i as u64 * 29) % 510) as u32;
+                mix([14, 205, 255], [233, 76, 195], phase.min(510 - phase))
+            })
+        });
+        self.render_signals(
+            elapsed_ms,
+            local_minute,
+            limit,
+            solo,
+            Signals {
+                bars: bars.as_ref(),
+                openrgb: example.as_ref(),
+            },
+        )
+    }
+
+    pub(crate) fn render_signals(
+        &self,
+        elapsed_ms: u64,
+        local_minute: u16,
+        limit: u8,
+        solo: Option<usize>,
+        signals: Signals<'_>,
+    ) -> Result<[[u8; 3]; LED_COUNT], &'static str> {
         self.validate()?;
         if local_minute >= 1440 {
             return Err("local minute must be below 1440");
@@ -303,6 +441,26 @@ impl Scene {
             };
             match layer.effect {
                 Effect::Solid => paint_layer(&mut frame, layer, |_| a),
+                Effect::OpenRgb => {
+                    if let Some(source) = signals.openrgb {
+                        paint_layer(&mut frame, layer, |i| source[i]);
+                    }
+                }
+                Effect::Bass | Effect::Spectrum => {
+                    let Some(bars) = signals.bars else { continue };
+                    if layer.effect == Effect::Bass {
+                        let gain = bars[..3].iter().map(|&v| u32::from(v)).sum::<u32>() / 3;
+                        let value = mix(b, a, gain);
+                        paint_audio_layer(&mut frame, layer, |_| (value, gain));
+                    } else {
+                        // Each key reflects one band even for a single-row mask.
+                        paint_audio_layer(&mut frame, layer, |i| {
+                            let index = coords(i).0 as usize * bars.len() / 256;
+                            let gain = u32::from(bars[index]);
+                            (mix(b, a, gain), gain)
+                        });
+                    }
+                }
                 Effect::Breathing => {
                     let gain = match options.and_then(|v| v.breathing) {
                         Some(envelope) => envelope_gain(step(255), envelope),
@@ -316,7 +474,28 @@ impl Scene {
                 }
                 Effect::Gradient => {
                     let stops = options.map_or(&[][..], |v| v.gradient_colors.as_slice());
-                    if stops.is_empty() {
+                    let positions = options.map_or(&[][..], |v| v.gradient_positions.as_slice());
+                    if !positions.is_empty() {
+                        paint_layer(&mut frame, layer, |i| {
+                            let x = coords(i).0 as u8;
+                            let index = positions.partition_point(|&v| v < x);
+                            let (from, left) = if index == 0 {
+                                (a, 0)
+                            } else {
+                                (stops[index - 1], positions[index - 1])
+                            };
+                            let (to, right) = if index == positions.len() {
+                                (b, 255)
+                            } else {
+                                (stops[index], positions[index])
+                            };
+                            mix(
+                                from,
+                                to,
+                                u32::from(x - left) * 255 / u32::from(right - left),
+                            )
+                        });
+                    } else if stops.is_empty() {
                         paint_layer(&mut frame, layer, |i| mix(a, b, coords(i).0));
                     } else {
                         let segments = stops.len() + 1;
@@ -340,8 +519,25 @@ impl Scene {
                     let offset = options.map_or(t, |v| {
                         u32::from(v.wave_phase) + if v.wave_reverse { 512 - t } else { t }
                     });
+                    let angle = options.and_then(|v| v.wave_angle).unwrap_or(0);
+                    let width = u32::from(options.and_then(|v| v.wave_width).unwrap_or(100));
+                    let projection = (angle != 0).then(|| {
+                        let (sin, cos) = f64::from(angle).to_radians().sin_cos();
+                        ((cos * 1024.).round() as i32, (sin * 1024.).round() as i32)
+                    });
                     paint_layer(&mut frame, layer, |i| {
-                        let phase = (coords(i).0 + offset) % 512;
+                        let (x, y) = coords(i);
+                        let distance = if let Some((dx, dy)) = projection {
+                            let project = |value: u32, factor: i32| {
+                                let d = if factor < 0 { 255 - value } else { value };
+                                d * factor.unsigned_abs()
+                            };
+                            (project(x, dx) + project(y, dy))
+                                / (dx.unsigned_abs() + dy.unsigned_abs())
+                        } else {
+                            x
+                        };
+                        let phase = (distance * 100 / width + offset) % 512;
                         mix(a, b, phase.min(512 - phase).min(255))
                     });
                 }
@@ -349,6 +545,7 @@ impl Scene {
                     let t = step(256);
                     let trail = u32::from(options.and_then(|v| v.rain_trail).unwrap_or(48));
                     let density = options.and_then(|v| v.rain_density).map(u32::from);
+                    let fade = u32::from(options.and_then(|v| v.rain_fade).unwrap_or(0));
                     paint_layer(&mut frame, layer, |i| {
                         let (axis, orth) = coords(i);
                         let lane = rain_offset(orth, density);
@@ -356,7 +553,9 @@ impl Scene {
                         if behind >= trail {
                             b
                         } else {
-                            mix(b, a, (trail - behind) * 255 / trail)
+                            let linear = (trail - behind) * 255 / trail;
+                            let gain = linear * (25500 - fade * (255 - linear)) / 25500;
+                            mix(b, a, gain)
                         }
                     });
                 }
@@ -385,7 +584,7 @@ impl Scene {
         self.validate()?;
         let s = serde_json::to_string(&ScenePreset {
             format: "ak820-rgb-scene".into(),
-            version: if self.layers.iter().any(|l| l.advanced.is_some()) {
+            version: if self.layers.iter().any(Layer::needs_v3) {
                 3
             } else {
                 2
@@ -409,7 +608,7 @@ impl Scene {
         let p: ScenePreset = serde_json::from_str(text).map_err(|_| "invalid scene preset")?;
         if p.format != "ak820-rgb-scene"
             || !matches!(p.version, 2 | 3)
-            || (p.version == 2 && p.layers.iter().any(|l| l.advanced.is_some()))
+            || (p.version == 2 && p.layers.iter().any(Layer::needs_v3))
             || p.model != MODEL
             || p.mapping != MAPPING_ID
         {
@@ -547,6 +746,35 @@ fn envelope_gain(t: u32, [attack, hold, release]: [u8; 3]) -> u32 {
 }
 
 #[inline(always)]
+fn blend_color(below: [u8; 3], top: [u8; 3], blend: BlendMode) -> [u8; 3] {
+    std::array::from_fn(|c| match blend {
+        BlendMode::Normal => top[c],
+        BlendMode::Additive => below[c].saturating_add(top[c]),
+        BlendMode::Multiply => (u16::from(below[c]) * u16::from(top[c]) / 255) as u8,
+        BlendMode::Screen => {
+            255 - ((255 - u16::from(below[c])) * (255 - u16::from(top[c])) / 255) as u8
+        }
+    })
+}
+
+fn paint_audio_layer(
+    frame: &mut [[u8; 3]; LED_COUNT],
+    layer: &Layer,
+    sample: impl Fn(usize) -> ([u8; 3], u32),
+) {
+    let blend = layer.advanced.as_ref().map_or(BlendMode::Normal, |v| v.blend);
+    for &i in &layer.mask {
+        let (top, gain) = sample(i);
+        let alpha = (u32::from(layer.opacity) * gain + 127) / 255;
+        if alpha != 0 {
+            let below = frame[i];
+            let blended = blend_color(below, top, blend);
+            frame[i] = if alpha == 255 { blended } else { mix(below, blended, alpha) };
+        }
+    }
+}
+
+#[inline(always)]
 fn paint_layer(frame: &mut [[u8; 3]; LED_COUNT], layer: &Layer, color: impl Fn(usize) -> [u8; 3]) {
     let blend = layer
         .advanced
@@ -556,14 +784,7 @@ fn paint_layer(frame: &mut [[u8; 3]; LED_COUNT], layer: &Layer, color: impl Fn(u
         for &i in &layer.mask {
             let below = frame[i];
             let top = color(i);
-            let blended = std::array::from_fn(|c| match blend {
-                BlendMode::Normal => top[c],
-                BlendMode::Additive => below[c].saturating_add(top[c]),
-                BlendMode::Multiply => (u16::from(below[c]) * u16::from(top[c]) / 255) as u8,
-                BlendMode::Screen => {
-                    255 - ((255 - u16::from(below[c])) * (255 - u16::from(top[c])) / 255) as u8
-                }
-            });
+            let blended = blend_color(below, top, blend);
             frame[i] = if layer.opacity == 255 {
                 blended
             } else {
@@ -584,6 +805,227 @@ fn paint_layer(frame: &mut [[u8; 3]; LED_COUNT], layer: &Layer, color: impl Fn(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signal_masks_are_independent_and_share_a_single_brightness_ceiling() {
+        use crate::ak820_rgb_apps::Look;
+        let mut scene = Look::Studio.scene();
+        scene.base.brightness = 160;
+        let signals = Signals {
+            bars: Some(&[255; 16]),
+            openrgb: Some(&[[255, 0, 0]; LED_COUNT]),
+        };
+        let empty = scene
+            .render_signals(230, 400, 90, None, Signals::default())
+            .unwrap();
+        let lower = Look::Game
+            .with_limits(&scene)
+            .render_capped(230, 400, 90)
+            .unwrap();
+        assert_eq!(empty, lower);
+        let frame = scene.render_signals(230, 400, 90, None, signals).unwrap();
+        for i in 0..LED_COUNT {
+            let expected = if scene.layers[5].mask.contains(&i) {
+                [15, 88, 72]
+            } else if scene.layers[6].mask.contains(&i) {
+                [90, 38, 27]
+            } else if scene.layers[7].mask.contains(&i) {
+                [90, 0, 0]
+            } else {
+                lower[i]
+            };
+            assert_eq!(frame[i], expected, "LED {i}");
+        }
+        let preview = scene.render_capped(230, 400, 90).unwrap();
+        assert_ne!(preview, frame);
+        assert_ne!(preview, empty);
+        scene.quiet_hours = Some(QuietHours {
+            start_minute: 350,
+            end_minute: 410,
+            brightness: 26,
+        });
+        let arrow = scene.layers[7].mask[0];
+        let quiet = scene.render_signals(0, 400, 90, None, signals).unwrap();
+        assert_eq!(quiet[arrow], [26, 0, 0]);
+        scene.layers[7].opacity = 0;
+        scene.layers[5].mask.clear();
+        scene.layers[6].enabled = false;
+        assert_eq!(scene.feeds(), Feeds::default());
+        assert_eq!(
+            scene.render_signals(0, 400, 90, None, signals).unwrap(),
+            scene.render_capped(0, 400, 90).unwrap()
+        );
+    }
+
+    #[test]
+    fn live_layers_blend_in_order_with_their_actual_bands_and_background() {
+        let mut scene = Scene::default();
+        scene.base.brightness = 150;
+        scene.layers.push(Layer {
+            effect: Effect::OpenRgb,
+            ..Default::default()
+        });
+        scene.layers.push(Layer {
+            effect: Effect::Spectrum,
+            opacity: 128,
+            color: Rgb([255, 0, 0]),
+            color2: Rgb([0, 255, 0]),
+            ..Default::default()
+        });
+        let mut bars = [0; 16];
+        bars[15] = 255;
+        let source = [[0, 0, 255]; LED_COUNT];
+        let signals = Signals {
+            bars: Some(&bars),
+            openrgb: Some(&source),
+        };
+        let frame = scene.render_signals(0, 0, 160, None, signals).unwrap();
+        for (i, &(x, _)) in NORMALIZED.iter().enumerate() {
+            assert_eq!(frame[i], if x < 240 { [0, 0, 150] } else { [75, 0, 74] });
+        }
+        scene.layers[1].effect = Effect::Bass;
+        scene.layers[1].opacity = 255;
+        assert_eq!(
+            scene.render_signals(0, 0, 160, None, signals).unwrap(),
+            [[0, 0, 150]; LED_COUNT]
+        );
+        bars[1] = 255;
+        let signals = Signals {
+            bars: Some(&bars),
+            openrgb: Some(&source),
+        };
+        assert_eq!(
+            scene.render_signals(0, 0, 160, None, signals).unwrap(),
+            [[16, 32, 100]; LED_COUNT]
+        );
+    }
+
+    #[test]
+    fn audio_opacity_tracks_signal_for_each_blend_and_respects_mask_and_cap() {
+        let below = [80_u8, 120, 200];
+        for effect in [Effect::Spectrum, Effect::Bass] {
+            for blend in [BlendMode::Normal, BlendMode::Additive, BlendMode::Multiply, BlendMode::Screen] {
+                for gain in [0_u8, 128, 255] {
+                    let mut scene = Scene::default();
+                    scene.base.brightness = 160;
+                    scene.base.colors.fill(Rgb(below));
+                    scene.layers.push(Layer {
+                        effect,
+                        mask: vec![0],
+                        opacity: 173,
+                        color: Rgb([200, 30, 90]),
+                        color2: Rgb([20, 180, 40]),
+                        advanced: (blend != BlendMode::Normal).then_some(Advanced { blend, ..Default::default() }),
+                        ..Default::default()
+                    });
+                    let bars = [gain; 16];
+                    let frame = scene.render_signals(0, 0, 90, None, Signals {
+                        bars: Some(&bars), openrgb: None,
+                    }).unwrap();
+                    let top = mix([20, 180, 40], [200, 30, 90], u32::from(gain));
+                    let blended = blend_color(below, top, blend);
+                    let alpha = (173 * u32::from(gain) + 127) / 255;
+                    let expected = mix(below, blended, alpha).map(|v| (u16::from(v) * 90 / 255) as u8);
+                    let unmasked = below.map(|v| (u16::from(v) * 90 / 255) as u8);
+                    assert_eq!(frame[0], expected, "{effect:?} {blend:?} {gain}");
+                    assert!(frame[1..].iter().all(|&pixel| pixel == unmasked));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave_projection_positions_and_fade_are_bounded_and_preserve_plain_frames() {
+        let mut scene = Scene::default();
+        scene.base.brightness = 160;
+        scene.layers.push(Layer {
+            effect: Effect::Wave,
+            ..Layer::default()
+        });
+        let original = scene.render(101, 0).unwrap();
+        scene.layers[0].advanced = Some(Advanced {
+            wave_angle: Some(0),
+            wave_width: Some(100),
+            ..Default::default()
+        });
+        assert_eq!(scene.render(101, 0).unwrap(), original);
+        scene.layers[0].advanced.as_mut().unwrap().wave_angle = Some(90);
+        let turned = scene.render(101, 0).unwrap();
+        assert_ne!(turned, original);
+        scene.layers[0].axis = Axis::Vertical;
+        scene.layers[0].advanced = None;
+        assert_eq!(scene.render(101, 0).unwrap(), turned);
+        for (angle, width) in [
+            (180, 400),
+            (-180, 25),
+            (-181, 25),
+            (181, 25),
+            (1, 24),
+            (0, 401),
+        ] {
+            scene.layers[0].advanced = Some(Advanced {
+                wave_angle: Some(angle),
+                wave_width: Some(width),
+                ..Default::default()
+            });
+            assert_eq!(scene.validate().is_ok(), matches!(angle, 180 | -180));
+        }
+        scene.layers[0].effect = Effect::Gradient;
+        scene.layers[0].axis = Axis::Horizontal;
+        let i = NORMALIZED
+            .iter()
+            .position(|&(x, _)| x > 0 && x < 255)
+            .unwrap();
+        for positions in [
+            vec![0],
+            vec![255],
+            vec![42, 42],
+            vec![3, 2],
+            vec![1, 128, 255],
+        ] {
+            let n = positions.len();
+            scene.layers[0].advanced = Some(Advanced {
+                gradient_colors: vec![[255; 3]; n],
+                gradient_positions: positions,
+                ..Default::default()
+            });
+            assert!(scene.validate().is_err());
+        }
+        scene.layers[0].advanced = Some(Advanced {
+            gradient_colors: vec![[0, 255, 0]],
+            gradient_positions: vec![NORMALIZED[i].0 as u8],
+            ..Default::default()
+        });
+        assert_eq!(scene.render(0, 0).unwrap()[i], [0, 160, 0]);
+        assert_eq!(
+            Scene::decode_preset(&scene.encode_preset().unwrap()).unwrap(),
+            scene
+        );
+        scene.layers[0]
+            .advanced
+            .as_mut()
+            .unwrap()
+            .gradient_positions
+            .push(254);
+        assert!(scene.validate().is_err());
+        scene.layers[0].effect = Effect::Rain;
+        scene.layers[0].advanced = None;
+        let linear = scene.render(68, 0).unwrap();
+        scene.layers[0].advanced = Some(Advanced {
+            rain_fade: Some(100),
+            ..Default::default()
+        });
+        let eased = scene.render(68, 0).unwrap();
+        assert!(linear.iter().zip(&eased).all(|(a, b)| a[0] >= b[0]));
+        assert_ne!(linear, eased);
+        for value in [0, 101] {
+            scene.layers[0].advanced.as_mut().unwrap().rain_fade = Some(value);
+            assert!(scene.validate().is_err());
+        }
+        scene.layers[0].advanced.as_mut().unwrap().rain_fade = Some(50);
+        scene.layers[0].effect = Effect::Wave;
+        assert!(scene.validate().is_err());
+    }
 
     #[test]
     fn quantized_rain_offsets_keep_the_original_two_roundings() {
@@ -806,6 +1248,7 @@ mod tests {
     }
     fn effect_color(l: &Layer, t: u64, p: u64, axis: u32, orth: u32) -> [u8; 3] {
         match l.effect {
+            Effect::Spectrum | Effect::Bass | Effect::OpenRgb => unreachable!("v2 only"),
             Effect::Solid => l.color.0,
             Effect::Gradient => {
                 std::array::from_fn(|c| lerp(l.color.0[c], l.color2.0[c], axis, 255))
@@ -955,6 +1398,9 @@ mod tests {
             scene
                 .paint(&[0, 4, LED_COUNT - 1], Rgb([255, 0, 0]))
                 .unwrap();
+            assert_eq!(scene.base, original.base);
+            assert_eq!(&scene.layers[..original.layers.len()], original.layers.as_slice());
+            assert_eq!(scene.layers.last().unwrap().mask, [0, 4, LED_COUNT - 1]);
             for t in [0, 400, 12300, u64::MAX] {
                 let mut expected = original.render(t, 0).unwrap();
                 for i in [0, 4, LED_COUNT - 1] {

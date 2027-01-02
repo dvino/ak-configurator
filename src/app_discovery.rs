@@ -5150,6 +5150,7 @@ mod tests {
             )
             .unwrap();
         let mut source = Input::Applications {
+            feeds: None,
             rules: rules.compile().unwrap(),
             demo: false,
             active: None,

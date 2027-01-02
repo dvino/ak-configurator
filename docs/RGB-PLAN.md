@@ -1,80 +1,140 @@
-[Русский](ru/RGB-PLAN.md)
+[Русский перевод](ru/RGB-PLAN.md)
 
 # Lighting
 
-Open **Config → RGB**. On `desktop-dev`, you can also click **RGB** next to Layout. For 0.7.0-beta.1, the editor shows all 82 keyboard LEDs in their physical positions. The knob has no LED. Try the five tabs in the demo before connecting a keyboard. The demo uses an on-screen keyboard, a test signal, simulated apps and local color changes. It never starts capture or listens on a port.
+This guide describes the native lighting editor on `desktop-dev`. It does not change the published
+0.2.0-beta.1 guide or its behavior: that release keeps its earlier RGB page and color controls. The
+0.2.0-beta.1 editor remains pinned to the exact 0.7.0-beta.1 Main image. Current source and
+[status](STATUS.md) describe development checks; they do not establish physical keyboard behavior.
+
+Open **Lighting** from the app navigation. The page has **Built-in**, **Scenes**, **Music**,
+**OpenRGB**, and **Apps**. At a narrow window or high display zoom, use the section menu beside the
+breadcrumb. The breadcrumb shows the current section, scene, layer or detail page. Its status says
+where the changes live and whether the preview is simulated. The question-mark button opens lighting
+help. Icon-only controls have hover labels; use those labels to identify actions.
+
+For 0.7.0-beta.1, the diagram shows the 82 keyboard LEDs in physical positions. The knob has no LED.
+The demo uses an on-screen keyboard, test audio, simulated app focus and local frames. It does not
+capture audio or open the OpenRGB port. Demo edits exist in memory only until exit; export a scene
+or app settings file to keep them.
 
 ## Built-in
 
-Turn on the light, then choose Per key, Solid color, Breathing, Color cycle, Rainbow wave or On keypress. The page shows the controls relevant to the effect. Try **On keypress** by clicking the keyboard diagram. The preview uses the configured fade time and simulates the effect on screen. It does not record typing.
+Choose **Built-in**, turn on the light, then select a supported mode: **Per key**, **Solid color**,
+**Breathing**, **Color cycle**, **Rainbow wave**, or **On keypress**. The visible controls depend on
+that effect. **On keypress** is a preview; clicking the diagram simulates input and does not record
+typing. A built-in effect is saved to the keyboard only with the separate save action after unlock
+and readback. Scenes and host playback are separate from these keyboard settings.
 
-## Scenes in desktop-dev
+## Scenes
 
-The following controls are in the development branch. In 0.2.0-beta.1, a swatch pins the selected keys by removing them from effect layers. Save the editable scene before changing colors in that version.
+Choose **Scenes** and select a starting scene, such as **Game · WASD**, **Polar Night**, **Reading
+Room**, or **Music + OpenRGB** (**Studio** in the source). The first two named ambience scenes are
+local examples. **Music + OpenRGB** needs those live sources when played; its name does not start
+either one. In the editor, click keys or choose a group. Ctrl/Cmd adds or removes individual keys;
+Shift selects a physical range.
 
-1. Choose **Game · WASD** and click **W**. The first selector shows the selected keys. The second shows the highest visible layer for that key. Choose **WASD** in the group selector to select all four keys. Ctrl or Cmd adds or removes individual keys. Shift selects a range in physical row order.
-2. To recolor the whole layer, choose a swatch or a custom color. This changes its first color and preserves the effect and its keys. To fix just one key above the effect, select the key, click **Pin color**, then choose the new color. Pinning adds a solid layer and leaves the layers below intact. If a group has no matching visible layer, the second selector shows **For pinning**. Pick a color and pin it, or select a specific layer to edit. In an empty scene the selector shows **New layer**.
-3. Open **Layers** to select a layer's keys or replace its membership with the current selection. The last layer drawn is first in the selector. Move it up or down, turn it off, rename it or adjust opacity. Choose a solid color, gradient, wave, breathing or rain. A scene holds up to 16 layers. The period is 250 ms to 60 s. **Quiet hours** can cross midnight.
-4. Use the curved arrows, Ctrl+Z and Ctrl+Shift+Z to undo and redo up to 32 scene edits. On macOS use Cmd. Text fields keep their editing shortcuts. While PC playback is on, edits to the playing scene also update the keyboard.
+The color target selector chooses the selected key's top visible layer. A group selects a layer only
+when its key mask matches the whole group. If there is no match, the color is prepared for a new
+pin; choose a specific layer to edit it instead. A swatch changes the target layer's color and keeps
+its effect and membership.
 
-### Paint, sample and organize
+Use **Pin color** to add a solid layer above the existing layers. Use **Paint base…** to change the
+base colors and remove the selected keys from layer masks. Review its confirmation: it lists
+affected layers and keys before applying. These actions have different results; the base is
+underneath every layer. Undo restores either edit.
 
-- Drag a rectangle in **Layers → Select**. **Add** and **Remove** change the keys in the active lighting layer. One drag makes one entry in scene history. **Duplicate** places a copy above the selected layer.
-- To copy the color of Shift to the WASD layer, click W, then the eyedropper and Shift on the diagram. W stays selected. Esc cancels the eyedropper. To sample just one key without recoloring the layer, pin that key first. At zero brightness there is no color to sample.
-- The palette icon opens HEX entry and the six most recent colors. Enter six digits, for example `#32D1BF`. The eyedropper accounts for brightness. Different source colors can give the same displayed value after dimming.
-- The timer opens the preview timeline. Scrub within the current cycle to pause the preview. **Rewind** goes to the start. **Selected layer and base only** isolates a layer, even if it is turned off. This affects the preview and **Visible frame** export. Scene files always keep all layers. Leave this view before streaming.
-- Under **Blending and effect options**, choose Normal, Additive, Multiply or Screen. A gradient accepts up to three intermediate colors. Adjust the wave direction and phase, rain lanes and trail length, or breathing attack and hold. Release uses the rest of the cycle. Changing the effect clears its extra options and keeps the blend mode.
-- In **Library**, save up to 16 groups and 12 scenes. A name must be unique within its list and fit in 48 UTF-8 bytes. Starred scenes come first. Select a saved scene to compare all 82 colors with the current frame at the same time. Click **Open in editor** to replace the current scene. You can undo that edit.
+Open **Layers** to select, add, duplicate, reorder, rename, hide or adjust opacity. In **Select**,
+drag a rectangle around keys; **Add** and **Remove** change the active layer membership. A drag is
+one undoable edit. A scene supports up to 16 layers. Each layer can use a solid color, gradient,
+wave, breathing, rain or OpenRGB input. Choose a blend mode under **Blending and effect options**.
+Gradients support up to three intermediate colors. Wave direction and phase, rain lanes and trail,
+and breathing attack and hold are adjustable. Changing an effect clears its extra options and keeps
+the blend mode. Layer periods range from 250 ms to 60 s. **Quiet hours** can cross midnight.
 
-Ordinary scenes use format 2. Advanced parameters require format 3. Both can be opened in this version. Static palettes keep format 1. Each scene file is limited to 64 KiB.
+The icon shortcuts beside the color controls include the eyedropper, palette/HEX entry, timeline,
+undo and redo. The eyedropper samples the visible frame after brightness; it is unavailable at zero
+brightness. The timer opens the preview timeline. Scrub within a cycle or rewind; **Selected layer
+and base only** isolates one layer for preview and visible-frame export. It does not remove layers
+from a scene file. Leave solo preview before playback. Undo and redo retain up to 32 scene edits;
+text fields keep their editing shortcuts.
 
-### Preview Fn
+## Library and files
 
-With playback stopped, click **Preview Fn**. The base is layer 0. Layer 1 starts selected. Combine keymap layers 1–5 to try other assignments. The highest selected layer with an explicit assignment wins. Transparent keys inherit, blocked keys go dark and keys inherited from the base keep a dim version of the scene. Cyan indicates system and media controls, magenta indicates RGB and white indicates other assignments. Hover to see the source layer and action.
+**Library** stores up to 16 groups and 12 scenes. Names are unique within each list and limited to
+48 UTF-8 bytes. Starred scenes appear first. Compare a saved scene with the editor at the same time,
+then choose **Open in editor** to replace the draft; undo can restore it.
 
-This view uses the edited keymap. It does not evaluate macro output or listen for physical key events. It is local and is excluded from saved scenes. Click **Hide Fn** before starting playback. Automatic switching needs future firmware support.
+The desktop keeps a separate snapshot. An app rule can use a **linked scene** from the library
+or keep a copy. Saving changes to a library scene updates the linked apps. Before you save or
+delete it, the confirmation lists linked apps separately from matching copies. Deleting a scene
+turns the links into independent copies. Existing copies stay the same.
 
-### Files
+In **Files**, export **Scene with effects**, **Base colors only**, or **Visible frame** to a new
+local file. Scene files keep the base, layers, timing and quiet hours; palettes store one frame. A
+visible-frame export includes effects, current brightness and live inputs. It can be opened as base
+colors. Scene files are limited to 64 KiB and must match the AK820 LED map. Opening a file only
+changes the editor after review and confirmation; it does not send colors to the keyboard. Importing
+a palette removes effect layers. Review the change summary and whether quiet hours will remain
+enabled.
 
-| Option | Contents |
-| --- | --- |
-| Scene with effects | Editable base, layers, timing and quiet hours |
-| Base colors only | Colors beneath the layers and the base brightness. The base can be black even in a bright scene. |
-| Visible frame | One static palette after effects, brightness and any Fn preview. Open it as **Base colors only**. |
-| Direct in RAM | The last palette read from a verified keyboard. Applying it requires a separate action on that connection. |
+**Direct in RAM** is a separate read/export of the last verified keyboard palette. Applying it
+requires a separate action in the same connection and lasts only until disconnect or power loss.
+This is not a persistent keyboard-settings backup.
 
-Save to a new name. The file must match the AK820 LED map. Stop playback to import. Review the changed colors, layer count, brightness and quiet hours before replacing a scene. Loading a palette removes the effect layers. An existing night limit stays enabled by default. Clear **Keep quiet hours** to reproduce a snapshot without dimming it again. Opening a file sends no colors to the keyboard.
+To transfer app preferences, use **Settings → App settings → Export settings** and choose a new
+`.entsettings` file. It includes appearance, language, scale, editor preferences, local scenes,
+library groups, app rules and music preferences. App rules can contain executable names or paths
+that identify programs, so the file may reveal private locations. Store and share it accordingly.
+This export is separate from the lighting scene and Direct palette files.
 
-## Apps and games
+## Apps
 
-1. Set the everyday scene in **Scenes**. In **Apps**, select a program or enter its process name, for example `game.exe`. If several Linux apps share an executable, select the entry with the corresponding app ID or window class.
-2. Select **Game · WASD** and click **Assign**. The preset highlights WASD, arrows, modifiers and Space. For a custom scene, choose **From editor** or select a snapshot from **Library**. The rule stores an independent copy. Before deleting a library scene, review the matching desktop and app copies. They remain available after deletion. Save the assignment again to replace that snapshot after editing.
-3. Compare **In the app** and **Desktop**. With a verified device, click **Start**, then switch to the assigned window. Switching away or closing it returns to the ordinary desktop scene. A missing or ambiguous match uses the same fallback.
+Set the everyday scene in **Scenes**. In **Apps**, choose a running program or enter its process
+name, choose a scene, then select **Assign** or **Save**. Linux applications with a shared
+executable can be distinguished by app ID or window class. You can save up to 16 local rules.
+The system can provide window titles during discovery. Lighting rules do not store titles or
+use them to match applications. The app does not read in-game events. Switching to an unmatched
+window, closing the matched program or losing the foreground match restores the desktop scene. If the system cannot report the active window, rules can still be edited and previewed, but
+automatic switching is unavailable.
 
-Up to 16 applications can be assigned. Rules are local and identify the program without storing window titles. The same procedure works with an editor or browser. It needs no game plug-in and reads no in-game events. The desktop brightness and quiet-hours limits still apply.
+GNOME Wayland automatic switching requires the Entropy extension. It allows apps on the session bus
+to read open-window titles, app IDs and process IDs, including background windows. If user
+extensions are disabled, allow them in GNOME Extensions first. Install and enable Entropy only if
+that access is acceptable; sign out and back in if prompted. Repeat setup after a GNOME upgrade.
+Editing scenes and the input-language indicator do not require the extension.
 
-On GNOME Wayland, automatic switching needs the Entropy extension. Open **Set up GNOME** in **Apps**. The extension lets other apps on your session bus read the titles, application IDs and process IDs of open windows, including windows in the background. To allow this, choose **Install and enable**. Sign out and back in if prompted. Editing scenes and using the input language indicator do not require the extension.
+## Music and OpenRGB
 
-If user extensions are off, allow them in GNOME Extensions first. You can also disable **Entropy application focus** there. After a GNOME upgrade, repeat setup. For an unmodified installation with the same bundled script, the app updates only the GNOME version in the extension metadata. For a different installation, save any local changes before removing the old copy in GNOME Extensions and repeating setup. This also affects Entropy if it uses the same extension. You can also check and install the extension through [MCP](MCP.md#desktop-controls).
+Selecting **Music** or **OpenRGB** does not start a live source. Use the test signal for audio
+preview. To capture playback audio, select system audio and start playback. The bundled CAVA helper
+reads the selected playback device and supplies 16 levels; audio is not recorded or uploaded. Under
+**Sensitivity**, auto gain, sensitivity (1–300%) and smoothing (0–95%) can be adjusted. Lower
+smoothing for a sharper response. OpenRGB listens only after **Receive colors** is started. It
+supports the OpenRGB SDK v0/v1 lighting subset, negotiates up to v1, and accepts one unauthenticated
+local client at `127.0.0.1` on the displayed port, normally `6742`. Choose a free port from 1024
+through 65535 if needed. Start the listener only when local programs can be trusted. Stop it to
+close the listener.
 
-## Music
+A scene may combine audio and OpenRGB layers. Before playback, the app asks for confirmation of the
+exact inputs it will use. Confirming starts only those sources. The demo uses simulated inputs and
+does not request live-source consent. Audio helper failure, missing audio frames, OpenRGB disconnect
+or protocol error stops playback; the app does not silently substitute test data. Check the selected
+output, system permission, helper and local port before starting again.
 
-Choose Spectrum, Pulse or Bass and a single color, Aurora, Fire or Ice. Start with the test signal. Lower smoothing for sharper beats and adjust sensitivity or use auto gain. Selecting the page does not capture sound. To use live audio, select system audio and click **Start**. **Stop** ends capture. Changing colors does not require restarting the audio source.
+## Playback and limits
 
-The bundled [CAVA helper](THIRD-PARTY-AUDIO.md) supplies 16 levels from the playback device. Audio is neither stored nor uploaded. If levels stop arriving, check the selected output and system permission. A missing helper or failed source stops playback.
+One source owns keyboard playback. Brightness is capped at 160. The sender retains only the newest
+frame and schedules frames at least 100 ms apart. A complete Direct frame uses eleven chunks, one
+commit and a readback check. These are sender limits, not measurements of keyboard latency.
 
-## OpenRGB
+**Stop** ends playback and can leave the last frame on the keyboard. **Stop and restore effect** is
+a separate explicit action; it restores the prior built-in effect only when it can be verified on
+the same connection. A fault or disconnect stops playback without automatic restore or retry.
 
-Click **Receive colors**, then point an OpenRGB SDK client on this computer to `127.0.0.1` and the displayed port, normally `6742`. Choose another free port from 1024 through 65535 if necessary. Only start the listener when local programs can be trusted. The endpoint accepts one client without authentication. **Stop** closes the port.
+**Preview Fn** is a local simulation using the edited keymap. It combines keymap layers 1–5, shows
+the highest explicit assignment, and does not process macro output or listen for physical key
+events. It is not firmware behavior. Automatic Fn switching remains firmware-gated; there is no
+public activation for it. Hide the preview before playback.
 
-The bridge supports the SDK v0/v1 lighting subset and negotiates up to v1. The client sees one 82-LED controller and one matrix zone. It can change the entire keyboard, the zone or a single LED. In the demo, **Send color** and individual clicks emulate these actions locally.
-
-## What stays on the keyboard
-
-Built-in effects run on the keyboard. In the 0.7.0-beta.1 editor, they preview immediately; **Save to keyboard** stores the selected mode and its parameters after unlock and readback. Host scenes, app rules, music and OpenRGB are separate computer-side features and do not become saved keyboard settings. The keyboard can keep Direct mode but loses its per-key palette when power is removed. Save a palette or a scene on the computer to reuse the colors.
-
-Scene playback needs the application. **Stop** ends the stream and can leave the last frame visible. **Stop and restore effect** returns to the preceding built-in effect when it can be verified on the same connection. No automatic restore follows a fault or disconnect.
-
-The OS light can follow input language changes during playback. It updates between complete frames on the same connection. Changing the built-in effect during a language check waits for that check to finish.
-
-One source owns playback. Brightness is capped at 160. The sender keeps only the latest frame, with at least 100 ms between scheduled frames. Each complete Direct frame uses eleven chunks, one commit and a readback check. This limit describes the sender. [Status](STATUS.md) records what has actually been tested. [MCP](MCP.md) uses the same models, limits and device checks.
+[Status](STATUS.md) records development verification and its limits. The published 0.2.0-beta.1 image and guide remain distinct from these `desktop-dev` controls.

@@ -167,6 +167,7 @@ impl EntropyApp {
         app.keycode_picker.magic_keycodes = crate::keycode::QMK_MAGIC_KEYCODE_ALL_MASK;
         app.encoder_visibility = vec![true];
         app.configure_ak820_offline_profile(crate::app::ak820_profile::ProfileId::Main);
+        app.acknowledge_demo_lighting();
         app
     }
 
@@ -253,7 +254,10 @@ impl EntropyApp {
             .wrapping_add(1);
         self.undo_stack.clear();
         #[cfg(not(target_arch = "wasm32"))]
-        self.assignment_redo.clear();
+        {
+            self.assignment_redo.clear();
+            self.assignment_baselines.clear();
+        }
         self.layer_clipboard = None;
         self.editing_layer = None;
         self.editing_layer_text.clear();
@@ -275,6 +279,7 @@ impl EntropyApp {
         self.alt_repeat_pick_target = None;
         self.selected_device = Some(0);
         self.ak820_demo_profile = Some(profile);
+        self.ak820_project_baseline = self.ak820_project_digest().ok();
     }
 
     #[cfg(test)]
@@ -451,6 +456,8 @@ impl EntropyApp {
             #[cfg(not(target_arch = "wasm32"))]
             vial_hid_task: None,
             #[cfg(not(target_arch = "wasm32"))]
+            matrix_worker: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             rgb_draft: None,
             #[cfg(not(target_arch = "wasm32"))]
             rgb_uncertain: None,
@@ -538,6 +545,8 @@ impl EntropyApp {
             ak820_demo: false,
             ak820_demo_profile: None,
             ak820_offline_import_undo: None,
+            ak820_project_baseline: None,
+            ak820_demo_lighting_baseline: None,
             ak820_offline_extensions: None,
             firmware: FirmwareProtocol::Vial,
             #[cfg(not(target_arch = "wasm32"))]
@@ -545,6 +554,8 @@ impl EntropyApp {
             undo_stack: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             assignment_redo: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            assignment_baselines: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             assignment_redo_depth: 0,
             layer_clipboard: None,

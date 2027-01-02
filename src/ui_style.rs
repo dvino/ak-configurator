@@ -2,6 +2,10 @@ use crate::ui_icons::Icon;
 use egui::{Color32, FontId, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[path = "ui_viewport.rs"]
+mod viewport;
+pub(crate) use viewport::ResponsiveViewport;
+
 const SETTINGS_KEYCAP_EDGE: f32 = 54.0;
 
 const DEFAULT_ACCENT_RGB: u32 = (196 << 16) | (132 << 8) | 144;
@@ -248,25 +252,33 @@ pub fn pointer_over_submenu_bridge(
 
 pub fn panel_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(30, 30, 30)
+        Color32::from_rgb(26, 28, 35)
     } else {
-        Color32::from_rgb(245, 245, 245)
+        Color32::from_rgb(244, 245, 248)
     }
 }
 
 pub fn window_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(37, 37, 38)
+        Color32::from_rgb(34, 37, 44)
     } else {
-        Color32::from_rgb(255, 255, 255)
+        Color32::WHITE
     }
 }
 
 pub fn surface_fill(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(45, 45, 48)
+        Color32::from_rgb(43, 46, 56)
     } else {
-        Color32::from_rgb(255, 255, 255)
+        Color32::WHITE
+    }
+}
+
+pub(crate) fn body_ink(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(229, 230, 237)
+    } else {
+        Color32::from_rgb(35, 37, 43)
     }
 }
 
@@ -278,6 +290,45 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
         mix_channel(a.g(), b.g()),
         mix_channel(a.b(), b.b()),
     )
+}
+
+/// A quiet selected surface that retains the configured accent hue.
+pub(crate) fn selected_fill_for_accent(dark: bool, accent: Color32) -> Color32 {
+    mix(surface_fill(dark), accent, if dark { 0.22 } else { 0.16 })
+}
+
+/// Keep a focus outline distinguishable from the surface even for custom colors.
+pub(crate) fn focus_color_for_accent(dark: bool, accent: Color32) -> Color32 {
+    let surface = surface_fill(dark);
+    let luminance = |color: Color32| {
+        let c = egui::Rgba::from(color);
+        0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
+    };
+    let base = luminance(surface);
+    let selected = luminance(selected_fill_for_accent(dark, accent));
+    let contrast = |color| {
+        let value = luminance(color);
+        let ratio = |background: f32| {
+            (background.max(value) + 0.05) / (background.min(value) + 0.05)
+        };
+        ratio(base).min(ratio(selected))
+    };
+    if contrast(accent) >= 4.5 {
+        return accent;
+    }
+    let target = if dark { Color32::WHITE } else { Color32::BLACK };
+    // This color is also used for selected text. Find the first accessible
+    // tint without walking a hundred candidates per control and repaint.
+    let (mut lo, mut hi) = (0, 100);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if contrast(mix(accent, target, mid as f32 / 100.0)) >= 4.5 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    mix(accent, target, hi as f32 / 100.0)
 }
 
 pub fn hover_fill(dark: bool) -> Color32 {
@@ -296,17 +347,17 @@ pub fn hover_fill_for_accent(dark: bool, accent: Color32) -> Color32 {
 
 pub fn border_color(dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgb(54, 54, 58)
+        Color32::from_rgb(64, 68, 79)
     } else {
-        Color32::from_rgb(236, 236, 238)
+        Color32::from_rgb(218, 221, 228)
     }
 }
 
 pub fn muted_text(dark: bool) -> Color32 {
     if dark {
-        Color32::from_gray(150)
+        Color32::from_rgb(178, 183, 197)
     } else {
-        Color32::from_gray(120)
+        Color32::from_rgb(94, 100, 117)
     }
 }
 
@@ -666,9 +717,9 @@ fn segmented_click(
         rect,
         10.0,
         if dark {
-            Color32::from_rgb(38, 38, 41)
+            Color32::from_rgb(34, 37, 44)
         } else {
-            Color32::from_rgb(248, 248, 249)
+            Color32::from_rgb(255, 255, 255)
         },
         modal_outline_stroke(dark),
         egui::StrokeKind::Inside,
@@ -691,11 +742,7 @@ fn segmented_click(
             egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), is_selected, label)
         });
         let fill = if is_selected {
-            if dark {
-                Color32::from_rgb(58, 58, 62)
-            } else {
-                Color32::from_rgb(235, 235, 238)
-            }
+            selected_fill_for_accent(dark, accent())
         } else if resp.hovered() {
             hover_fill(dark)
         } else {
@@ -711,6 +758,13 @@ fn segmented_click(
             };
             ui.painter()
                 .rect_filled(segment_rect.shrink(2.0), rounding, fill);
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                segment_rect.shrink(2.0), 6.0,
+                Stroke::new(1.5, focus_color_for_accent(dark, accent())),
+                egui::StrokeKind::Inside,
+            );
         }
         if idx > 0 {
             let x = segment_rect.left();
@@ -728,7 +782,14 @@ fn segmented_click(
             muted_text(dark)
         };
         let text_rect = segment_rect.shrink2(Vec2::new(8.0, 0.0));
-        let content = icons.get(idx).copied().map_or(ButtonContent::Text, ButtonContent::WithIcon);
+        let content = match icons.get(idx).copied() {
+            Some(icon) if segment_width < 94.0 => {
+                resp.clone().on_hover_text(label);
+                ButtonContent::IconOnly(icon)
+            }
+            Some(icon) => ButtonContent::WithIcon(icon),
+            None => ButtonContent::Text,
+        };
         paint_button_content(ui, text_rect, label, content, 12.5, text_color);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -995,6 +1056,19 @@ pub(crate) fn icon_choice(
     ).on_hover_text(label)
 }
 
+pub(crate) fn icon_only_toggle(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    draw_button(
+        ui, label, Vec2::new(34., 32.), 12.5, enabled, None,
+        ModernButtonStyle::Toggle(selected), ButtonContent::IconOnly(icon),
+    ).on_hover_text(label)
+}
+
 pub(crate) fn icon_toggle_button(
     ui: &mut Ui,
     icon: Icon,
@@ -1094,14 +1168,14 @@ fn draw_button(
         if primary {
             Stroke::new(
                 if focused { 2.0 } else { 1.0 },
-                mix(
-                    border_color(dark),
-                    accent(),
-                    if focused || hovered { 0.88 } else { 0.53 },
-                ),
+                if focused {
+                    focus_color_for_accent(dark, accent())
+                } else {
+                    mix(border_color(dark), accent(), if hovered { 0.88 } else { 0.53 })
+                },
             )
         } else if focused {
-            Stroke::new(1.5, accent())
+            Stroke::new(1.5, focus_color_for_accent(dark, accent()))
         } else if quiet {
             Stroke::NONE
         } else {
@@ -1535,6 +1609,26 @@ pub fn modern_dropdown_select_sized(
     let picked =
         modern_dropdown_popup_options(ui, id, &dropdown_resp, labels, selected, width, font_size);
     (dropdown_resp, picked)
+}
+
+/// Keep the entire small preset collection visible when the window has room.
+pub(crate) fn preset_dropdown(
+    ui: &mut Ui, id: egui::Id, labels: &[String], selected: usize, width: f32,
+) -> Option<usize> {
+    let trigger = modern_dropdown_button_sized(
+        ui, id, labels.get(selected).map(String::as_str).unwrap_or_default(),
+        ui.visuals().text_color(), width, 34.0, 13.0,
+    );
+    let screen = ui.ctx().content_rect();
+    let space = (screen.bottom() - trigger.rect.bottom()).max(trigger.rect.top() - screen.top());
+    modern_dropdown_popup_options_with_max_height(
+        ui, id, &trigger, labels, selected,
+        DropdownPopupMetrics {
+            min_width: width,
+            font_size: 13.0,
+            viewport_max_height: (space - 28.0).clamp(60.0, 328.0),
+        },
+    )
 }
 
 /// Render the standard compact dropdown list under an existing custom trigger.
@@ -2046,18 +2140,22 @@ pub fn import_summary_text(ui: &mut Ui, body: &str) {
         }
     }
     if !intro.is_empty() {
+        let compact = ui.available_width() < 460.0 || ui.ctx().content_rect().height() < 400.0;
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             for (index, line) in intro.into_iter().enumerate() {
                 let rich = if index == 0 {
-                    RichText::new(line).size(22.0).line_height(Some(28.0)).strong()
+                    RichText::new(line).size(if compact { 16.0 } else { 22.0 })
+                        .line_height(Some(if compact { 20.0 } else { 28.0 })).strong()
                 } else {
                     RichText::new(line).size(13.0).line_height(Some(20.0)).color(muted_text(dark))
                 };
                 ui.add(egui::Label::new(rich).wrap());
             }
         });
-        ui.add_space(28.0);
+        if !sections.is_empty() {
+            ui.add_space(if compact { 12.0 } else { 28.0 });
+        }
     }
     for (section_index, (title, lines)) in sections.into_iter()
         .filter(|(_, lines)| !lines.is_empty()).enumerate() {

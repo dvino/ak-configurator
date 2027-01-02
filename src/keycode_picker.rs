@@ -489,6 +489,41 @@ mod tests {
     }
 
     #[test]
+    fn short_picker_keeps_search_capture_tabs_and_first_key_visible() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
+            for size in [egui::vec2(400.0, 250.0), egui::vec2(533.0, 333.0)] {
+                let mut picker = exact_ak820_picker(crate::ak820::ImageContract::CurrentMain);
+                picker.language = language;
+                let mut harness = egui_kittest::Harness::builder()
+                    .with_size(size)
+                    .with_context_setup(crate::install_editor_fonts)
+                    .build_ui_state(|ui, picker: &mut KeycodePicker| {
+                        picker.show(ui.ctx(), DeferredPickerDataState::Ready, DeferredPickerDataState::Ready);
+                    }, picker);
+                harness.run();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let search = harness.get_by_role(Role::TextInput).rect();
+                let capture = harness.get_by_role_and_label(Role::Button, tr_picker(language, "key_picker.physical_pick")).rect();
+                let tab = harness.get_by_role_and_label(Role::Tab, picker_tab_label(language, KeycodeTab::Basic)).rect();
+                let key = harness.get_by_role_and_label(Role::Button, "Esc").rect();
+                let layout = harness.get_by_role_and_label(Role::ComboBox, "QWERTY").rect();
+                for rect in [search, capture, tab, key, layout] {
+                    assert!(screen.contains_rect(rect), "control outside {size:?}: {rect:?}");
+                }
+                assert!(!search.intersects(capture));
+                assert!(!layout.intersects(search));
+                assert!(!layout.intersects(capture));
+                assert!(layout.right() <= search.left());
+                assert!(key.top() >= tab.bottom());
+                assert!(key.width() >= 25.0, "first key is too small: {key:?}");
+            }
+        }
+    }
+
+    #[test]
     fn compact_picker_keeps_search_tabs_and_basic_keys_on_screen_in_both_languages() {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
@@ -2818,8 +2853,20 @@ impl KeycodePicker {
             // grows. Restore the width computed for this viewport as well.
             ui.set_width(picker_size.x);
             apply_picker_button_visuals(ui);
-            ui.vertical_centered(|ui| {
-                let search_width = 340.0_f32.min(ui.available_width() - 32.0);
+            let compact_context = self.ak820_profile
+                && matches!(self.picker_assignment_target(), BindingTarget::Key | BindingTarget::Encoder)
+                && self.picker_phase() == Some(PickerPhase::Action)
+                && crate::ui_style::ResponsiveViewport::from_ctx(ctx).compact();
+            if compact_context {
+                // The assignment tools occupy this dedicated row.
+                ui.add_space(32.0);
+            }
+            let short_picker = ctx.content_rect().height() < 400.0;
+            let search_row = |ui: &mut egui::Ui| {
+                if short_picker && self.selected_tab == KeycodeTab::Basic {
+                    self.show_basic_layout_selector(ui, 90.0, 1.0);
+                }
+                let search_width = 340.0_f32.min((ui.available_width() - if short_picker { 42.0 } else { 32.0 }).max(40.0));
                 let search_resp = ui.add_sized(
                     Vec2::new(search_width, 26.0),
                     egui::TextEdit::singleline(&mut self.search.query)
@@ -2882,9 +2929,11 @@ impl KeycodePicker {
                     } else {
                         crate::ui_icons::Icon::Keyboard
                     };
-                    let capture = crate::ui_style::icon_toggle_button(
-                        ui, icon, label, self.search.physical_capture, true,
-                    );
+                    let capture = if short_picker {
+                        crate::ui_style::icon_only_toggle(ui, icon, label, self.search.physical_capture, true)
+                    } else {
+                        crate::ui_style::icon_toggle_button(ui, icon, label, self.search.physical_capture, true)
+                    };
                     if capture.clicked() {
                         if self.search.physical_capture {
                             self.search.start_search();
@@ -2897,8 +2946,13 @@ impl KeycodePicker {
                         }
                     }
                 }
-            });
-            ui.add_space(12.0);
+            };
+            if short_picker {
+                ui.horizontal(search_row);
+            } else {
+                ui.vertical_centered(search_row);
+            }
+            ui.add_space(if compact_context || short_picker { 4.0 } else { 12.0 });
 
             // Tab bar
             let mut visible_tabs = self.cached_visible_vial_tabs();
@@ -2945,19 +2999,24 @@ impl KeycodePicker {
                     }
                 }
             };
-            if keyboard.is_some() && tab_bar_width + tab_spacing > ui.available_width() {
+            if tab_bar_width + tab_spacing > ui.available_width() {
                 egui::ScrollArea::horizontal()
                     .id_salt("picker_tabs")
                     .show(ui, |ui| ui.horizontal(draw_tabs));
             } else {
                 ui.horizontal(draw_tabs);
             }
-            ui.add_space(crate::ui_style::modal_space_sm());
+            ui.add_space(if short_picker { 2.0 } else { crate::ui_style::modal_space_sm() });
 
             self.refresh_vial_search_results();
             let searching = self.search.is_active();
 
-            let content_height = (key_picker_main_content_height(picker_size) - 26.0).max(180.0);
+            let content_height = if short_picker {
+                (picker_size.y - if compact_context { 105.0 } else { 73.0 }).max(40.0)
+            } else {
+                (key_picker_main_content_height(picker_size)
+                    - 26.0 - if compact_context { 32.0 } else { 0.0 }).max(32.0)
+            };
             ui.scope_builder(egui::UiBuilder::new().scope_id(panel_id), |ui| {
                 ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                     node.set_role(egui::accesskit::Role::TabPanel);
@@ -2970,7 +3029,7 @@ impl KeycodePicker {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         ui.set_min_height(content_height);
-                        egui::ScrollArea::vertical()
+                        egui::ScrollArea::both()
                             .max_height(content_height)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -3002,7 +3061,12 @@ impl KeycodePicker {
                                             );
                                         }
                                     } else if self.selected_tab == KeycodeTab::Basic {
-                                        ui.add_space(28.0);
+                                        ui.add_space(if short_picker { 0.0 } else if compact_context { 4.0 } else { 28.0 });
+                                        // Keep keycaps and the layout selector usable at high zoom;
+                                        // the surrounding scroll area exposes the rest of the grid.
+                                        if short_picker {
+                                            ui.set_min_width(425.0);
+                                        }
                                         self.show_vial_tab_content(
                                             ui,
                                             macro_data_state,

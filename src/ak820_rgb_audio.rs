@@ -141,6 +141,13 @@ pub(crate) struct Capture {
 }
 
 impl Capture {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fake_for_test(helper: &Path) -> Result<(Self, u32), String> {
+        let capture = Self::start_fixture(helper)?;
+        let pid = capture.child.as_ref().unwrap().id();
+        Ok((capture, pid))
+    }
+
     pub(crate) fn start(options: &Options) -> Result<Self, String> {
         if crate::isolated_runtime() {
             return Err("System audio capture is disabled in isolated application modes".into());
@@ -149,6 +156,19 @@ impl Capture {
     }
 
     fn start_at(helper: &Path, options: &Options) -> Result<Self, String> {
+        Self::start_command(Command::new(helper), options)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn start_fixture(script: &Path) -> Result<Self, String> {
+        // A concurrent fork can briefly retain the writable descriptor for a
+        // new script. Read it as data to avoid ETXTBSY when tests run in parallel.
+        let mut python = Command::new("/usr/bin/python3");
+        python.arg(script);
+        Self::start_command(python, &Options::default())
+    }
+
+    fn start_command(mut command: Command, options: &Options) -> Result<Self, String> {
         let config = options.config().map_err(str::to_owned)?;
         let directory = tempfile::Builder::new()
             .prefix("ak-configurator-audio-")
@@ -156,7 +176,6 @@ impl Capture {
             .map_err(|e| e.to_string())?;
         let path = directory.path().join("cava.conf");
         std::fs::write(&path, config).map_err(|e| e.to_string())?;
-        let mut command = Command::new(helper);
         command
             .arg("-p")
             .arg(&path)
@@ -558,12 +577,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn managed_helper_is_latest_only_and_drop_reaps_it() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let helper = directory.path().join("fake-cava");
         std::fs::write(&helper, b"#!/usr/bin/python3\nimport sys,time\nwhile True:\n sys.stdout.write('42;'*16+'\\n');sys.stdout.flush();time.sleep(0.01)\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut capture = Capture::start_at(&helper, &Options::default()).unwrap();
+        let mut capture = Capture::start_fixture(&helper).unwrap();
         let pid = capture.child.as_ref().unwrap().id();
         let config = capture._config.path().to_owned();
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -583,15 +600,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn layer_sampling_reuses_only_live_spectra_and_keeps_cava_errors_terminal() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let helper = dir.path().join("fake-cava");
         std::fs::write(&helper, b"#!/usr/bin/python3
 import time
 time.sleep(30)
 ").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut capture = Capture::start_at(&helper, &Options::default()).unwrap();
+        let mut capture = Capture::start_fixture(&helper).unwrap();
         assert_eq!(capture.poll_spectrum(true).unwrap(), None);
         let push = |capture: &Capture, level| {
             let mut s = capture.shared.lock().unwrap();
@@ -615,12 +630,10 @@ time.sleep(30)
     #[cfg(target_os = "linux")]
     #[test]
     fn malformed_helper_output_is_terminal_without_respawn() {
-        use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let helper = directory.path().join("fake-cava");
         std::fs::write(&helper, b"#!/usr/bin/python3\nimport sys,time\nsys.stdout.write('bad;\\n');sys.stdout.flush();time.sleep(10)\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut capture = Capture::start_at(&helper, &Options::default()).unwrap();
+        let mut capture = Capture::start_fixture(&helper).unwrap();
         let pid = capture.child.as_ref().unwrap().id();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

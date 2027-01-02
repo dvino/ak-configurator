@@ -180,6 +180,7 @@ impl EntropyApp {
         self.combo_term_dirty = false;
         self.undo_stack.clear();
         self.assignment_redo.clear();
+        self.assignment_baselines.clear();
         self.pending_layout_undo = false;
         self.pending_layer_write = None;
         self.keycode_picker.reset_picker_session();
@@ -308,6 +309,7 @@ impl EntropyApp {
         self.supported_qmk_settings.clear();
         self.undo_stack.clear();
         self.assignment_redo.clear();
+        self.assignment_baselines.clear();
         self.connect_state = ConnectState::Idle;
         self.unlock_open = false;
         self.vial_unlocked = None;

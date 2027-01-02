@@ -79,15 +79,32 @@ impl EntropyApp {
             } else {
                 0.0
             };
-        let geometry = layout_geometry_with_reserved_and_filter(
+        let responsive = crate::ui_style::ResponsiveViewport::new(avail);
+        let ak_editor = self.keycode_picker.ak820_profile && !self.application_layout_editor_active;
+        let main_tabs_h = 32.0_f32;
+        let layer_bar_h = if ak_editor && responsive.compact() { 36.0 } else { 68.0 };
+        let top_base_y = viewport.top() + 6.0;
+        // Fit against the actual remaining logical area. Egui has already applied zoom.
+        let fit_viewport = if ak_editor {
+            let top = if responsive.compact() {
+                let layer_center = 6.0 + main_tabs_h + 4.0 + layer_bar_h / 2.0;
+                let row_bottom = layer_center + if self.editing_layer.is_some() { 26.0 } else { 18.0 };
+                if self.main_menu_reserves_battery_status_space() { row_bottom.max(layer_center + 52.0) } else { row_bottom }
+            } else { layout_top_reserved_h.max(6.0 + main_tabs_h + 24.0 + layer_bar_h) };
+            egui::Rect::from_min_max(
+                egui::pos2(viewport.left(), (viewport.top() + top).min(viewport.bottom())),
+                egui::pos2(viewport.right(), (viewport.bottom() - responsive.footer_height()).max((viewport.top() + top).min(viewport.bottom()))),
+            )
+        } else { viewport };
+        let mut geometry = layout_geometry_with_reserved_and_filter(
             ui.ctx(),
             layout,
-            viewport,
+            fit_viewport,
             LayoutFit {
-                ui_scale: clamp_ui_scale(self.app_settings.ui_scale),
-                top_reserved: layout_top_reserved_h,
-                bottom_reserved: LAYOUT_BOTTOM_RESERVED_H,
-                fit_margin: LAYOUT_FIT_MARGIN,
+                ui_scale: if ak_editor { 1.0 } else { clamp_ui_scale(self.app_settings.ui_scale) },
+                top_reserved: if ak_editor { 0.0 } else { layout_top_reserved_h },
+                bottom_reserved: if ak_editor { 0.0 } else { LAYOUT_BOTTOM_RESERVED_H },
+                fit_margin: if ak_editor { 16.0 } else { LAYOUT_FIT_MARGIN },
                 max_scale_override: None,
             },
             |key| {
@@ -117,13 +134,13 @@ impl EntropyApp {
                     )
             },
         );
+        if ak_editor {
+            geometry.padding = geometry.padding.min(geometry.unit * 0.045);
+        }
         let offset_x = geometry.offset_x;
         let offset_y = geometry.offset_y;
         let unit = geometry.unit;
         let padding = geometry.padding;
-        let main_tabs_h = 32.0_f32;
-        let layer_bar_h = 68.0_f32;
-        let top_base_y = viewport.top() + 6.0;
         self.last_layout_geometry = Some((offset_x, offset_y, unit, padding));
 
         if self.draw_layout_chrome(

@@ -25,12 +25,28 @@ pub(super) struct AssignmentChange {
     layer: usize,
     index: usize,
     slot: AssignmentSlot,
-    before: KeyBinding,
-    after: KeyBinding,
+    // AK820 uses Vial u16 codes. The generic multi-protocol binding also
+    // stores composite actions for other keyboards and is much larger.
+    before: u16,
+    after: u16,
 }
 
 impl AssignmentChange {
+    pub(super) fn targets(self, layer: usize, index: usize, encoder: bool) -> bool {
+        self.layer == layer
+            && self.index == index
+            && matches!(
+                (encoder, self.slot),
+                (false, AssignmentSlot::Key { .. }) | (true, AssignmentSlot::Encoder { .. })
+            )
+    }
+
     fn values(self, redo: bool) -> (KeyBinding, KeyBinding) {
+        let (before, after) = self.codes(redo);
+        (KeyBinding::Vial(before), KeyBinding::Vial(after))
+    }
+
+    fn codes(self, redo: bool) -> (u16, u16) {
         if redo {
             (self.before, self.after)
         } else {
@@ -71,9 +87,7 @@ impl AssignmentChange {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.demo && self.layer < 6, "Invalid assignment source");
-        let (KeyBinding::Vial(expected), KeyBinding::Vial(next)) = self.values(redo) else {
-            anyhow::bail!("AK820 history requires Vial bindings");
-        };
+        let (expected, next) = self.codes(redo);
         device.require_vial()?.ak820_replace_assignment(
             self.layer as u8,
             self.slot,
@@ -128,6 +142,98 @@ impl AssignmentChange {
 }
 
 impl EntropyApp {
+    // Baselines are independent of the bounded undo stack. The physical
+    // address and owner are checked on every lookup, including after relayout.
+    fn assignment_baseline_index(layer: usize, index: usize, encoder: bool) -> Option<usize> {
+        if layer >= 6 || index >= if encoder { 2 } else { 83 } {
+            return None;
+        }
+        Some(layer * 85 + if encoder { 83 + index } else { index })
+    }
+
+    pub(super) fn assignment_changed_in_history(
+        &self,
+        layer: usize,
+        index: usize,
+        encoder: bool,
+    ) -> bool {
+        let Some(i) = Self::assignment_baseline_index(layer, index, encoder) else {
+            return false;
+        };
+        let Some(change) = self.assignment_baselines.get(i).and_then(|entry| *entry) else {
+            return false;
+        };
+        change.generation == self.connection_generation
+            && change.demo == self.ak820_demo
+            && self
+                .layout
+                .as_ref()
+                .and_then(|layout| change.current(layout))
+                .is_some_and(|current| current != KeyBinding::Vial(change.before))
+    }
+
+    pub(super) fn assignment_change_count(&self, layer: usize) -> usize {
+        (0..83)
+            .filter(|&i| self.assignment_changed_in_history(layer, i, false))
+            .count()
+            + (0..2)
+                .filter(|&i| self.assignment_changed_in_history(layer, i, true))
+                .count()
+    }
+
+    pub(super) fn changed_assignments(&self) -> Vec<(usize, usize, bool, KeyBinding, KeyBinding)> {
+        let Some(layout) = self.layout.as_ref() else { return Vec::new() };
+        self.assignment_baselines.iter().flatten().filter_map(|change| {
+            let encoder = matches!(change.slot, AssignmentSlot::Encoder { .. });
+            if !self.assignment_changed_in_history(change.layer, change.index, encoder) { return None; }
+            Some((change.layer, change.index, encoder, KeyBinding::Vial(change.before), change.current(layout)?))
+        }).collect()
+    }
+
+    pub(super) fn selected_assignment_baseline(&self) -> Option<(usize, usize, bool, KeyBinding)> {
+        if self.application_layout_editor_active {
+            return None;
+        }
+        let (layer, index, encoder) = if let Some((layer, index)) = self.selected_encoder {
+            (layer, index, true)
+        } else {
+            let (layer, index) = self.selected_key?;
+            (layer, index, false)
+        };
+        if layer != self.selected_layer
+            || !self.assignment_changed_in_history(layer, index, encoder)
+        {
+            return None;
+        }
+        let i = Self::assignment_baseline_index(layer, index, encoder)?;
+        Some((
+            layer,
+            index,
+            encoder,
+            KeyBinding::Vial(self.assignment_baselines.get(i)?.as_ref()?.before),
+        ))
+    }
+
+    pub(super) fn restore_selected_assignment(&mut self, ctx: &egui::Context) {
+        let Some((layer, index, encoder, baseline)) = self.selected_assignment_baseline() else {
+            return;
+        };
+        if encoder {
+            if let KeyBinding::Vial(code) = baseline {
+                self.assign_encoder_keycode(ctx, layer, index, code);
+            }
+        } else {
+            self.assign_key_binding(ctx, layer, index, baseline);
+        }
+    }
+
+    pub(super) fn clear_assignment_history(&mut self) {
+        self.assignment_baselines.clear();
+        self.assignment_redo.clear();
+        self.undo_stack
+            .retain(|a| !matches!(a, UndoAction::Assignment(_)));
+    }
+
     pub(super) fn ak820_assignment_target(&self) -> bool {
         !self.ak820_demo
             && (self.keycode_picker.ak820_profile
@@ -152,6 +258,10 @@ impl EntropyApp {
         if before == after {
             return;
         }
+        let (KeyBinding::Vial(before), KeyBinding::Vial(after)) = (before, after) else {
+            self.clear_assignment_history();
+            return;
+        };
         let change = AssignmentChange {
             generation: self.connection_generation,
             demo: self.ak820_demo,
@@ -161,6 +271,23 @@ impl EntropyApp {
             before,
             after,
         };
+        if let Some(i) = Self::assignment_baseline_index(
+            layer,
+            index,
+            matches!(slot, AssignmentSlot::Encoder { .. }),
+        ) {
+            if self.assignment_baselines.len() != 510 {
+                self.assignment_baselines = vec![None; 510];
+            }
+            let baseline = &mut self.assignment_baselines[i];
+            if baseline.is_none_or(|old| {
+                old.generation != change.generation
+                    || old.demo != change.demo
+                    || old.slot != change.slot
+            }) {
+                *baseline = Some(change);
+            }
+        }
         self.assignment_redo.clear();
         // Keep recovery for whole-layer/application operations intact.
         if self
@@ -229,9 +356,7 @@ impl EntropyApp {
     }
 
     pub(super) fn invalidate_assignments(&mut self) {
-        self.assignment_redo.clear();
-        self.undo_stack
-            .retain(|a| !matches!(a, UndoAction::Assignment(_)));
+        self.clear_assignment_history();
         self.status_msg = match self.app_settings.language {
             crate::i18n::Language::Russian if self.ak820_demo => {
                 "Раскладка изменилась. История назначений очищена."
@@ -327,6 +452,9 @@ impl EntropyApp {
                 keycode.into(),
             ),
             _ => return None,
+        };
+        let (KeyBinding::Vial(before), KeyBinding::Vial(after)) = (before, after) else {
+            return None;
         };
         Some(AssignmentChange {
             layer,
@@ -427,8 +555,8 @@ impl EntropyApp {
                 change.layer,
                 change.index,
                 change.slot,
-                change.before,
-                change.after,
+                KeyBinding::Vial(change.before),
+                KeyBinding::Vial(change.after),
             );
             self.refresh_layer_picker_content_flags();
             return;
@@ -517,6 +645,144 @@ mod tests {
         } else {
             assert!(app.assign_key_binding(ctx, 0, 0, code.into()));
         }
+    }
+
+    #[test]
+    fn assignment_target_distinguishes_layer_slot_and_kind() {
+        let change = AssignmentChange {
+            generation: 1,
+            demo: false,
+            layer: 2,
+            index: 3,
+            slot: AssignmentSlot::Encoder {
+                index: 0,
+                direction: 1,
+            },
+            before: 4,
+            after: 5,
+        };
+        assert!(change.targets(2, 3, true));
+        assert!(!change.targets(1, 3, true));
+        assert!(!change.targets(2, 4, true));
+        assert!(!change.targets(2, 3, false));
+        assert!(std::mem::size_of::<Option<AssignmentChange>>() <= 32);
+    }
+
+    #[test]
+    fn changed_list_tracks_current_values_for_key_and_knob() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+        for encoder in [false, true] {
+            let before = if encoder { app.layout.as_ref().unwrap().get_encoder_keycode(0, 0) } else { app.layout.as_ref().unwrap().get_keycode(0, 0) };
+            let after = if before == 4 { 5 } else { 4 };
+            assign(&mut app, &ctx, encoder, after);
+            assert!(app.changed_assignments().contains(&(0, 0, encoder, before.into(), after.into())));
+            assign(&mut app, &ctx, encoder, before);
+            assert!(!app.changed_assignments().iter().any(|entry| entry.2 == encoder));
+        }
+        app.connection_generation += 1;
+        assert!(app.changed_assignments().is_empty());
+    }
+
+    #[test]
+    fn history_marker_tracks_revert_and_session_generation() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+        let key = &app.layout.as_ref().unwrap().keys[0];
+        let slot = AssignmentSlot::Key {
+            row: key.row,
+            col: key.col,
+        };
+        let before = app.layout.as_ref().unwrap().get_key_binding(0, 0);
+        let after = KeyBinding::Vial(if before == KeyBinding::Vial(4) { 5 } else { 4 });
+        app.layout.as_mut().unwrap().set_key_binding(0, 0, after);
+        app.record_assignment(0, 0, slot, before, after);
+        assert!(app.assignment_changed_in_history(0, 0, false));
+        app.layout.as_mut().unwrap().set_key_binding(0, 0, before);
+        assert!(!app.assignment_changed_in_history(0, 0, false));
+        app.layout.as_mut().unwrap().set_key_binding(0, 0, after);
+        app.connection_generation += 1;
+        assert!(!app.assignment_changed_in_history(0, 0, false));
+    }
+
+    #[test]
+    fn baseline_survives_eviction_undo_redo_and_revert_for_keys_and_knob() {
+        let ctx = egui::Context::default();
+        for encoder in [false, true] {
+            let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+            let original = if encoder {
+                app.layout.as_ref().unwrap().get_encoder_keycode(0, 0)
+            } else {
+                app.layout.as_ref().unwrap().get_keycode(0, 0)
+            };
+            let a = if original == 4 { 5 } else { 4 };
+            let b = if original == 6 { 7 } else { 6 };
+            for n in 0..130 {
+                assign(&mut app, &ctx, encoder, if n % 2 == 0 { a } else { b });
+            }
+            assert_eq!(app.undo_stack.len(), LIMIT);
+            assert!(app.assignment_changed_in_history(0, 0, encoder));
+            assert_eq!(app.assignment_change_count(0), 1);
+            app.undo(&ctx);
+            assert!(app.assignment_changed_in_history(0, 0, encoder));
+            app.replay_assignment(&ctx, true);
+            assert!(app.assignment_changed_in_history(0, 0, encoder));
+            assign(&mut app, &ctx, encoder, original);
+            assert!(!app.assignment_changed_in_history(0, 0, encoder));
+            assert_eq!(app.assignment_change_count(0), 0);
+            app.undo(&ctx);
+            assert!(app.assignment_changed_in_history(0, 0, encoder));
+            app.invalidate_assignments();
+            assert_eq!(app.assignment_change_count(0), 0);
+        }
+    }
+
+    #[test]
+    fn restore_selected_assignment_is_undoable_for_key_and_encoder() {
+        let ctx = egui::Context::default();
+        for encoder in [false, true] {
+            let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+            let original = if encoder {
+                app.layout.as_ref().unwrap().get_encoder_keycode(0, 0)
+            } else {
+                app.layout.as_ref().unwrap().get_keycode(0, 0)
+            };
+            let changed = if original == 4 { 5 } else { 4 };
+            assign(&mut app, &ctx, encoder, changed);
+            if encoder {
+                app.selected_encoder = Some((0, 0));
+            } else {
+                app.selected_key = Some((0, 0));
+            }
+            assert!(app.selected_assignment_baseline().is_some());
+            app.restore_selected_assignment(&ctx);
+            assert!(!app.assignment_changed_in_history(0, 0, encoder));
+            app.undo(&ctx);
+            assert!(app.assignment_changed_in_history(0, 0, encoder));
+            let actual = if encoder {
+                app.layout.as_ref().unwrap().get_encoder_keycode(0, 0)
+            } else {
+                app.layout.as_ref().unwrap().get_keycode(0, 0)
+            };
+            assert_eq!(actual, changed);
+        }
+    }
+
+    #[test]
+    fn baseline_rejects_stale_owner_and_shifted_address() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+        let original = app.layout.as_ref().unwrap().get_keycode(0, 0);
+        assign(&mut app, &ctx, false, if original == 4 { 5 } else { 4 });
+        assert_eq!(app.assignment_change_count(0), 1);
+        app.layout.as_mut().unwrap().keys[0].row ^= 1;
+        assert_eq!(app.assignment_change_count(0), 0);
+        app.layout.as_mut().unwrap().keys[0].row ^= 1;
+        app.ak820_demo = false;
+        assert_eq!(app.assignment_change_count(0), 0);
+        app.ak820_demo = true;
+        app.connection_generation += 1;
+        assert_eq!(app.assignment_change_count(0), 0);
     }
 
     #[test]

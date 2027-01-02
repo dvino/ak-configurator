@@ -381,9 +381,10 @@ pub(super) fn responsive_window_size(ctx: &egui::Context, base: Vec2, max: Vec2)
     let screen = ctx.content_rect().size();
     // Leave room around fixed, centered modal windows so their title bar and
     // close control remain reachable even on compact desktop windows.
-    // Window sizes exclude the outer frame and title bar. Reserve 48 px of
-    // horizontal chrome and 80 px vertically so the whole fixed window fits.
-    let available = (screen - Vec2::new(48.0, 80.0)).max(Vec2::splat(240.0));
+    // Window sizes exclude the outer frame and title bar. Compact screens use
+    // a smaller vertical inset to retain room for the scrollable picker body.
+    let vertical_chrome = if screen.y < 400.0 { 48.0 } else { 80.0 };
+    let available = (screen - Vec2::new(48.0, vertical_chrome)).max(Vec2::splat(1.0));
     Vec2::new(
         base.x.max((screen.x * 0.82).min(max.x)).min(available.x),
         base.y.max((screen.y * 0.78).min(max.y)).min(available.y),
@@ -402,7 +403,7 @@ pub(super) fn key_picker_main_content_height(picker_size: Vec2) -> f32 {
     if picker_size.y >= KEY_PICKER_MAIN_HEIGHT {
         (picker_size.y - 105.0).clamp(KEY_PICKER_MAIN_CONTENT_HEIGHT, 700.0)
     } else {
-        (picker_size.y - 145.0).clamp(180.0, KEY_PICKER_MAIN_CONTENT_HEIGHT)
+        (picker_size.y - 145.0).clamp(40.0, KEY_PICKER_MAIN_CONTENT_HEIGHT)
     }
 }
 
@@ -748,6 +749,25 @@ mod tests {
         assert!(main.x <= 752.0 && main.y <= 420.0);
         assert!(key_picker_main_content_height(main) < main.y);
         assert!(key_picker_main_content_height(main) >= 180.0);
+    }
+
+    #[test]
+    fn picker_sizes_leave_room_at_requested_zoom_levels() {
+        for screen in [
+            Vec2::new(1200.0, 700.0), Vec2::new(800.0, 500.0),
+            Vec2::new(640.0, 400.0), Vec2::new(533.0, 333.0),
+            Vec2::new(400.0, 250.0),
+        ] {
+            let size = key_picker_main_size(&context_for(screen));
+            let vertical_inset = if screen.y < 400.0 { 48.0 } else { 80.0 };
+            assert!(size.x + 48.0 <= screen.x && size.y + vertical_inset <= screen.y);
+            let content = if screen.y < 400.0 {
+                (size.y - 105.0).max(40.0)
+            } else {
+                (key_picker_main_content_height(size) - 58.0).max(32.0)
+            };
+            assert!(content > 0.0 && content < size.y);
+        }
     }
 
     #[test]

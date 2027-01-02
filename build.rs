@@ -153,7 +153,7 @@ fn find_in_path(binary: &str) -> Option<PathBuf> {
 // Keep PNG decoding and Lanczos downsampling off the first-frame path.
 fn prepare_launch_images() {
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for (name, sizes) in [("logo", &[600u32][..]), ("icon", &[32, 64][..])] {
+    for (name, sizes) in [("logo", &[600u32][..]), ("icon", &[22, 32, 48, 64][..])] {
         let path = format!("assets/ak-configurator-{name}.png");
         println!("cargo:rerun-if-changed={path}");
         let image = image::open(path).expect("valid application PNG").into_rgba8();

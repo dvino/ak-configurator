@@ -45,6 +45,15 @@ impl Runtime {
     }
 
     #[cfg(windows)]
+    pub(crate) fn report_unsaved_edits(&mut self, lang: Language) {
+        self.error = Some(label(
+            lang,
+            "Сохраните изменения проекта или подсветки перед установкой обновления и повторите попытку.",
+            "Save your project or lighting changes before installing the update and try again.",
+        ).into());
+    }
+
+    #[cfg(windows)]
     pub(crate) fn launch_installer(&mut self, lang: Language, blocked: bool) -> bool {
         let Some(download) = &mut self.downloaded else { return false };
         if blocked {

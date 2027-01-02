@@ -12,6 +12,7 @@ const ROTATED_LOG_COUNT: usize = 3;
 static LOGGER: DiagnosticsLogger = DiagnosticsLogger {
     enabled: AtomicBool::new(false),
     failed: AtomicBool::new(false),
+    quiet: AtomicBool::new(false),
     file: Mutex::new(None),
 };
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -19,13 +20,15 @@ static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 struct DiagnosticsLogger {
     enabled: AtomicBool,
     failed: AtomicBool,
+    quiet: AtomicBool,
     file: Mutex<Option<std::fs::File>>,
 }
 
 impl Log for DiagnosticsLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.level()
-            <= max_level_for_target(self.enabled.load(Ordering::Relaxed), metadata.target())
+        let diagnostics = self.enabled.load(Ordering::Relaxed);
+        metadata.level() <= max_level_for_target(diagnostics, metadata.target())
+            && (diagnostics || self.to_terminal(metadata.level()))
     }
 
     fn log(&self, record: &Record<'_>) {
@@ -46,7 +49,9 @@ impl Log for DiagnosticsLogger {
             record.args()
         );
 
-        let _ = std::io::stderr().write_all(line.as_bytes());
+        if self.to_terminal(record.level()) {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+        }
 
         if !self.enabled.load(Ordering::Relaxed) {
             return;
@@ -72,7 +77,8 @@ impl Log for DiagnosticsLogger {
     }
 }
 
-pub(crate) fn init(enabled: bool) {
+pub(crate) fn init(enabled: bool, quiet: bool) {
+    LOGGER.quiet.store(quiet, Ordering::Relaxed);
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(LevelFilter::Info);
     }
@@ -96,6 +102,10 @@ pub(crate) fn init(enabled: bool) {
 }
 
 impl DiagnosticsLogger {
+    fn to_terminal(&self, level: Level) -> bool {
+        level <= Level::Warn || !self.quiet.load(Ordering::Relaxed)
+    }
+
     fn fail(&self, slot: &mut Option<std::fs::File>) {
         *slot = None;
         self.enabled.store(false, Ordering::SeqCst);
@@ -289,7 +299,11 @@ fn max_level_for_target(diagnostics_enabled: bool, target: &str) -> Level {
         return Level::Info;
     }
 
-    if target == "entropy" || target.starts_with("entropy::") {
+    // Route just the aggregate counts to the log. An ordinary AK module
+    // target may include an endpoint, a device path or a user-supplied label.
+    if target == crate::device::SCAN_SUMMARY_TARGET {
+        Level::Info
+    } else if target == "entropy" || target.starts_with("entropy::") {
         Level::Debug
     } else {
         Level::Warn
@@ -324,8 +338,34 @@ mod tests {
         DiagnosticsLogger {
             enabled: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
             file: Mutex::new(None),
         }
+    }
+
+    #[test]
+    fn quiet_keeps_warnings_and_opted_in_file_diagnostics() {
+        let logger = test_logger();
+        let info = Metadata::builder().level(Level::Info)
+            .target(crate::device::SCAN_SUMMARY_TARGET).build();
+        assert!(logger.enabled(&info));
+        logger.quiet.store(true, Ordering::Relaxed);
+        assert!(!logger.enabled(&info));
+        for level in [Level::Error, Level::Warn] {
+            assert!(logger.to_terminal(level));
+            assert!(logger.enabled(&Metadata::builder().level(level).target("app").build()));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.log");
+        assert!(logger.set_enabled_with(true, || std::fs::File::create(&path)));
+        assert!(logger.enabled(&info));
+        assert!(!logger.to_terminal(Level::Info));
+        assert!(!logger.to_terminal(Level::Debug));
+        logger.log(&Record::builder().level(Level::Info)
+            .target(crate::device::SCAN_SUMMARY_TARGET)
+            .args(format_args!("Found 3 Vial device(s)")).build());
+        let file = std::fs::read_to_string(path).unwrap();
+        assert_eq!(file.matches("Found 3 Vial device(s)").count(), 1);
     }
 
     #[test]

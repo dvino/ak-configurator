@@ -68,6 +68,14 @@ impl EntropyApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn can_sample_matrix(&self) -> bool {
+        self.has_keyboard_lock()
+            && !self.unlock_open
+            && !self.vial_unlock_polling
+            && !self.is_matrix_locked()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn poll_switch_matrix_state(
         &mut self,
         ctx: &egui::Context,
@@ -75,13 +83,7 @@ impl EntropyApp {
         cols: usize,
         remember_ever_pressed: bool,
     ) {
-        if !self.has_keyboard_lock() {
-            return;
-        }
-        if self.unlock_open || self.vial_unlock_polling {
-            return;
-        }
-        if self.is_matrix_locked() {
+        if !self.can_sample_matrix() {
             return;
         }
         let now = std::time::Instant::now();
@@ -103,20 +105,13 @@ impl EntropyApp {
         &mut self,
         pressed: Vec<bool>,
         remember_ever_pressed: bool,
-    ) {
-        if remember_ever_pressed {
-            if self.matrix_tester_ever_pressed.len() != pressed.len() {
-                self.matrix_tester_ever_pressed = vec![false; pressed.len()];
-            }
-            for (idx, &is_pressed) in pressed.iter().enumerate() {
-                if is_pressed {
-                    if let Some(seen) = self.matrix_tester_ever_pressed.get_mut(idx) {
-                        *seen = true;
-                    }
-                }
-            }
-        }
-        self.matrix_tester_pressed = pressed;
+    ) -> bool {
+        update_matrix_sample(
+            &mut self.matrix_tester_pressed,
+            &mut self.matrix_tester_ever_pressed,
+            pressed,
+            remember_ever_pressed,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -395,6 +390,26 @@ impl EntropyApp {
     }
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn update_matrix_sample(
+    current: &mut Vec<bool>,
+    ever_pressed: &mut Vec<bool>,
+    pressed: Vec<bool>,
+    remember_ever_pressed: bool,
+) -> bool {
+    let changed = *current != pressed;
+    if remember_ever_pressed {
+        if ever_pressed.len() != pressed.len() {
+            *ever_pressed = vec![false; pressed.len()];
+        }
+        for (seen, &is_pressed) in ever_pressed.iter_mut().zip(&pressed) {
+            *seen |= is_pressed;
+        }
+    }
+    *current = pressed;
+    changed
+}
+
 fn matrix_tester_poll_interval_for_target(
     bluetooth: bool,
     target_is_macos: bool,
@@ -412,6 +427,31 @@ fn matrix_tester_poll_interval_for_target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrix_samples_report_initial_changes_and_release() {
+        let mut current = Vec::new();
+        let mut ever = Vec::new();
+        assert!(update_matrix_sample(&mut current, &mut ever, vec![false, false], false));
+        assert!(!update_matrix_sample(&mut current, &mut ever, vec![false, false], false));
+        assert!(update_matrix_sample(&mut current, &mut ever, vec![true, false], true));
+        assert!(!update_matrix_sample(&mut current, &mut ever, vec![true, false], true));
+        assert!(update_matrix_sample(&mut current, &mut ever, vec![false, false], true));
+        assert_eq!(current, vec![false, false]);
+        assert_eq!(ever, vec![true, false]);
+    }
+
+    #[test]
+    fn identical_sample_still_updates_tester_history_after_inactive_polling() {
+        let mut current = Vec::new();
+        let mut ever = Vec::new();
+        assert!(update_matrix_sample(&mut current, &mut ever, vec![true], false));
+        assert!(ever.is_empty());
+        assert!(!update_matrix_sample(&mut current, &mut ever, vec![true], true));
+        assert_eq!(ever, vec![true]);
+        assert!(update_matrix_sample(&mut current, &mut ever, vec![false, true], true));
+        assert_eq!(ever, vec![false, true]);
+    }
 
     #[test]
     fn macos_bluetooth_matrix_polling_keeps_realtime_cadence() {

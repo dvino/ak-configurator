@@ -1,14 +1,16 @@
 use super::*;
-use crate::ui_icons::Icon;
 use crate::ak820_rgb::{slot_for_matrix, Palette, Rgb, LED_COUNT};
 use crate::ak820_rgb_compositor::{Axis, Effect, Layer, QuietHours, Scene, MAX_SCENE_BYTES};
 use crate::ak820_rgb_scheduler::Frame;
+use crate::ui_icons::Icon;
 use chrono::Timelike;
 #[path = "ak820_rgb_files.rs"]
 mod files;
 #[path = "ak820_rgb_keyboard.rs"]
 mod keyboard;
 use crate::ak820_rgb_layers as layer_preview;
+#[path = "ak820_rgb_navigation.rs"]
+mod navigation;
 #[path = "ak820_rgb_tools.rs"]
 pub(super) mod tools;
 
@@ -18,6 +20,28 @@ pub(super) enum RgbSection {
     Music,
     OpenRgb,
     Applications,
+}
+
+/// The scene scroll offset must never determine the size of the canvas.
+/// On short or narrow screens an inspector shares the vertical scroll area.
+#[derive(Clone, Copy, Debug)]
+struct SceneLayout {
+    canvas_height: f32,
+    side_panel: bool,
+    show_stack: bool,
+    tools_above: bool,
+}
+
+impl SceneLayout {
+    fn fit(width: f32, room: f32, preview: bool, inspecting: bool) -> Self {
+        let legend = if preview { 34. } else { 0. };
+        let tools_above = width < 664. || room < 248.;
+        let reserve = if width < 664. { 130. } else if room < 330. { 96. } else { 118. };
+        let canvas_height = (room - legend - reserve).max(116.);
+        let show_stack = !inspecting && width >= 968. && canvas_height >= 218.;
+        let side_panel = show_stack || (inspecting && !tools_above);
+        Self { canvas_height, side_panel, show_stack, tools_above }
+    }
 }
 
 #[derive(Clone)]
@@ -32,7 +56,7 @@ struct Editor {
     // The dropper can sample a different key without changing the target.
     sampling: bool,
     solo: bool,
-    last_view: Option<(u64,u64)>,
+    last_view: Option<(u64, u64)>,
     selected: Vec<usize>,
     anchor: Option<usize>,
     draft: [u8; 3],
@@ -204,6 +228,11 @@ fn effect_label(effect: Effect, russian: bool) -> &'static str {
         (Effect::Wave, false) => "Wave",
         (Effect::Breathing, false) => "Breathing",
         (Effect::Rain, false) => "Rain",
+        (Effect::Spectrum, true) => "Спектр",
+        (Effect::Spectrum, false) => "Spectrum",
+        (Effect::Bass, true) => "Бас",
+        (Effect::Bass, false) => "Bass",
+        (Effect::OpenRgb, _) => "OpenRGB",
     }
 }
 
@@ -264,7 +293,7 @@ mod library_ui;
 
 #[path = "ak820_rgb_timeline.rs"]
 mod timeline;
-use timeline::{PreviewClock, clock_id};
+use timeline::{clock_id, PreviewClock};
 pub(super) use timeline::{pause_button, preview_time};
 
 fn animated(scene: &Scene) -> bool {
@@ -276,7 +305,11 @@ fn animated_view(scene: &Scene, solo: Option<usize>) -> bool {
         solo.map_or(layer.enabled, |selected| i == selected)
             && layer.opacity != 0
             && !layer.mask.is_empty()
-            && matches!(layer.effect, Effect::Wave | Effect::Breathing | Effect::Rain)
+            && (layer.effect.feeds().any()
+                || matches!(
+                    layer.effect,
+                    Effect::Wave | Effect::Breathing | Effect::Rain
+                ))
     })
 }
 
@@ -337,7 +370,29 @@ pub(super) fn schedule_preview(ui: &egui::Ui, animated: bool, scenes: &[&Scene])
 
 // Do not roll back a successful rename if the subsequent directory sync
 // fails. A failed save before publication leaves the current settings intact.
-fn save_lighting_settings(app: &mut EntropyApp, settings: AppSettings, ru: bool) -> Result<(), String> {
+fn save_lighting_settings(
+    app: &mut EntropyApp,
+    settings: AppSettings,
+    ru: bool,
+) -> Result<(), String> {
+    let library = settings.ak820_library.as_deref();
+    if let Some(rules) = &settings.ak820_lighting {
+        rules.validate_shared(library).map_err(|_| {
+            if ru {
+                "Проверьте правила программ и ссылки на сцены в библиотеке."
+            } else {
+                "Check application rules and their links to library scenes."
+            }
+        })?;
+    } else if let Some(library) = library {
+        library.validate().map_err(|_| {
+            if ru {
+                "Проверьте сцены и группы клавиш в библиотеке."
+            } else {
+                "Check the scenes and key groups in the library."
+            }
+        })?;
+    }
     if app.ak820_demo {
         app.app_settings = settings;
         return Ok(());
@@ -347,15 +402,102 @@ fn save_lighting_settings(app: &mut EntropyApp, settings: AppSettings, ru: bool)
         app.app_settings = saved.clone();
         published = true;
     });
-    result.map_err(|_| match (published, ru) {
-        (false, true) => "Не удалось сохранить подсветку на компьютере.",
-        (false, false) => "Could not save lighting on this computer.",
-        (true, true) => "Файл заменён, но подтвердить сохранение не удалось.",
-        (true, false) => "File replaced. Could not confirm the save.",
-    }.to_owned())
+    result.map_err(|_| {
+        match (published, ru) {
+            (false, true) => "Не удалось сохранить подсветку на компьютере.",
+            (false, false) => "Could not save lighting on this computer.",
+            (true, true) => "Файл заменён, но подтвердить сохранение не удалось.",
+            (true, false) => "File replaced. Could not confirm the save.",
+        }
+        .to_owned()
+    })
 }
 
 impl EntropyApp {
+    fn scene_draft_pending(&self, ctx: &egui::Context) -> bool {
+        let key = egui::util::id_type_map::RawKey::new::<Editor>(self.ak820_editor_id());
+        ctx.data(|d| {
+            d.get_temp_raw(key)
+                .and_then(|v| v.downcast_ref::<Editor>())
+                .is_some_and(|e| e.pending_save || e.save_error)
+        })
+    }
+
+    /// The demo has no persistent settings. Include an unfinished drag in the
+    /// in-memory snapshot before a quit decision or a portable settings export.
+    pub(super) fn flush_demo_scene(&mut self, ctx: &egui::Context) -> bool {
+        if !self.ak820_demo || !self.scene_draft_pending(ctx) {
+            return true;
+        }
+        let id = self.ak820_editor_id();
+        let Some(mut editor) = ctx.data_mut(|d| d.remove_temp::<Editor>(id)) else {
+            return false;
+        };
+        if !editor.save_error {
+            editor.save_scene(self, self.app_settings.language == crate::i18n::Language::Russian);
+        }
+        let ready = !editor.pending_save && !editor.save_error;
+        ctx.data_mut(|d| d.insert_temp(id, editor));
+        ready
+    }
+
+    #[cfg(any(windows, test))]
+    pub(super) fn unsaved_edits_prevent_install(&self, ctx: &egui::Context) -> bool {
+        self.scene_draft_pending(ctx)
+            || self.ak820_project_is_dirty()
+            || self.ak820_demo_lighting_is_dirty()
+    }
+
+    pub(super) fn guard_unsaved_scene_quit(&mut self, ctx: &egui::Context) -> bool {
+        let dirty = if self.ak820_demo {
+            !self.flush_demo_scene(ctx)
+        } else {
+            self.scene_draft_pending(ctx)
+        };
+        if dirty {
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("ak820_scene_quit_decision"), true));
+            ctx.request_repaint();
+        }
+        dirty
+    }
+
+    pub(super) fn draw_unsaved_scene_quit(&mut self, ctx: &egui::Context) {
+        let decision = egui::Id::unique("ak820_scene_quit_decision");
+        if !ctx.data(|d| d.get_temp::<bool>(decision).unwrap_or(false)) {
+            return;
+        }
+        let ru = self.app_settings.language == crate::i18n::Language::Russian;
+        let modal = egui::Modal::new(decision).show(ctx, |ui| {
+            ui.heading(if ru { "Сцена не сохранена" } else { "Scene not saved" });
+            ui.label(if ru { "Сохраните сцену или откажитесь от изменений перед выходом." } else { "Save the scene or discard the changes before quitting." });
+            ui.horizontal_wrapped(|ui| (
+                ui.button(if ru { "Повторить сохранение" } else { "Retry save" }).clicked(),
+                ui.button(if ru { "Продолжить редактирование" } else { "Keep editing" }).clicked(),
+                ui.button(if ru { "Не сохранять" } else { "Discard changes" }).clicked(),
+            )).inner
+        });
+        if modal.inner.1 || modal.should_close() {
+            ctx.data_mut(|d| d.remove::<bool>(decision));
+        } else if modal.inner.0 {
+            let id = self.ak820_editor_id();
+            if let Some(mut editor) = ctx.data_mut(|d| d.remove_temp::<Editor>(id)) {
+                editor.save_scene(self, ru);
+                let saved = !editor.pending_save && !editor.save_error;
+                ctx.data_mut(|d| d.insert_temp(id, editor));
+                if saved {
+                    ctx.data_mut(|d| d.remove::<bool>(decision));
+                    self.request_explicit_quit(ctx);
+                }
+            }
+        } else if modal.inner.2 {
+            ctx.data_mut(|d| {
+                d.remove::<bool>(decision);
+                d.remove::<Editor>(self.ak820_editor_id());
+            });
+            self.request_explicit_quit(ctx);
+        }
+    }
+
     fn ak820_editor_id(&self) -> egui::Id {
         let profile = self
             .ak820_demo_profile
@@ -403,6 +545,7 @@ impl EntropyApp {
         let local_minute = (local_now.hour() * 60 + local_now.minute()) as u16;
         if section == RgbSection::Applications {
             apps_ui::apps_page(self, ui, id.with("apps"), &e.scene, ru, local_minute);
+            self.confirm_rgb_playback(ui.ctx(), ru, true);
         }
         if section == RgbSection::Music {
             self.draw_ak820_rgb_inputs(
@@ -428,16 +571,20 @@ impl EntropyApp {
             e.membership_mode = keyboard::MembershipMode::Select;
         }
         let frame_no = ui.ctx().cumulative_frame_nr();
-        if e.last_view.is_none_or(|(session,frame)| session != self.connection_generation
-            || frame_no.saturating_sub(frame) > 1) {
+        if e.last_view.is_none_or(|(session, frame)| {
+            session != self.connection_generation || frame_no.saturating_sub(frame) > 1
+        }) {
             e.sampling = false;
             e.solo = false;
             e.board_gesture = None;
             e.drag_active = false;
         }
-        e.last_view = Some((self.connection_generation,frame_no));
-        if e.sampling && !self.modal_or_popup_open(ui.ctx()) && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        e.last_view = Some((self.connection_generation, frame_no));
+        if e.sampling
+            && !self.modal_or_popup_open(ui.ctx())
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
             e.sampling = false;
         }
         let before = e.observed_scene.take().unwrap_or_else(|| e.scene.clone());
@@ -447,24 +594,35 @@ impl EntropyApp {
             && !pointer_down
             && !self.modal_or_popup_open(ui.ctx())
             && e.history_shortcut(ui.ctx());
-        ui.add_enabled_ui(!locked, |ui| {
-            e.scenes_header(self, ui, id, ru);
-        });
-        ui.add_space(6.);
+        let viewport_top = ui.cursor().top();
+        let short = crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx()).short();
+        // Keep the keyboard in view on first entry, even with 200% zoom.
+        // On demand, anchor the open tool above it in the same scroll area.
+        let canvas_first = short && e.detail.is_none() && ui.clip_rect().height() < 182.;
+        if !canvas_first {
+            ui.add_enabled_ui(!locked, |ui| e.scenes_header(self, ui, id, ru));
+            ui.add_space(if short { 2. } else { 6. });
+        }
+        self.confirm_rgb_playback(ui.ctx(), ru, false);
         let running = self.ak820_rgb_scene_running();
         if running {
             e.preview_layers = 0;
         }
         e.solo &= !running && e.active_layer.is_some_and(|i| i < e.scene.layers.len());
         let solo = e.active_layer.filter(|_| e.solo);
-        let mut preview = self
-            .ak820_rgb_scene_preview()
-            .filter(|_| running)
-            .or_else(|| {
-                schedule_preview(ui, animated_view(&e.scene, solo), &[&e.scene]);
-                e.scene.render_view(preview_time(ui), local_minute,
-                    crate::ak820_rgb::RGB_MAX_BRIGHTNESS, solo).ok()
-            });
+        let mut preview = if running {
+            self.ak820_rgb_scene_preview()
+        } else {
+            schedule_preview(ui, animated_view(&e.scene, solo), &[&e.scene]);
+            e.scene
+                .render_view(
+                    preview_time(ui),
+                    local_minute,
+                    crate::ak820_rgb::RGB_MAX_BRIGHTNESS,
+                    solo,
+                )
+                .ok()
+        };
         if e.preview_layers != 0 {
             let ready = self.ak820_demo
                 || (0..6).all(|layer| {
@@ -488,17 +646,22 @@ impl EntropyApp {
         if locked || preview_cap == 0 || preview.is_none() {
             e.sampling = false;
         }
-        let room = ui.clip_rect().bottom() - ui.cursor().top();
-        let legend = if e.preview_layers == 0 { 0. } else { 29. };
-        let available = (room - legend - 98.).max(116.);
-        let center_x = ui.available_rect_before_wrap().center().x;
         let clip = ui.clip_rect();
-        let full_width = (2. * (center_x - clip.left()).min(clip.right() - center_x))
-            .min(1120.)
-            .max(ui.available_width());
-        let wide = full_width >= 968. && available < 452.;
-        let side_panel = e.detail.is_some() && (wide || available < 272.) && ui.available_width() >= 640.;
+        let room = clip.height() - (ui.cursor().top() - viewport_top);
+        let width = ui.available_width();
+        let layout = SceneLayout::fit(width, room, e.preview_layers != 0, e.detail.is_some());
+        let available = layout.canvas_height;
+        let stack_visible = layout.show_stack;
         let panel_id = id.with("extra");
+        let inspector_above = layout.tools_above && e.detail.is_some();
+        if inspector_above {
+            e.details(self, ui, ru, false);
+            ui.add_space(4.);
+            let height = (room - 46.).clamp(162., 310.);
+            e.properties(self, ui, panel_id, ru, height);
+            ui.add_space(4.);
+        }
+        let board_top = ui.cursor().top();
         let draw_board = |ui: &mut egui::Ui, editor: &mut Editor, app: &EntropyApp, height| {
             ui.add_enabled_ui(!locked, |ui| {
                 if let Some(index) = app.ak820_paint_keyboard_sized(
@@ -524,21 +687,24 @@ impl EntropyApp {
                 }
             });
         };
-        if side_panel {
-            // The navigation and controls stay centered at their original
-            // widths. In a wide window give the editor both side margins.
+        if layout.side_panel {
+            // Keep the keyboard and inspector inside this actual column.
+            // Expanding into the parent's clip also claims the scrollbar.
             let (row, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width(), available), egui::Sense::hover(),
+                egui::vec2(ui.available_width(), available),
+                egui::Sense::hover(),
             );
-            let width = if wide { full_width } else { row.width() };
-            let bounds = egui::Rect::from_center_size(row.center(), egui::vec2(width, available));
-            let mut workspace = ui.new_child(egui::UiBuilder::new()
-                .id_salt("scene-and-properties")
-                .max_rect(bounds)
-                .layout(egui::Layout::top_down(egui::Align::Min)));
+            let bounds = row;
+            let mut workspace = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("scene-and-properties")
+                    .max_rect(bounds)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
             workspace.set_clip_rect(clip.intersect(bounds));
             workspace.horizontal_top(|ui| {
-                let board_width = (ui.available_width() - 438.).clamp(262., 682.);
+                let reserve = if width < 968. { 322. } else if stack_visible || e.detail == Some(tools::Detail::Stack) { 366. } else { 438. };
+                let board_width = (ui.available_width() - reserve).clamp(262., 754.);
                 ui.allocate_ui_with_layout(
                     egui::vec2(board_width, available),
                     egui::Layout::top_down(egui::Align::Center),
@@ -559,42 +725,94 @@ impl EntropyApp {
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width(), available),
                     egui::Layout::top_down(egui::Align::Min),
-                    |ui| e.properties(self, ui, panel_id, ru, available),
+                    |ui| {
+                        if stack_visible {
+                            ui.add_enabled_ui(!locked, |ui| e.layer_stack(ui, panel_id, ru, available, running));
+                        } else {
+                            e.properties(self, ui, panel_id, ru, available);
+                        }
+                    },
                 );
             });
         } else {
-            let reserve = if e.detail.is_some() { 144. } else { 0. };
-            draw_board(ui, &mut e, self, (available - reserve).clamp(116., 274.));
+            let board_h = if short {
+                (room - 8.).clamp(86., 184.)
+            } else {
+                available.clamp(116., 274.)
+            };
+            draw_board(ui, &mut e, self, board_h);
         }
+        let board_rect = egui::Rect::from_x_y_ranges(
+            ui.clip_rect().x_range(),
+            board_top..=ui.cursor().top(),
+        );
         ui.add_space(6.);
+        if canvas_first {
+            ui.add_enabled_ui(!locked, |ui| e.scenes_header(self, ui, id, ru));
+            ui.add_space(4.);
+        }
+        if layout.tools_above && !inspector_above {
+            e.details(self, ui, ru, false);
+            if e.detail.is_some() {
+                ui.scroll_to_rect(egui::Rect::from_min_size(
+                    egui::pos2(ui.min_rect().left(), viewport_top), egui::vec2(1., 1.)
+                ), Some(egui::Align::TOP));
+            }
+            ui.add_space(4.);
+        }
+        let was_sampling = e.sampling;
         history |= ui
-            .add_enabled_ui(!locked, |ui| {
-                e.paint_bar(ui, toolbar_id, ru, preview_cap)
-            })
+            .add_enabled_ui(!locked, |ui| e.paint_bar(ui, toolbar_id, ru, preview_cap))
             .inner;
+        if short && !was_sampling && e.sampling {
+            ui.scroll_to_rect(board_rect, Some(egui::Align::Center));
+        }
         if room >= 330. && e.detail.is_none() && e.preview_layers == 0 {
             let caption = match (ru, e.active_layer.and_then(|i| e.scene.layers.get(i))) {
+                (true, Some(layer)) if layer.effect == Effect::OpenRgb => "Цвета задаёт OpenRGB. Палитра выбирает цвет для закрепления.".into(),
+                (false, Some(layer)) if layer.effect == Effect::OpenRgb => "OpenRGB sets the layer colors. Swatches select a color to pin.".into(),
                 (true, Some(layer)) => format!("Палитра меняет цвет слоя (клавиш {}). Закрепление добавит верхний слой для выбранных клавиш.", layer.mask.len()),
                 (false, Some(layer)) => format!("Swatches recolor this layer ({} keys). Pin color adds a top layer for the selected keys.", layer.mask.len()),
                 (true, None) => "Выберите клавиши и цвет, затем нажмите «Закрепить».".into(),
                 (false, None) => "Select keys and a color, then click Pin color.".into(),
             };
-            if e.sampling {
-                ui.label(if ru { "Нажмите клавишу на схеме, чтобы взять её цвет. Esc отменяет выбор." }
-                    else { "Click a key to sample its color. Press Esc to cancel." });
+            if running && self.ak820_rgb_apps_running() && !e.sampling {
+                ui.weak(if ru {
+                    "Показан кадр активной программы или рабочего стола. Правки меняют сцену рабочего стола."
+                } else {
+                    "The keyboard shows the active app or desktop. Edits change the desktop scene."
+                });
+            } else if e.scene.feeds().any() && !running && !e.sampling && solo.is_none() {
+                ui.weak(if ru {
+                    "Пример с тестовыми данными. Захват звука и сервер OpenRGB выключены."
+                } else {
+                    "Preview with simulated inputs. Audio capture and the OpenRGB server are off."
+                });
+            } else if e.sampling {
+                ui.label(if ru {
+                    "Нажмите клавишу на схеме, чтобы взять её цвет. Esc отменяет выбор."
+                } else {
+                    "Click a key to sample its color. Press Esc to cancel."
+                });
             } else if let Some(i) = solo {
-                ui.label(if ru { format!("Предпросмотр слоя {} поверх основы. Файл сцены включает все слои.", i+1) }
-                    else { format!("Previewing layer {} over the base. Scene files include all layers.", i+1) });
+                ui.label(if ru {
+                    format!(
+                        "Предпросмотр слоя {} поверх основы. Файл сцены включает все слои.",
+                        i + 1
+                    )
+                } else {
+                    format!(
+                        "Previewing layer {} over the base. Scene files include all layers.",
+                        i + 1
+                    )
+                });
             } else {
                 ui.weak(caption);
             }
         }
-        ui.add_space(4.);
-        e.details(self, ui, ru);
-        if e.detail.is_some() && !side_panel {
-            ui.add_space(5.);
-            let remaining = ui.clip_rect().bottom() - ui.cursor().top();
-            e.properties(self, ui, panel_id, ru, remaining);
+        if !layout.tools_above {
+            ui.add_space(4.);
+            e.details(self, ui, ru, stack_visible);
         }
         if e.scene != before {
             ui.ctx().request_repaint();
@@ -612,12 +830,8 @@ impl EntropyApp {
         }
         if !pointer_down {
             e.drag_active = false;
-            if e.pending_save && e.scene.validate().is_ok() {
-                e.pending_save = false;
-                let mut rules = self.app_settings.ak820_lighting.clone().unwrap_or_default();
-                rules.desktop = e.scene.encode_preset().ok();
-                e.save_error =
-                    rules.desktop.is_none() || apps_ui::save_rules(self, rules, ru).is_err();
+            if e.pending_save && !e.save_error {
+                e.save_scene(self, ru);
             }
         }
         if e.save_error {
@@ -628,7 +842,8 @@ impl EntropyApp {
                     "Could not save this scene on this computer."
                 });
                 if tools::tool(
-                    ui, Icon::RefreshCw,
+                    ui,
+                    Icon::RefreshCw,
                     if ru {
                         "Повторить"
                     } else {
@@ -637,7 +852,7 @@ impl EntropyApp {
                     106.,
                     true,
                 ) {
-                    e.pending_save = true;
+                    e.save_scene(self, ru);
                 }
             });
         }
@@ -645,9 +860,39 @@ impl EntropyApp {
     }
 }
 
+impl Editor {
+    fn save_scene(&mut self, app: &mut EntropyApp, ru: bool) {
+        let mut rules = app.app_settings.ak820_lighting.clone().unwrap_or_default();
+        rules.desktop = self.scene.encode_preset().ok();
+        self.save_error = rules.desktop.is_none() || apps_ui::save_rules(app, rules, ru).is_err();
+        self.pending_save = self.save_error;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsaved_scene_quit_preserves_pending_and_flushes_only_in_demo() {
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_inert_for_test();
+        let id = app.ak820_editor_id();
+        ctx.data_mut(|d| d.insert_temp(id, Editor { pending_save: true, ..Default::default() }));
+        assert!(app.guard_unsaved_scene_quit(&ctx));
+        assert!(ctx.data(|d| d.get_temp::<Editor>(id)).unwrap().pending_save);
+        assert!(app.app_settings.ak820_lighting.is_none());
+        app.ak820_demo = true;
+        assert!(!app.guard_unsaved_scene_quit(&ctx));
+        assert!(app.app_settings.ak820_lighting.as_ref().unwrap().desktop.is_some());
+        assert!(!app.scene_draft_pending(&ctx));
+        ctx.data_mut(|d| d.insert_temp(id, Editor {
+            pending_save: true, save_error: true, ..Default::default()
+        }));
+        assert!(!app.flush_demo_scene(&ctx));
+        assert!(app.guard_unsaved_scene_quit(&ctx));
+        assert!(app.scene_draft_pending(&ctx));
+    }
 
     #[test]
     fn preview_pause_does_not_jump_when_resumed() {
@@ -917,4 +1162,29 @@ mod tests {
         };
         assert!(scene.validate().is_err());
     }
+}
+
+
+#[cfg(test)]
+mod responsive_scene_tests {
+    use super::SceneLayout;
+
+    #[test]
+    fn small_scenes_show_the_tools_before_the_scrollable_canvas() {
+        for (width, height) in [(368., 72.), (512., 137.), (610., 254.), (812., 146.)] {
+            for mode in [false, true] {
+                let plan = SceneLayout::fit(width, height, false, mode);
+                assert!(plan.tools_above);
+                assert!(!plan.side_panel);
+                assert!(plan.canvas_height >= 116.);
+            }
+        }
+        let medium = SceneLayout::fit(746., 288., false, false);
+        assert!(!medium.show_stack && !medium.side_panel && !medium.tools_above);
+        let open = SceneLayout::fit(746., 288., false, true);
+        assert!(open.side_panel && !open.show_stack);
+        let wide = SceneLayout::fit(1120., 470., false, false);
+        assert!(wide.show_stack && wide.side_panel);
+    }
+
 }

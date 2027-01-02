@@ -223,6 +223,64 @@ impl KeycodePicker {
         }
     }
 
+    pub(super) fn show_basic_layout_selector(&mut self, ui: &mut egui::Ui, dropdown_width: f32, scale: f32) {
+        let dropdown_id = ui.make_persistent_id("basic_layout_dropdown");
+        let dropdown_resp = crate::ui_style::modern_dropdown_button(
+            ui,
+            dropdown_id,
+            self.basic_layout.label(),
+            ui.visuals().text_color(),
+            dropdown_width,
+        );
+        crate::ui_style::popup_below_widget(
+            ui,
+            dropdown_id,
+            &dropdown_resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(dropdown_width);
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
+                for layout in BasicPickerLayout::ALL {
+                    let selected = self.basic_layout == layout;
+                    let (option_rect, option_resp) = ui.allocate_exact_size(
+                        Vec2::new(dropdown_width, 28.0 * scale),
+                        egui::Sense::click(),
+                    );
+                    if option_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let fill = if selected {
+                        if ui.visuals().dark_mode {
+                            Color32::from_rgb(58, 58, 61)
+                        } else {
+                            Color32::from_rgb(236, 236, 238)
+                        }
+                    } else if option_resp.hovered() {
+                        crate::ui_style::hover_fill(ui.visuals().dark_mode)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    ui.painter().rect_filled(option_rect, 7.0, fill);
+                    ui.painter().text(
+                        option_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        layout.label(),
+                        egui::FontId::proportional(12.0 * scale),
+                        if selected {
+                            ui.visuals().text_color()
+                        } else {
+                            Color32::from_gray(150)
+                        },
+                    );
+                    if option_resp.clicked() {
+                        self.basic_layout = layout;
+                        egui::Popup::close_all(ui.ctx());
+                    }
+                }
+            },
+        );
+    }
+
     pub(super) fn show_vial_basic(&mut self, ui: &mut egui::Ui) {
         const COLS: usize = 16;
         const ROWS: usize = 6;
@@ -237,83 +295,31 @@ impl KeycodePicker {
         let height = ROWS as f32 * cell_h + (ROWS.saturating_sub(1)) as f32 * gap;
         let x_offset = ((available_width - width).max(0.0) * 0.5).floor();
 
-        ui.horizontal(|ui| {
-            if x_offset > 0.0 {
-                ui.add_space(x_offset);
-            }
-            ui.allocate_ui_with_layout(
-                Vec2::new(width, 32.0 * scale),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        RichText::new(tr_picker(self.language, "key_picker.section_basic"))
-                            .size(11.0 * scale)
-                            .color(Color32::from_gray(150)),
-                    );
-                    let dropdown_width = 126.0 * scale;
-                    let spacer = (ui.available_width() - dropdown_width).max(0.0);
-                    if spacer > 0.0 {
-                        ui.add_space(spacer);
-                    }
-                    let dropdown_id = ui.make_persistent_id("basic_layout_dropdown");
-                    let dropdown_resp = crate::ui_style::modern_dropdown_button(
-                        ui,
-                        dropdown_id,
-                        self.basic_layout.label(),
-                        ui.visuals().text_color(),
-                        dropdown_width,
-                    );
-                    crate::ui_style::popup_below_widget(
-                        ui,
-                        dropdown_id,
-                        &dropdown_resp,
-                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                        |ui| {
-                            ui.set_min_width(dropdown_width);
-                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
-                            for layout in BasicPickerLayout::ALL {
-                                let selected = self.basic_layout == layout;
-                                let (option_rect, option_resp) = ui.allocate_exact_size(
-                                    Vec2::new(dropdown_width, 28.0 * scale),
-                                    egui::Sense::click(),
-                                );
-                                if option_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                let fill = if selected {
-                                    if ui.visuals().dark_mode {
-                                        Color32::from_rgb(58, 58, 61)
-                                    } else {
-                                        Color32::from_rgb(236, 236, 238)
-                                    }
-                                } else if option_resp.hovered() {
-                                    crate::ui_style::hover_fill(ui.visuals().dark_mode)
-                                } else {
-                                    Color32::TRANSPARENT
-                                };
-                                ui.painter().rect_filled(option_rect, 7.0, fill);
-                                ui.painter().text(
-                                    option_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    layout.label(),
-                                    egui::FontId::proportional(12.0 * scale),
-                                    if selected {
-                                        ui.visuals().text_color()
-                                    } else {
-                                        Color32::from_gray(150)
-                                    },
-                                );
-                                if option_resp.clicked() {
-                                    self.basic_layout = layout;
-                                    egui::Popup::close_all(ui.ctx());
-                                }
-                            }
-                        },
-                    );
-                },
-            );
-        });
-        ui.add_space(4.0);
+        if ui.ctx().content_rect().height() >= 400.0 {
+            ui.horizontal(|ui| {
+                if x_offset > 0.0 {
+                    ui.add_space(x_offset);
+                }
+                ui.allocate_ui_with_layout(
+                    Vec2::new(width, 32.0 * scale),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(tr_picker(self.language, "key_picker.section_basic"))
+                                .size(11.0 * scale)
+                                .color(Color32::from_gray(150)),
+                        );
+                        let dropdown_width = 126.0 * scale;
+                        let spacer = (ui.available_width() - dropdown_width).max(0.0);
+                        if spacer > 0.0 {
+                            ui.add_space(spacer);
+                        }
+                        self.show_basic_layout_selector(ui, dropdown_width, scale);
+                    },
+                );
+            });
+            ui.add_space(4.0);
+        }
 
         let content_width = available_width.max(width);
         let (rect, _) =

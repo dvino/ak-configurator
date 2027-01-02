@@ -282,20 +282,8 @@ impl EntropyApp {
             } else {
                 DeviceManager::scan_devices()
             };
-            if let Ok(devices) = &result {
-                log::debug!(
-                    "HID scan completed with {} Vial endpoint(s): {}",
-                    devices.len(),
-                    devices
-                        .iter()
-                        .map(|device| format!(
-                            "{:04X}:{:04X}@{} [{}]",
-                            device.vendor_id, device.product_id, device.path, device.instance_token
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            }
+            // The owner records counts only after accepting the generation.
+            // Avoid formatting endpoint and instance identifiers on every tick.
             publish_device_result(&tx, result, wake.as_ref());
         });
     }

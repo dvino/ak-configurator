@@ -18,6 +18,9 @@ pub(crate) const EXPANDED_ACTIONS: bool = true;
 /// An extension of GET 08 47, separately qualified for the exact packed
 /// image. An untagged status or ordinary Direct v1 does not imply support.
 pub(crate) const ACTIVE_LAYER_STATUS: bool = false;
+/// The independent Caps Word override requires the tagged FD02 v2 lease.
+/// Qualify it with the complete image. FD02 v1 alone cannot authorize it.
+pub(crate) const CAPS_WORD_SYNC: bool = false;
 pub(crate) const MODULES: &[&str] = &[
     "nkro",
     "grave-escape",

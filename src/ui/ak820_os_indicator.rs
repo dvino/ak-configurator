@@ -2,7 +2,7 @@
 //! opens a second handle, guesses a layout or retries a failed exchange.
 use super::ak820_install::{HelperNotice, HelperUpdates};
 use super::*;
-use crate::ak820_os_indicator::{Mode, Scheduler, REFRESH_MS, SAMPLE_INTERVAL_MS};
+use crate::ak820_os_indicator::{Lease, Mode, Scheduler, REFRESH_MS, SAMPLE_INTERVAL_MS};
 use std::time::{Duration, Instant};
 
 enum Job {
@@ -13,7 +13,7 @@ enum Job {
     Write {
         hid: Box<crate::device_session::DeviceSession>,
         generation: u64,
-        mode: Mode,
+        mode: Lease,
         layout: Option<&'static str>,
         sampled: Instant,
     },
@@ -47,7 +47,7 @@ enum IndicatorStatus {
 struct Finished {
     hid: crate::device_session::DeviceSession,
     generation: u64,
-    mode: Mode,
+    mode: Lease,
     layout: Option<&'static str>,
     result: Result<(), String>,
     sent: bool,
@@ -73,7 +73,7 @@ pub(super) struct Runtime {
     loan_image: Option<crate::ak820::ImageContract>,
     loan_selected: Option<usize>,
     generation: u64,
-    previous: Option<Mode>,
+    previous: Option<Lease>,
     status: IndicatorStatus,
     error_detail: Option<String>,
 }
@@ -268,7 +268,7 @@ impl EntropyApp {
                 .is_some_and(|vial| vial.ak820_os_indicator_available())
         });
         repaint_interval(
-            self.app_settings.ak820_os_indicator.enabled,
+            self.app_settings.ak820_os_indicator.active(),
             verified,
             runtime.in_flight || runtime.sampling,
         )
@@ -347,7 +347,7 @@ impl EntropyApp {
 
     pub(super) fn indicator_needs_attention(&self) -> bool {
         !self.ak820_demo
-            && self.app_settings.ak820_os_indicator.enabled
+            && self.app_settings.ak820_os_indicator.active()
             && (self.indicator_blocked_after_handoff()
                 || matches!(
                     self.ak820_os_indicator_runtime.status,
@@ -520,7 +520,7 @@ impl EntropyApp {
                 runtime.sampling = false;
                 runtime.scheduler.completed(
                     runtime.clock.elapsed().as_millis() as u64,
-                    Mode::Normal,
+                    Lease::CLEAR,
                     false,
                 );
                 runtime.status = IndicatorStatus::WorkerStopped;
@@ -574,7 +574,7 @@ impl EntropyApp {
         runtime.error_detail = result.result.as_ref().err().cloned();
         runtime.status = if result.result.is_err() {
             IndicatorStatus::DeviceError
-        } else if !self.app_settings.ak820_os_indicator.enabled {
+        } else if !self.app_settings.ak820_os_indicator.active() {
             IndicatorStatus::Disabled
         } else {
             layout_status(result.layout)
@@ -655,8 +655,8 @@ impl EntropyApp {
         if busy
             || !verified
             || self.headless
-            || (!self.app_settings.ak820_os_indicator.enabled
-                && runtime.previous.is_none_or(|m| m == Mode::Normal))
+            || (!self.app_settings.ak820_os_indicator.active()
+                && runtime.previous.is_none_or(Lease::is_clear))
         {
             // A sample begun before competing work cannot authorize a later write.
             if busy && runtime.sampling {
@@ -664,7 +664,7 @@ impl EntropyApp {
             }
             // Sample while the settings page is open, or while the enabled helper
             // needs to recover from a temporary pause. Never sample in demo mode.
-            let needs_detection = self.app_settings.ak820_os_indicator.enabled
+            let needs_detection = self.app_settings.ak820_os_indicator.active()
                 || (self.main_menu_tab == MainMenuTab::Settings
                     && self.settings_tab == SettingsTab::OsIndicator);
             if !self.headless
@@ -709,7 +709,7 @@ impl EntropyApp {
                     | IndicatorStatus::ScanError
                     | IndicatorStatus::ConnectError
             ) {
-                runtime.status = if self.app_settings.ak820_os_indicator.enabled {
+                runtime.status = if self.app_settings.ak820_os_indicator.active() {
                     IndicatorStatus::Paused
                 } else {
                     IndicatorStatus::Disabled
@@ -726,8 +726,8 @@ impl EntropyApp {
             runtime.error_detail = None;
         }
         runtime.scheduler.bind(self.connection_generation);
-        if !self.app_settings.ak820_os_indicator.enabled
-            && runtime.previous.is_none_or(|m| m == Mode::Normal)
+        if !self.app_settings.ak820_os_indicator.active()
+            && runtime.previous.is_none_or(Lease::is_clear)
         {
             if !matches!(
                 runtime.status,
@@ -760,7 +760,7 @@ impl EntropyApp {
                 ctx.request_repaint();
                 return;
             }
-            let Some(mode) = self.app_settings.ak820_os_indicator.mode(sample.layout) else {
+            let Some(mode) = self.app_settings.ak820_os_indicator.lease(sample.layout) else {
                 runtime.scheduler.pause();
                 runtime.status = layout_status(sample.layout);
                 return;
@@ -804,7 +804,7 @@ impl EntropyApp {
                 return;
             }
             runtime.previous = Some(mode);
-            runtime.status = if !self.app_settings.ak820_os_indicator.enabled {
+            runtime.status = if !self.app_settings.ak820_os_indicator.active() {
                 IndicatorStatus::Disabled
             } else {
                 layout_status(sample.layout)
@@ -837,7 +837,7 @@ impl EntropyApp {
             runtime.sampling = false;
             runtime.scheduler.completed(
                 runtime.clock.elapsed().as_millis() as u64,
-                Mode::Normal,
+                Lease::CLEAR,
                 false,
             );
             runtime.status = IndicatorStatus::WorkerStopped;
@@ -929,6 +929,41 @@ impl EntropyApp {
                         settings.layouts = crate::ak820_os_indicator::Settings::default().layouts;
                     }
                     settings.enabled = enabled;
+                    save(&self.app_settings);
+                }
+            }
+            17 => {
+                let setting = &mut self.app_settings.ak820_os_indicator.sync_caps_word;
+                let mut sync = *setting;
+                let caption = tr("Язык Caps Word по раскладке", "Match Caps Word to input language");
+                let description = tr(
+                    "Для английской и русской раскладок. Не включает Caps Word. Если язык неизвестен или помощник остановлен, действует выбор на клавиатуре.",
+                    "For English and Russian. Does not turn on Caps Word. With an unknown input language or no helper, the keyboard uses its own setting.",
+                );
+                super::ak820_help_ui::setting_row(
+                    ui,
+                    content_width,
+                    row_height,
+                    caption,
+                    true,
+                    description,
+                    lang,
+                    "os-layout-helper",
+                    switch_size.x,
+                    |ui| {
+                        let response = crate::ui_style::settings_switch_sized_stable(
+                            ui,
+                            "ak820_sync_caps_word",
+                            &mut sync,
+                            switch_size,
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, sync, caption)
+                        });
+                    },
+                );
+                if sync != *setting {
+                    *setting = sync;
                     save(&self.app_settings);
                 }
             }
@@ -1049,15 +1084,15 @@ impl EntropyApp {
         let title = crate::i18n::tr_catalog(lang, "app_sections.input_language");
         let subtitle = if self.ak820_demo {
             tr(
-                "В демо индикатор на клавиатуре не меняется",
-                "The demo does not change the keyboard light",
+                "Демо не меняет язык или индикатор на клавиатуре",
+                "The demo does not change the keyboard language or light",
             )
         } else if self.indicator_needs_attention() && self.selected_device.is_some() {
             tr(
                 "Выберите «Раскладка → Прочитать заново», чтобы возобновить работу",
                 "Choose Layout → Read again to resume the indicator",
             )
-        } else if self.app_settings.ak820_os_indicator.enabled
+        } else if self.app_settings.ak820_os_indicator.active()
             && self.device_manager.devices().len() > 1
         {
             tr(
@@ -1071,6 +1106,11 @@ impl EntropyApp {
                 "Не удалось определить язык. Поддерживаются русский и английский.",
                 "Language unavailable. English and Russian are supported.",
             )
+        } else if crate::ak820_current::CAPS_WORD_SYNC {
+            tr(
+                "Язык ввода в активном окне. Обе настройки хранятся на компьютере",
+                "Input language in the active window. Both preferences are saved on this computer",
+            )
         } else {
             tr(
                 "Индикатор показывает язык ввода в активном окне",
@@ -1078,7 +1118,11 @@ impl EntropyApp {
             )
         };
         settings_page(ui, content_rect, title, subtitle, |ui| {
-            let rows = [16, 13, 14, 15];
+            let rows: &[usize] = if crate::ak820_current::CAPS_WORD_SYNC {
+                &[16, 17, 13, 14, 15]
+            } else {
+                &[16, 13, 14, 15]
+            };
             let list = allocate_adaptive_settings_list_viewport(
                 ui,
                 "ak820_input_language",
@@ -1222,7 +1266,17 @@ fn helper_settings() -> crate::ak820_os_indicator::Settings {
 }
 
 pub(crate) fn background_helper_enabled() -> bool {
-    helper_settings().enabled
+    helper_settings().active()
+}
+
+// Do not renew a lease if the user opted out during a desktop query or a
+// device scan. A change to either option is handled by the next fresh sample.
+fn helper_sample_current(
+    before: &crate::ak820_os_indicator::Settings,
+    read_settings: impl FnOnce() -> crate::ak820_os_indicator::Settings,
+    still_owned: impl FnOnce() -> bool,
+) -> bool {
+    before.active() && *before == read_settings() && still_owned()
 }
 
 fn endpoint_key(device: &crate::device::Device) -> String {
@@ -1275,7 +1329,7 @@ struct HelperSession {
     key: String,
     hid: crate::device_session::DeviceSession,
     indicator: bool,
-    previous: Mode,
+    previous: Lease,
     last_set_at: Option<Instant>,
     updates: Option<HelperUpdates>,
 }
@@ -1299,7 +1353,7 @@ impl HelperSession {
         Some(Self {
             key: endpoint_key(device),
             indicator,
-            previous: Mode::Normal,
+            previous: Lease::CLEAR,
             last_set_at: None,
             updates: HelperUpdates::connect(device, &hid),
             hid,
@@ -1312,11 +1366,11 @@ impl HelperSession {
     }
     fn release(self, status: &mut FaultedEndpoints) {
         if self.indicator
-            && self.previous != Mode::Normal
+            && !self.previous.is_clear()
             && self
                 .hid
                 .require_vial()
-                .and_then(|vial| vial.ak820_os_indicator_set(Mode::Normal))
+                .and_then(|vial| vial.ak820_os_indicator_set(self.previous.release()))
                 .is_err()
         {
             // The one orderly release failed. Lease expiry is the only fallback.
@@ -1343,7 +1397,7 @@ pub(crate) fn run_background_helper() -> HelperExit {
         let cycle_started = Instant::now();
         let settings = helper_settings();
         let open_interface = read_single_instance_signal() != initial_signal;
-        if open_interface || !settings.enabled {
+        if open_interface || !settings.active() {
             if let Some(owner) = active.take() {
                 owner.release(&mut faulted);
             }
@@ -1440,20 +1494,10 @@ pub(crate) fn run_background_helper() -> HelperExit {
             ..
         }) = active.as_mut()
         {
-            // Loading the complete image/settings may take time. Reopen host
-            // preferences before choosing the mode rather than publishing the
-            // pre-connection opt-in/mapping snapshot.
-            let settings = if scan_due {
-                helper_settings()
-            } else {
-                settings
-            };
             let sampled = Instant::now();
-            if let Some(mode) = settings.mode(detector.current()) {
+            if let Some(mode) = settings.lease(detector.current()) {
                 // Slow desktop APIs must not publish a stale active-window state.
                 // Do not make a stale queued report after a system suspension.
-                let fresh = sampled.elapsed() <= Duration::from_secs(2)
-                    && read_single_instance_signal() == initial_signal;
                 let refresh_due = last_set_at.is_some_and(|at| {
                     sampled.saturating_duration_since(at).as_millis() >= u128::from(REFRESH_MS)
                 });
@@ -1461,7 +1505,10 @@ pub(crate) fn run_background_helper() -> HelperExit {
                     crate::ak820_os_indicator::should_send(mode, Some(*previous), refresh_due);
                 // An expired OS sample is not a failed USB exchange. Discard it,
                 // leave the lease to expire, and wait for a fresh observation.
-                if fresh && should_send {
+                if should_send && helper_sample_current(&settings, helper_settings, || {
+                    read_single_instance_signal() == initial_signal
+                        && sampled.elapsed() <= Duration::from_secs(2)
+                }) {
                     match hid
                         .require_vial()
                         .and_then(|vial| vial.ak820_os_indicator_set(mode))
@@ -1589,6 +1636,57 @@ mod background_tests {
     }
 
     #[test]
+    fn helper_rechecks_input_consent_and_handoff_after_sampling() {
+        let start = crate::ak820_os_indicator::Settings {
+            enabled: true, sync_caps_word: true, ..Default::default()
+        };
+        let latest = std::cell::RefCell::new(start.clone());
+        let read = || latest.borrow().clone();
+        assert!(helper_sample_current(&start, read, || true));
+        assert!(!helper_sample_current(&start, read, || false));
+        // Simulate the app revoking only Caps Word while detection was stalled.
+        latest.borrow_mut().sync_caps_word = false;
+        assert!(!helper_sample_current(&start, read, || true));
+        latest.borrow_mut().enabled = false;
+        assert!(!helper_sample_current(&start, read, || true));
+    }
+
+    #[test]
+    fn input_language_loan_updates_without_the_led_and_releases_unknown_layouts() {
+        let (mut app, jobs, finished, requests) = sampled_app();
+        app.app_settings.ak820_os_indicator.enabled = false;
+        app.app_settings.ak820_os_indicator.sync_caps_word = true;
+        let ctx = egui::Context::default();
+        for (layout, value) in [
+            (Some("en"), Some(4)), (Some("ru"), Some(8)), (Some("ru"), None),
+            (None, Some(0)), (Some("fr"), None), (Some("ru"), Some(8)), (None, Some(0)),
+        ] {
+            let generation = app.connection_generation;
+            let runtime = &mut app.ak820_os_indicator_runtime;
+            let sampled = Instant::now();
+            runtime.checked_at = Some(sampled);
+            runtime.sample = Some(Sample { generation, layout, sampled });
+            app.tick_ak820_os_indicator(&ctx);
+            let Some(value) = value.filter(|_| crate::ak820_current::CAPS_WORD_SYNC) else {
+                assert!(jobs.try_recv().is_err());
+                continue;
+            };
+            let Job::Write { hid, mode, .. } = jobs.try_recv().unwrap() else {
+                panic!("expected exactly one transient lease exchange");
+            };
+            assert_eq!(&crate::ak820_os_indicator::request(mode)[..6], &[0xfd, 2, 2, 1, value, 0xa8]);
+            assert!(app.ak820_os_indicator_owns_hid());
+            finished.send(WorkerResult::Write(Box::new(Finished {
+                hid: *hid, generation, mode, layout, result: Ok(()), sent: true,
+            }))).unwrap();
+            app.poll_ak820_os_indicator_task();
+            assert!(app.hid_device.is_some());
+            assert!(!app.ak820_os_indicator_owns_hid());
+        }
+        assert!(requests.requests().is_empty());
+    }
+
+    #[test]
     fn deferred_click_requires_live_unfailed_return_and_expires_on_lease_or_selection_change() {
         let (mut app, _jobs, _finished, _requests) = sampled_app();
         assert!(app.wait_for_indicator().is_none());
@@ -1707,8 +1805,8 @@ mod background_tests {
                 app.ak820_os_indicator_runtime.scheduler.bind(generation);
                 app.ak820_os_indicator_runtime
                     .scheduler
-                    .completed(0, Mode::Normal, true);
-                app.ak820_os_indicator_runtime.previous = Some(Mode::Normal);
+                    .completed(0, Mode::Normal.into(), true);
+                app.ak820_os_indicator_runtime.previous = Some(Mode::Normal.into());
                 if settings {
                     app.main_menu_tab = MainMenuTab::Settings;
                     app.settings_tab = SettingsTab::OsIndicator;
@@ -1880,7 +1978,7 @@ mod background_tests {
                         .send(WorkerResult::Write(Box::new(Finished {
                             hid: loan,
                             generation,
-                            mode: Mode::Normal,
+                            mode: Lease::CLEAR,
                             layout: Some(layout),
                             result: Ok(()),
                             sent: false,
@@ -1912,7 +2010,7 @@ mod background_tests {
                     .send(WorkerResult::Write(Box::new(Finished {
                         hid: loan,
                         generation,
-                        mode: Mode::Normal,
+                        mode: Lease::CLEAR,
                         layout: None,
                         result: Ok(()),
                         sent: false,
@@ -2000,7 +2098,7 @@ mod background_tests {
     fn disabling_with_verified_idle_device_clears_old_layout_status() {
         let (mut app, _jobs, _finished, requests) = sampled_app();
         app.ak820_os_indicator_runtime.status = IndicatorStatus::LayoutDetected(false);
-        app.ak820_os_indicator_runtime.previous = Some(Mode::Normal);
+        app.ak820_os_indicator_runtime.previous = Some(Mode::Normal.into());
         app.app_settings.ak820_os_indicator.enabled = false;
         app.tick_ak820_os_indicator(&egui::Context::default());
         assert!(matches!(
@@ -2023,7 +2121,7 @@ mod background_tests {
                     let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
                     let width = metrics.settings_row_content_width();
                     let height = metrics.settings_row_height();
-                    for row in 13..=16 {
+                    for row in 13..=17 {
                         bounds.push(egui::Rect::from_min_size(
                             ui.cursor().min,
                             egui::vec2(width, height),
@@ -2114,8 +2212,8 @@ mod background_tests {
                 let generation = app.connection_generation;
                 let runtime = &mut app.ak820_os_indicator_runtime;
                 runtime.scheduler.bind(generation);
-                runtime.scheduler.completed(0, previous, true);
-                runtime.previous = Some(previous);
+                runtime.scheduler.completed(0, previous.into(), true);
+                runtime.previous = Some(previous.into());
                 runtime.sample = Some(Sample {
                     generation,
                     layout,
@@ -2123,7 +2221,7 @@ mod background_tests {
                 });
                 runtime.checked_at = Some(Instant::now());
                 app.tick_ak820_os_indicator(&egui::Context::default());
-                assert_eq!(app.ak820_os_indicator_runtime.previous, Some(previous));
+                assert_eq!(app.ak820_os_indicator_runtime.previous, Some(previous.into()));
                 assert!(jobs.try_recv().is_err());
                 assert!(requests.requests().is_empty());
                 assert_eq!(
@@ -2145,7 +2243,7 @@ mod background_tests {
                 assert!(matches!(
                     jobs.try_recv(),
                     Ok(Job::Write {
-                        mode: Mode::Normal,
+                        mode: Lease::CLEAR,
                         ..
                     })
                 ));
@@ -2233,8 +2331,8 @@ mod background_tests {
         ] {
             let runtime = &mut app.ak820_os_indicator_runtime;
             runtime.scheduler.bind(generation);
-            runtime.scheduler.completed(0, mode, true);
-            runtime.previous = Some(mode);
+            runtime.scheduler.completed(runtime.clock.elapsed().as_millis() as u64, mode.into(), true);
+            runtime.previous = Some(mode.into());
             runtime.sample = Some(Sample {
                 generation,
                 layout: Some(layout),
@@ -2275,8 +2373,8 @@ mod background_tests {
         }
         {
             let runtime = &mut app.ak820_os_indicator_runtime;
-            runtime.scheduler.completed(0, Mode::Normal, true);
-            runtime.previous = Some(Mode::Normal);
+            runtime.scheduler.completed(runtime.clock.elapsed().as_millis() as u64, Mode::Normal.into(), true);
+            runtime.previous = Some(Mode::Normal.into());
             runtime.sample = Some(Sample {
                 generation,
                 layout: None,
@@ -2289,6 +2387,9 @@ mod background_tests {
             .iter()
             .any(|value| value == "Unavailable"));
         assert!(jobs.try_recv().is_err());
+        // Layout rendering can outlast the 100 ms sampler interval on a busy CI runner.
+        // Model the immediately following frame to test the pause, not the next sample.
+        app.ak820_os_indicator_runtime.checked_at = Some(Instant::now());
         app.unlock_open = true;
         app.tick_ak820_os_indicator(&ctx);
         assert!(matches!(
@@ -2320,8 +2421,8 @@ mod background_tests {
         {
             let runtime = &mut app.ak820_os_indicator_runtime;
             runtime.scheduler.bind(generation);
-            runtime.scheduler.completed(0, Mode::Off, true);
-            runtime.previous = Some(Mode::Off);
+            runtime.scheduler.completed(runtime.clock.elapsed().as_millis() as u64, Mode::Off.into(), true);
+            runtime.previous = Some(Mode::Off.into());
             runtime.sample = Some(Sample {
                 generation,
                 layout: Some("en"),
@@ -2333,6 +2434,9 @@ mod background_tests {
         assert!(render_indicator_rows(&mut app, egui::vec2(800.0, 500.0))
             .iter()
             .any(|value| value == "English"));
+        // Layout rendering can outlast the 100 ms sampler interval on a busy CI runner.
+        // Model the immediately following frame to test the pause, not the next sample.
+        app.ak820_os_indicator_runtime.checked_at = Some(Instant::now());
         app.unlock_open = true;
         app.connection_generation = generation.wrapping_add(1);
         app.tick_ak820_os_indicator(&ctx);
@@ -2462,8 +2566,8 @@ mod background_tests {
         let (mut app, jobs, finished, requests) = sampled_app();
         let runtime = &mut app.ak820_os_indicator_runtime;
         runtime.scheduler.bind(app.connection_generation);
-        runtime.scheduler.completed(0, Mode::Off, true);
-        runtime.previous = Some(Mode::Off);
+        runtime.scheduler.completed(0, Mode::Off.into(), true);
+        runtime.previous = Some(Mode::Off.into());
         let ctx = egui::Context::default();
         app.tick_ak820_os_indicator(&ctx);
         let Job::Sample {
@@ -2590,7 +2694,7 @@ mod background_tests {
             } else {
                 assert_eq!(operations, ["frame", "language", "frame"]);
                 assert!(app.ak820_rgb_scene_running());
-                assert_eq!(app.ak820_os_indicator_runtime.previous, Some(Mode::Off));
+                assert_eq!(app.ak820_os_indicator_runtime.previous, Some(Mode::Off.into()));
                 inject_english(&mut app);
                 app.tick_ak820_os_indicator(&ctx);
                 assert!(
@@ -2757,7 +2861,7 @@ mod background_tests {
         let Job::Write { mode, hid, .. } = jobs.try_recv().unwrap() else {
             panic!("changed mode requires exclusive write owner");
         };
-        assert_eq!(mode, Mode::Off);
+        assert_eq!(mode, Mode::Off.into());
         assert!(app.hid_device.is_none());
         assert!(app.ak820_os_indicator_owns_hid());
         assert!(requests.requests().is_empty());
@@ -2946,7 +3050,7 @@ mod background_tests {
         assert!(app.ak820_os_indicator_handoff_allowed());
         app.ak820_os_indicator_runtime
             .scheduler
-            .completed(0, Mode::Off, false);
+            .completed(0, Mode::Off.into(), false);
         assert!(!app.ak820_os_indicator_handoff_allowed());
     }
 

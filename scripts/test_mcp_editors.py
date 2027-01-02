@@ -237,7 +237,15 @@ def exercise_editors(client):
 
     change_light("set_preset", preset="aurora")
     aurora = preview()["colors"]
+    layered = lighting("export")["preset"]
+    frame_file = lighting("export_frame", revision=revision, elapsed_ms=730, local_minute=765)
+    assert frame_file["revision"] == revision and frame_file["synthetic_inputs"] is False
+    assert frame_file["preset"] != lighting("export_palette")["preset"]
+    lighting("export_frame", "INVALID_LIGHTING", revision=revision - 1, elapsed_ms=730, local_minute=765)
     change_light("set_colors", indices=[1], color=[255, 0, 0])
+    pinned = lighting("export")["preset"]
+    assert pinned["base"] == layered["base"] and pinned["layers"][:-1] == layered["layers"]
+    assert pinned["layers"][-1]["mask"] == [1]
     painted = preview()["colors"]
     assert painted[1] == [160, 0, 0] and painted[1] != aurora[1]
     assert painted[:1] + painted[2:] == aurora[:1] + aurora[2:]
@@ -305,7 +313,9 @@ def exercise_control_preferences(client):
 
     old = prefs("read")
     assert prefs("input_language") == {"language": "en", "available": True, "enabled": False,
-                                      "mode": "normal", "synthetic": True}
+                                      "mode": "normal", "synthetic": True,
+                                      "sync_caps_word": False, "sync_caps_word_supported": old["sync_caps_word_supported"]}
+    assert old["sync_caps_word"] is False
     prefs("input_language", "INVALID_ARGUMENT", title=True)
     revision = old["revision"]
     focus = prefs("gnome_focus")

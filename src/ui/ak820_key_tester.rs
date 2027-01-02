@@ -389,7 +389,7 @@ pub(crate) fn run_key_tester(lang: Language) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(name.clone())
-            .with_icon(crate::app_icon::egui_icon(64))
+            .with_icon(crate::app_icon::WINDOW.egui())
             .with_inner_size([620.0, 430.0])
             .with_min_inner_size([430.0, 370.0]),
         centered: true,

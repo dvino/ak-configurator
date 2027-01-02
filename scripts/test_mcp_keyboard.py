@@ -225,11 +225,21 @@ def exercise_keyboard(client, control):
     perform("follow_layout", "INVALID_ARGUMENT", duration_ms=0)
     perform("follow_layout", "INDICATOR_DISABLED", duration_ms=200)
     initial = _call(client, "ak820_preferences", {"action": "read"})
+    if initial["sync_caps_word_supported"]:
+        _call(client, "ak820_preferences", {"action": "set", "revision": initial["revision"],
+                                            "sync_caps_word": True})
+        sampled = _call(client, "ak820_preferences", {"action": "input_language"})
+        assert sampled["sync_caps_word"] and not sampled["enabled"] and sampled["mode"] == "normal"
+        sync_only = perform("follow_layout", duration_ms=250)
+        assert sync_only["frames"] == 0 and sync_only["indicator"]["updates"] == 1
+        initial = _call(client, "ak820_preferences", {"action": "read"})
     _call(client, "ak820_preferences", {"action": "set", "revision": initial["revision"],
                                         "indicator_enabled": True, "indicator_english": "breathing"})
     current = _call(client, "ak820_preferences", {"action": "input_language"})
     assert current == {"language": "en", "enabled": True, "available": True,
-                       "mode": "breathing", "synthetic": True}
+                       "mode": "breathing", "synthetic": True,
+                       "sync_caps_word": initial["sync_caps_word_supported"],
+                       "sync_caps_word_supported": initial["sync_caps_word_supported"]}
     tracked = perform("follow_layout", duration_ms=250)
     assert tracked["frames"] == 0 and tracked["indicator"] == {
         "available": True, "updates": 1, "expires_automatically": True}
@@ -378,6 +388,14 @@ def exercise_keyboard(client, control):
         assert perform("play", revision=2, source={"kind": kind}, duration_ms=110)["frames"] >= 1
     for source in [{"kind": "system_audio"}, {"kind": "open_rgb", "port": 6742}]:
         perform("play", "SIMULATION_ONLY", revision=2, source=source, duration_ms=110)
+    for source in [{"kind": "layered"},
+                   {"kind": "layered", "applications": True, "openrgb_port": 6742},
+                   {"kind": "layered", "audio": {}}]:
+        perform("play", "SIMULATION_ONLY", revision=2, source=source, duration_ms=110)
+    for source in [{"kind": "layered", "applications": "true"},
+                   {"kind": "layered", "openrgb_port": 65536},
+                   {"kind": "layered", "extra": True}, {"kind": "open_rgb"}]:
+        submit("play", error="INVALID_ARGUMENT", revision=2, source=source, duration_ms=110)
     def playing_progress(accepted, revision):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -423,6 +441,12 @@ def exercise_keyboard(client, control):
     assert set(perform("read_palette")["preset"]["hsv_hex"]) == {"0"}
     assert perform("restore_effect")["restored"]
     assert lighting("unbind_app", revision=2, index=0)["revision"] == 3
+    assert lighting("set_preset", revision=3, preset="studio")["revision"] == 4
+    for action in ("preview", "preview_app", "export_frame"):
+        result = lighting(action, revision=4, elapsed_ms=730, local_minute=765)
+        assert result["synthetic_inputs"] is True, result
+    perform("show_frame", "INVALID_LIGHTING", revision=4, elapsed_ms=100)
+    assert read("rgb")["effect"] == 2
     close(session)
     session = connect("full")
     assert not perform("unlock_status")["unlocked"]

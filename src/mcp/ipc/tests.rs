@@ -164,6 +164,15 @@ fn isolated_peer() {
         let session = finish!(tool!("ak820_session",json!({"action":"open","load":"full","device_id":device})));
         assert_eq!(session["data"]["shared"],true);
         let sid = &session["device_session_id"];
+        // A non-live preset and no app rules deliberately cannot satisfy
+        // these grants. The desktop loan must reject playback even before
+        // input validation. The same calls must reach validation once idle.
+        let layered = |session: &Value, applications| json!({
+            "device_session_id":session["device_session_id"],
+            "session_generation":session["session_generation"],
+            "command":{"action":"play","revision":1,"duration_ms":100,
+                       "source":{"kind":"layered","applications":applications,"openrgb_port":6742}}
+        });
         if control {
             let scene = tool!("ak820_lighting",json!({"action":"set_preset","revision":0,"preset":"sunset"}));
             assert_eq!(scene["data"]["revision"],1,"{scene}");
@@ -173,6 +182,11 @@ fn isolated_peer() {
             assert_eq!(old["error"]["code"], "INVALID_LIGHTING","{old}");
             let valid = tool!("ak820_keyboard",frame(1));
             assert_eq!(finish!(valid,"failed")["error"]["code"],"DEVICE_BUSY");
+            for apps in [false, true] {
+                let rejected = tool!("ak820_keyboard",layered(&session, apps));
+                let error = finish!(rejected,"failed");
+                assert_eq!(error["error"]["code"],"DEVICE_BUSY","{error}");
+            }
             let stale = tool!("ak820_keyboard",json!({"device_session_id":sid,"session_generation":session["session_generation"],
                 "command":{"action":"apply","edit":{"kind":"key","layer":0,"row":0,"column":0,"binding":9}}}));
             assert_eq!(finish!(stale, "failed")["error"]["code"], "EDIT_CONFLICT");
@@ -205,6 +219,11 @@ fn isolated_peer() {
         let draft = tool!("ak820_project",json!({"action":"status"}));
         assert_eq!(draft["data"]["revision"],1, "{draft}");
         if control {
+            for apps in [false, true] {
+                let rejected = tool!("ak820_keyboard",layered(&reopened, apps));
+                let error = finish!(rejected,"failed");
+                assert_eq!(error["error"]["code"],"INVALID_LIGHTING","{error}");
+            }
             let play = tool!("ak820_keyboard",json!({"device_session_id":new_id,"session_generation":reopened["session_generation"],
                 "command":{"action":"play","revision":1,"duration_ms":350,"source":{"kind":"scene"}}}));
             let played = finish!(play);
@@ -214,6 +233,11 @@ fn isolated_peer() {
             let restore = tool!("ak820_keyboard",json!({"device_session_id":new_id,"session_generation":reopened["session_generation"],
                 "command":{"action":"restore_effect"}}));
             assert_eq!(finish!(restore)["data"]["restored"],true);
+            let mixed = tool!("ak820_lighting",json!({"action":"set_preset","revision":1,"preset":"studio"}));
+            assert_eq!(mixed["data"]["revision"], 2, "{mixed}");
+            let demo = tool!("ak820_keyboard",json!({"device_session_id":new_id,"session_generation":reopened["session_generation"],
+                "command":{"action":"show_frame","revision":2,"elapsed_ms":500}}));
+            assert_eq!(demo["error"]["code"], "INVALID_LIGHTING", "{demo}");
         }
         assert_eq!(tool!("ak820_session",json!({"action":"close","device_session_id":new_id}))["status"],"ok");
         drop(io);

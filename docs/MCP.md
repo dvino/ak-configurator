@@ -2,7 +2,7 @@
 
 # AK Configurator over MCP
 
-This guide describes the 0.2.0-beta.1 MCP contract for wired 0.7.0-beta.1 Main. The image was verified offline. Physical keyboard behavior remains unverified. Firmware 0.6.0 is identical to beta.7 Main; both are update-only. Updating resets settings without transfer. Old projects and backups cannot be opened or migrated.
+This guide covers `desktop-dev`, including changes since 0.2.0-beta.1. See the [published MCP guide](https://github.com/dvino/ak-configurator/blob/v0.2.0-beta.1/docs/MCP.md) for the earlier binary. The firmware contract was verified offline. Physical keyboard behavior remains untested.
 
 The server supports only the exact 0.7.0-beta.1 Main build. The editor checks the full packed CODE hash. A matching layout or settings format alone cannot identify the image. See [compatibility](STATUS.md).
 
@@ -63,7 +63,11 @@ For a large project use `export` with byte `offset` and `length` of up to 16384.
 
 For lighting, start with `read`. Call `bind_app` with the current `revision`, `executable: "example.exe"` and `preset: "game"`. Try `preview_app` with the new revision, `elapsed_ms: 730`, `local_minute: 765` and the same executable. Omit the executable to preview the desktop. `load_desktop` replaces the draft with saved data. `save_desktop` needs control, the draft revision and the current `preferences_revision`. See [lighting](RGB-PLAN.md) for all five modes and the limits on local services.
 
+`export` returns the complete local scene preset; `export_palette` returns only its base palette. `export_frame` returns a flat palette for the requested preview time. If enabled layers use audio or OpenRGB, previews and frame exports use synthetic inputs and return `synthetic_inputs: true`; they do not start a helper, contact OpenRGB or access a keyboard. `import` replaces the scene from a bounded AK820 scene preset. `import_palette` replaces the base palette and removes all layers. These preset operations do not include application rules or shared-scene links.
+
 For saved per-app scenes, use `load_app` with the rule `index`, edit the scene, then call `save_app` with the current lighting and `preferences_revision` values. Saving requires control. `discover_apps` needs control mode and `opt_in: true`. It returns an application name and a temporary selection token valid for 60 seconds. Bind with `bind_discovered_app` before expiry. Paths, window titles, process IDs and application contents are not returned. Discovery does not run until explicitly requested.
+
+`load_app` resolves the selected rule, including a linked shared scene, into the local draft. Saving an edited linked scene through `save_app` is rejected while that application remains linked; detach the shared scene in the desktop app first. Exporting and importing a scene preset copies scene data only and does not recreate or alter shared-scene links.
 
 On Linux the name can include an application ID or window class to distinguish programs that use the same executable. On KDE, discovery pairs each window class with the executable verified locally for its process. Windows with no verifiable executable are skipped. Neither paths nor process IDs are returned to the MCP client. `apps` returns the `index` of each rule and an optional descriptive `name`. To preview that exact scene, pass its `index` to `preview_app` in place of `executable`. Omit both fields to preview the desktop.
 
@@ -83,11 +87,16 @@ For Auto Shift, `qsid` 3 holds the full bit mask. Add the values of the desired 
 | --- | --- |
 | `blend` | `normal`, `additive`, `multiply`, `screen` |
 | `wave_phase`, `wave_reverse` | 0–511 in units of 1/512 of a cycle, and a Boolean |
-| `gradient_colors` | Up to three equally spaced intermediate RGB triples with channels 0–255 |
-| `rain_density`, `rain_trail` | 1–16 lanes and trail length 1–255 in units of 1/256 of the axis |
+| `wave_angle`, `wave_width` | Rotation −180–180 degrees and wavelength 25–400 percent of the original |
+| `gradient_positions`, `gradient_colors` | Up to three intermediate RGB stops (channels 0–255); optional strictly increasing positions 1–254 must match the stop count |
+| `rain_density`, `rain_trail`, `rain_fade` | 1–16 lanes, trail length 1–255 in units of 1/256 of the axis, and fade curvature 1–100 percent |
 | `breathing` | Three integers for attack, hold and release totaling 255. Attack and release must be positive. |
 
-An empty or all-default object is invalid. The scene exporter uses version 3 for advanced layers and version 2 otherwise. The decoder rejects advanced fields in version 2 and files over 64 KiB. Static palettes keep their original format. Local preview time and layer isolation stay out of device streams.
+An empty or all-default object is invalid. The scene exporter uses version 3 when a layer uses version-3 controls and version 2 otherwise. The decoder rejects version-3 controls in version 2 and files over 64 KiB. Static palettes keep their original format. Local preview time and layer isolation stay out of device streams. Rendering applies the final brightness cap of 160 after layer composition and opacity.
+
+`set_colors` edits the base palette when the scene has no layers. With layers present, it adds a removable solid top layer named `Pinned color`; it does not overwrite the base palette or existing effects. The scene supports at most 16 layers, so a color edit that would need a seventeenth layer fails without changing the draft. LED indices are 0–81; the encoder press has no LED.
+
+For example, `{"action":"set_colors","revision":4,"indices":[0,1],"color":[255,0,0]}` edits the base palette in a scene with no layers. In a layered scene, the same request adds a top color layer instead. A version-3 wave can use `layer.advanced` set to `{"wave_phase":128,"wave_reverse":true,"blend":"screen"}`; export then uses scene version 3.
 
 On `desktop-dev`, `ak820_keycodes` uses the AK820 meanings of `KC_CPNL` (0xBF), `KC_ASST` (0xC0), `KC_MCTL` (0xC1) and `KC_LPAD` (0xC2). The names `TL_LOWR` and `TL_UPPR` find the two Tri Layer actions. `KC_MEH` and `KC_HYPR` are modifier combinations without a following key. Set the destination before searching. A result for a key may be unavailable as a trigger.
 
@@ -101,6 +110,8 @@ When opening a local project, the editor compares each macro’s steps with its 
 
 Read `ak820_preferences` before `set`. Include the current `revision` and only the fields to change. For example, `{"action":"set","revision":"…","theme":"system","accent":"teal"}` uses the system theme and a teal accent. Other accents are `rose`, `violet`, `blue`, `amber` and `copper`. For bilingual legends use `"key_legend_layout":{"layout":"ru","order":"english_first"}`. Alternatives are `ru-engineering`, `ru-typewriter` and `secondary_first`. English-only `en` uses `english_first`. The schema also lists switches for shifted number symbols, hover previews, middle click, the footer and guides. `diagnostics_enabled` changes local desktop logging on the next launch. Logs stay on the computer.
 
+The legacy field `show_made_by_signature` round-trips with preferences. The footer ignores its value. About retains the upstream credit.
+
 To transfer [app preferences](DESKTOP.md#transfer-app-settings), quit the desktop editor and use control access. Call `ak820_preferences` with `{"action":"export","revision":"…","confirm_file_dialog":true}`. For import, use `"action":"import"`. The user chooses an `.entsettings` file in the system dialog. Export requires a new file name. Local files may contain program names and paths. The MCP client cannot supply a path or read the file contents.
 
 Check the result with `ak820_operation`. Dismissing the dialog returns `cancelled: true`. If preferences changed while the dialog was open, call `read` again. Import saves a separate copy first. A successful import returns `backup_created: true` and the new `revision`. Cancelling before the write or closing the client discards any later file selection. Close the system dialog if it remains visible. Once the write begins, `cancellable_now` is `false`.
@@ -109,7 +120,7 @@ Check the result with `ak820_operation`. Dismissing the dialog returns `cancelle
 
 On Sway and Hyprland, `input_language` reads the layout through the compositor’s local socket. Sway keyboards must agree on one language. Hyprland must identify a single primary keyboard. An unavailable compositor, ambiguous result or unsupported language returns `available: false`. No keystrokes are read.
 
-On GNOME Wayland, call `ak820_preferences` with `{"action":"gnome_focus"}` to check window detection. The `shares_on_session_bus` field lists what the enabled extension shares with other apps in the session. These are window titles, application IDs and process IDs. The field `includes_background_windows: true` means other apps can request details of background windows too. The response itself contains no window details. Get explicit user consent before installation. In control mode call `{"action":"install_gnome_focus","revision":"…","confirm_session_window_details":true}` with the current preferences revision. Only the bundled extension can be installed. After upgrading GNOME, repeat setup to [refresh the extension metadata](RGB-PLAN.md#apps-and-games). If GNOME disallows user extensions, installation fails without changing GNOME files or settings. If `restart_required: true`, sign out and back in. Check `active` with `gnome_focus` again. IBus language detection works without the extension.
+On GNOME Wayland, call `ak820_preferences` with `{"action":"gnome_focus"}` to check window detection. The `shares_on_session_bus` field lists what the enabled extension shares with other apps in the session. These are window titles, application IDs and process IDs. The field `includes_background_windows: true` means other apps can request details of background windows too. The response itself contains no window details. Get explicit user consent before installation. In control mode call `{"action":"install_gnome_focus","revision":"…","confirm_session_window_details":true}` with the current preferences revision. Only the bundled extension can be installed. After upgrading GNOME, repeat setup to [refresh the extension metadata](RGB-PLAN.md#apps). If GNOME disallows user extensions, installation fails without changing GNOME files or settings. If `restart_required: true`, sign out and back in. Check `active` with `gnome_focus` again. IBus language detection works without the extension.
 
 `ak820_startup` uses the same revision. `read` returns the saved options. `set_device` requires the `device_id` of a unique candidate from `ak820_devices`. `clear_device` returns to manual selection when multiple boards are present. `set_launch` requires both `launch_at_startup` and `launch_minimized`. It changes the current user's sign-in registration for the desktop app. These operations never open a keyboard.
 
@@ -143,7 +154,7 @@ On Windows, 0.2.0-beta.1 verifies the signed build report and saves the `-setup.
 
 A full read checks the image and storage. Private sections return counts or lengths by default. To read values, start with `--mcp-expose-bindings` and add `include_values: true` to the individual `ak820_read` call. For `layout` select one `layer` from 0 to 5. For `macros` select one `slot` from 0 to 15 and follow the action offset, up to 64 actions per page. For `combos`, `tap_dance`, `key_overrides` and `alt_repeat` omit the selectors.
 
-Pass both session fields to each keyboard operation. For example, a `command` of `{"action":"unlock_status"}` reads the lock. `play` takes a lighting revision, a `source` with `kind` set to `scene`, `applications`, `spectrum_test`, `system_audio` or `open_rgb`, and a `duration_ms` of 100–3600000. Set `follow_layout` to `true` for the configured OS indicator during playback. The separate `follow_layout` action runs it alone. Stopping can leave a frame visible. Use `restore_effect` for an explicit verified return.
+Pass both session fields to each keyboard operation. For example, a `command` of `{"action":"unlock_status"}` reads the lock. `play` takes a lighting revision, a `source` with `kind` set to `scene`, `applications`, `layered`, `spectrum_test`, `system_audio` or `open_rgb`, and a `duration_ms` of 100–3600000. For a mixed scene with explicitly granted audio capture, use `{"kind":"layered","audio":{}}`; add `"applications":true` and/or `"openrgb_port":6742` only when those inputs are used. Set `follow_layout` to `true` for the configured OS indicator during playback. The separate `follow_layout` action runs it alone. Stopping can leave a frame visible. Use `restore_effect` for an explicit verified return.
 
 For live audio playback, `update_music` takes the active playback `operation_id` and `playback_revision` from operation progress, plus updated display and color values. `renew_playback` uses the same identifiers and a new duration of 100–3600000 ms. Both return whether the change was queued; poll `ak820_operation` to confirm it was applied. A stale revision or inactive operation fails. These actions update the running playback and do not start a second capture.
 
@@ -153,9 +164,11 @@ On `desktop-dev`, a saved `apply` checks the target against the session snapshot
 
 The `unlock` prompt lasts up to 60 seconds. Hold Esc and left Ctrl together for three seconds when prompted. On cancellation, EOF or expiry the server ends its own pending hold on the same connection. It allows up to five extra seconds for one lock command and one status read. A USB timeout or invalid reply stops the session without a retry.
 
-The `applications` source uses the desktop scene when the active window is unavailable. On GNOME Wayland, automatic switching needs the [Entropy extension](RGB-PLAN.md#apps-and-games).
+The `applications` source uses the desktop scene when the active window is unavailable. On GNOME Wayland, automatic switching needs the [Entropy extension](RGB-PLAN.md#apps). App discovery still requires control access and `opt_in: true` on each `discover_apps` request; loading or previewing a scene does not run discovery.
 
-The application audio helper is started only for a requested `system_audio` playback and is stopped when that operation ends. Keep the packaged helper in the executable's `audio` directory. Missing or failed helper startup fails that playback; it does not switch to a different source. OpenRGB is likewise a local, explicit playback source.
+The packaged audio helper starts only when a playback request explicitly supplies `system_audio` or an `audio` grant in a `layered` source. The helper is stopped when the playback ends. Keep it in the executable's `audio` directory. Missing or failed helper startup fails that playback; it does not switch to another source. OpenRGB starts only for an explicitly selected `open_rgb` source or a `layered` request with `openrgb_port`.
+
+`layered` playback can combine the desktop scene, application rules, audio and OpenRGB. Pass `applications: true` to include application rules, `audio` with its complete options object to grant audio capture, and `openrgb_port` to grant the local listener. The request must grant exactly the external inputs used by enabled scene layers; an omitted, extra or invalid grant fails. A scene or saved application rule cannot start a helper or listener by itself. The permissions apply to this playback only. Legacy `system_audio` and `open_rgb` source kinds remain available as explicit single-source requests. Future source types remain unavailable until added to the closed MCP schema.
 
 ### Saving settings
 
@@ -165,6 +178,8 @@ Use a `full` session with control access and inspect the live image and capabili
 2. Send `command` with `action: "apply"` and an `edit` of kind `key`, `encoder`, `macros`, `combo`, `tap_dance`, `key_override`, `alt_repeat`, `qsid` or `rgb`. For example, `{"action":"apply","edit":{"kind":"qsid","id":2,"value":65}}` sets the Combo interval to 65 ms. A macro edit supplies all 16 slots. Their encoded data shares a 4096-byte area; reject an edit that exceeds it.
 3. For RGB, omitting `save` or setting it to false previews the effect and needs no unlock. Set `save: true` to store the built-in mode and parameters. Direct colors and streamed frames remain temporary.
 4. Check the operation result and readback. Use `{"action":"lock"}` when done.
+
+`direct_v1` in session capabilities refers to the stable Direct palette format used by `read_palette` and `load_palette`. It is separate from local scene presets and does not authorize saved setting writes. In the mock backend, volatile keyboard lighting results report `scope: "simulation"`, `readback: "model_only"` and `synthetic: true`; they do not establish device behavior. Scene previews and exports use `synthetic_inputs` to identify substituted external inputs.
 
 ### Dynamic records
 

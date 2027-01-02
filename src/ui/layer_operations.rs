@@ -1223,6 +1223,9 @@ impl EntropyApp {
             return;
         }
 
+        // Bulk operations bypass individual assignment recording. Discard the
+        // baselines before any local or device mutation, including partial writes.
+        self.clear_assignment_history();
         let Some(hid_device) = self.hid_device.take() else {
             let key_updates = key_changes
                 .iter()
@@ -1616,6 +1619,22 @@ impl EntropyApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn whole_layer_change_invalidates_assignment_history() {
+        use super::*;
+        let ctx = egui::Context::default();
+        let mut app = EntropyApp::new_ak820_demo_for_context(&ctx);
+        let original = app.layout.as_ref().unwrap().get_keycode(0, 0);
+        let changed = if original == 4 { 5 } else { 4 };
+        app.assign_key_binding(&ctx, 0, 0, changed.into());
+        assert!(app.assignment_changed_in_history(0, 0, false));
+        let mut desired = capture_layer(app.layout.as_ref().unwrap(), 0).unwrap();
+        desired.keycodes[0] = original.into();
+        app.apply_layer_snapshot_with_behavior(0, desired, "layer_actions.paste", LayerUndoBehavior::RecordOld);
+        assert_eq!(app.assignment_change_count(0), 0);
+        assert!(!app.undo_stack.iter().any(|a| matches!(a, UndoAction::Assignment(_))));
+        assert!(matches!(app.undo_stack.last(), Some(UndoAction::Layer { .. })));
+    }
     use super::*;
     use crate::keyboard::KeyBinding;
 

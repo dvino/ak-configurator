@@ -53,8 +53,8 @@ impl EntropyApp {
         };
         if self.tour_state.active
             || self.feature_editor_navigation_blocked(ui.ctx())
-            || content.width() < 260.0
-            || content.height() < 226.0
+            || content.width() < 200.0
+            || content.height() < 75.0
         {
             return false;
         }
@@ -150,7 +150,7 @@ fn feature_tutorial_page(
     let program = tutorial.program();
     let (body_bounds, footer) = step_page_rects(content, m, program.is_some());
     let mut stage = step_page_stage(body_bounds, m);
-    if program.is_some() {
+    if program.is_some() && body_bounds.height() >= m.value(180.0) {
         // Give the fixed assignment and result room without shrinking the keycaps.
         let minimum_example =
             2.0 * m.settings_keycap_row_height() + m.value(MACRO_RESULT_HEIGHT + MACRO_INTRO_GAP);
@@ -173,6 +173,12 @@ fn feature_tutorial_page(
         &[("step", &number), ("total", &total_caption)],
     );
     let context = format!("{progress} · {}", tr(lang, "feature_tutorial.demo_only"));
+    let compact = body_bounds.width() < m.value(480.0) || body_bounds.height() < m.value(230.0);
+    let is_macro = program.is_some();
+    let mut replay = false;
+    if compact {
+        replay = draw_compact_tutorial(ui, body_bounds, tutorial, lang, &scene, &context, elapsed, reduced_motion);
+    } else {
     draw_step_header(
         ui,
         stage.intro,
@@ -189,8 +195,6 @@ fn feature_tutorial_page(
         },
         None,
     );
-    let is_macro = program.is_some();
-    let mut replay = false;
     if let Some(flow) = tutorial.autolayer_flow() {
         draw_tutorial_flow(ui, stage.example, lang, flow, elapsed);
     } else if let Some(program) = program {
@@ -205,6 +209,7 @@ fn feature_tutorial_page(
         );
     } else {
         draw_tutorial_key_row(ui, stage, lang, &scene, elapsed, reduced_motion);
+    }
     }
     let finished = tutorial.step + 1 == total;
     let forward = tr(
@@ -236,6 +241,121 @@ fn feature_tutorial_page(
         Some(StepFooterAction::Link(1)) => TutorialAction::Close,
         _ if replay => TutorialAction::Replay,
         _ => TutorialAction::Stay,
+    }
+}
+
+/// A natural-height composition lets small viewports scroll through the same
+/// demonstration without squeezing the header or hiding the macro recipe.
+fn draw_compact_tutorial(
+    ui: &mut egui::Ui,
+    bounds: egui::Rect,
+    tutorial: FeatureTutorial,
+    lang: crate::i18n::Language,
+    scene: &TutorialScene,
+    context: &str,
+    elapsed: f32,
+    reduced_motion: bool,
+) -> bool {
+    use crate::i18n::tr_catalog;
+    use crate::ui_style::{modal_scroll_content, ResponsiveMetrics};
+    let m = ResponsiveMetrics::from_ctx(ui.ctx());
+    ui.push_id(("compact_tutorial", tutorial.feature as u8, tutorial.step), |ui| {
+        modal_scroll_content(ui, bounds, "body", |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(egui::RichText::new(context).size(m.value(13.0)));
+                ui.add(egui::Label::new(egui::RichText::new(tr_catalog(lang, scene.title)).size(m.value(22.0)).strong()).wrap());
+                ui.add(egui::Label::new(tr_catalog(lang, scene.body)).wrap());
+            });
+            ui.add_space(m.value(8.0));
+            if let Some(flow) = tutorial.autolayer_flow() {
+                for cell in flow {
+                    if let Some(&(_, text)) = cell.states.iter().rev().find(|&&(at, _)| elapsed >= at) {
+                        ui.group(|ui| {
+                            ui.label(egui::RichText::new(tr_catalog(lang, cell.label)).strong());
+                            ui.add(egui::Label::new(tr_catalog(lang, text)).wrap());
+                        });
+                    }
+                }
+                return false;
+            }
+            let program = tutorial.program();
+            let height = compact_example_height(m, program.as_ref());
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+            if let Some(program) = program {
+                draw_tutorial_program(ui, rect, lang, scene, &program, elapsed, reduced_motion)
+            } else {
+                let stage = super::settings_viewport::StepStage {
+                    intro: egui::Rect::NOTHING,
+                    example: rect,
+                    control_center_y: rect.top() + m.settings_keycap_size().y * 0.5 + m.value(8.0),
+                };
+                draw_tutorial_key_row(ui, stage, lang, scene, elapsed, reduced_motion);
+                false
+            }
+        })
+    }).inner
+}
+
+fn compact_example_height(
+    m: crate::ui_style::ResponsiveMetrics,
+    program: Option<&super::onboarding_tour_state::TutorialProgram>,
+) -> f32 {
+    use super::onboarding_tour_state::TutorialMacroAction::Text;
+    match program {
+        Some(program) => m.settings_keycap_row_height() + m.value(22.0 + MACRO_RESULT_HEIGHT)
+            + program.steps.iter().map(|step| match step.action {
+                Text(_) => m.settings_row_height(),
+                _ => m.settings_keycap_row_height(),
+            }).sum::<f32>(),
+        None => m.value(160.0),
+    }
+}
+
+#[cfg(test)]
+mod compact_geometry_tests {
+    use super::*;
+
+    #[test]
+    fn compact_macro_reserves_every_recipe_row_and_result() {
+        use super::super::onboarding_tour_state::TutorialMacroAction::Text;
+        let m = crate::ui_style::ResponsiveMetrics { scale: 1.0 };
+        for step in 0..TutorialFeature::Macro.scene_count() {
+            let mut tutorial = FeatureTutorial::new(TutorialFeature::Macro, 0.0);
+            tutorial.step = step;
+            let program = tutorial.program().expect("macro scene has a recipe");
+            let height = compact_example_height(m, Some(&program));
+            let rows = program.steps.iter().map(|step| match step.action {
+                Text(_) => m.settings_row_height(),
+                _ => m.settings_keycap_row_height(),
+            }).sum::<f32>();
+            assert!(height >= m.settings_keycap_row_height() + m.value(22.0) + rows + m.value(MACRO_RESULT_HEIGHT));
+        }
+    }
+
+    #[test]
+    fn compact_pages_render_at_reported_viewport_sizes() {
+        use crate::i18n::Language;
+        let features = [TutorialFeature::Macro, TutorialFeature::Combo,
+            TutorialFeature::TapDance, TutorialFeature::KeyOverride,
+            TutorialFeature::AltRepeat, TutorialFeature::Autolayer,
+            TutorialFeature::TextExpander];
+        for size in [egui::vec2(400.0, 250.0), egui::vec2(533.0, 333.0)] {
+            for feature in features {
+                for step in 0..feature.scene_count() {
+                    for lang in [Language::English, Language::Russian] {
+                        let ctx = egui::Context::default();
+                        let mut tutorial = FeatureTutorial::new(feature, 0.0);
+                        tutorial.step = step;
+                        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                            feature_tutorial_page(ui, screen, tutorial, lang, true);
+                        });
+                        assert!(!output.shapes.is_empty());
+                        output.textures_delta.clear();
+                    }
+                }
+            }
+        }
     }
 }
 

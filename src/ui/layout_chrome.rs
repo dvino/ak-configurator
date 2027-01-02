@@ -71,20 +71,177 @@ impl EntropyApp {
             }
             self.dismiss_application_layouts_dialogs_if_page_inactive();
             self.dismiss_text_expander_rule_editor_if_page_inactive();
-            if self.main_menu_tab != MainMenuTab::Advanced || self.settings_tab != SettingsTab::Macros {
+            if self.main_menu_tab != MainMenuTab::Advanced
+                || self.settings_tab != SettingsTab::Macros
+            {
                 self.keycode_picker.dismiss_macro_text_editor(ctx);
             }
             if matches!(
                 self.main_menu_tab,
                 MainMenuTab::Settings | MainMenuTab::Advanced
             ) {
-                self.draw_settings_screen(
-                    ui,
-                    layout,
-                    ctx,
-                    crate::ui_style::settings_page_content_top(top_base_y, main_tabs_h),
-                    chrome_rect,
-                );
+                let mut content_top =
+                    crate::ui_style::settings_page_content_top(top_base_y, main_tabs_h);
+                if self.uses_ak820_interface() {
+                    let lang = top_tabs.lang;
+                    let ru = lang == crate::i18n::Language::Russian;
+                    let text = |ru_text, en_text| if ru { ru_text } else { en_text };
+                    use crate::i18n::Key as TrKey;
+                    let label = match (self.main_menu_tab, self.settings_tab) {
+                        (MainMenuTab::Advanced, SettingsTab::Macros) => {
+                            Some(crate::i18n::tr_catalog(lang, "macro_editor.title"))
+                        }
+                        (MainMenuTab::Advanced, SettingsTab::TapDance) => {
+                            Some(crate::i18n::tr_catalog(lang, "tap_dance_editor.title"))
+                        }
+                        (MainMenuTab::Advanced, SettingsTab::Combo) => {
+                            Some(crate::i18n::tr(lang, TrKey::ComboTitle))
+                        }
+                        (MainMenuTab::Advanced, SettingsTab::KeyOverrides) => {
+                            Some(crate::i18n::tr(lang, TrKey::KeyOverridesTitle))
+                        }
+                        (MainMenuTab::Advanced, SettingsTab::AltRepeat) => {
+                            Some(text("Альтернативный повтор", "Alternate Repeat"))
+                        }
+                        (MainMenuTab::Advanced, SettingsTab::ApplicationLayouts) => {
+                            Some(text("Автослой", "Autolayer"))
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        (MainMenuTab::Advanced, SettingsTab::KeyBehavior) => {
+                            Some(text("Поведение клавиш", "Key behavior"))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::AppSettings) => {
+                            Some(crate::i18n::tr(lang, TrKey::AppSettingsTitle))
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        (MainMenuTab::Settings, SettingsTab::OsIndicator) => {
+                            Some(crate::i18n::tr_catalog(lang, "app_sections.input_language"))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::LayerLeds) => {
+                            Some(crate::i18n::tr(lang, TrKey::LayerLedsTitle))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::Display) => {
+                            Some(crate::i18n::tr_catalog(lang, "display_settings.title"))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::Encoders) => {
+                            Some(crate::i18n::tr(lang, TrKey::EncodersTitle))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::LayoutOptions) => {
+                            Some(crate::i18n::tr(lang, TrKey::DisplayPresetsTitle))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::Modules) => Some(
+                            crate::i18n::tr_catalog(lang, self.module_settings_title_key()),
+                        ),
+                        (MainMenuTab::Settings, SettingsTab::Touchpad) => {
+                            Some(crate::i18n::tr(lang, TrKey::TouchpadTitle))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::Bluetooth) => {
+                            Some(crate::i18n::tr_catalog(lang, "bluetooth_settings.title"))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::LiveFeatures) => {
+                            Some(crate::i18n::tr(lang, TrKey::LiveFeaturesTitle))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::MouseKeys) => {
+                            Some(text("Клавиши мыши", "Mouse keys"))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::Magic) => {
+                            Some(text("Замены клавиш и NKRO", "Key swaps and NKRO"))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::MatrixTester) => {
+                            Some(crate::i18n::tr(lang, TrKey::MatrixTesterTitle))
+                        }
+                        (MainMenuTab::Settings, SettingsTab::AboutEntropy) => {
+                            Some(text("О приложении", "About the app"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(label) = label {
+                        let (root, menu) = if self.main_menu_tab == MainMenuTab::Advanced {
+                            (
+                                crate::i18n::tr(lang, TrKey::MainTabAdvanced),
+                                BreadcrumbMenu::Advanced,
+                            )
+                        } else {
+                            (
+                                crate::i18n::tr(lang, TrKey::MainTabConfig),
+                                BreadcrumbMenu::Settings,
+                            )
+                        };
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(chrome_rect.left() + 20.0, content_top),
+                            egui::vec2((chrome_rect.width() - 40.0).max(0.0), 26.0),
+                        );
+                        let selected = crate::ui_style::allocate_ui_at_rect(ui, rect, |ui| {
+                            if self.unlock_open
+                                || self.vial_unlock_polling
+                                || chrome_opacity <= 0.96
+                            {
+                                ui.disable();
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if self.service_navigation_busy(ctx) {
+                                ui.disable();
+                            }
+                            super::ak820_breadcrumbs::path(
+                                ui,
+                                egui::Id::unique("settings_breadcrumb_path"),
+                                &[root, label],
+                                ru,
+                            )
+                        })
+                        .inner;
+                        if selected == Some(0) {
+                            self.close_hover_top_dropdowns(ctx);
+                            open_breadcrumb_menu(
+                                ctx,
+                                menu,
+                                (self.main_menu_tab, self.settings_tab),
+                            );
+                            ctx.request_repaint();
+                        }
+                        content_top += 26.0;
+                    }
+                }
+                #[cfg(any(
+                    all(test, target_os = "linux"),
+                    not(any(target_os = "linux", target_os = "windows"))
+                ))]
+                if self.uses_ak820_interface()
+                    && self.main_menu_tab == MainMenuTab::Advanced
+                    && self.settings_tab == SettingsTab::TextExpanderSetup
+                {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(chrome_rect.left() + 20.0, content_top),
+                        egui::vec2((chrome_rect.width() - 40.0).max(0.0), 26.0),
+                    );
+                    let ru = top_tabs.lang == crate::i18n::Language::Russian;
+                    let labels = if ru {
+                        ["Замена текста", "Настройка"]
+                    } else {
+                        ["Text expander", "Setup"]
+                    };
+                    let selected = crate::ui_style::allocate_ui_at_rect(ui, rect, |ui| {
+                        if self.unlock_open || self.vial_unlock_polling || chrome_opacity <= 0.96 {
+                            ui.disable();
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if self.service_navigation_busy(ctx) {
+                            ui.disable();
+                        }
+                        super::ak820_breadcrumbs::path(
+                            ui,
+                            egui::Id::unique("text_expander_setup_path"),
+                            &labels,
+                            ru,
+                        )
+                    })
+                    .inner;
+                    if selected == Some(0) {
+                        self.open_text_expander_settings_page();
+                    }
+                    content_top += 26.0;
+                }
+                self.draw_settings_screen(ui, layout, ctx, content_top, chrome_rect);
                 return true;
             }
 

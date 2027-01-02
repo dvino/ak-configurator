@@ -40,6 +40,7 @@ impl Shelf {
 enum Removal {
     Group(Group),
     Scene(SavedScene),
+    Update(SavedScene, Scene),
 }
 
 #[derive(Clone, Default)]
@@ -49,6 +50,7 @@ struct State {
     scene_name: String,
     selected: Option<SavedScene>,
     removal: Option<Removal>,
+    expected_rules: Option<Option<crate::ak820_rgb_apps::Rules>>,
     error: Option<String>,
     only_favorites: bool,
     counts: Option<Arc<Matches>>,
@@ -58,6 +60,7 @@ struct Matches {
     item: SavedScene,
     rules: Option<crate::ak820_rgb_apps::Rules>,
     desktop: bool,
+    linked: Vec<String>,
     apps: Vec<String>,
 }
 
@@ -65,11 +68,14 @@ impl Matches {
     fn new(item: &SavedScene, app: &EntropyApp) -> Self {
         let rules = app.app_settings.ak820_lighting.clone();
         let mut desktop = false;
+        let mut linked = Vec::new();
         let mut apps = Vec::new();
         if let (Ok(scene), Some(rules)) = (item.scene(), &rules) {
             desktop = rules.desktop_scene().as_ref() == Some(&scene);
             for binding in &rules.entries {
-                if binding.scene().as_ref() == Ok(&scene) {
+                if binding.shared_scene.as_deref() == Some(item.name()) {
+                    linked.push(binding.target.choice_name());
+                } else if binding.shared_scene.is_none() && binding.scene().as_ref() == Ok(&scene) {
                     apps.push(binding.target.choice_name());
                 }
             }
@@ -78,12 +84,18 @@ impl Matches {
             item: item.clone(),
             rules,
             desktop,
+            linked,
             apps,
         }
     }
 }
 
-fn save(app: &mut EntropyApp, next: Library, ru: bool) -> Result<(), String> {
+fn save(
+    app: &mut EntropyApp,
+    next: Library,
+    rules: Option<crate::ak820_rgb_apps::Rules>,
+    ru: bool,
+) -> Result<(), String> {
     next.validate().map_err(|_| {
         if ru {
             "Проверьте библиотеку."
@@ -92,7 +104,11 @@ fn save(app: &mut EntropyApp, next: Library, ru: bool) -> Result<(), String> {
         }
     })?;
     let mut settings = app.app_settings.clone();
+    if let Some(rules) = &rules {
+        rules.validate_shared(Some(&next)).map_err(str::to_owned)?;
+    }
     settings.ak820_library = Some(Arc::new(next));
+    settings.ak820_lighting = rules;
     super::save_lighting_settings(app, settings, ru)
 }
 
@@ -166,6 +182,7 @@ fn compare(ui: &mut egui::Ui, current: &Scene, other: &Scene, ru: bool) -> bool 
 
 fn confirm(ui: &mut egui::Ui, app: &EntropyApp, state: &mut State, ru: bool) -> Option<Removal> {
     let item = state.removal.as_ref()?;
+    let updating = matches!(item, Removal::Update(_, _));
     ui.separator();
     match item {
         Removal::Group(g) => {
@@ -175,7 +192,7 @@ fn confirm(ui: &mut egui::Ui, app: &EntropyApp, state: &mut State, ru: bool) -> 
                 format!("Delete group “{}”?", g.name())
             });
         }
-        Removal::Scene(s) => {
+        Removal::Scene(s) | Removal::Update(s, _) => {
             if state
                 .counts
                 .as_ref()
@@ -184,11 +201,22 @@ fn confirm(ui: &mut egui::Ui, app: &EntropyApp, state: &mut State, ru: bool) -> 
                 state.counts = Some(Arc::new(Matches::new(s, app)));
             }
             let matches = state.counts.as_ref().unwrap();
-            ui.label(if ru {
-                format!("Удалить сцену «{}»?", s.name())
-            } else {
-                format!("Delete scene “{}”?", s.name())
-            });
+            let count = matches.linked.len();
+            match item {
+                Removal::Update(_, _) => {
+                    ui.label(if ru {
+                        format!("Обновить сцену «{}»? Связанных правил: {count}.", s.name())
+                    } else {
+                        format!("Update scene “{}”? Linked rules: {count}.", s.name())
+                    });
+                }
+                _ => {
+                    ui.label(if ru { format!("Удалить сцену «{}»? Связанных правил: {count}. Они станут независимыми копиями.", s.name()) } else { format!("Delete scene “{}”? Linked rules: {count}. They will become independent copies.", s.name()) });
+                }
+            }
+            for name in &matches.linked {
+                ui.label(name);
+            }
             if matches.desktop || !matches.apps.is_empty() {
                 ui.label(if ru {
                     "Эти копии сохранятся"
@@ -229,8 +257,18 @@ fn confirm(ui: &mut egui::Ui, app: &EntropyApp, state: &mut State, ru: bool) -> 
         }
         remove = icon_button(
             ui,
-            Icon::Trash2,
-            if ru { "Удалить" } else { "Delete" },
+            if updating { Icon::Save } else { Icon::Trash2 },
+            if updating {
+                if ru {
+                    "Обновить"
+                } else {
+                    "Update"
+                }
+            } else if ru {
+                "Удалить"
+            } else {
+                "Delete"
+            },
             egui::vec2(104., 32.),
             true,
         )
@@ -262,12 +300,37 @@ impl State {
         app: &mut EntropyApp,
         ru: bool,
     ) -> Result<(), String> {
+        if matches!(edit, Edit::Delete(_))
+            && self.expected_rules.as_ref() != Some(&app.app_settings.ak820_lighting)
+        {
+            return Err(if ru {
+                "Правила изменились. Подтвердите действие снова."
+            } else {
+                "Rules changed. Confirm the action again."
+            }
+            .into());
+        }
         let mut next = self.shelf.copy_for_edit();
+        let mut rules = app.app_settings.ak820_lighting.clone();
+        if let Some(r) = &rules {
+            r.validate_shared(Some(&next)).map_err(str::to_owned)?;
+        }
         let result = match &edit {
             Edit::NewGroup => next.add_group(&self.group_name, &normalized_mask(&e.selected)),
             Edit::NewScene => next.add_scene(&self.scene_name, &e.scene),
             Edit::Star(s) => next.toggle_favorite(s),
-            Edit::Delete(Removal::Scene(s)) => next.remove_scene(s),
+            Edit::Delete(Removal::Scene(s)) => {
+                if let Some(r) = &mut rules {
+                    r.detach_shared(s.name());
+                }
+                next.remove_scene(s)
+            }
+            Edit::Delete(Removal::Update(s, scene)) => next.update_scene(s, scene).and_then(|()| {
+                if let Some(r) = &mut rules {
+                    r.update_shared(s.name(), scene)?;
+                }
+                Ok(())
+            }),
             Edit::Delete(Removal::Group(g)) => next.remove_group(g),
         };
         result.map_err(|_| match edit {
@@ -286,8 +349,9 @@ impl State {
                 }
             }
         })?;
-        save(app, next, ru)?;
+        save(app, next, rules, ru)?;
         self.removal = None;
+        self.expected_rules = None;
         self.counts = None;
         match edit {
             Edit::NewGroup => self.group_name.clear(),
@@ -420,6 +484,7 @@ pub(super) fn show(
                         .clicked()
                     {
                         state.removal = Some(Removal::Group(g.clone()));
+                        state.expected_rules = Some(app.app_settings.ak820_lighting.clone());
                     }
                 })
             });
@@ -512,6 +577,7 @@ pub(super) fn show(
                         .clicked()
                     {
                         state.removal = Some(Removal::Scene(item.clone()));
+                        state.expected_rules = Some(app.app_settings.ak820_lighting.clone());
                     }
                 });
                 if active {
@@ -520,6 +586,22 @@ pub(super) fn show(
                         // Only on explicit selection. Do not steal the scroll
                         // position again during playback or after a resize.
                         panel.response.scroll_to_me(None);
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::Save,
+                        if ru {
+                            "Обновить из редактора"
+                        } else {
+                            "Update from editor"
+                        },
+                        egui::vec2(180., 32.),
+                        e.scene != *scene,
+                    )
+                    .clicked()
+                    {
+                        state.removal = Some(Removal::Update(item.clone(), e.scene.clone()));
+                        state.expected_rules = Some(app.app_settings.ak820_lighting.clone());
                     }
                     if panel.inner {
                         // The surrounding editor records one undo entry and saves the desktop scene.
@@ -570,19 +652,30 @@ mod tests {
         let scene = Look::Game.scene();
         let mut lib = Library::default();
         lib.add_scene("Test", &scene).unwrap();
-        save(&mut app, lib.clone(), false).unwrap();
+        save(&mut app, lib.clone(), None, false).unwrap();
         let mut rules = Rules::default();
         rules.desktop = Some(scene.encode_preset().unwrap());
         rules
             .bind(Target::named("game").unwrap(), None, &scene)
             .unwrap();
-        app.app_settings.ak820_lighting = Some(rules.clone());
         let item = lib.contents().unwrap().scenes[0].0.clone();
+        rules
+            .bind_shared(Target::named("player").unwrap(), &item)
+            .unwrap();
+        lib.add_scene("Other", &scene).unwrap();
+        let other = lib.find_scene("Other").unwrap();
+        rules
+            .bind_shared(Target::named("mail").unwrap(), other)
+            .unwrap();
+        app.app_settings.ak820_lighting = Some(rules.clone());
         let matches = Matches::new(&item, &app);
         assert!(matches.desktop);
         assert_eq!(matches.apps, ["game"]);
+        assert_eq!(matches.linked, ["player"]);
+        assert_eq!(Matches::new(other, &app).linked, ["mail"]);
         lib.remove_scene(&item).unwrap();
-        save(&mut app, lib, false).unwrap();
+        rules.detach_shared(item.name());
+        save(&mut app, lib, Some(rules.clone()), false).unwrap();
         assert_eq!(app.app_settings.ak820_lighting, Some(rules));
     }
 }

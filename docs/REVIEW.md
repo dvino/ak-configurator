@@ -13,3 +13,5 @@
 - The demo is local and does not access USB, capture audio or listen on OpenRGB.
 
 See [compatibility](STATUS.md), [desktop guide](DESKTOP.md) and [keyboard updates](KEYBOARD-UPDATE.md) for details. The [historical development review](https://github.com/dvino/ak-configurator/blob/v0.1.0-beta.3/docs/REVIEW.md) is available separately.
+- On `desktop-dev`, a linked lighting scene can affect multiple app rules. Review the list before updating it. Choose a copy for independent changes.
+- Previewing mixed layers uses simulated inputs. Check the requested audio source and local OpenRGB port before starting live playback.

@@ -1,4 +1,4 @@
-use super::super::ak820_rgb_palette::tools::{lighting_switch, percent};
+use super::super::ak820_rgb_palette::tools::{lighting_switch, percent, percent_control};
 use super::*;
 use crate::ak820_rgb::{rgb_to_hsv, LED_COUNT, RGB_MAX_BRIGHTNESS};
 use crate::ak820_rgb_builtin::{label, Builtin};
@@ -90,9 +90,11 @@ impl EntropyApp {
         let current = modes.iter().position(|m| *m == active).unwrap_or(0);
         let labels: Vec<_> = modes.iter().map(|m| label(*m, ru).to_string()).collect();
         let w = ui.available_width();
-        ui.add_space(6.);
+        let narrow = w < 500.;
+        ui.add_space(if narrow { 2. } else { 6. });
         ui.add_enabled_ui(can_write && !running, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if narrow { ui.spacing_mut().item_spacing.x = 4.; }
                 ui.set_min_height(34.);
                 lighting_switch(
                     ui,
@@ -114,7 +116,7 @@ impl EntropyApp {
                     key.with("mode"),
                     &labels,
                     current,
-                    (w * 0.30).clamp(150., 236.),
+                    (w * 0.30).clamp(if narrow { 112. } else { 150. }, 236.),
                     34.,
                     13.,
                 )
@@ -143,12 +145,14 @@ impl EntropyApp {
                                 }
                             }
                             let before = fx.brightness;
-                            percent(
+                            percent_control(
                                 ui,
                                 if ru { "Яркость" } else { "Brightness" },
                                 &mut fx.brightness,
                                 RGB_MAX_BRIGHTNESS,
-                                (w * 0.7 - 291.).clamp(76., 280.),
+                                if narrow { (w * 0.7 - 206.).clamp(46., 130.) }
+                                else { (w * 0.7 - 291.).clamp(76., 280.) },
+                                narrow,
                             );
                             if fx.brightness != before {
                                 self.set_rgb_brightness(ui.ctx(), fx.brightness);
@@ -231,7 +235,7 @@ impl EntropyApp {
             }
         } else if matches!(fx.effect, 6 | 13 | 14 | 31) {
             ui.add_enabled_ui(can_write, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if reactive {
                         ui.label(if ru {
                             "Затухание"

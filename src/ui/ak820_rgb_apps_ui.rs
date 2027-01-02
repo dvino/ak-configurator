@@ -1,6 +1,6 @@
 use super::*;
 use crate::ak820_rgb_apps::{Binding, Rules, Target, MAX_RULES};
-use crate::ui_style::{icon_button, modern_dropdown_select_sized, icon_segmented_control};
+use crate::ui_style::{icon_button, icon_segmented_control, modern_dropdown_select_sized};
 
 #[derive(Clone, Default)]
 struct Choices {
@@ -25,6 +25,7 @@ struct PreviewCache {
 enum SceneChoice {
     Preset(Look),
     Library(usize),
+    Shared(usize),
     Editor,
     Saved,
 }
@@ -46,14 +47,17 @@ impl SceneChoice {
             Self::Preset(look) => Some(look.scene()),
             Self::Editor => Some(desktop.clone()),
             Self::Saved => binding?.scene().ok(),
-            Self::Library(_) => None,
+            Self::Library(_) | Self::Shared(_) => None,
         }
     }
 
     fn differs(self, binding: Option<&Binding>, desktop: &Scene, decoded: Option<&Scene>) -> bool {
         match self {
             Self::Saved => false,
-            Self::Editor | Self::Library(_) => binding.is_none_or(|b| b.look.is_some() || decoded != Some(desktop)),
+            Self::Editor | Self::Library(_) => binding.is_none_or(|b| {
+                b.look.is_some() || b.shared_scene.is_some() || decoded != Some(desktop)
+            }),
+            Self::Shared(_) => true,
             Self::Preset(look) => binding.is_none_or(|b| b.look != Some(look)),
         }
     }
@@ -102,11 +106,20 @@ impl Choices {
             .unwrap_or_default();
     }
 
-    fn sync_library(&mut self, current: Option<&std::sync::Arc<crate::ak820_rgb_library::Library>>, rules: &Rules) {
-        if self.shelf.sync(current) && matches!(self.scene, SceneChoice::Library(_)) {
+    fn sync_library(
+        &mut self,
+        current: Option<&std::sync::Arc<crate::ak820_rgb_library::Library>>,
+        rules: &Rules,
+    ) {
+        if self.shelf.sync(current)
+            && matches!(self.scene, SceneChoice::Library(_) | SceneChoice::Shared(_))
+        {
             // A deletion or a new favorite can move every index. Do not select
             // another item under a stale index.
-            self.scene = self.active(rules).map(|i| SceneChoice::stored(&rules.entries[i])).unwrap_or_default();
+            self.scene = self
+                .active(rules)
+                .map(|i| SceneChoice::stored(&rules.entries[i]))
+                .unwrap_or_default();
             self.preview = None;
         }
     }
@@ -120,10 +133,20 @@ impl Choices {
         let (look, source) = match self.scene {
             SceneChoice::Preset(look) => (Some(look), desktop),
             SceneChoice::Editor => (None, desktop),
-            SceneChoice::Library(i) => (None, &self.shelf.scenes().get(i).ok_or("missing saved scene")?.1),
+            SceneChoice::Library(i) | SceneChoice::Shared(i) => (
+                None,
+                &self.shelf.scenes().get(i).ok_or("missing saved scene")?.1,
+            ),
             SceneChoice::Saved => return Err("select a new scene before saving"),
         };
-        rules.bind(target, look, source)?;
+        if let SceneChoice::Shared(i) = self.scene {
+            rules.bind_shared(
+                target,
+                &self.shelf.scenes().get(i).ok_or("missing saved scene")?.0,
+            )?;
+        } else {
+            rules.bind(target, look, source)?;
+        }
         rules.compile()?;
         rules.desktop = Some(desktop.encode_preset()?);
         Ok(())
@@ -149,22 +172,40 @@ fn choose_scene(
         .into(),
     );
     options.push(SceneChoice::Editor);
-    for (i,(item,_)) in choices.shelf.scenes().iter().enumerate() {
-        let prefix = match (item.favorite(),ru) {
-            (true,true) => "Избранное",
-            (true,false) => "Favorite",
-            (false,true) => "Библиотека",
-            (false,false) => "Library",
+    for (i, (item, _)) in choices.shelf.scenes().iter().enumerate() {
+        let prefix = match (item.favorite(), ru) {
+            (true, true) => "Копия · избранное",
+            (true, false) => "Copy · favorite",
+            (false, true) => "Копия · библиотека",
+            (false, false) => "Copy · library",
         };
-        labels.push(format!("{prefix} · {}",item.name()));
+        labels.push(format!("{prefix} · {}", item.name()));
         options.push(SceneChoice::Library(i));
+        labels.push(format!(
+            "{} · {}",
+            if ru {
+                "Связать со сценой"
+            } else {
+                "Link scene"
+            },
+            item.name()
+        ));
+        options.push(SceneChoice::Shared(i));
     }
     if binding.is_some_and(|b| b.look.is_none()) {
         labels.push(
             if ru {
-                "Сохранённая"
+                if binding.is_some_and(|b| b.shared_scene.is_some()) {
+                    "Связанная сцена"
+                } else {
+                    "Сохранённая"
+                }
             } else {
-                "Saved scene"
+                if binding.is_some_and(|b| b.shared_scene.is_some()) {
+                    "Linked scene"
+                } else {
+                    "Saved scene"
+                }
             }
             .into(),
         );
@@ -185,7 +226,8 @@ fn choose_scene(
 
 pub(super) fn save_rules(app: &mut EntropyApp, rules: Rules, ru: bool) -> Result<(), String> {
     let mut settings = app.app_settings.clone();
-    settings.ak820_lighting = (rules.desktop.is_some() || !rules.entries.is_empty()).then_some(rules);
+    settings.ak820_lighting =
+        (rules.desktop.is_some() || !rules.entries.is_empty()).then_some(rules);
     super::save_lighting_settings(app, settings, ru)
 }
 
@@ -367,11 +409,13 @@ pub(super) fn apps_page(
             let scene_choice = choices.scene;
             let shelf = choices.shelf.clone();
             let source = match scene_choice {
-                SceneChoice::Library(i) => &shelf.scenes()[i].1,
+                SceneChoice::Library(i) | SceneChoice::Shared(i) => &shelf.scenes()[i].1,
                 _ => desktop,
             };
-            let decoded = if matches!(scene_choice, SceneChoice::Editor | SceneChoice::Library(_))
-                && binding.is_some_and(|b| b.look.is_none())
+            let decoded = if matches!(
+                scene_choice,
+                SceneChoice::Editor | SceneChoice::Library(_) | SceneChoice::Shared(_)
+            ) && binding.is_some_and(|b| b.look.is_none())
             {
                 choices.decoded(binding)
             } else {
@@ -392,7 +436,9 @@ pub(super) fn apps_page(
                     (false, false) => "Assign",
                 }
             };
-            save = icon_button(ui, Icon::Save,
+            save = icon_button(
+                ui,
+                Icon::Save,
                 caption,
                 Vec2::new(button_width, 34.),
                 changed && (choices.selected.is_some() || !choices.name.trim().is_empty()),
@@ -494,7 +540,9 @@ pub(super) fn apps_page(
             super::pause_button(ui, ru);
         } else if !running {
             let label = if ru { "Включить" } else { "Start" };
-            if icon_button(ui, Icon::Play,
+            if icon_button(
+                ui,
+                Icon::Play,
                 label,
                 Vec2::new(116., 32.),
                 !unavailable && !rules.entries.is_empty() && app.ak820_rgb_controls_ready(),
@@ -509,7 +557,7 @@ pub(super) fn apps_page(
         match rules.compile() {
             Ok(book) => {
                 let active = if choices.desktop { None } else { active };
-                app.ak820_rgb_apps_start(desktop.clone(), book, active);
+                app.request_rgb_playback(ui.ctx(), desktop.clone(), Some(book), active);
             }
             Err(_) => {
                 choices.error = Some(
@@ -535,14 +583,10 @@ pub(super) fn apps_page(
         desktop.render(elapsed, minute).ok()
     } else {
         let choice = choices.scene;
-        let preset = match choice {
-            SceneChoice::Preset(look) => Some(look.scene()),
-            _ => None,
-        };
         let scene = match choice {
-            SceneChoice::Preset(_) => preset.as_ref().unwrap(),
+            SceneChoice::Preset(look) => tools::preset(look),
             SceneChoice::Editor => desktop,
-            SceneChoice::Library(i) => &choices.shelf.scenes()[i].1,
+            SceneChoice::Library(i) | SceneChoice::Shared(i) => &choices.shelf.scenes()[i].1,
             SceneChoice::Saved => choices
                 .decoded(active.and_then(|i| rules.entries.get(i)))
                 .unwrap_or(desktop),
@@ -568,14 +612,13 @@ pub(super) fn apps_page(
     }
     let mut remove = None;
     for (i, binding) in rules.entries.iter().enumerate() {
-        let text = binding.look.map(|l| l.label(ru)).unwrap_or(if ru {
-            "Своя сцена"
-        } else {
-            "Custom scene"
-        });
+        let text = binding.caption(ru);
+        let visible = playing && app.ak820_rgb_visible_rule() == Some(i);
         ui.push_id(i, |ui| {
             ui.horizontal(|ui| {
-                if icon_button(ui, Icon::Trash2,
+                if icon_button(
+                    ui,
+                    Icon::Trash2,
                     if ru { "Убрать" } else { "Remove" },
                     Vec2::new(86., 30.),
                     !running,
@@ -593,7 +636,13 @@ pub(super) fn apps_page(
                         focus = Some(Some(i));
                     }
                 }
-                ui.weak(text);
+                if visible {
+                    ui.strong(if ru { "В кадре" } else { "On screen" });
+                }
+                let kind = if binding.shared_scene.is_some() {
+                    if ru { "Общая · " } else { "Shared · " }
+                } else { "" };
+                ui.add(egui::Label::new(format!("{kind}{text}")).truncate()).on_hover_text(text);
             });
         });
     }
@@ -616,6 +665,29 @@ pub(super) fn apps_page(
 mod tests {
     use super::*;
     #[test]
+    fn library_can_be_linked_or_assigned_as_an_independent_copy() {
+        let desktop = Look::Game.scene();
+        let mut library = crate::ak820_rgb_library::Library::default();
+        library.add_scene("Dusk", &Look::Sunset.scene()).unwrap();
+        let mut choices = Choices::default();
+        choices
+            .shelf
+            .sync(Some(&std::sync::Arc::new(library.clone())));
+        let mut rules = Rules::default();
+        choices.scene = SceneChoice::Shared(0);
+        choices
+            .assign(&mut rules, Target::named("one").unwrap(), &desktop)
+            .unwrap();
+        assert_eq!(rules.entries[0].shared_scene.as_deref(), Some("Dusk"));
+        choices.scene = SceneChoice::Library(0);
+        choices
+            .assign(&mut rules, Target::named("two").unwrap(), &desktop)
+            .unwrap();
+        assert_eq!(rules.entries[1].shared_scene, None);
+        assert!(rules.validate_shared(Some(&library)).is_ok());
+    }
+
+    #[test]
     fn assigning_a_library_snapshot_preserves_desktop_and_is_independent_of_favorite_order() {
         let desktop = Look::Game.scene();
         let other = Look::Sunset.scene();
@@ -627,20 +699,24 @@ mod tests {
         let target = Target::named("test-app").unwrap();
         let first = std::sync::Arc::new(library.clone());
         choices.sync_library(Some(&first), &rules);
-        choices.choose(&rules,Some(target.clone()));
+        choices.choose(&rules, Some(target.clone()));
         choices.scene = SceneChoice::Library(0);
-        choices.assign(&mut rules,target.clone(),&desktop).unwrap();
-        assert_eq!(rules.desktop_scene().as_ref(),Some(&desktop));
-        assert_eq!(rules.entries[0].scene().unwrap(),other);
-        library.toggle_favorite(&choices.shelf.scenes()[0].0).unwrap();
-        choices.sync_library(Some(&std::sync::Arc::new(library)),&rules);
-        assert_eq!(choices.scene,SceneChoice::Saved);
-        assert_eq!(rules.entries[0].scene().unwrap(),other);
-        choices.sync_library(None,&rules);
-        choices.scene=SceneChoice::Library(0);
-        let before=rules.clone();
-        assert!(choices.assign(&mut rules,target,&desktop).is_err());
-        assert_eq!(rules,before);
+        choices
+            .assign(&mut rules, target.clone(), &desktop)
+            .unwrap();
+        assert_eq!(rules.desktop_scene().as_ref(), Some(&desktop));
+        assert_eq!(rules.entries[0].scene().unwrap(), other);
+        library
+            .toggle_favorite(&choices.shelf.scenes()[0].0)
+            .unwrap();
+        choices.sync_library(Some(&std::sync::Arc::new(library)), &rules);
+        assert_eq!(choices.scene, SceneChoice::Saved);
+        assert_eq!(rules.entries[0].scene().unwrap(), other);
+        choices.sync_library(None, &rules);
+        choices.scene = SceneChoice::Library(0);
+        let before = rules.clone();
+        assert!(choices.assign(&mut rules, target, &desktop).is_err());
+        assert_eq!(rules, before);
     }
 
     #[test]

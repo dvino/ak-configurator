@@ -44,7 +44,8 @@ fn final_product_app_settings_keeps_existing_diagnostics_and_tail_controls(){
         let texts=product_page_texts(&mut app,2,dark);
         let diagnostic=crate::i18n::tr_catalog(language,"ui.diagnostics_mode_label");
         assert!(texts.iter().any(|t|t==diagnostic),"preexisting Diagnostics switch must remain: {texts:?}");
-        let mut keys=vec!["ui.show_made_by_signature_label","ui.middle_click_transparent_label"];
+        assert!(!texts.iter().any(|t| t == "Footer link" || t == "Ссылка внизу"));
+        let mut keys=vec!["ui.middle_click_transparent_label"];
         if super::super::update_notifications::SUPPORTED {keys.extend(["notifications.app_label","notifications.firmware_label"]);}
         for key in keys{
             let label=crate::i18n::tr_catalog(language,key);

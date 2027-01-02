@@ -396,10 +396,18 @@ impl EntropyApp {
         }
     }
 
+    pub(super) fn file_operation_blocks_quit(&self, ctx: &egui::Context) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.pending_file_dialog.is_some() || self.import_pending() {
+            return true;
+        }
+        super::ak820_offline_files::is_busy(ctx)
+    }
+
     /// Explicit Quit from the menu/shortcut respects pending work, but never
     /// turns into a tray hide or a new background-helper handoff.
     pub(super) fn request_explicit_quit(&mut self, ctx: &egui::Context) {
-        if super::ak820_offline_files::is_busy(ctx) {
+        if self.file_operation_blocks_quit(ctx) {
             self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
                 "Дождитесь завершения работы с файлом перед выходом"
             } else {
@@ -415,6 +423,14 @@ impl EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         if self.ak820_install_runtime.blocks_exit() {
             self.defer_exit_until_hid_write_returns(ctx);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.guard_unsaved_scene_quit(ctx) {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if super::ak820_offline_files::guard_quit(self, ctx) {
             return;
         }
         crate::cancel_background_helper_request();
@@ -449,7 +465,7 @@ impl EntropyApp {
         if self.rgb_exit_pending && self.rgb_exit_ready {
             return;
         }
-        if super::ak820_offline_files::is_busy(ctx) {
+        if self.file_operation_blocks_quit(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status_msg = if self.app_settings.language == crate::i18n::Language::Russian {
                 "Дождитесь завершения работы с файлом перед выходом"
@@ -468,6 +484,18 @@ impl EntropyApp {
 
         #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
         if self.consume_tray_quit_request() {
+            if self.file_operation_blocks_quit(ctx) || self.guard_unsaved_scene_quit(ctx) {
+                self.force_close_requested = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.restore_from_tray(ctx);
+                return;
+            }
+            if super::ak820_offline_files::guard_quit(self, ctx) {
+                self.force_close_requested = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.restore_from_tray(ctx);
+                return;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if self.defer_exit_until_hid_write_returns(ctx) {
                 return;
@@ -491,6 +519,17 @@ impl EntropyApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.minimize_window_to_tray(ctx);
+            return;
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.guard_unsaved_scene_quit(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if super::ak820_offline_files::guard_quit(self, ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
 
@@ -620,6 +659,10 @@ impl EntropyApp {
     }
 
     pub(super) fn draw_close_to_tray_prompt(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.draw_unsaved_scene_quit(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        super::ak820_offline_files::draw_unsaved_decision(self, ctx);
         if !self.close_to_tray_prompt_open {
             return;
         }
@@ -1103,7 +1146,7 @@ impl EntropyApp {
             if self.tray_icon.is_some() {
                 return;
             }
-            let Some(icon) = crate::app_icon::tray_icon(32) else {
+            let Some(icon) = crate::app_icon::SMALL.tray() else {
                 return;
             };
             TRAY_HANDLERS.call_once(|| {
@@ -1246,6 +1289,16 @@ impl EntropyApp {
         }
 
         if self.consume_tray_quit_request() {
+            if self.file_operation_blocks_quit(ctx) || self.guard_unsaved_scene_quit(ctx) {
+                self.force_close_requested = false;
+                self.restore_from_tray(ctx);
+                return;
+            }
+            if super::ak820_offline_files::guard_quit(self, ctx) {
+                self.force_close_requested = false;
+                self.restore_from_tray(ctx);
+                return;
+            }
             #[cfg(target_os = "windows")]
             {
                 if let Some(hwnd) = self.windows_hwnd {
@@ -2181,7 +2234,7 @@ impl LinuxTrayItem {
     }
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let rgba = crate::app_icon::rgba_icon(32);
+        let rgba = crate::app_icon::SMALL.rgba;
         let mut argb = Vec::with_capacity(rgba.len());
         for pixel in rgba.as_chunks::<4>().0 {
             argb.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);

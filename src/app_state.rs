@@ -164,6 +164,8 @@ pub(crate) struct AppSettings {
     pub(crate) language: crate::i18n::Language,
     #[serde(default = "default_encoder_hover_enlarge")]
     pub(crate) encoder_hover_enlarge: bool,
+    // Round-trip the legacy preference in portable files and MCP only.
+    // The attribution now lives in About and is always visible there.
     #[serde(default = "default_show_made_by_signature")]
     pub(crate) show_made_by_signature: bool,
     #[serde(default)]
@@ -6041,6 +6043,8 @@ pub struct EntropyApp {
     pub(super) ak820_dynamic: super::ak820_dynamic_write::Runtime,
     pub(crate) ak820_demo: bool,
     pub(crate) ak820_demo_profile: Option<super::ak820_profile::ProfileId>,
+    pub(crate) ak820_project_baseline: Option<[u8; 32]>,
+    pub(crate) ak820_demo_lighting_baseline: Option<([u8; 32], [u8; 32])>,
     pub(crate) ak820_offline_import_undo: Option<Ak820OfflineProfileProject>,
     pub(crate) ak820_offline_extensions:
         Option<crate::app::ak820_offline_extensions::OfflineExtensions>,
@@ -6191,6 +6195,8 @@ pub struct EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) vial_hid_task: Option<VialHidTask>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) matrix_worker: vial_hid_task::MatrixWorker,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) rgb_draft: Option<vial_hid_task::Ak820RgbWrite>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) rgb_uncertain: Option<u64>,
@@ -6307,6 +6313,8 @@ pub struct EntropyApp {
     pub(super) undo_stack: Vec<UndoAction>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) assignment_redo: Vec<AssignmentChange>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) assignment_baselines: Vec<Option<AssignmentChange>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) assignment_redo_depth: usize,
     /// In-memory whole-layer clipboard. Kept across device reconnects so keyboards

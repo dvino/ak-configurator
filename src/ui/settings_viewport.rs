@@ -34,6 +34,7 @@ fn settings_page_with_stack<R>(
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> SettingsPageResponse<R> {
     let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+    let responsive = crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx());
     let builder = egui::UiBuilder::new()
         .max_rect(content_rect)
         .ui_stack_info(stack);
@@ -42,10 +43,22 @@ fn settings_page_with_stack<R>(
         ui.vertical_centered(|ui| {
             let header_response = if title.is_empty() && description.is_empty() {
                 ui.allocate_response(egui::vec2(0.,metrics.value(4.0)), egui::Sense::hover())
+            } else if responsive.short() {
+                let label = if description.is_empty() { title } else { description };
+                let response = ui.add(
+                    egui::Label::new(egui::RichText::new(label).size(12.)).truncate()
+                ).on_hover_text(format!("{title}\n{description}"));
+                ui.add_space(metrics.value(4.));
+                response
             } else {
-                ui.add_space(metrics.value(18.0));
+                let (top, bottom) = if responsive.compact() {
+                    (8.0, 10.0)
+                } else {
+                    (18.0, 24.0)
+                };
+                ui.add_space(metrics.value(top));
                 let response=crate::ui_style::settings_section_header(ui, title, description);
-                ui.add_space(metrics.value(24.0));
+                ui.add_space(metrics.value(bottom));
                 response
             };
             SettingsPageResponse {
@@ -392,6 +405,16 @@ pub(crate) fn draw_step_header(
     outgoing: Option<(&str, &str)>,
 ) {
     let m = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+    if rect.height() < m.value(32.0) {
+        crate::ui_style::allocate_ui_at_rect(ui, rect, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(rect));
+            ui.centered_and_justified(|ui| {
+                ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
+                    .on_hover_text(format!("{context}\n{title}\n{description}"));
+            });
+        });
+        return;
+    }
     let short = rect.height() < m.value(86.0);
     let narrow = rect.width() < m.value(480.0);
     let title_size = if short {
@@ -566,6 +589,14 @@ pub(crate) fn step_page_rects(
     metrics: crate::ui_style::ResponsiveMetrics,
     expand_body: bool,
 ) -> (egui::Rect, egui::Rect) {
+    if content.height() < metrics.value(260.0) {
+        let footer_height = metrics.value(28.0).min(content.height());
+        let footer = egui::Rect::from_min_max(
+            egui::pos2(content.left(), content.bottom() - footer_height), content.max,
+        );
+        let body = egui::Rect::from_min_max(content.min, footer.min + egui::vec2(content.width(), 0.0));
+        return (body, footer);
+    }
     let compact = egui::Rect::from_center_size(
         content.center(),
         egui::vec2(
@@ -602,6 +633,12 @@ pub(crate) fn step_page_stage(
     bounds: egui::Rect,
     m: crate::ui_style::ResponsiveMetrics,
 ) -> StepStage {
+    if bounds.height() < m.value(180.0) {
+        let intro_height = m.value(22.0).min(bounds.height());
+        let intro = egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), bounds.top() + intro_height));
+        let example = egui::Rect::from_min_max(intro.left_bottom(), bounds.max);
+        return StepStage { intro, example, control_center_y: example.center().y };
+    }
     let body = egui::Rect::from_center_size(
         bounds.center(),
         egui::vec2(bounds.width().min(m.value(900.0)), bounds.height()),
@@ -651,6 +688,33 @@ pub(crate) fn draw_step_footer(
     };
     let m = ResponsiveMetrics::from_ctx(ui.ctx());
     let tr = |key| crate::i18n::tr_catalog(language, key);
+    if footer.height() < m.value(40.0) {
+        return allocate_ui_at_rect(ui, footer, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(footer));
+            let mut action = None;
+            ui.horizontal_centered(|ui| {
+                if ui.add_enabled(navigation_enabled && back_enabled, egui::Button::new(tr("guided_settings.back"))).clicked() {
+                    action = Some(StepFooterAction::Back);
+                }
+                if ui.add_enabled(navigation_enabled && next_enabled, egui::Button::new(forward)).clicked() {
+                    action = Some(StepFooterAction::Forward);
+                }
+                ui.add_enabled_ui(navigation_enabled, |ui| {
+                    ui.menu_button("⋯", |ui| {
+                        for (index, link) in links.into_iter().enumerate() {
+                            if let Some((text, enabled)) = link {
+                                if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+                                    action = Some(StepFooterAction::Link(index));
+                                    ui.close();
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+            action
+        }).inner;
+    }
     let font = m.value(14.0);
     let height = m.value(STEP_BUTTON_HEIGHT);
     let gap = m.value(8.0);
@@ -743,6 +807,13 @@ pub(crate) fn full_feature_editor_page<R>(
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> (R, egui::Rect) {
     let m = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+    if content.height() < m.value(260.0) {
+        let links_height = m.value(24.0).min(content.height());
+        let links = egui::Rect::from_min_max(content.min, egui::pos2(content.right(), content.top() + links_height));
+        let editor = egui::Rect::from_min_max(links.left_bottom(), content.max);
+        let page = settings_page(ui, editor, "", "", body);
+        return (page.inner, links);
+    }
     let (editor, links) = full_feature_editor_rects(content, m);
     let page = settings_page_with_stack(
         ui,
@@ -819,6 +890,24 @@ pub(crate) fn draw_step_links(
     links: [Option<(&str, bool)>; 2],
 ) -> Option<usize> {
     let m = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+    if crate::ui_style::ResponsiveViewport::from_ctx(ui.ctx()).short() {
+        return crate::ui_style::allocate_ui_at_rect(ui, row, |ui| {
+            let mut selected = None;
+            ui.add_enabled_ui(navigation_enabled, |ui| {
+                ui.menu_button("⋯", |ui| {
+                    for (index, link) in links.into_iter().enumerate() {
+                        if let Some((text, enabled)) = link {
+                            if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+                                selected = Some(index);
+                                ui.close();
+                            }
+                        }
+                    }
+                });
+            });
+            selected
+        }).inner;
+    }
     let link_font = m.value(12.0);
     let link_gap = m.value(18.0);
     let mut measured = [None; 2];
@@ -1115,7 +1204,8 @@ fn allocate_settings_list_viewport(
     row_height: f32,
     scroll_input_enabled: bool,
 ) -> AdaptiveSettingsListViewport {
-    let viewport_width = crate::ui_style::settings_page_list_width(ui);
+    let viewport_width = crate::ui_style::settings_page_list_width(ui)
+        .min(ui.available_width().max(0.0));
     let row_content_width = metrics.settings_row_content_width_for(viewport_width);
     let visible_rows = visible_settings_rows_for_height(
         ui.available_height(),
@@ -1123,7 +1213,8 @@ fn allocate_settings_list_viewport(
         bottom_reserve,
         row_height,
     );
-    let list_height = row_height * visible_rows as f32;
+    let list_height = (row_height * visible_rows as f32)
+        .min((ui.available_height() - bottom_reserve).max(0.0));
     let content_height = row_height * total_rows as f32;
     let max_offset = (content_height - list_height).max(0.0);
     let offset_id = ui.scope_id().with((id_salt, "smooth_offset"));
@@ -1179,8 +1270,11 @@ fn allocate_settings_list_viewport(
     }
 
     let handle_height = if max_offset > 0.0 {
+        // The viewport can be shorter than a single row after zooming.
+        // Leave drag travel even when a footer consumes almost all the room.
+        let min_handle = metrics.value(42.0).min(viewport.height() * 0.6);
         (list_height / content_height * viewport.height())
-            .clamp(metrics.value(42.0), viewport.height())
+            .clamp(min_handle, viewport.height())
     } else {
         viewport.height()
     };
@@ -1269,6 +1363,63 @@ fn allocate_settings_list_viewport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_guided_page_keeps_space_for_content_and_navigation() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 250.0));
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+            let content = egui::Rect::from_min_size(egui::pos2(10.0, 65.0), egui::vec2(380.0, 150.0));
+            for layout in [GuidedStepLayout::Rows(1), GuidedStepLayout::Scrollable] {
+                let (body, footer) = layout.page_rects(content, metrics);
+                let stage = step_page_stage(body, metrics);
+                assert!(stage.example.height() >= metrics.settings_keycap_row_height());
+                assert!(footer.height() > 0.0 && footer.bottom() <= content.bottom());
+                assert!(stage.example.bottom() <= footer.top());
+            }
+        }).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn scrollbar_fits_even_with_less_than_one_row_above_the_actions() {
+        for height in [0., 1., 14., 36.09375, 41.99, 42., 72.] {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 250.))),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+                let reserve = ui.available_height() - height;
+                let list = allocate_adaptive_settings_list_viewport(ui, "tiny_list", metrics, 20, reserve);
+                assert!(list.handle_height.is_finite());
+                assert!(list.viewport.height() <= height + 0.01);
+                assert!((0.0..=list.viewport.height()).contains(&list.handle_height));
+                if height > 0. {
+                    assert!(list.handle_height < list.viewport.height());
+                }
+            }).drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn settings_list_respects_short_viewport_and_action_reserve() {
+        for size in [egui::vec2(800.0, 500.0), egui::vec2(640.0, 400.0), egui::vec2(533.0, 333.0), egui::vec2(400.0, 250.0)] {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let metrics = crate::ui_style::ResponsiveMetrics::from_ctx(ui.ctx());
+                let reserve = settings_action_bar_reserve(metrics, metrics.size(168.0, 32.0));
+                let before = ui.available_rect_before_wrap();
+                let list = allocate_adaptive_settings_list_viewport(ui, "short_geometry", metrics, 20, reserve);
+                assert!(list.viewport.right() <= before.right() + 0.01);
+                assert!(list.viewport.bottom() + reserve <= before.bottom() + 0.01);
+                assert!(list.has_scrollbar);
+            });
+            output.drop_without_applying_deltas();
+        }
+    }
 
     fn viewport_reveal_test_frame(
         ctx: &egui::Context,

@@ -711,9 +711,10 @@ impl HidDevice {
     /// not enter a saved-setting transaction or perform any NVM operation.
     pub(crate) fn ak820_os_indicator_set(
         &self,
-        mode: crate::ak820_os_indicator::Mode,
+        lease: impl Into<crate::ak820_os_indicator::Lease>,
     ) -> Result<()> {
-        let request = crate::ak820_os_indicator::request(mode);
+        let lease = lease.into();
+        let request = crate::ak820_os_indicator::request(lease);
         if let Some(session) = &self.read_only {
             return Err(session.refuse(&request));
         }
@@ -730,8 +731,12 @@ impl HidDevice {
             image == ImageContract::CurrentMain && image.has_feature("os-indicators"),
             "Image has no OS indicator module"
         );
+        ensure!(
+            !lease.tagged() || crate::ak820_current::CAPS_WORD_SYNC,
+            "This AK820 image does not support Caps Word input synchronization"
+        );
         let result = self.usb_send_traced(&request).and_then(|reply| {
-            crate::ak820_os_indicator::validate_reply(mode, &reply).map_err(anyhow::Error::msg)
+            crate::ak820_os_indicator::validate_reply(lease, &reply).map_err(anyhow::Error::msg)
         });
         if let Err(error) = &result {
             state.failure = Some(format!("{error:#}"));
@@ -2348,6 +2353,42 @@ mod os_indicator_tests {
         assert_eq!(requests.len(), 4);
         assert!(requests.iter().all(|p| p[..4] == [0xfd, 2, 1, 1]));
         assert!(hid.ak820_editing_ready());
+    }
+
+    #[test]
+    fn fd02_language_only_requires_the_reviewed_image_and_never_uses_saved_settings() {
+        let settings = crate::ak820_os_indicator::Settings {
+            sync_caps_word: true,
+            ..Default::default()
+        };
+        let en = settings.test_lease(Some("en"));
+        let ru = settings.test_lease(Some("ru"));
+        let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
+        log.respond_by(|p| {
+            let mut reply = [0; 32];
+            reply[..10].copy_from_slice(&[0xfd, 2, 2, 0, p[4], 0xa8, 0xb8, 0x0b, 0, 0x10]);
+            Some(Ok(reply))
+        });
+        if crate::ak820_current::CAPS_WORD_SYNC {
+            for lease in [en, ru, ru.release()] {
+                hid.ak820_os_indicator_set(lease).unwrap();
+            }
+            let sent = log.requests();
+            assert_eq!(sent.len(), 3);
+            for (p, value) in sent.iter().zip([4, 8, 0]) {
+                assert_eq!(&p[..6], &[0xfd, 2, 2, 1, value, 0xa8]);
+                assert!(p[6..].iter().all(|&b| b == 0));
+            }
+        } else {
+            assert!(hid.ak820_os_indicator_set(ru).is_err());
+            assert!(log.requests().is_empty());
+        }
+        assert!(hid.ak820_editing_ready());
+        for row in &crate::app::ak820_profile::beta5_firmware_matrix().profiles {
+            let (old, log) = HidDevice::test_loaded_ak820_image(ImageContract::Beta5(row.profile));
+            assert!(old.ak820_os_indicator_set(ru).is_err());
+            assert!(log.requests().is_empty());
+        }
     }
 
     #[test]

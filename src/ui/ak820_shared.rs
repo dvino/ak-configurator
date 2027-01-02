@@ -198,6 +198,7 @@ impl EntropyApp {
                 layout.encoder_layers = r.layout.encoder_layers;
                 self.undo_stack.clear();
                 self.assignment_redo.clear();
+                self.assignment_baselines.clear();
                 self.refresh_layer_picker_content_flags();
             }
         }

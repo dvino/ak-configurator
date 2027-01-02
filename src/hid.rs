@@ -2926,17 +2926,23 @@ mod tests {
 
     #[test]
     fn os_indicator_reply_reaches_contract_validation() {
-        use crate::ak820_os_indicator::{request, validate_reply, Mode};
-        let command = request(Mode::Breathing);
-        let mut response = [0u8; MSG_LEN];
-        response[..10].copy_from_slice(&[0xfd, 2, 1, 0, 3, 0xa8, 0xb8, 0x0b, 0, 0x10]);
-        assert!(response_matches_command(&command, &response));
-        assert!(validate_reply(Mode::Breathing, &response).is_ok());
-        response[3] = 2;
-        assert!(response_matches_command(&command, &response));
-        assert!(validate_reply(Mode::Breathing, &response).is_err());
-        response[1] = 1;
-        assert!(!response_matches_command(&command, &response));
+        use crate::ak820_os_indicator::{request, validate_reply, Mode, Settings};
+        let settings = Settings { sync_caps_word: true, ..Default::default() };
+        for (lease, version, value) in [
+            (Mode::Breathing.into(), 1, 3),
+            (settings.test_lease(Some("ru")), 2, 8),
+        ] {
+            let command = request(lease);
+            let mut response = [0u8; MSG_LEN];
+            response[..10].copy_from_slice(&[0xfd, 2, version, 0, value, 0xa8, 0xb8, 0x0b, 0, 0x10]);
+            assert!(response_matches_command(&command, &response));
+            assert!(validate_reply(lease, &response).is_ok());
+            response[3] = 2;
+            assert!(response_matches_command(&command, &response));
+            assert!(validate_reply(lease, &response).is_err());
+            response[1] = 1;
+            assert!(!response_matches_command(&command, &response));
+        }
     }
 
     #[test]

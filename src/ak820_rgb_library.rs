@@ -117,7 +117,10 @@ impl Library {
         }
         // Stable ordering inside each group keeps keyboard focus predictable.
         scenes.sort_by_key(|(item, _)| !item.favorite);
-        Ok(Contents { groups: self.groups.clone(), scenes })
+        Ok(Contents {
+            groups: self.groups.clone(),
+            scenes,
+        })
     }
     pub(crate) fn add_group(&mut self, label: &str, leds: &[usize]) -> Result<(), &'static str> {
         self.validate()?;
@@ -153,6 +156,24 @@ impl Library {
             return Err("scene name already exists or library is full");
         }
         self.scenes.push(scene);
+        Ok(())
+    }
+    pub(crate) fn find_scene(&self, name: &str) -> Option<&SavedScene> {
+        self.scenes.iter().find(|scene| scene.name == name)
+    }
+    pub(crate) fn update_scene(
+        &mut self,
+        expected: &SavedScene,
+        scene: &Scene,
+    ) -> Result<(), &'static str> {
+        self.validate()?;
+        let encoded = scene.encode_preset()?;
+        let item = self
+            .scenes
+            .iter_mut()
+            .find(|s| *s == expected)
+            .ok_or("scene changed")?;
+        item.preset = encoded.into();
         Ok(())
     }
     pub(crate) fn toggle_favorite(&mut self, expected: &SavedScene) -> Result<(), &'static str> {
@@ -232,8 +253,14 @@ mod tests {
         let first = lib.scenes[0].clone();
         lib.toggle_favorite(&first).unwrap();
         let contents = lib.contents().unwrap();
-        assert_eq!(contents.scenes.iter().map(|(s,_)| s.name()).collect::<Vec<_>>(),
-            ["Morning", "Night", "Dusk"]);
+        assert_eq!(
+            contents
+                .scenes
+                .iter()
+                .map(|(s, _)| s.name())
+                .collect::<Vec<_>>(),
+            ["Morning", "Night", "Dusk"]
+        );
         assert_eq!(lib.scenes[0].name(), "Dusk");
     }
 

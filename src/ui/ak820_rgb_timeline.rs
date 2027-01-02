@@ -24,6 +24,16 @@ impl PreviewClock {
         }
     }
 
+    fn step(&mut self, now: u64, forward: bool) {
+        let t = self.sample(now);
+        let step = crate::ak820_rgb_scheduler::FRAME_INTERVAL_MS;
+        self.seek(if forward {
+            t.saturating_add(step)
+        } else {
+            t.saturating_sub(step)
+        });
+    }
+
     fn seek(&mut self, position: u64) {
         self.position = position;
         self.paused = true;
@@ -50,6 +60,10 @@ fn read(ui: &egui::Ui) -> PreviewClock {
 }
 
 pub(in crate::app) fn pause_button(ui: &mut egui::Ui, ru: bool) {
+    pause_control(ui, ru, false);
+}
+
+pub(super) fn pause_control(ui: &mut egui::Ui, ru: bool, compact: bool) {
     let mut clock = read(ui);
     let label = match (ru, clock.paused) {
         (true, false) => "Пауза",
@@ -62,7 +76,12 @@ pub(in crate::app) fn pause_button(ui: &mut egui::Ui, ru: bool) {
     } else {
         Icon::Pause
     };
-    if tools::tool(ui, icon, label, 116., true) {
+    let toggle = if compact {
+        icon_only_button(ui, icon, label, egui::vec2(34., 32.), true).clicked()
+    } else {
+        tools::tool(ui, icon, label, 116., true)
+    };
+    if toggle {
         clock.toggle(now(ui));
         update(ui, clock);
     }
@@ -146,6 +165,26 @@ pub(super) fn controls(ui: &mut egui::Ui, editor: &mut Editor, id: egui::Id, ru:
                     update(ui, next);
                 }
             });
+            ui.horizontal(|ui| {
+                for (forward, icon, name) in [
+                    (
+                        false,
+                        Icon::ChevronLeft,
+                        if ru { "−100 мс" } else { "−100 ms" },
+                    ),
+                    (
+                        true,
+                        Icon::ChevronRight,
+                        if ru { "+100 мс" } else { "+100 ms" },
+                    ),
+                ] {
+                    if tools::tool(ui, icon, name, 115., forward || elapsed > 0) {
+                        let mut next = clock;
+                        next.step(now(ui), forward);
+                        update(ui, next);
+                    }
+                }
+            });
             let has_layer = active.is_some();
             let solo = if ru {
                 "Только выбранный слой и основа"
@@ -160,9 +199,9 @@ pub(super) fn controls(ui: &mut egui::Ui, editor: &mut Editor, id: egui::Id, ru:
                 ui.ctx().request_repaint();
             }
             ui.weak(if ru {
-                "Ползунок ставит просмотр на паузу. В файле сцены сохраняются все слои."
+                "Перемотка ставит просмотр на паузу. На клавиатуре сцена начнётся с нуля. В файл войдут все слои."
             } else {
-                "Seeking pauses the preview. Scene files keep all layers."
+                "Seeking pauses the preview. Keyboard playback starts at zero. Scene files keep every layer."
             });
         },
     );
@@ -171,6 +210,21 @@ pub(super) fn controls(ui: &mut egui::Ui, editor: &mut Editor, id: egui::Id, ru:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_step_uses_the_rendered_time_and_pauses_at_the_bounds() {
+        let mut clock = PreviewClock::default();
+        clock.step(850, true);
+        assert!(clock.paused);
+        assert_eq!(clock.sample(3_000), 950);
+        clock.step(4_000, false);
+        assert_eq!(clock.sample(4_000), 850);
+        clock.seek(30);
+        clock.step(4_000, false);
+        assert_eq!(clock.sample(5_000), 0);
+        clock.seek(u64::MAX - 10);
+        clock.step(5_000, true);
+        assert_eq!(clock.sample(6_000), u64::MAX);
+    }
     #[test]
     fn seeking_ahead_of_uptime_then_resuming_stays_continuous() {
         let mut c = PreviewClock::default();

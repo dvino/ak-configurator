@@ -13,11 +13,17 @@ Select **Open AK820 demo** on the connection screen, or launch `ak-configurator 
 1. Click a key. Search by action or key name and choose the result. Try `Ctrl Alt Win` or `Ctrl+Alt+Super`. Search accepts `Win`, `Cmd`, `Super` and `GUI` on every platform. **Undo** reverses the last assignment. The editor filters actions for each destination.
 2. Select layer **1** to see Fn. The standard Fn key holds this layer while pressed. Layer **0** is the base. A transparent key inherits from below. An empty key sends nothing.
 3. Select the knob press or either turn direction. The standard turns change volume. With Fn they rewind and fast-forward.
-4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. Before confirming **Undo import**, save any edits you want to keep. Restoring the previous project discards all changes made since the import. Closing the demo discards unsaved work.
+4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. Before confirming **Undo import**, save any edits you want to keep. Restoring the previous project discards all changes made since the import. On `desktop-dev`, closing a changed project offers to save, discard the edits or cancel. Demo lighting is saved separately. Finish the open file dialog before quitting.
 
-On `desktop-dev`, search already has focus when the action picker opens. To assign a key by pressing it, choose **Use a physical key**. Esc returns to search. Select Esc from the list to assign Escape itself. Buttons **0–5** next to the layer name switch the displayed layer when space permits. In Layout, Ctrl+Z undoes a change and Ctrl+Shift+Z redoes a key or knob assignment. Use Cmd on macOS. The history holds up to 128 assignments for this connection. The tooltip shows the affected layer and the old and new actions. A new assignment clears redo. The [scene editor](RGB-PLAN.md) has its own history.
+On `desktop-dev`, search already has focus when the action picker opens. To assign a key by pressing it, choose **Use a physical key**. Esc returns to search. Select Esc from the list to assign Escape itself. Choose any of the six layer tabs to view its assignments. In Layout, Ctrl+Z undoes a change and Ctrl+Shift+Z redoes a key or knob assignment. Use Cmd on macOS. The history holds up to 128 assignments for this connection. The tooltip shows the affected layer and the old and new actions. A new assignment clears redo. The [scene editor](RGB-PLAN.md) has its own history.
 
 On `desktop-dev`, type a QMK name or a hexadecimal value such as `0xC1` to find a key in the current list. Choose `KC_MEH` for Ctrl+Shift+Alt alone or `KC_HYPR` to include GUI. Right-click a paired modifier button for the right-hand keys. Additional HID keys appear at the end of **Special**. Some systems ignore these usages.
+
+On `desktop-dev`, select a key or a knob direction to inspect it on every layer. **Where used** finds related positions, macros, combos, overrides and Tap Dance entries. The changes list keeps the original assignment for the current editing session even after older undo entries have expired. Reverting one assignment is itself undoable. On a connected keyboard this can write to the device.
+
+Opening a project with unsupported assignments shows the number of affected positions and up to 12 examples, including knob directions. The original project stays open. Nothing is replaced automatically.
+
+At high zoom or in a narrow window, use the section menu and the breadcrumb trail above the controls. Open **…** for hidden parent pages. On the lighting canvas, open the layer stack to edit properties and return to **Scenes** to see the keyboard.
 
 On AK820, `0xBF` opens Control Panel and `0xC0` requests the system assistant. Mission Control and Launchpad use `0xC1` and `0xC2`. The corrected captions leave stored codes unchanged. Check assignments made using earlier labels.
 
@@ -67,6 +73,8 @@ In Key behavior, Mouse keys, Key swaps and NKRO, and Input language, hover over 
 Layer 1 and layer 2 together activate layer 3. There are six layers. **F1** opens searchable help for the editor and all 17 modules. Caps Word language controls word boundaries. Use **Config → Input language** to follow the computer's layout.
 
 ### Auto Shift
+
+On `desktop-dev`, expand **How to set up Auto Shift**. Move **Hold** to compare a letter, a number and punctuation at the selected threshold. The example uses the current options and does not type or write to the keyboard.
 
 In **Advanced → Key behavior → Auto Shift**, enable **Shift on hold** and choose letters, the number row or **Tab and symbols**. A short tap types the usual character. Hold each key for 175 ms by default to type the shifted character. Enable **With modifiers** to apply this to shortcuts too.
 
@@ -141,6 +149,14 @@ If a read times out, storage fails or readback differs, check the reported cause
 **App updates.** Open **Config → About the app**. By default the app looks for stable versions. If it says **No stable release yet**, turn on **Include prereleases** to see betas. Choose **Check for updates**. When an update is available, **Download and verify** retrieves the archive for your platform. Extract portable copies to a new folder. If you used Windows setup, open **Release details → Release notes** and download the installer ending in `-setup.exe` and its matching `.sha256` file. Verify the installer separately. Press **Ctrl+Q** (**⌘Q** on macOS) to close the editor and helper before replacing the app. See [installation](INSTALL.md).
 
 **Windows in 0.2.0-beta.1.** **Download and verify** saves the `-setup.exe` in a separate `%TEMP%\AK-Configurator-…` folder. The app checks its size and SHA256 against release metadata and verifies the signed build report linking the installer to the archive for this version and architecture. Choose **Quit and install** and follow the wizard. Wait for any keyboard writes to finish first. Choose **Install for this user** or **Portable copy**. To update an extracted ZIP or convert it to an installed copy, select the folder containing its executable. See [installation](INSTALL.md).
+
+## Startup and log output on desktop-dev
+
+Use `ak-configurator --help` or `-h` for the available options. Choose `--help=en` or `--help=ru` to override the system language. `--version` and `-V` show the build version. These commands exit before opening preferences, windows or USB devices.
+
+Discovery reports the first device count and subsequent changes. Enabling local diagnostics also records the next scan. Use `ak-configurator --quiet` or `-q` to keep only warnings and errors in the terminal. This leaves an enabled diagnostic file active.
+
+The link to Entropy is in **About**. The older `show_made_by_signature` preference is preserved when transferring settings and no longer affects the footer.
 
 ## Save a technical report
 

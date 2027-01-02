@@ -5,6 +5,7 @@ use crate::app::ak820_os_indicator::WaitingForIndicator;
 
 pub(super) enum Action {
     Scene(Scene),
+    Layered(Scene, Option<crate::ak820_rgb_apps::Playback>, Grants),
     Music(Scene, AudioOptions, bool),
     OpenRgb(Scene, u16),
     Applications(Scene, crate::ak820_rgb_apps::Playback, Option<usize>),
@@ -93,6 +94,9 @@ impl EntropyApp {
         // particular, a palette and the built-in settings are revalidated.
         match click.action {
             Action::Scene(scene) => self.ak820_rgb_scene_start(scene),
+            Action::Layered(scene, apps, grants) => {
+                self.ak820_rgb_layered_start(scene, apps, grants)
+            }
             Action::Music(scene, options, test) => self.ak820_rgb_music_start(scene, options, test),
             Action::OpenRgb(scene, port) => self.ak820_rgb_openrgb_start(scene, port),
             Action::Applications(scene, apps, preview) => {
