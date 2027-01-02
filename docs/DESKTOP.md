@@ -15,6 +15,8 @@ Select **Open AK820 demo** on the connection screen, or launch `ak-configurator 
 3. Select the knob press or either turn direction. The standard turns change volume. With Fn they rewind and fast-forward.
 4. Choose **Layout → Offline project → Save**. Use a new filename ending in `.ak820project.json`. **Open** loads the project. Before confirming **Undo import**, save any edits you want to keep. Restoring the previous project discards all changes made since the import. Closing the demo discards unsaved work.
 
+On `desktop-dev`, search already has focus when the action picker opens. To assign a key by pressing it, choose **Use a physical key**. Esc returns to search. Select Esc from the list to assign Escape itself. Buttons **0–5** next to the layer name switch the displayed layer when space permits. On the Layout page, Ctrl+Z (Cmd+Z on macOS) does the same as **Undo**. On a connected keyboard, undoing an assignment can write to the keyboard. The [scene editor](RGB-PLAN.md) has its own history.
+
 The file contains local assignments, layer names, macros and advanced settings. It may contain private text. Only a project for the exact supported build opens; older projects and backups cannot be opened in the editor or migrated. Lighting scenes have separate files. Neither file is a backup of the keyboard.
 
 Choose **Config → App settings → Interactive tour → Show tour**. Try assigning Esc to the sample Caps Lock key. The keyboard and project stay unchanged. Use the left and right arrows to move between steps and Esc to exit.

@@ -45,6 +45,29 @@ fn display_menu_available(selected_dedicated_display: bool) -> bool {
 }
 
 impl EntropyApp {
+    pub(super) fn rgb_navigation_available(&self, layout: Option<&KeyboardLayout>) -> bool {
+        let supported = layout.is_some()
+            && (self.rgb_settings.supported || layout.is_some_and(|l| l.supports_rgb));
+        #[cfg(not(target_arch = "wasm32"))]
+        let deferred = self.deferred_section_available(DeferredLoadSection::Rgb);
+        #[cfg(target_arch = "wasm32")]
+        let deferred = false;
+        supported || deferred
+    }
+
+    pub(super) fn open_rgb_settings_page(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.service_navigation_busy(ctx) {
+                return;
+            }
+            super::ak820_status::leave_service_pages(ctx);
+        }
+        self.close_top_dropdowns(ctx);
+        self.settings_tab = SettingsTab::Rgb;
+        self.main_menu_tab = MainMenuTab::Settings;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_layout_settings_dropdown(
         &mut self,
@@ -64,8 +87,6 @@ impl EntropyApp {
                 .ctx()
                 .data(|d| d.get_temp::<bool>(dropdown_id))
                 .unwrap_or(false);
-            let rgb_available_for_menu = layout.is_some()
-                && (self.rgb_settings.supported || layout.is_some_and(|l| l.supports_rgb));
             #[cfg(not(target_arch = "wasm32"))]
             let known_display_device = self
                 .selected_device
@@ -98,11 +119,7 @@ impl EntropyApp {
                 self.deferred_section_available(DeferredLoadSection::LayerLeds);
             #[cfg(target_arch = "wasm32")]
             let deferred_layer_leds = false;
-            #[cfg(not(target_arch = "wasm32"))]
-            let deferred_rgb = self.deferred_section_available(DeferredLoadSection::Rgb);
-            #[cfg(target_arch = "wasm32")]
-            let deferred_rgb = false;
-            let show_rgb_item = rgb_available_for_menu || deferred_rgb;
+            let show_rgb_item = self.rgb_navigation_available(layout);
             let show_modules_item = (self.module_settings.supported || deferred_modules)
                 && layout.is_some_and(|layout| self.module_settings_route_available(layout));
             let show_touchpad_item = self.touchpad_settings.supported || deferred_touchpad;
@@ -261,7 +278,7 @@ impl EntropyApp {
                 && (settings_tab_hovered || (was_open && pointer_over_bridge));
 
             if show_dropdown {
-                let rgb_available = rgb_available_for_menu || deferred_rgb;
+                let rgb_available = show_rgb_item;
                 let lock_label = if is_unlocked {
                     crate::i18n::tr_catalog(lang, "ui.lock_keyboard_action")
                 } else {
@@ -540,9 +557,7 @@ impl EntropyApp {
                         }
                         if let Some(rgb_resp) = &rgb_resp {
                             if rgb_resp.clicked() && rgb_available {
-                                self.close_top_dropdowns(ui.ctx());
-                                self.settings_tab = SettingsTab::Rgb;
-                                self.main_menu_tab = MainMenuTab::Settings;
+                                self.open_rgb_settings_page(ui.ctx());
                             }
                             if !rgb_available {
                                 let _ = rgb_resp.clone().on_hover_text(crate::i18n::tr(

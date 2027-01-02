@@ -4,7 +4,7 @@ use super::super::file_browser::{
     read_sized_file, write_new_file, BrowserMode, BrowserResult, FileBrowser,
 };
 use super::*;
-use crate::ak820_rgb::direct::Snapshot;
+use crate::ak820_rgb::{direct::Snapshot, RGB_MAX_BRIGHTNESS};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use tools::button;
@@ -14,6 +14,7 @@ enum Kind {
     Scene,
     Colors,
     Direct,
+    Preview,
 }
 impl Kind {
     fn name(self) -> &'static str {
@@ -21,12 +22,15 @@ impl Kind {
             Self::Scene => "ak820-scene.json",
             Self::Colors => "ak820-colors.json",
             Self::Direct => "direct-ram.json",
+            Self::Preview => "ak820-preview.json",
         }
     }
 }
 enum Outcome {
     Saved,
     Scene(Scene),
+    Accepted(Scene),
+    Stale,
     Palette(Palette),
     Direct(Snapshot),
     Invalid,
@@ -36,6 +40,7 @@ enum Outcome {
 enum Stage {
     Pick(FileBrowser),
     Wait(mpsc::Receiver<Outcome>),
+    Review(Scene),
 }
 
 #[derive(Clone)]
@@ -70,7 +75,7 @@ fn io(kind: Kind, path: &Path, bytes: Option<&str>) -> Outcome {
         Kind::Scene => Scene::decode_preset(text)
             .map(Outcome::Scene)
             .unwrap_or(Outcome::Invalid),
-        Kind::Colors => Palette::decode_preset(text)
+        Kind::Colors | Kind::Preview => Palette::decode_preset(text)
             .map(Outcome::Palette)
             .unwrap_or(Outcome::Invalid),
         Kind::Direct => Snapshot::decode(text)
@@ -79,8 +84,25 @@ fn io(kind: Kind, path: &Path, bytes: Option<&str>) -> Outcome {
     }
 }
 
+fn preview_palette(frame: Frame) -> Option<Palette> {
+    crate::ak820_rgb::validate_frame(&frame).ok()?;
+    // Invert the palette scaling exactly for every bounded channel.
+    Some(Palette {
+        colors: frame.map(|rgb| {
+            Rgb(rgb.map(|c| (u16::from(c) * 255).div_ceil(u16::from(RGB_MAX_BRIGHTNESS)) as u8))
+        }),
+        brightness: RGB_MAX_BRIGHTNESS,
+    })
+}
+
 impl Pending {
-    fn poll(&self, ui: &mut egui::Ui, ru: bool) -> Option<Option<Outcome>> {
+    fn poll(
+        &self,
+        ui: &mut egui::Ui,
+        ru: bool,
+        scene: &Scene,
+        generation: u64,
+    ) -> Option<Option<Outcome>> {
         let Ok(mut stage) = self.stage.lock() else {
             return Some(Some(Outcome::IoError));
         };
@@ -107,6 +129,93 @@ impl Pending {
                 *stage = Stage::Wait(rx);
                 None
             }
+            Stage::Review(next) => {
+                if *scene != self.scene || generation != self.generation {
+                    return Some(Some(Outcome::Stale));
+                }
+                ui.label(if ru {
+                    "Проверка импорта"
+                } else {
+                    "Review import"
+                });
+                if self.kind == Kind::Colors && scene.quiet_hours.is_some() {
+                    let mut keep = next.quiet_hours.is_some();
+                    if ui
+                        .checkbox(
+                            &mut keep,
+                            if ru {
+                                "Сохранить ночной режим"
+                            } else {
+                                "Keep quiet hours"
+                            },
+                        )
+                        .changed()
+                    {
+                        next.quiet_hours = if keep {
+                            scene.quiet_hours.clone()
+                        } else {
+                            None
+                        };
+                    }
+                    if keep {
+                        ui.weak(if ru {
+                            "В ночном режиме сохранённый кадр может стать темнее."
+                        } else {
+                            "Quiet hours can dim a saved frame again."
+                        });
+                    }
+                }
+                let changed = scene
+                    .base
+                    .colors
+                    .iter()
+                    .zip(&next.base.colors)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                let (from, to) = (scene.layers.len(), next.layers.len());
+                let (old, new) = (scene.base.brightness, next.base.brightness);
+                let quiet = match (
+                    ru,
+                    scene.quiet_hours == next.quiet_hours,
+                    next.quiet_hours.is_some(),
+                ) {
+                    (true, true, _) => "без изменений",
+                    (true, false, false) => "отключится",
+                    (true, false, true) => "изменится",
+                    (false, true, _) => "unchanged",
+                    (false, false, false) => "disabled",
+                    (false, false, true) => "changed",
+                };
+                ui.label(if ru {
+                    format!("Изменится базовых цветов {changed} из 82. Слоёв {from} → {to}. Яркость {old} → {new} из 160. Ночной режим {quiet}.")
+                } else {
+                    format!("{changed} of 82 base colors will change. Layers {from} → {to}. Brightness {old} → {new} of 160. Quiet hours {quiet}.")
+                });
+                ui.weak(if ru {
+                    "Текущая сцена будет заменена на компьютере. Изменение можно отменить."
+                } else {
+                    "This replaces the scene on this computer. You can undo the change."
+                });
+                let mut result = None;
+                ui.horizontal_wrapped(|ui| {
+                    if button(
+                        ui,
+                        if ru {
+                            "Заменить сцену"
+                        } else {
+                            "Replace scene"
+                        },
+                        150.,
+                        true,
+                    ) {
+                        result = Some(Some(Outcome::Accepted(next.clone())));
+                    }
+                    if button(ui, if ru { "Отмена" } else { "Cancel" }, 100., true) {
+                        result = Some(None);
+                    }
+                });
+                result
+            }
             Stage::Wait(rx) => {
                 ui.spinner();
                 match rx.try_recv() {
@@ -129,6 +238,10 @@ impl Editor {
                 Kind::Scene => self.scene.encode_preset().ok(),
                 Kind::Colors => self.scene.base.encode_preset().ok(),
                 Kind::Direct => app.ak820_rgb_direct_capture().and_then(|s| s.encode().ok()),
+                Kind::Preview => self
+                    .visible_frame
+                    .and_then(preview_palette)
+                    .and_then(|p| p.encode_preset().ok()),
             }) else {
                 return;
             };
@@ -154,11 +267,11 @@ impl Editor {
     }
 
     pub(super) fn files_panel(&mut self, app: &mut EntropyApp, ui: &mut egui::Ui, ru: bool) {
-        if let Some(job) = self.file.clone() {
-            let Some(result) = job.poll(ui, ru) else {
+        if let Some(mut job) = self.file.take() {
+            let Some(result) = job.poll(ui, ru, &self.scene, app.connection_generation) else {
+                self.file = Some(job);
                 return;
             };
-            self.file = None;
             let Some(result) = result else {
                 return;
             };
@@ -176,23 +289,40 @@ impl Editor {
                     "Файл не подходит. Проверьте тип и содержимое.",
                     "Wrong file type or invalid contents.",
                 ),
+                Outcome::Stale => (
+                    "Клавиатура или сцена изменилась. Откройте файл заново.",
+                    "Keyboard or scene changed. Open the file again.",
+                ),
                 _ if job.scene != self.scene || app.connection_generation != job.generation => (
                     "Клавиатура или сцена изменилась. Откройте файл заново.",
                     "Keyboard or scene changed. Open the file again.",
                 ),
-                Outcome::Scene(scene) => {
+                _ if app.ak820_rgb_scene_running() => (
+                    "Для импорта остановите показ сцены.",
+                    "Stop scene playback before importing.",
+                ),
+                Outcome::Accepted(scene) => {
+                    // The surrounding editor records one undo entry for this change.
                     self.scene = scene;
-                    self.active_layer = 0;
+                    self.reset_selection();
                     ("Сцена загружена.", "Scene loaded.")
                 }
-                Outcome::Palette(p) => {
-                    self.scene.base = p;
-                    self.scene.layers.clear();
-                    self.active_layer = 0;
-                    (
-                        "Цвета загружены без эффектов.",
-                        "Colors loaded without effects.",
-                    )
+                Outcome::Scene(scene) => {
+                    job.stage = Arc::new(Mutex::new(Stage::Review(scene)));
+                    self.file = Some(job);
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                Outcome::Palette(base) => {
+                    let scene = Scene {
+                        base,
+                        quiet_hours: self.scene.quiet_hours.clone(),
+                        layers: Vec::new(),
+                    };
+                    job.stage = Arc::new(Mutex::new(Stage::Review(scene)));
+                    self.file = Some(job);
+                    ui.ctx().request_repaint();
+                    return;
                 }
                 Outcome::Direct(p) => {
                     self.loaded_direct = Some((job.generation, p));
@@ -205,14 +335,21 @@ impl Editor {
             self.file_note = Some(if ru { text.0 } else { text.1 }.into());
         }
         let ready = app.pending_file_dialog.is_none();
-        let direct_ready = ready
+        let can_open = ready && !app.ak820_rgb_scene_running();
+        let direct_ready = can_open
             && !app.ak820_demo
-            && !app.ak820_rgb_scene_running()
             && app.ak820_rgb_controls_ready()
             && app
                 .ak820_display_image()
                 .is_some_and(|i| i.direct_protocol() == Some(1) && i.volatile_rgb());
         let valid = self.scene.validate().is_ok();
+        if app.ak820_rgb_scene_running() {
+            ui.weak(if ru {
+                "Для импорта остановите показ сцены."
+            } else {
+                "Stop scene playback before importing."
+            });
+        }
         let mut start = None;
         for (kind, label) in [
             (
@@ -226,17 +363,25 @@ impl Editor {
             (
                 Kind::Colors,
                 if ru {
-                    "Цвета без эффектов"
+                    "Базовые цвета"
                 } else {
                     "Base colors only"
                 },
             ),
             (
+                Kind::Preview,
+                if ru {
+                    "Видимый кадр"
+                } else {
+                    "Visible frame"
+                },
+            ),
+            (
                 Kind::Direct,
                 if ru {
-                    "Палитра клавиатуры"
+                    "Direct в памяти"
                 } else {
-                    "Keyboard palette"
+                    "Direct in RAM"
                 },
             ),
         ] {
@@ -246,12 +391,14 @@ impl Editor {
             let palette = kind == Kind::Direct;
             ui.horizontal_wrapped(|ui| {
                 ui.add_sized([168., 34.], egui::Label::new(label));
-                if button(
-                    ui,
-                    if ru { "Открыть…" } else { "Open…" },
-                    106.,
-                    if palette { direct_ready } else { ready },
-                ) {
+                if kind != Kind::Preview
+                    && button(
+                        ui,
+                        if ru { "Открыть…" } else { "Open…" },
+                        106.,
+                        if palette { direct_ready } else { can_open },
+                    )
+                {
                     start = Some((kind, false));
                 }
                 if button(
@@ -263,7 +410,11 @@ impl Editor {
                     },
                     116.,
                     ready
-                        && if palette {
+                        && if kind == Kind::Preview {
+                            self.visible_frame.as_ref().is_some_and(|frame| {
+                                crate::ak820_rgb::validate_frame(frame).is_ok()
+                            })
+                        } else if palette {
                             app.ak820_rgb_direct_capture().is_some()
                         } else {
                             valid
@@ -291,6 +442,11 @@ impl Editor {
                 }
             });
         }
+        ui.weak(if ru {
+            "Видимый кадр включает эффекты и текущую яркость. Откройте снимок как базовые цвета."
+        } else {
+            "The visible frame includes effects and current brightness. Open the snapshot as base colors."
+        });
         if let Some((kind, save)) = start {
             self.begin_file(app, ui, kind, save);
         }
@@ -330,6 +486,145 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visible_frame_palette_round_trips_every_bounded_channel() {
+        let frame = std::array::from_fn(|i| [i as u8, (160 - i) as u8, 160]);
+        let palette = preview_palette(frame).unwrap();
+        let decoded = Palette::decode_preset(&palette.encode_preset().unwrap()).unwrap();
+        assert_eq!(decoded.rgb_frame().unwrap(), frame);
+        for channel in 0..=160 {
+            let frame = [[channel; 3]; LED_COUNT];
+            assert_eq!(preview_palette(frame).unwrap().rgb_frame().unwrap(), frame);
+        }
+        assert!(preview_palette([[161; 3]; LED_COUNT]).is_none());
+    }
+
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    fn file_review(current: Scene, outcome: Outcome) -> Harness<'static, EntropyApp> {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = EntropyApp::new_ak820_demo(&cc);
+        app.app_settings.language = crate::i18n::Language::English;
+        let (tx, rx) = mpsc::channel();
+        let kind = match outcome {
+            Outcome::Palette(_) => Kind::Colors,
+            Outcome::Scene(_) => Kind::Scene,
+            _ => panic!("test requires a local import"),
+        };
+        tx.send(outcome).unwrap();
+        let mut initial = Some(Editor {
+            detail: Some(tools::Detail::Files),
+            file: Some(Pending {
+                kind,
+                stage: Arc::new(Mutex::new(Stage::Wait(rx))),
+                generation: app.connection_generation,
+                bytes: None,
+                scene: current.clone(),
+            }),
+            scene: current,
+            ..Default::default()
+        });
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1024., 820.))
+            .with_context_setup(crate::install_editor_fonts)
+            .build_ui_state(
+                move |ui, app: &mut EntropyApp| {
+                    if let Some(editor) = initial.take() {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(app.ak820_editor_id(), editor));
+                    }
+                    app.draw_ak820_rgb_palette(ui, RgbSection::Scenes);
+                },
+                app,
+            );
+        harness.run_steps(4);
+        harness.get_by_label("Review import");
+        harness
+    }
+
+    fn editor(h: &Harness<'_, EntropyApp>) -> Editor {
+        h.ctx
+            .data(|d| d.get_temp(h.state().ak820_editor_id()))
+            .unwrap()
+    }
+
+    #[test]
+    fn cancelling_or_changing_connection_discards_the_staged_import() {
+        for cancel in [true, false] {
+            let original = Look::Game.scene();
+            let mut h = file_review(original.clone(), Outcome::Scene(Scene::default()));
+            assert_eq!(editor(&h).scene, original);
+            if cancel {
+                h.get_by_label("Cancel").click();
+            } else {
+                h.state_mut().connection_generation += 1;
+            }
+            h.run_steps(4);
+            let e = editor(&h);
+            assert!(e.file.is_none());
+            assert_eq!(e.scene, original);
+            assert!(e.undo.is_empty() && e.redo.is_empty() && !e.pending_save);
+            assert_eq!(e.file_note.is_some(), !cancel);
+        }
+    }
+
+    #[test]
+    fn accepting_a_scene_creates_exactly_one_history_entry_with_keyboard_undo_and_redo() {
+        let original = Look::Game.scene();
+        let next = Scene::default();
+        let mut h = file_review(original.clone(), Outcome::Scene(next.clone()));
+        h.get_by_label("Replace scene").click();
+        h.run_steps(4);
+        assert!(editor(&h).file.is_none());
+        assert_eq!(editor(&h).scene, next);
+        assert_eq!(editor(&h).undo, [original.clone()]);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(3);
+        assert_eq!(editor(&h).scene, original);
+        assert!(editor(&h).undo.is_empty());
+        assert_eq!(editor(&h).redo, [next.clone()]);
+        h.key_press_modifiers(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+            egui::Key::Z,
+        );
+        h.run_steps(3);
+        assert_eq!(editor(&h).scene, next);
+        assert_eq!(editor(&h).undo, [original]);
+        assert!(editor(&h).redo.is_empty());
+    }
+
+    #[test]
+    fn palette_import_keeps_the_schedule_by_default_or_reproduces_the_frame_exactly() {
+        let mut current = Look::Game.scene();
+        current.quiet_hours = Some(QuietHours {
+            start_minute: 1200,
+            end_minute: 480,
+            brightness: 32,
+        });
+        let frame = current.render(900, 0).unwrap();
+        for keep in [true, false] {
+            let mut h = file_review(
+                current.clone(),
+                Outcome::Palette(preview_palette(frame).unwrap()),
+            );
+            if !keep {
+                h.get_by_label("Keep quiet hours").click();
+                h.run_steps(4);
+            }
+            assert_eq!(editor(&h).scene, current);
+            h.get_by_label("Replace scene").click();
+            h.run_steps(4);
+            let e = editor(&h);
+            assert_eq!(e.scene.quiet_hours.is_some(), keep);
+            assert!(e.scene.layers.is_empty());
+            assert_eq!(e.scene.render(0, 600).unwrap(), frame);
+            if !keep {
+                assert_eq!(e.scene.render(0, 0).unwrap(), frame);
+            }
+            assert_eq!(e.undo, [current.clone()]);
+        }
+    }
+
     #[test]
     fn local_formats_are_bounded_distinct_and_never_overwrite_an_existing_file() {
         let dir = tempfile::tempdir().unwrap();

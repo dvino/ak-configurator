@@ -5,7 +5,7 @@ use crate::ak820_rgb::{Palette, Rgb, LED_COUNT, MAPPING_ID, RGB_MAX_BRIGHTNESS};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_SCENE_BYTES: usize = 64 * 1024;
-const MAX_LAYERS: usize = 16;
+pub(crate) const MAX_LAYERS: usize = 16;
 const MODEL: &str = "AK820";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,23 +192,47 @@ impl Scene {
         }
         let mut frame = std::array::from_fn(|i| self.base.colors[i].0);
         for layer in &self.layers {
-            if !layer.enabled {
+            if !layer.enabled || layer.opacity == 0 || layer.mask.is_empty() {
                 continue;
             }
-            let p = layer.period_ms as u64;
-            let t = elapsed_ms % p;
-            for &i in &layer.mask {
-                let (x, y) = geometry(i);
-                let (axis, orth) = match layer.axis {
-                    Axis::Horizontal => (normalize(x, 7, 224), normalize(y, 0, 64)),
-                    Axis::Vertical => (normalize(y, 0, 64), normalize(x, 7, 224)),
-                };
-                let value = effect_color(layer, t, p, axis, orth);
-                let alpha = u16::from(layer.opacity);
-                for c in 0..3 {
-                    frame[i][c] = ((u32::from(frame[i][c]) * u32::from(255 - alpha)
-                        + u32::from(value[c]) * u32::from(alpha))
-                        / 255) as u8;
+            let period = u64::from(layer.period_ms);
+            let time = elapsed_ms % period;
+            // Each effect shares one clock across all selected keys.
+            let step = |span| (time * span / period) as u32;
+            let a = layer.color.0;
+            let b = layer.color2.0;
+            let coords = |i: usize| {
+                let (x, y) = NORMALIZED[i];
+                match layer.axis {
+                    Axis::Horizontal => (x, y),
+                    Axis::Vertical => (y, x),
+                }
+            };
+            match layer.effect {
+                Effect::Solid => paint_layer(&mut frame, layer, |_| a),
+                Effect::Breathing => {
+                    let t = step(510);
+                    let gain = t.min(510 - t);
+                    let value = a.map(|c| (u32::from(c) * gain / 255) as u8);
+                    paint_layer(&mut frame, layer, |_| value);
+                }
+                Effect::Gradient => {
+                    paint_layer(&mut frame, layer, |i| mix(a, b, coords(i).0));
+                }
+                Effect::Wave => {
+                    let t = step(512);
+                    paint_layer(&mut frame, layer, |i| {
+                        let phase = (coords(i).0 + t) % 512;
+                        mix(a, b, phase.min(512 - phase).min(255))
+                    });
+                }
+                Effect::Rain => {
+                    let t = step(256);
+                    paint_layer(&mut frame, layer, |i| {
+                        let (axis, orth) = coords(i);
+                        let behind = (t + orth * 128 / 255 + 256 - axis) % 256;
+                        mix(b, a, 48u32.saturating_sub(behind) * 255 / 48)
+                    });
                 }
             }
         }
@@ -357,46 +381,32 @@ pub(crate) const LED_POINTS: [(u16, u16); LED_COUNT] = [
     (210, 64),
     (224, 64),
 ];
-fn geometry(i: usize) -> (u16, u16) {
-    LED_POINTS[i]
+// The board geometry is fixed. Keep the integer rounding of the preset format.
+const NORMALIZED: [(u32, u32); LED_COUNT] = {
+    let mut points = [(0, 0); LED_COUNT];
+    let mut i = 0;
+    while i < LED_COUNT {
+        let (x, y) = LED_POINTS[i];
+        points[i] = ((x as u32 - 7) * 255 / 217, y as u32 * 255 / 64);
+        i += 1;
+    }
+    points
+};
+
+fn mix(a: [u8; 3], b: [u8; 3], amount: u32) -> [u8; 3] {
+    std::array::from_fn(|c| {
+        ((u32::from(a[c]) * (255 - amount) + u32::from(b[c]) * amount) / 255) as u8
+    })
 }
-fn normalize(value: u16, min: u16, max: u16) -> u32 {
-    (u32::from(value.saturating_sub(min)) * 255 / u32::from(max - min)).min(255)
-}
-fn lerp(a: u8, b: u8, n: u32, d: u32) -> u8 {
-    ((u32::from(a) * (d - n) + u32::from(b) * n) / d) as u8
-}
-fn effect_color(l: &Layer, t: u64, p: u64, axis: u32, orth: u32) -> [u8; 3] {
-    match l.effect {
-        Effect::Solid => l.color.0,
-        Effect::Gradient => std::array::from_fn(|c| lerp(l.color.0[c], l.color2.0[c], axis, 255)),
-        Effect::Wave => {
-            // One smooth triangle crosses the selected physical axis. The 512-step
-            // temporal phase closes at the period boundary without a phase jump.
-            let phase = (axis + (t * 512 / p) as u32) % 512;
-            let n = if phase <= 256 {
-                phase.min(255)
-            } else {
-                (512 - phase).min(255)
-            };
-            std::array::from_fn(|c| lerp(l.color.0[c], l.color2.0[c], n, 255))
+
+fn paint_layer(frame: &mut [[u8; 3]; LED_COUNT], layer: &Layer, color: impl Fn(usize) -> [u8; 3]) {
+    if layer.opacity == 255 {
+        for &i in &layer.mask {
+            frame[i] = color(i);
         }
-        Effect::Breathing => {
-            let u = (t * 510 / p) as u32;
-            let gain = if u <= 255 { u } else { 510 - u };
-            l.color.0.map(|v| (u32::from(v) * gain / 255) as u8)
-        }
-        Effect::Rain => {
-            // Lane timing varies across the perpendicular physical axis. Each head
-            // wraps continuously and leaves a short, linearly fading 48/256 trail.
-            let head = ((t * 256 / p) as u32 + orth * 128 / 255) % 256;
-            let behind = (head + 256 - axis) % 256;
-            let amount = if behind < 48 {
-                (48 - behind) * 255 / 48
-            } else {
-                0
-            };
-            std::array::from_fn(|c| lerp(l.color2.0[c], l.color.0[c], amount, 255))
+    } else {
+        for &i in &layer.mask {
+            frame[i] = mix(frame[i], color(i), u32::from(layer.opacity));
         }
     }
 }
@@ -404,6 +414,155 @@ fn effect_color(l: &Layer, t: u64, p: u64, axis: u32, orth: u32) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Independent reference for the original effect math and composition order.
+    fn geometry(i: usize) -> (u16, u16) {
+        LED_POINTS[i]
+    }
+    fn normalize(value: u16, min: u16, max: u16) -> u32 {
+        (u32::from(value.saturating_sub(min)) * 255 / u32::from(max - min)).min(255)
+    }
+    fn lerp(a: u8, b: u8, n: u32, d: u32) -> u8 {
+        ((u32::from(a) * (d - n) + u32::from(b) * n) / d) as u8
+    }
+    fn effect_color(l: &Layer, t: u64, p: u64, axis: u32, orth: u32) -> [u8; 3] {
+        match l.effect {
+            Effect::Solid => l.color.0,
+            Effect::Gradient => {
+                std::array::from_fn(|c| lerp(l.color.0[c], l.color2.0[c], axis, 255))
+            }
+            Effect::Wave => {
+                // One smooth triangle crosses the selected physical axis. The 512-step
+                // temporal phase closes at the period boundary without a phase jump.
+                let phase = (axis + (t * 512 / p) as u32) % 512;
+                let n = if phase <= 256 {
+                    phase.min(255)
+                } else {
+                    (512 - phase).min(255)
+                };
+                std::array::from_fn(|c| lerp(l.color.0[c], l.color2.0[c], n, 255))
+            }
+            Effect::Breathing => {
+                let u = (t * 510 / p) as u32;
+                let gain = if u <= 255 { u } else { 510 - u };
+                l.color.0.map(|v| (u32::from(v) * gain / 255) as u8)
+            }
+            Effect::Rain => {
+                // Lane timing varies across the perpendicular physical axis. Each head
+                // wraps continuously and leaves a short, linearly fading 48/256 trail.
+                let head = ((t * 256 / p) as u32 + orth * 128 / 255) % 256;
+                let behind = (head + 256 - axis) % 256;
+                let amount = if behind < 48 {
+                    (48 - behind) * 255 / 48
+                } else {
+                    0
+                };
+                std::array::from_fn(|c| lerp(l.color2.0[c], l.color.0[c], amount, 255))
+            }
+        }
+    }
+
+    fn reference_render(
+        s: &Scene,
+        elapsed: u64,
+        minute: u16,
+        limit: u8,
+    ) -> Result<[[u8; 3]; LED_COUNT], &'static str> {
+        s.validate()?;
+        if minute >= 1440 {
+            return Err("local minute must be below 1440");
+        }
+        let mut frame = std::array::from_fn(|i| s.base.colors[i].0);
+        for layer in &s.layers {
+            if !layer.enabled {
+                continue;
+            }
+            let p = u64::from(layer.period_ms);
+            let t = elapsed % p;
+            for &i in &layer.mask {
+                let (x, y) = geometry(i);
+                let (axis, orth) = match layer.axis {
+                    Axis::Horizontal => (normalize(x, 7, 224), normalize(y, 0, 64)),
+                    Axis::Vertical => (normalize(y, 0, 64), normalize(x, 7, 224)),
+                };
+                let value = effect_color(layer, t, p, axis, orth);
+                let alpha = u32::from(layer.opacity);
+                for c in 0..3 {
+                    frame[i][c] = ((u32::from(frame[i][c]) * (255 - alpha)
+                        + u32::from(value[c]) * alpha)
+                        / 255) as u8;
+                }
+            }
+        }
+        let brightness = s.brightness_at(minute).min(limit);
+        Ok(frame.map(|rgb| rgb.map(|v| (u16::from(v) * u16::from(brightness) / 255) as u8)))
+    }
+
+    #[test]
+    fn optimized_composition_matches_original_loop() {
+        for effect in [
+            Effect::Solid,
+            Effect::Gradient,
+            Effect::Wave,
+            Effect::Breathing,
+            Effect::Rain,
+        ] {
+            for axis in [Axis::Horizontal, Axis::Vertical] {
+                for period in [250, 1000, 60_000] {
+                    for opacity in [0, 1, 127, 254, 255] {
+                        let mut scene = Scene::default();
+                        scene.base.brightness = RGB_MAX_BRIGHTNESS;
+                        scene.base.colors =
+                            std::array::from_fn(|i| Rgb([i as u8, 255 - i as u8, (i * 3) as u8]));
+                        let layer = Layer {
+                            effect,
+                            axis,
+                            period_ms: period,
+                            opacity,
+                            color: Rgb([255, 17, 93]),
+                            color2: Rgb([3, 201, 140]),
+                            ..Default::default()
+                        };
+                        scene.layers = vec![
+                            layer.clone(),
+                            Layer {
+                                mask: (0..LED_COUNT).step_by(2).collect(),
+                                opacity: 127,
+                                ..layer.clone()
+                            },
+                            Layer {
+                                mask: vec![],
+                                ..layer
+                            },
+                        ];
+                        scene.quiet_hours = Some(QuietHours {
+                            start_minute: 1380,
+                            end_minute: 360,
+                            brightness: 37,
+                        });
+                        for elapsed in [0, 1, u64::from(period) - 1, u64::from(period), u64::MAX] {
+                            for (minute, limit) in [(0, 0), (120, 255), (500, 64), (1440, 255)] {
+                                assert_eq!(
+                                    scene.render_capped(elapsed, minute, limit),
+                                    reference_render(&scene, elapsed, minute, limit)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut invalid = Scene::default();
+        invalid.layers.push(Layer {
+            opacity: 0,
+            mask: vec![LED_COUNT],
+            ..Default::default()
+        });
+        assert_eq!(
+            invalid.render_capped(0, 1440, 255),
+            reference_render(&invalid, 0, 1440, 255)
+        );
+    }
     #[test]
     fn fixed_color_always_shows_above_every_builtin_scene_and_does_not_change_other_keys() {
         use crate::ak820_rgb_apps::Look;

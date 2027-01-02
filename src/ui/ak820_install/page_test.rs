@@ -634,27 +634,61 @@ fn gnome_lighting_setup_requires_a_deliberate_choice_and_never_touches_usb() {
 }
 
 #[test]
+fn layout_undo_shortcut_respects_editor_scope_and_never_treats_redo_as_undo() {
+    use crate::app::UndoAction;
+    use crate::keyboard::KeyBinding;
+    let _scope = ScopedTempConfig::new();
+    let mut app = EntropyApp::new_ak820_demo_for_context(&egui::Context::default());
+    let saved = app.layout.as_ref().unwrap().get_key_binding(0, 0);
+    app.layout.as_mut().unwrap().layers[0][0] = KeyBinding::Vial(4);
+    app.undo_stack.push(UndoAction::Key { layer: 0, key_idx: 0, old_binding: saved });
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    h.run_steps(3);
+    assert_eq!(h.state().undo_stack.len(), 1);
+    h.state_mut().main_menu_tab = MainMenuTab::Settings;
+    h.state_mut().settings_tab = SettingsTab::Rgb;
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(3);
+    assert_eq!(h.state().undo_stack.len(), 1);
+    h.state_mut().main_menu_tab = MainMenuTab::Keyboard;
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(3);
+    assert!(h.state().undo_stack.is_empty());
+    assert_eq!(h.state().layout.as_ref().unwrap().get_key_binding(0, 0), saved);
+    assert!(h.state().hid_device.is_none());
+}
+
+#[test]
 fn lighting_preview_supports_paint_undo_and_advanced_tools_at_minimum_size() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
         let ru = lang == Language::Russian;
         let mut app = EntropyApp::new_ak820_demo_for_context(&egui::Context::default());
         app.app_settings.language = lang;
-        app.main_menu_tab = MainMenuTab::Settings;
-        app.settings_tab = SettingsTab::Rgb;
         let mut h = harness(app);
         h.run_steps(3);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "RGB").click();
+        h.run_steps(3);
+        assert!(h.state().main_menu_tab == MainMenuTab::Settings);
+        assert!(h.state().settings_tab == SettingsTab::Rgb);
         h.get_by_label(tr(ru, "Scenes", "Сцены")).click();
         h.run_steps(3);
         let shade = tr(ru, "Mint", "Мята");
-        assert!(h.get_by_label(shade).accesskit_node().is_disabled());
+        // The palette always edits the active layer. Pinning needs a selection.
+        let pin = tr(ru, "Pin color", "Закрепить");
+        assert!(!h.get_by_label(shade).accesskit_node().is_disabled());
+        assert!(h.get_by_label(pin).accesskit_node().is_disabled());
         h.get_by_label("W").click();
         h.run_steps(3);
         assert_eq!(
             h.get_by_label("W").accesskit_node().toggled(),
             Some(egui::accesskit::Toggled::True)
         );
-        assert!(!h.get_by_label(shade).accesskit_node().is_disabled());
+        assert!(!h.get_by_label(pin).accesskit_node().is_disabled());
         h.get_by_label(shade).click();
         h.run_steps(3);
         assert!(!h.get_by_label("↶").accesskit_node().is_disabled());
@@ -663,16 +697,33 @@ fn lighting_preview_supports_paint_undo_and_advanced_tools_at_minimum_size() {
         assert!(!h.get_by_label("↷").accesskit_node().is_disabled());
         h.get_by_label("↷").click();
         h.run_steps(3);
-        for label in [
-            tr(ru, "Layers · 1  ⌄", "Слои · 1  ⌄"),
-            tr(ru, "Quiet hours  ⌄", "Ночной режим  ⌄"),
-            tr(ru, "Files  ⌄", "Файлы  ⌄"),
+        let layers = tr(ru, "Layers · 1  ⌄", "Слои · 1  ⌄");
+        h.get_by_label(layers);
+        h.get_by_label(pin).click();
+        h.run_steps(3);
+        h.get_by_label(tr(ru, "Layers · 2  ⌄", "Слои · 2  ⌄"));
+        h.get_by_label("↶").click();
+        h.run_steps(3);
+        use egui::accesskit::Role;
+        for (label, role, action) in [
+            (layers, Role::Button, tr(ru, "Select layer keys", "Выбрать клавиши слоя")),
+            (tr(ru, "Quiet hours  ⌄", "Ночной режим  ⌄"), Role::Switch, tr(ru, "Dim lighting", "Приглушать свет")),
+            (tr(ru, "Files  ⌄", "Файлы  ⌄"), Role::Label, tr(ru, "Scene with effects", "Сцена с эффектами")),
         ] {
             h.get_by_label(label).click();
             h.run_steps(3);
+            h.get_by_role_and_label(role, action);
+            let toolbar = h.get_by_label(pin).rect();
+            assert!(toolbar.bottom() < 417., "toolbar below the page in {label}: {toolbar:?}");
             assert!(!h.state().ak820_rgb_scene_running());
             assert!(h.state().hid_device.is_none());
         }
+        h.get_by_label(tr(ru, "Preview Fn", "Примерить Fn")).click();
+        h.run_steps(3);
+        h.get_by_label(tr(ru, "Hide Fn", "Скрыть Fn"));
+        h.get_by_label(tr(ru, "Preview only", "Только на экране"));
+        assert!(!h.state().ak820_rgb_scene_running());
+        assert!(h.state().hid_device.is_none());
     }
 }
 

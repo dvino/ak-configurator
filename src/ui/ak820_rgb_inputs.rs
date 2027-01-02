@@ -145,6 +145,7 @@ impl Controls {
         } else {
             let now = chrono::Local::now();
             let minute = (now.hour() * 60 + now.minute()) as u16;
+            super::ak820_rgb_palette::schedule_preview(ui, true, &[scene]);
             let ms = super::ak820_rgb_palette::preview_time(ui);
             Some(audio::render(
                 &audio::demo_bars(ms),

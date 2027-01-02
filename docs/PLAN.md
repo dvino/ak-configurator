@@ -8,8 +8,47 @@ See [requirements](REQUIREMENTS.md), [compatibility](STATUS.md) and [build instr
 
 ## Current work
 
-- Prepare 0.2.0-beta.1 for firmware 0.7.0-beta.1. Verify the new Vial actions, exact image, update rules and six desktop packages. Check compatibility with firmware 0.6.0 and Windows startup before publication. Upgrading from 0.6.0 to 0.7.0-beta.1 requires a settings reset. Verify the warning before installation and block transfer even when the schema matches.
+- Prepare the 0.2.0-beta.2 prerelease. Coordinate Vial-QMK actions, Direct and settings with firmware 0.7.0-beta.2. Verify the exact image, editor and MCP support and each authorized transition. Matching schemas alone cannot authorize transfer. Build and verify all six packages, instructions, checksums and the update index.
 - Check manual Windows upgrades from Setup and ZIP, portable mode, same-folder conversion and preservation of personal files. Review user workflows across the app before publication.
 - Check automatic handoff from standalone MCP on hardware. Linux models cover both startup orders, edit conflicts, editing between lighting frames and recovery after a dropped connection. Windows and macOS still need runtime checks.
 - On `desktop-dev` the editor and MCP share one keyboard connection. The server reads saved annotations, caches search results for pagination and verifies firmware on a fresh connection. The editor coalesces connection progress messages. Scan and connection workers request a repaint when results are ready. Test ownership transfer in both directions and input language indicator recovery on hardware.
 - In `desktop-dev`, the build prepares launch images. While the graphics driver renders the splash screen, a worker loads preferences. Closing the window waits for any settings migration to finish. Startup skips extra rules when text expansion is off. During animation, the editor checks for a second launch at most ten times per second. MCP reuses tool schemas and looks up exact codes without building the full catalog. Before release, measure cold starts on Windows and test the in-app installer handoff on x86_64 and ARM64, including cancellation, locked files and retry.
+
+## Layout, lighting and responsiveness
+
+The 1 January 2027 review used the Linux demo at `19e27c61` (0.2.0-beta.1). Recoloring WASD removed four keys from both the WASD and background effects. A base-only export of a bright scene could contain 82 black colors. Typing `esc` immediately after choosing a key could assign E. The static game scene produced 52–53 large window updates in four seconds even when consecutive screenshots matched.
+
+### In desktop-dev
+
+- The RGB shortcut, six keymap layer buttons and focused action search reduce the steps needed to find an assignment. Physical input requires a separate action. Layout undo and scene history have separate scopes. Text fields keep their editing shortcuts.
+- A swatch changes the selected lighting layer. If no layer matches a selected group, the color is held for pinning. Pinning adds a solid layer on top. Inspect its keys, move or disable the layer, undo or redo edits. The keyboard stays visible while properties scroll. Save an editable scene, its base colors or the visible frame. Review changes before opening a scene or a palette. Read and apply Direct RAM separately.
+- Preview a combination of keymap layers on the computer. Resolve the edited assignments from highest to lowest, fall through transparent keys and honor blocked keys. The preview groups system and media controls, RGB and other actions. The default Fn layer has 11 system/media and nine RGB positions. The app does not receive live layer state from the approved 0.7.0-beta.1 Main image.
+- Static previews no longer request animation ticks. Changes and effective quiet-hours boundaries trigger redraws. Avoid copying the undo history per frame, reuse the fixed LED map and compute effect timing once per layer. See [measurements and limits](STATUS.md#lighting-on-desktop-dev).
+
+### Firmware decision
+
+For a future qualified image, use the existing Direct status read (`08 47`) in the PC lighting stream. Request byte 11 (zero-based) would be `01`. The response would contain `80 | ((active | default) & 3f)` in hexadecimal at the same offset. A six-bit mask covers simultaneous layers. A single layer number loses transparent fallbacks. Old requests keep the original reply. No additional device palette, storage write or command is needed while sending frames.
+
+The following deltas are from isolated assembly experiments after relinking the same optimized Main build (`bit-borrow`, control IHX SHA-256 `b4b212e0e0a5854b1799eb5d627cdab4b9f55e4553e5566f00f6c2c1838dbd05`). They do not measure free space in the released firmware.
+
+| Option | Total CODE, bytes | Added bytes | Free in main CODE window |
+| --- | ---: | ---: | ---: |
+| Control | 43,814 | 0 | 755 |
+| Mask in Direct status | 43,835 | 21 | 734 |
+| Separate layer query | 43,929 | 115 | 640 |
+| Fixed standalone hints only | 43,999 | 185 | 570 |
+| Mask and standalone hints | 44,020 | 206 | 549 |
+
+The firmware project now owns integration, optimization and qualification against its latest build. The table uses consecutive one-byte default and active layer states. Both the assembly and the final link map must confirm that order. With independent addresses, the mask cost 23 bytes, the separate query 117, standalone hints 188 and the mask plus hints 211. Changes in code placement can change these costs.
+
+Develop and optimize both modes in the firmware project. The PC uses the mask in Direct mode. Built-in effects can show assignments without a connected application. Only one side draws the hints at a time. Allocated XRAM stayed at 2,943 of 3,008 bytes. The stack bound stayed at 164 of 176 bytes including interrupts. The model added 22 cycles to a requested status and six to a legacy status. Rendering a solid frame stayed at 17,689 cycles. Standalone hints with five active non-base layers cost 43,722 cycles per frame. For standalone operation, reduce repeated keymap reads while preserving remaps, transparent fallbacks and blocked keys. Measure the worst-case delay to the next scan.
+
+- Verify a future exact image and negotiate support before requesting the byte. Reject echoes, busy or malformed replies and a changed connection. Use a matching keymap and one keyboard owner. Apply the mask after the ready check, before HSV conversion and upload. A transition during upload belongs to the next sample. The offline replay used eight simulated scenarios, including a moved Fn key, multiple layers and a release during upload. All 246 HSV bytes per frame matched on readback.
+- The scheduler waits at least 100 ms after completion. A short press between samples can be missed. If duplicate frames are suppressed, keep a separate read cadence while this feature is active. Measure USB load, missed presses and response time on a real device. Validate suspend, disconnect, input priority, ownership loss and bad readback. Stop on failure without automatically repeating writes. The experiment adds no supported image, active protocol extension or device setter to the app.
+
+### Further work
+
+1. Show the previous and proposed assignments, actual Fn bindings, pending edits and verified writes. Keep layout, keyboard settings and PC scene save states separate. Extend history to cover layout redo and a whole brush stroke. Compare keyboard-only navigation, both languages and themes at 800×500 and 1200×700.
+2. Add a brush, box selection, saved groups, a layer list with membership, scene comparisons, favorites, recent colors, HEX input, eyedropper and timeline controls. Explore wave direction and phase, rain density and trails, multistop gradients, separate breathing ramps and blend modes. Preview the affected keys and animate only the selected example.
+3. Link app rules to a scene library and show dependencies before deletion. Identify the source of each switch. Return to the desktop scene after an ordinary focus change or exit. Use one editor/MCP owner and explicitly enabled inputs for applications, music and OpenRGB. No automatic capture, listener or global keystroke logging. Apply brightness and night limits once. New stored effects and signals need a versioned format, MCP and help changes.
+4. Measure input latency, CPU, frame composition, repainting, resume after clock changes and USB wait separately. Repeat on accelerated Linux, Windows and macOS. Qualify firmware changes and retention independently in the firmware project. No full per-layer palettes are planned.

@@ -2553,6 +2553,8 @@ mod tests {
             // F13-F24 are intentionally absent from the shared visible catalog;
             // physical input still exercises the supported extended-key codec.
             assert!(picker.picker_value_supported(0x006B));
+            click_shared_picker_label(&mut picker, &ctx, "Use a physical key");
+            assert!(picker.search.physical_capture);
             let _ = macro_picker_frame(&mut picker, &ctx, vec![egui::Event::Key {
                 key: Key::F16, physical_key: Some(Key::F16), pressed: true,
                 repeat: false, modifiers: egui::Modifiers::NONE,
@@ -2598,6 +2600,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut picker = shared_macro_picker(MacroAction::Tap(0x04), true);
         assert!(picker.begin_picker_phase(PickerPhase::ModifierKey { base: 0x0F00 }));
+        click_shared_picker_label(&mut picker, &ctx, "Use a physical key");
+        assert!(picker.search.physical_capture);
         let key = |key, modifiers| egui::Event::Key {
             key,
             physical_key: Some(key),
@@ -2644,6 +2648,8 @@ mod tests {
             .expect("Ctrl+Key on screen");
         macro_picker_click_button(&mut picker, &ctx, pos, egui::PointerButton::Secondary);
         assert_eq!(picker.modifier_key_base(), Some(0x1100));
+        click_shared_picker_label(&mut picker, &ctx, "Use a physical key");
+        assert!(picker.search.physical_capture);
         let _ = macro_picker_frame(
             &mut picker,
             &ctx,

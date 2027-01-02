@@ -586,6 +586,36 @@ impl EntropyApp {
                 layer_name_hovered = Some(name_hovered);
             }
 
+            // Keep direct navigation out of the title and arrow hit areas. On a
+            // narrow viewport the existing arrows and wheel remain available.
+            #[cfg(not(target_arch = "wasm32"))]
+            if !self.application_layout_editor_active
+                && layer_count == 6
+                && self.keycode_picker.ak820_profile
+                && self.editing_layer.is_none()
+            {
+                let button_width = 25.0;
+                let spacing = 3.0;
+                let start_x = center_x + name_rect.width() / 2.0 + 16.0 + 24.0 + 20.0;
+                let end_x = start_x + 6.0 * button_width + 5.0 * spacing;
+                if end_x <= ui.max_rect().right() {
+                    for layer in 0..6 {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(start_x + layer as f32 * (button_width + spacing), mid_y - 14.0),
+                            Vec2::new(button_width, 28.0),
+                        );
+                        let response = ui.put(
+                            rect,
+                            egui::Button::selectable(layer == selected, ["0", "1", "2", "3", "4", "5"][layer]),
+                        );
+                        if response.clicked() && layer != selected {
+                            self.selected_layer = layer;
+                            self.jump_back_stack.clear();
+                        }
+                    }
+                }
+            }
+
             self.draw_main_menu_battery_status(ui, center_x, mid_y);
             let battery_status_h = if self.main_menu_reserves_battery_status_space() {
                 MAIN_MENU_BATTERY_RESERVED_H
@@ -621,6 +651,30 @@ mod tests {
         app_layout_text, layer_after_wheel, layer_name_edit_is_available,
         layer_name_hover_is_available, layer_name_text_color, main_menu_reserves_battery_status_space,
     };
+
+    #[test]
+    fn ak820_layer_buttons_select_all_six_positions_without_editing_the_keymap() {
+        use egui_kittest::{kittest::Queryable, Harness};
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let app = EntropyApp::new_ak820_demo(&cc);
+        let original = app.layout.as_ref().unwrap().layers.clone();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(800., 500.))
+            .with_context_setup(crate::install_editor_fonts)
+            .build_ui_state(
+                |ui, app: &mut EntropyApp| {
+                    app.draw_layout_layer_switcher_and_hints(ui, 0., 0., 52.);
+                }, app,
+            );
+        h.run_steps(3);
+        for layer in [5, 1, 4, 2, 3, 0] {
+            h.get_by_role_and_label(egui::accesskit::Role::Button, &layer.to_string()).click();
+            h.run_steps(3);
+            assert_eq!(h.state().selected_layer, layer);
+        }
+        assert_eq!(h.state().layout.as_ref().unwrap().layers, original);
+        assert!(h.state().undo_stack.is_empty());
+    }
 
     #[test]
     fn clicking_main_menu_layer_name_starts_renaming() {

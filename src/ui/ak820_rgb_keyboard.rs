@@ -44,6 +44,19 @@ impl EntropyApp {
         preview: Option<crate::ak820_rgb_scheduler::Frame>,
         selected: Option<&[usize]>,
     ) -> Option<usize> {
+        let height = (ui.ctx().content_rect().height() - 439.).clamp(164., 274.);
+        self.ak820_paint_keyboard_sized(ui, id, preview, selected, height, 0)
+    }
+
+    pub(super) fn ak820_paint_keyboard_sized(
+        &self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        preview: Option<crate::ak820_rgb_scheduler::Frame>,
+        selected: Option<&[usize]>,
+        height: f32,
+        preview_layers: u8,
+    ) -> Option<usize> {
         let layout = self.layout.as_ref()?;
         let keycodes = base_keycodes();
         let mut min = egui::pos2(f32::INFINITY, f32::INFINITY);
@@ -58,7 +71,6 @@ impl EntropyApp {
         if span.x <= 0. || span.y <= 0. {
             return None;
         }
-        let height = (ui.ctx().content_rect().height() - 439.).clamp(164., 274.);
         let unit = ((ui.available_width() - 2.) / span.x)
             .min(height / span.y)
             .max(4.);
@@ -68,7 +80,7 @@ impl EntropyApp {
         );
         let origin = response.rect.center() - (span * 0.5 + min.to_vec2()) * unit;
         let mut clicked = None;
-        for key in &layout.keys {
+        for (index, key) in layout.keys.iter().enumerate() {
             let center = origin + egui::vec2(key.x + key.w * 0.5, key.y + key.h * 0.5) * unit;
             let size = egui::vec2(key.w, key.h) * unit;
             let rect =
@@ -174,7 +186,29 @@ impl EntropyApp {
                     egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), marked, &full)
                 });
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(full);
+                    .on_hover_ui(|ui| {
+                        ui.label(full);
+                        if preview_layers != 0 && preview.is_some() {
+                            if let Some((source, code)) =
+                                layer_preview::action_at(layout, 1 | preview_layers, index)
+                            {
+                                let ru =
+                                    self.app_settings.language == crate::i18n::Language::Russian;
+                                let binding = crate::keyboard::KeyBinding::Vial(code);
+                                let action = self.layout_binding_hover_text(
+                                    binding,
+                                    &layout.custom_keycodes,
+                                    false,
+                                    true,
+                                );
+                                ui.label(if ru {
+                                    format!("Слой {source} · {action}")
+                                } else {
+                                    format!("Layer {source} · {action}")
+                                });
+                            }
+                        }
+                    });
             }
         }
         clicked

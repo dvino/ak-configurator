@@ -1,11 +1,14 @@
 use super::*;
 use crate::ak820_rgb::{slot_for_matrix, Palette, Rgb, LED_COUNT};
 use crate::ak820_rgb_compositor::{Axis, Effect, Layer, QuietHours, Scene, MAX_SCENE_BYTES};
+use crate::ak820_rgb_scheduler::Frame;
 use chrono::Timelike;
 #[path = "ak820_rgb_files.rs"]
 mod files;
 #[path = "ak820_rgb_keyboard.rs"]
 mod keyboard;
+#[path = "ak820_rgb_layer_preview.rs"]
+mod layer_preview;
 #[path = "ak820_rgb_tools.rs"]
 pub(super) mod tools;
 
@@ -20,6 +23,9 @@ pub(super) enum RgbSection {
 #[derive(Clone)]
 struct Editor {
     scene: Scene,
+    // These are view state. Neither field is part of a preset or sent to the device.
+    preview_layers: u8,
+    visible_frame: Option<Frame>,
     selected: Vec<usize>,
     anchor: Option<usize>,
     draft: [u8; 3],
@@ -30,7 +36,8 @@ struct Editor {
     file: Option<files::Pending>,
     file_note: Option<String>,
     loaded_direct: Option<(u64, crate::ak820_rgb::direct::Snapshot)>,
-    active_layer: usize,
+    // None means no layer matches the selection. Swatches edit a draft for pinning.
+    active_layer: Option<usize>,
     undo: Vec<Scene>,
     redo: Vec<Scene>,
 }
@@ -38,6 +45,8 @@ impl Default for Editor {
     fn default() -> Self {
         Self {
             scene: Scene::default(),
+            preview_layers: 0,
+            visible_frame: None,
             selected: Vec::new(),
             anchor: None,
             draft: [245, 103, 158],
@@ -48,7 +57,7 @@ impl Default for Editor {
             file: None,
             file_note: None,
             loaded_direct: None,
-            active_layer: 0,
+            active_layer: None,
             undo: Vec::new(),
             redo: Vec::new(),
         }
@@ -56,10 +65,43 @@ impl Default for Editor {
 }
 
 impl Editor {
+    fn history_shortcut(&mut self, ctx: &egui::Context) -> bool {
+        if ctx.egui_wants_keyboard_input() {
+            return false;
+        }
+        let command = ctx.input_mut(|input| {
+            if input.modifiers.alt {
+                return None;
+            }
+            let mods = egui::Modifiers::COMMAND;
+            if input.consume_key(mods | egui::Modifiers::SHIFT, egui::Key::Z) {
+                Some(true)
+            } else if input.consume_key(mods, egui::Key::Z) {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        match command {
+            Some(true) => self.redo_scene(),
+            Some(false) => self.undo_scene(),
+            None => false,
+        }
+    }
+
     fn normalize_active_layer(&mut self) {
-        self.active_layer = self
-            .active_layer
-            .min(self.scene.layers.len().saturating_sub(1));
+        let last = self.scene.layers.len().checked_sub(1);
+        self.active_layer = match (self.active_layer, last) {
+            (Some(current), Some(last)) => Some(current.min(last)),
+            (None, Some(_)) if self.selected.is_empty() => Some(0),
+            _ => None,
+        };
+    }
+
+    fn reset_selection(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.active_layer = (!self.scene.layers.is_empty()).then_some(0);
     }
 
     fn store_undo(&mut self, scene: Scene) {
@@ -78,9 +120,8 @@ impl Editor {
         let Some(previous) = self.undo.pop() else {
             return false;
         };
-        self.redo.push(self.scene.clone());
-        self.scene = previous;
-        self.normalize_active_layer();
+        self.redo.push(std::mem::replace(&mut self.scene, previous));
+        self.select_group_layer();
         true
     }
 
@@ -88,9 +129,9 @@ impl Editor {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        self.store_undo(self.scene.clone());
-        self.scene = next;
-        self.normalize_active_layer();
+        let previous = std::mem::replace(&mut self.scene, next);
+        self.store_undo(previous);
+        self.select_group_layer();
         true
     }
 
@@ -103,23 +144,24 @@ impl Editor {
 
     fn move_active_layer(&mut self, direction: isize) -> bool {
         let len = self.scene.layers.len();
-        if self.active_layer >= len {
-            self.normalize_active_layer();
-        }
-        let Some(target) = self.active_layer.checked_add_signed(direction) else {
+        self.normalize_active_layer();
+        let Some(active) = self.active_layer else {
+            return false;
+        };
+        let Some(target) = active.checked_add_signed(direction) else {
             return false;
         };
         if target >= len {
             return false;
         }
-        self.scene.layers.swap(self.active_layer, target);
-        self.active_layer = target;
+        self.scene.layers.swap(active, target);
+        self.active_layer = Some(target);
         true
     }
 
     #[cfg(test)]
     fn set_active_mask_from_selection(&mut self) {
-        let Some(layer) = self.scene.layers.get_mut(self.active_layer) else {
+        let Some(layer) = self.active_layer.and_then(|i| self.scene.layers.get_mut(i)) else {
             return;
         };
         layer.mask = normalized_mask(&self.selected);
@@ -245,11 +287,74 @@ pub(super) fn preview_time(ui: &egui::Ui) -> u64 {
         .ctx()
         .data(|d| d.get_temp::<PreviewClock>(clock_id()))
         .unwrap_or_default();
-    if clock.paused_at.is_none() {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(75));
-    }
     clock.sample(ui.input(|input| (input.time * 1000.) as u64))
+}
+
+fn animated(scene: &Scene) -> bool {
+    scene.layers.iter().any(|layer| {
+        layer.enabled
+            && layer.opacity != 0
+            && !layer.mask.is_empty()
+            && matches!(
+                layer.effect,
+                Effect::Wave | Effect::Breathing | Effect::Rain
+            )
+    })
+}
+
+// Delay until the next quiet-hours endpoint, including the fraction of the
+// current minute. A scene without an effective cap has no boundary to redraw.
+fn boundary_delay(
+    scene: &Scene,
+    minute: u16,
+    millis_in_minute: u32,
+) -> Option<std::time::Duration> {
+    let quiet = scene.quiet_hours.as_ref()?;
+    if quiet.start_minute >= 1440
+        || quiet.end_minute >= 1440
+        || quiet.start_minute == quiet.end_minute
+        || quiet.brightness
+            >= scene
+                .base
+                .brightness
+                .min(crate::ak820_rgb::RGB_MAX_BRIGHTNESS)
+    {
+        return None;
+    }
+    let minutes = [quiet.start_minute, quiet.end_minute]
+        .into_iter()
+        .map(|end| (u32::from(end) + 1440 - u32::from(minute)) % 1440)
+        .map(|delta| if delta == 0 { 1440 } else { delta })
+        .min()?;
+    Some(std::time::Duration::from_millis(
+        // Chrono can represent a leap second at the end of a minute.
+        (u64::from(minutes) * 60_000).saturating_sub(u64::from(millis_in_minute)),
+    ))
+}
+
+fn animation_delay(clock: PreviewClock, animated: bool) -> Option<std::time::Duration> {
+    (animated && clock.paused_at.is_none()).then_some(std::time::Duration::from_millis(75))
+}
+
+pub(super) fn schedule_preview(ui: &egui::Ui, animated: bool, scenes: &[&Scene]) {
+    let clock = ui
+        .ctx()
+        .data(|d| d.get_temp::<PreviewClock>(clock_id()))
+        .unwrap_or_default();
+    if let Some(delay) = animation_delay(clock, animated) {
+        ui.ctx().request_repaint_after(delay);
+    }
+    if scenes.iter().all(|scene| scene.quiet_hours.is_none()) {
+        return;
+    }
+    let now = chrono::Local::now();
+    let minute = (now.hour() * 60 + now.minute()) as u16;
+    let millis = now.second() * 1000 + now.nanosecond() / 1_000_000;
+    for scene in scenes {
+        if let Some(delay) = boundary_delay(scene, minute, millis) {
+            ui.ctx().request_repaint_after(delay);
+        }
+    }
 }
 
 impl EntropyApp {
@@ -262,8 +367,12 @@ impl EntropyApp {
     }
 
     pub(super) fn ak820_scene_preferences_busy(&self, ctx: &egui::Context) -> bool {
-        ctx.data(|d| d.get_temp::<Editor>(self.ak820_editor_id()))
-            .is_some_and(|editor| editor.file.is_some() || editor.pending_save || editor.save_error)
+        let key = egui::util::id_type_map::RawKey::new::<Editor>(self.ak820_editor_id());
+        ctx.data(|d| {
+            d.get_temp_raw(key)
+                .and_then(|value| value.downcast_ref::<Editor>())
+                .is_some_and(|e| e.file.is_some() || e.pending_save || e.save_error)
+        })
     }
 
     pub(super) fn reload_ak820_scene_preferences(&self, ctx: &egui::Context) {
@@ -276,9 +385,11 @@ impl EntropyApp {
     /// the pinned matrix-to-LED map. This edits a local preview, not readback.
     pub(super) fn draw_ak820_rgb_palette(&mut self, ui: &mut egui::Ui, section: RgbSection) {
         let id = self.ak820_editor_id();
+        // Move the editor out for this pass. Getting a cloned value would also
+        // copy up to 32 history entries and every layer mask on each tick.
         let mut e = ui
             .ctx()
-            .data(|d| d.get_temp::<Editor>(id))
+            .data_mut(|d| d.remove_temp::<Editor>(id))
             .unwrap_or_else(|| Editor {
                 scene: self
                     .app_settings
@@ -314,31 +425,114 @@ impl EntropyApp {
         let before = e.scene.clone();
         let pointer_down = ui.input(|i| i.pointer.primary_down());
         let locked = e.file.is_some();
-        let mut history = false;
+        let mut history = !locked
+            && !pointer_down
+            && !self.modal_or_popup_open(ui.ctx())
+            && e.history_shortcut(ui.ctx());
         ui.add_enabled_ui(!locked, |ui| {
             e.scenes_header(self, ui, id, ru);
-            ui.add_space(6.);
-            let preview = self
-                .ak820_rgb_scene_preview()
-                .filter(|_| self.ak820_rgb_scene_running())
-                .or_else(|| e.scene.render(preview_time(ui), local_minute).ok());
-            if let Some(index) = self.ak820_paint_keyboard(ui, id, preview, Some(&e.selected)) {
-                e.choose_key(index, ui.input(|i| i.modifiers));
-            }
-            ui.add_space(6.);
-            history = e.paint_bar(ui, id, ru);
-            if ui.ctx().content_rect().height() >= 560. {
-                ui.weak(match (ru, e.selected.is_empty()) {
-                    (true, true) => "Выберите клавишу или группу, затем нажмите на цвет.",
-                    (false, true) => "Select a key or group, then click a color.",
-                    (true, false) => "Ctrl добавляет клавишу. Shift выделяет диапазон.",
-                    (false, false) => "Ctrl adds a key. Shift selects a range.",
-                });
-            }
         });
+        ui.add_space(6.);
+        let running = self.ak820_rgb_scene_running();
+        if running {
+            e.preview_layers = 0;
+        }
+        let mut preview = self
+            .ak820_rgb_scene_preview()
+            .filter(|_| running)
+            .or_else(|| {
+                schedule_preview(ui, animated(&e.scene), &[&e.scene]);
+                e.scene.render(preview_time(ui), local_minute).ok()
+            });
+        if e.preview_layers != 0 {
+            let ready = self.ak820_demo
+                || (0..6).all(|layer| {
+                    (1 | e.preview_layers) & (1 << layer) == 0
+                        || self.deferred_device_load.layer_status(layer).ready()
+                });
+            preview = self.layout.as_ref().filter(|_| ready).and_then(|layout| {
+                layer_preview::overlay(
+                    layout,
+                    1 | e.preview_layers,
+                    preview?,
+                    e.scene.brightness_at(local_minute),
+                )
+            });
+        }
+        e.visible_frame = preview;
+        let room = ui.clip_rect().bottom() - ui.cursor().top();
+        let legend = if e.preview_layers == 0 { 0. } else { 29. };
+        let available = (room - legend - 98.).max(116.);
+        let side_panel = e.detail.is_some() && available < 272. && ui.available_width() >= 640.;
+        let panel_id = id.with("extra");
+        let draw_board = |ui: &mut egui::Ui, editor: &mut Editor, app: &EntropyApp, height| {
+            ui.add_enabled_ui(!locked, |ui| {
+                if let Some(index) = app.ak820_paint_keyboard_sized(
+                    ui,
+                    id,
+                    preview,
+                    Some(&editor.selected),
+                    height,
+                    editor.preview_layers,
+                ) {
+                    editor.choose_key(index, ui.input(|i| i.modifiers));
+                }
+            });
+        };
+        if side_panel {
+            // Give the inspector a full-height column in short windows. Keep the
+            // keyboard and the same two rows of controls outside its scroll area.
+            ui.horizontal_top(|ui| {
+                let board_width = (ui.available_width() - 438.).clamp(262., 350.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(board_width, available),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(board_width);
+                        ui.set_min_height(available);
+                        ui.add_space(((available - board_width / 2.75) * 0.5).max(0.));
+                        draw_board(ui, &mut e, self, available - 4.);
+                    },
+                );
+                let (rule, _) =
+                    ui.allocate_exact_size(egui::vec2(1., available), egui::Sense::hover());
+                ui.painter().vline(
+                    rule.center().x,
+                    rule.y_range(),
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), available),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| e.properties(self, ui, panel_id, ru, available),
+                );
+            });
+        } else {
+            let reserve = if e.detail.is_some() { 144. } else { 0. };
+            draw_board(ui, &mut e, self, (available - reserve).clamp(116., 274.));
+        }
+        ui.add_space(6.);
+        history |= ui
+            .add_enabled_ui(!locked, |ui| e.paint_bar(ui, id, ru))
+            .inner;
+        if room >= 330. && e.detail.is_none() && e.preview_layers == 0 {
+            let caption = match (ru, e.active_layer.and_then(|i| e.scene.layers.get(i))) {
+                (true, Some(layer)) => format!("Палитра меняет цвет слоя (клавиш {}). Закрепление добавит верхний слой для выбранных клавиш.", layer.mask.len()),
+                (false, Some(layer)) => format!("Swatches recolor this layer ({} keys). Pin color adds a top layer for the selected keys.", layer.mask.len()),
+                (true, None) => "Выберите клавиши и цвет, затем нажмите «Закрепить».".into(),
+                (false, None) => "Select keys and a color, then click Pin color.".into(),
+            };
+            ui.weak(caption);
+        }
         ui.add_space(4.);
-        e.details(self, ui, id.with("extra"), ru);
+        e.details(self, ui, ru);
+        if e.detail.is_some() && !side_panel {
+            ui.add_space(5.);
+            let remaining = ui.clip_rect().bottom() - ui.cursor().top();
+            e.properties(self, ui, panel_id, ru, remaining);
+        }
         if e.scene != before {
+            ui.ctx().request_repaint();
             if !history && !e.drag_active {
                 e.push_undo(before);
             }
@@ -396,6 +590,86 @@ mod tests {
         clock.toggle(5200);
         assert_eq!(clock.sample(5300), 3200);
     }
+    #[test]
+    fn pause_stops_ticks_and_resume_restores_them() {
+        let mut clock = PreviewClock::default();
+        assert_eq!(animation_delay(clock, false), None);
+        assert_eq!(
+            animation_delay(clock, true),
+            Some(std::time::Duration::from_millis(75))
+        );
+        clock.toggle(10);
+        assert_eq!(animation_delay(clock, true), None);
+        clock.toggle(20);
+        assert_eq!(
+            animation_delay(clock, true),
+            Some(std::time::Duration::from_millis(75))
+        );
+    }
+
+    #[test]
+    fn only_enabled_nonempty_nontransparent_animated_layers_need_ticks() {
+        let mut scene = Scene::default();
+        assert!(!animated(&scene));
+        let mut layer = Layer {
+            effect: Effect::Wave,
+            ..Layer::default()
+        };
+        scene.layers.push(layer.clone());
+        assert!(animated(&scene));
+        layer.enabled = false;
+        scene.layers[0] = layer.clone();
+        assert!(!animated(&scene));
+        layer.enabled = true;
+        layer.mask.clear();
+        scene.layers[0] = layer.clone();
+        assert!(!animated(&scene));
+        layer.mask.push(0);
+        layer.opacity = 0;
+        scene.layers[0] = layer.clone();
+        assert!(!animated(&scene));
+        layer.opacity = 255;
+        for effect in [Effect::Solid, Effect::Gradient] {
+            layer.effect = effect;
+            scene.layers[0] = layer.clone();
+            assert!(!animated(&scene));
+        }
+        for effect in [Effect::Breathing, Effect::Rain] {
+            layer.effect = effect;
+            scene.layers[0] = layer.clone();
+            assert!(animated(&scene));
+        }
+    }
+
+    #[test]
+    fn quiet_hours_schedule_next_boundary_across_midnight() {
+        let mut scene = Scene::default();
+        scene.base.brightness = 100;
+        scene.quiet_hours = Some(QuietHours {
+            start_minute: 1320,
+            end_minute: 420,
+            brightness: 20,
+        });
+        assert_eq!(
+            boundary_delay(&scene, 1319, 30_000),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            boundary_delay(&scene, 1319, 60_001),
+            Some(std::time::Duration::ZERO)
+        );
+        assert_eq!(
+            boundary_delay(&scene, 1439, 0),
+            Some(std::time::Duration::from_secs(421 * 60))
+        );
+        assert_eq!(
+            boundary_delay(&scene, 420, 0),
+            Some(std::time::Duration::from_secs(900 * 60))
+        );
+        scene.quiet_hours.as_mut().unwrap().brightness = 100;
+        assert_eq!(boundary_delay(&scene, 420, 0), None);
+    }
+
     #[test]
     fn selection_is_sorted_and_does_not_emit_duplicate_indices() {
         let mut editor = Editor::default();
@@ -473,6 +747,7 @@ mod tests {
     fn mask_normalization_handles_empty_duplicates_and_invalid_indices() {
         let mut e = Editor::default();
         e.scene.layers.push(Layer::default());
+        e.active_layer = Some(0);
         e.selected = vec![4, 1, 4, LED_COUNT, 1];
         e.set_active_mask_from_selection();
         assert_eq!(e.scene.layers[0].mask, vec![1, 4]);
@@ -494,7 +769,7 @@ mod tests {
             .iter()
             .map(|layer| layer.mask.clone())
             .collect();
-        e.active_layer = usize::MAX;
+        e.active_layer = Some(usize::MAX);
         e.set_active_mask_from_selection();
         assert_eq!(
             e.scene
@@ -504,7 +779,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             masks
         );
-        assert_eq!(e.active_layer, usize::MAX);
+        assert_eq!(e.active_layer, Some(usize::MAX));
         e.scene.layers.clear();
         e.set_active_mask_from_selection();
         assert!(e.scene.layers.is_empty());
@@ -537,22 +812,22 @@ mod tests {
     fn active_layer_stays_valid_after_import_and_undo() {
         let mut e = Editor::default();
         e.scene.layers = vec![Layer::default(), Layer::default(), Layer::default()];
-        e.active_layer = 2;
+        e.active_layer = Some(2);
 
         e.replace_scene(Scene::default());
-        assert_eq!(e.active_layer, 0);
+        assert_eq!(e.active_layer, None);
         assert!(e.undo_scene());
         assert_eq!(e.scene.layers.len(), 3);
-        assert!(e.active_layer < e.scene.layers.len());
+        assert_eq!(e.active_layer, Some(0));
         assert!(!e.move_active_layer(-1));
         assert!(e.redo_scene());
         assert!(e.scene.layers.is_empty());
-        assert_eq!(e.active_layer, 0);
+        assert_eq!(e.active_layer, None);
         assert!(!e.move_active_layer(1));
         assert!(e.undo_scene());
-        e.active_layer = usize::MAX;
+        e.active_layer = Some(usize::MAX);
         assert!(!e.move_active_layer(1));
-        assert_eq!(e.active_layer, 2);
+        assert_eq!(e.active_layer, Some(2));
     }
 
     #[test]

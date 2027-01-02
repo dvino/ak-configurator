@@ -199,7 +199,33 @@ fn layout_override_trigger_matches(
 }
 
 impl EntropyApp {
-    fn layout_binding_hover_text(
+    fn matrix_hover_text(&self, layout: &KeyboardLayout, key: usize) -> String {
+        use crate::keyboard::KeyBinding;
+        let binding = layout.get_key_binding(self.selected_layer, key);
+        let mut tip = self.layout_binding_hover_text(binding, &layout.custom_keycodes, true, true);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.keycode_picker.ak820_profile
+            && !self.application_layout_editor_active
+            && self.selected_layer != 0
+            && binding == KeyBinding::Vial(1)
+            && (self.ak820_demo || (self.deferred_device_load.layer_status(0).ready()
+                && self.deferred_device_load.layer_status(self.selected_layer).ready()))
+        {
+            // The editor knows which layer was selected, not which other
+            // layers the keyboard may have active at this moment.
+            let base = layout.get_key_binding(0, key);
+            let name = self.layout_binding_hover_text(base, &layout.custom_keycodes, false, true);
+            let layer = self.selected_layer;
+            if self.app_settings.language == crate::i18n::Language::Russian {
+                tip.push_str(&format!("\nЕсли активны только слои 0 и {layer}, со слоя 0 берётся действие «{name}»."));
+            } else {
+                tip.push_str(&format!("\nWith only layers 0 and {layer} active, this key uses layer 0 ({name})."));
+            }
+        }
+        tip
+    }
+
+    pub(super) fn layout_binding_hover_text(
         &self,
         binding: crate::keyboard::KeyBinding,
         custom: &[crate::keyboard::CustomKeycode],
@@ -488,7 +514,7 @@ impl EntropyApp {
                     self.secondary_click_handled = true;
                 }
             } else if response.hovered() {
-                let tip = self.layout_binding_hover_text(binding, &layout.custom_keycodes, true, true);
+                let tip = self.matrix_hover_text(layout, *ki);
                 *response = response
                     .clone()
                     .on_hover_text(tip);
@@ -869,7 +895,7 @@ impl EntropyApp {
                     hovered_key = Some(press_ki);
                     let binding = layout.get_key_binding(self.selected_layer, press_ki);
                     hovered_encoder_keycode = Some(binding.vial_keycode());
-                    let tip = self.layout_binding_hover_text(binding, &layout.custom_keycodes, true, true);
+                    let tip = self.matrix_hover_text(layout, press_ki);
                     let _ = middle_resp
                         .clone()
                         .on_hover_text(tip);

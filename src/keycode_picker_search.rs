@@ -7,7 +7,6 @@ use super::*;
 // so results follow device data that arrives while the picker is open.
 
 /// Search state of the picker: the live query plus results cached for it.
-#[derive(Default)]
 pub(super) struct PickerSearch {
     /// Text bound to the search field.
     pub(super) query: String,
@@ -16,9 +15,29 @@ pub(super) struct PickerSearch {
     /// `KeycodePicker::row_fingerprint` the cached results were computed for.
     resolved_fingerprint: Option<u64>,
     results: Vec<PickerRow>,
+    pub(super) focus_pending: bool,
+    pub(super) physical_capture: bool,
+}
+
+impl Default for PickerSearch {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            resolved_query: String::new(),
+            resolved_fingerprint: None,
+            results: Vec::new(),
+            focus_pending: true,
+            physical_capture: false,
+        }
+    }
 }
 
 impl PickerSearch {
+    pub(super) fn start_search(&mut self) {
+        self.physical_capture = false;
+        self.focus_pending = true;
+    }
+
     pub(super) fn is_active(&self) -> bool {
         !self.resolved_query.is_empty()
     }

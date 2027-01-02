@@ -22,12 +22,26 @@ pub(crate) const SLOT_MAP: [u8; LED_COUNT] = [
     116, 123, 5, 13, 21, 45, 77, 85, 93, 109, 117, 125,
 ];
 
+// The physical matrix is fixed for this profile. Build its inverse once at
+// compile time, including the unmapped encoder switch and the matrix holes.
+const MATRIX_TO_LED: [u8; 128] = {
+    let mut index = [u8::MAX; 128];
+    let mut led = 0;
+    while led < LED_COUNT {
+        let slot = SLOT_MAP[led] as usize;
+        assert!(index[slot] == u8::MAX);
+        index[slot] = led as u8;
+        led += 1;
+    }
+    index
+};
+
 pub(crate) fn slot_for_matrix(row: u8, col: u8) -> Option<usize> {
     if row >= 16 || col >= 8 {
         return None;
     }
-    let slot = row.checked_mul(8)?.checked_add(col)?;
-    SLOT_MAP.iter().position(|&mapped| mapped == slot)
+    let led = MATRIX_TO_LED[usize::from(row * 8 + col)];
+    (led != u8::MAX).then_some(usize::from(led))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +175,19 @@ mod tests {
         assert_eq!(m.len(), LED_COUNT);
         assert!(!m.contains(&104));
     }
+    #[test]
+    fn inverse_map_matches_every_matrix_position_and_rejects_bad_coordinates() {
+        for row in 0..16 {
+            for col in 0..8 {
+                let expected = SLOT_MAP.iter().position(|&slot| slot == row * 8 + col);
+                assert_eq!(slot_for_matrix(row, col), expected, "{row}, {col}");
+            }
+        }
+        for (row, col) in [(13, 0), (0, 8), (16, 0), (255, 255)] {
+            assert_eq!(slot_for_matrix(row, col), None);
+        }
+    }
+
     #[test]
     fn accepts_the_exact_brightness_limit() {
         assert_eq!(

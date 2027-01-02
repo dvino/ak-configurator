@@ -467,13 +467,15 @@ pub(super) fn apps_page(
     let frame = if running {
         app.ak820_rgb_scene_preview()
     } else if choices.desktop {
+        super::schedule_preview(ui, super::animated(desktop), &[desktop]);
         desktop.render(elapsed, minute).ok()
     } else {
-        choices
+        let selected = choices
             .scene
-            .preview(active.and_then(|i| rules.entries.get(i)), desktop)
-            .as_ref()
-            .unwrap_or(desktop)
+            .preview(active.and_then(|i| rules.entries.get(i)), desktop);
+        let scene = selected.as_ref().unwrap_or(desktop);
+        super::schedule_preview(ui, super::animated(scene), &[scene, desktop]);
+        scene
             .render_capped(elapsed, minute, desktop.brightness_at(minute))
             .ok()
     };

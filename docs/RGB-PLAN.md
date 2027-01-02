@@ -2,18 +2,37 @@
 
 # Lighting
 
-Open **Config → RGB**. For 0.7.0-beta.1, the editor shows all 82 keyboard LEDs in their physical positions. The knob has no LED. Try the five tabs in the demo before connecting a keyboard. The demo uses an on-screen keyboard, a test signal, simulated apps and local color changes. It never starts capture or listens on a port.
+Open **Config → RGB**. On `desktop-dev`, you can also click **RGB** next to Layout. For 0.7.0-beta.1, the editor shows all 82 keyboard LEDs in their physical positions. The knob has no LED. Try the five tabs in the demo before connecting a keyboard. The demo uses an on-screen keyboard, a test signal, simulated apps and local color changes. It never starts capture or listens on a port.
 
 ## Built-in
 
 Turn on the light, then choose Per key, Solid color, Breathing, Color cycle, Rainbow wave or On keypress. The page shows the controls relevant to the effect. Try **On keypress** by clicking the keyboard diagram. The preview uses the configured fade time and simulates the effect on screen. It does not record typing.
 
-## Scenes
+## Scenes in desktop-dev
 
-- Start from Aurora, Sunset, Tide, Rain or Game · WASD. Click a key, hold Ctrl or Cmd to add individual keys, or hold Shift to select a range. You can also choose a group. Pick a swatch or a custom color.
-- Painting fixes the selected keys at that color and removes them from moving layers. Existing colors on the other keys remain. Undo and redo keep up to 32 changes.
-- Open **Layers** for solid color, gradient, wave, breathing or rain on selected keys. Each scene can contain 16 layers. The period is 250 ms to 60 s. **Quiet hours** lowers the brightness limit for an interval that can cross midnight.
-- Use **Files** to exchange a scene or a single palette. A scene includes layers, timing and quiet hours. A palette contains one set of colors. Loading a palette as a scene replaces its layers. Use a new filename to save. Files must identify the current AK820 LED map.
+The following controls are in the development branch. In 0.2.0-beta.1, a swatch pins the selected keys by removing them from effect layers. Save the editable scene before changing colors in that version.
+
+1. Choose **Game · WASD** and click **W**. The first selector shows the selected keys. The second shows the highest visible layer for that key. Choose **WASD** in the group selector to select all four keys. Ctrl or Cmd adds or removes individual keys. Shift selects a range in physical row order.
+2. To recolor the whole layer, choose a swatch or a custom color. This changes its first color and preserves the effect and its keys. To fix just one key above the effect, select the key, click **Pin color**, then choose the new color. Pinning adds a solid layer and leaves the layers below intact. If a group has no matching visible layer, the second selector shows **For pinning**. Pick a color and pin it, or select a specific layer to edit. In an empty scene the selector shows **New layer**.
+3. Open **Layers** to select a layer's keys or replace its membership with the current selection. The last layer drawn is first in the selector. Move it up or down, turn it off, rename it or adjust opacity. Choose a solid color, gradient, wave, breathing or rain. A scene holds up to 16 layers. The period is 250 ms to 60 s. **Quiet hours** can cross midnight.
+4. Use the curved arrows, Ctrl+Z and Ctrl+Shift+Z to undo and redo up to 32 scene edits. On macOS use Cmd. Text fields keep their editing shortcuts. While PC playback is on, edits to the playing scene also update the keyboard.
+
+### Preview Fn
+
+With playback stopped, click **Preview Fn**. The base is layer 0. Layer 1 starts selected. Combine keymap layers 1–5 to try other assignments. The highest selected layer with an explicit assignment wins. Transparent keys inherit, blocked keys go dark and keys inherited from the base keep a dim version of the scene. Cyan indicates system and media controls, magenta indicates RGB and white indicates other assignments. Hover to see the source layer and action.
+
+This view uses the edited keymap. It does not evaluate macro output or listen for physical key events. It is local and is excluded from saved scenes. Click **Hide Fn** before starting playback. Automatic switching needs future firmware support.
+
+### Files
+
+| Option | Contents |
+| --- | --- |
+| Scene with effects | Editable base, layers, timing and quiet hours |
+| Base colors only | Colors beneath the layers and the base brightness. The base can be black even in a bright scene. |
+| Visible frame | One static palette after effects, brightness and any Fn preview. Open it as **Base colors only**. |
+| Direct in RAM | The last palette read from a verified keyboard. Applying it requires a separate action on that connection. |
+
+Save to a new name. The file must match the AK820 LED map. Stop playback to import. Review the changed colors, layer count, brightness and quiet hours before replacing a scene. Loading a palette removes the effect layers. An existing night limit stays enabled by default. Clear **Keep quiet hours** to reproduce a snapshot without dimming it again. Opening a file sends no colors to the keyboard.
 
 ## Apps and games
 

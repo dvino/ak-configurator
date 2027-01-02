@@ -13,7 +13,7 @@ pub(super) struct LayoutTopTabsState {
 struct LayoutTopTabMetrics {
     font_size: f32,
     gap: f32,
-    widths: [f32; 3],
+    widths: [f32; 4],
     total_width: f32,
 }
 
@@ -26,7 +26,7 @@ fn top_tab_direct_navigation_target(tab: MainMenuTab) -> Option<MainMenuTab> {
 
 fn layout_top_tab_metrics(
     ui: &egui::Ui,
-    labels: [&str; 3],
+    labels: [Option<&str>; 4],
     available_width: f32,
 ) -> LayoutTopTabMetrics {
     const ATTEMPTS: [(f32, f32, f32, f32); 5] = [
@@ -39,9 +39,13 @@ fn layout_top_tab_metrics(
 
     let mut selected = None;
     for (font_size, gap, padding, min_width) in ATTEMPTS {
-        let widths = labels
-            .map(|label| (top_menu_text_width(ui, label, font_size) + padding).max(min_width));
-        let total_width = widths.iter().sum::<f32>() + gap * (labels.len() - 1) as f32;
+        let widths = labels.map(|label| {
+            label.map_or(0., |text| {
+                (top_menu_text_width(ui, text, font_size) + padding).max(min_width)
+            })
+        });
+        let gaps = labels.iter().flatten().count().saturating_sub(1);
+        let total_width = widths.iter().sum::<f32>() + gap * gaps as f32;
         selected = Some(LayoutTopTabMetrics {
             font_size,
             gap,
@@ -71,24 +75,33 @@ impl EntropyApp {
         let center_x = viewport.center().x;
         let tabs_y = top_base_y;
         let tab_height = 28.0;
+        #[cfg(not(target_arch = "wasm32"))]
+        let show_rgb_shortcut = self.keycode_picker.ak820_profile
+            && self.layout.is_some()
+            && self.rgb_navigation_available(self.layout.as_ref());
+        #[cfg(target_arch = "wasm32")]
+        let show_rgb_shortcut = false;
+        // RGB opens a settings page directly. It does not own another menu.
         let tabs = [
             (
-                MainMenuTab::Keyboard,
+                Some(MainMenuTab::Keyboard),
                 crate::i18n::tr(lang, TrKey::MainTabLayout),
                 "main_menu.layout_tooltip",
             ),
+            (None, crate::i18n::tr(lang, TrKey::RgbTitle), ""),
             (
-                MainMenuTab::Advanced,
+                Some(MainMenuTab::Advanced),
                 crate::i18n::tr(lang, TrKey::MainTabAdvanced),
                 "main_menu.advanced_tooltip",
             ),
             (
-                MainMenuTab::Settings,
+                Some(MainMenuTab::Settings),
                 crate::i18n::tr(lang, TrKey::MainTabConfig),
                 "main_menu.settings_tooltip",
             ),
         ];
-        let tab_labels = tabs.map(|(_, label, _)| label);
+        let tab_labels =
+            tabs.map(|(tab, name, _)| (tab.is_some() || show_rgb_shortcut).then_some(name));
         let undo_label = crate::i18n::tr_catalog(lang, "alt_repeat_editor.undo_curved");
         let undo_font = FontId::proportional(14.0);
         let undo_text_w = ui.fonts_mut(|f| {
@@ -141,18 +154,42 @@ impl EntropyApp {
             }
             _ => self.main_menu_tab,
         };
+        let rgb_active = show_rgb_shortcut
+            && self.main_menu_tab == MainMenuTab::Settings
+            && self.settings_tab == SettingsTab::Rgb;
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_navigate = !self.service_navigation_busy(ctx);
+        #[cfg(target_arch = "wasm32")]
+        let can_navigate = true;
         let mut tab_x = start_x;
-        for (idx, (tab, label, tooltip)) in tabs.iter().enumerate() {
+        for (idx, (tab, label, tooltip)) in tabs.into_iter().enumerate() {
+            if tab_labels[idx].is_none() {
+                continue;
+            }
             let slot_rect = egui::Rect::from_min_size(
                 egui::pos2(tab_x, tabs_y),
                 Vec2::new(tab_widths[idx], tab_height),
             );
             tab_x += tab_widths[idx] + tab_gap;
-            let resp = ui.allocate_rect(slot_rect, Sense::CLICK);
+            let is_active = if rgb_active {
+                tab.is_none()
+            } else {
+                tab == Some(active_tab)
+            };
+            let enabled = ui.is_enabled()
+                && (tab.is_some() || (can_navigate && !egui::Popup::is_any_open(ctx)));
+            let resp = ui.allocate_rect(
+                slot_rect,
+                if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
             // Keep the Layout entry and its keyboard shortcut unchanged.
             // Use the same accent dot as the About device menu item.
             #[cfg(not(target_arch = "wasm32"))]
-            let show_update = *tab == MainMenuTab::Keyboard
+            let show_update = tab == Some(MainMenuTab::Keyboard)
                 && !(self.main_menu_tab == MainMenuTab::Settings
                     && self.settings_tab == SettingsTab::AboutDevice)
                 && super::ak820_install::update_available(self);
@@ -167,52 +204,45 @@ impl EntropyApp {
                 let name = if show_update {
                     format!("{label} · {}", crate::i18n::tr_catalog(lang, hint))
                 } else {
-                    (*label).to_owned()
+                    label.to_owned()
                 };
-                egui::WidgetInfo::selected(
-                    egui::Role::Button,
-                    ui.is_enabled(),
-                    active_tab == *tab,
-                    name,
-                )
+                egui::WidgetInfo::selected(egui::Role::Button, enabled, is_active, name)
             });
-            if !suppress_tooltips && !self.top_dropdown_open(ctx) {
+            if !hint.is_empty() && !suppress_tooltips && !self.top_dropdown_open(ctx) {
                 resp.clone()
                     .on_hover_text(crate::i18n::tr_catalog(lang, hint));
             }
-            if matches!(tab, MainMenuTab::Keyboard) {
-                device_tab_rect = Some(slot_rect);
-                device_tab_hovered = resp.hovered();
+            match tab {
+                Some(MainMenuTab::Keyboard) => {
+                    device_tab_rect = Some(slot_rect);
+                    device_tab_hovered = resp.hovered();
+                }
+                Some(MainMenuTab::Advanced) => {
+                    advanced_tab_rect = Some(slot_rect);
+                    advanced_tab_hovered = resp.hovered();
+                }
+                Some(MainMenuTab::Settings) => {
+                    settings_tab_rect = Some(slot_rect);
+                    settings_tab_hovered = resp.hovered();
+                }
+                None => {}
             }
-            if matches!(tab, MainMenuTab::Advanced) {
-                advanced_tab_rect = Some(slot_rect);
-                advanced_tab_hovered = resp.hovered();
-            }
-            if matches!(tab, MainMenuTab::Settings) {
-                settings_tab_rect = Some(slot_rect);
-                settings_tab_hovered = resp.hovered();
-            }
-            if resp.hovered() {
+            if enabled && resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            if resp.clicked() {
-                if let Some(target) = top_tab_direct_navigation_target(*tab) {
+            if enabled && can_navigate && resp.clicked() {
+                if let Some(target) = tab.and_then(top_tab_direct_navigation_target) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    let can_navigate = !self.service_navigation_busy(ctx);
-                    #[cfg(target_arch = "wasm32")]
-                    let can_navigate = true;
-                    if can_navigate {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        super::ak820_status::leave_service_pages(ctx);
-                        self.main_menu_tab = target;
-                    }
+                    super::ak820_status::leave_service_pages(ctx);
+                    self.main_menu_tab = target;
+                } else if tab.is_none() {
+                    self.open_rgb_settings_page(ctx);
                 }
             }
 
-            let is_active = active_tab == *tab;
             let text_color = if is_active {
                 ui.visuals().widgets.inactive.fg_stroke.color
-            } else if resp.hovered() {
+            } else if resp.hovered() && enabled {
                 if ui.visuals().dark_mode {
                     Color32::from_gray(135)
                 } else {
@@ -223,11 +253,10 @@ impl EntropyApp {
             } else {
                 Color32::from_gray(150)
             };
-
             let label_rect = ui.painter().text(
                 slot_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                *label,
+                label,
                 FontId::proportional(tab_font_size),
                 text_color,
             );
@@ -250,6 +279,7 @@ impl EntropyApp {
             && !self.hid_user_action_busy();
         #[cfg(target_arch = "wasm32")]
         let undo_enabled = !self.undo_stack.is_empty();
+        let undo_enabled = undo_enabled && !rgb_active;
         let undo_resp = ui.allocate_rect(undo_rect, Sense::CLICK);
         if undo_enabled && !suppress_tooltips {
             undo_resp.clone().on_hover_text(crate::i18n::tr_catalog(
@@ -260,7 +290,26 @@ impl EntropyApp {
         if undo_resp.hovered() && undo_enabled {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if undo_resp.clicked() && undo_enabled {
+        // Scope the shortcut to the actual Layout page. Its click and keyboard
+        // paths share the same device admission, undo stack and readback.
+        #[cfg(not(target_arch = "wasm32"))]
+        let shortcut = undo_enabled
+            && ui.is_enabled()
+            && self.keycode_picker.ak820_profile
+            && self.main_menu_tab == MainMenuTab::Keyboard
+            && can_navigate
+            && self.editing_layer.is_none()
+            && !self.modal_or_popup_open(ctx)
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|input| {
+                let single = input.events.iter().any(|event| matches!(event,
+                    egui::Event::Key { key: egui::Key::Z, pressed: true, repeat: false, modifiers, .. }
+                        if modifiers.command && !modifiers.alt && !modifiers.shift));
+                single && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)
+            });
+        #[cfg(target_arch = "wasm32")]
+        let shortcut = false;
+        if undo_enabled && (undo_resp.clicked() || shortcut) {
             self.undo(ctx);
             ctx.request_repaint();
         }
@@ -284,7 +333,7 @@ impl EntropyApp {
         let divider_top = tabs_y + 4.0;
         let divider_bottom = tabs_y + tab_height - 4.0;
         let mut divider_x = start_x;
-        for width in tab_widths.iter().take(tabs.len() - 1) {
+        for width in tab_widths[..3].iter().filter(|&&w| w > 0.) {
             divider_x += *width;
             let x = divider_x + tab_gap / 2.0;
             ui.painter().line_segment(
@@ -309,6 +358,23 @@ impl EntropyApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_navigation_tabs_fit_compact_header() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for labels in [
+                ["Layout", "RGB", "Advanced", "Config"],
+                ["Раскладка", "RGB", "Дополнительно", "Настройки"],
+            ] {
+                // 800 px viewport, allowing 150 px for undo and 138 px for zoom.
+                let metrics = layout_top_tab_metrics(ui, labels.map(Some), 512.0);
+                assert_eq!(metrics.widths.len(), 4);
+                assert!(metrics.total_width <= 512.0);
+            }
+        })
+        .drop_without_applying_deltas();
+    }
 
     #[test]
     fn dropdown_tabs_do_not_navigate_until_an_item_is_selected() {

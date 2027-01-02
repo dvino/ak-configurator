@@ -161,8 +161,7 @@ fn physical_capture_and_direct_assignment_use_same_codec_gate() {
     picker.open_macro_step_picker(0, 0);
     assert!(!picker.assign_picker_binding(KeyBinding::Vial(value)));
     assert_eq!(picker.macro_actions[0], vec![MacroAction::Tap(4)]);
-    let ctx = egui::Context::default();
-    setup_picker_test_fonts(&ctx);
+    let ctx = activate_physical_capture(&mut picker);
     key_frame(&mut picker, &ctx, modifiers);
     assert!(picker.is_open());
     assert_eq!(picker.macro_actions[0], vec![MacroAction::Tap(4)]);

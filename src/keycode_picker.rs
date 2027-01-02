@@ -283,6 +283,28 @@ fn tr_picker(language: crate::i18n::Language, key: &'static str) -> &'static str
     crate::i18n::tr_catalog(language, key)
 }
 
+#[cfg(test)]
+pub(crate) fn activate_physical_capture(picker: &mut KeycodePicker) -> egui::Context {
+    use egui_kittest::{kittest::Queryable, Harness};
+    let label = tr_picker(picker.language, "key_picker.physical_pick");
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400., 1000.))
+        .with_context_setup(setup_picker_test_fonts)
+        .build_ui_state(
+            |ui, picker: &mut KeycodePicker| {
+                picker.show(ui.ctx(), DeferredPickerDataState::Ready, DeferredPickerDataState::Ready);
+            },
+            std::mem::take(picker),
+        );
+    h.run_steps(3);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, label).click();
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    *picker = h.into_state();
+    assert!(picker.search.physical_capture);
+    ctx
+}
+
 // Native startup installs these UI fonts in main.rs; isolated kittest
 // contexts do not pass through that startup closure. Keep glyph validation
 // strict and provide the same embedded UI font chain instead of allowing tofu.
@@ -338,6 +360,10 @@ mod tests {
         assert!(harness
             .query_by_label(tr_picker(language, "key_picker.pick_tap_key_title"))
             .is_none());
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Use a physical key")
+            .click();
+        harness.run();
         harness.key_press(egui::Key::B);
         harness.run();
         assert_eq!(harness.state().result, Some(0x4405.into()));
@@ -1052,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_a_tab_keeps_physical_key_capture_working() {
+    fn physical_key_capture_requires_explicit_activation() {
         use egui::accesskit::Role;
         use egui_kittest::kittest::Queryable;
 
@@ -1060,14 +1086,55 @@ mod tests {
         harness.get_by_role_and_label(Role::Tab, "Special").click();
         harness.run();
         assert_eq!(harness.state().selected_tab, KeycodeTab::Special);
-
+        harness.get_by_role_and_label(Role::Button, "Use a physical key").click();
+        harness.run();
         harness.key_press(egui::Key::A);
         harness.run();
         assert_eq!(
             harness.state().result,
             Some(crate::keyboard::KeyBinding::Vial(0x0004)),
-            "a physical key press must still assign after a mouse click on a tab"
+            "the chosen physical key must be assigned"
         );
+    }
+
+    #[test]
+    fn search_is_focused_on_open_and_typing_does_not_assign() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut harness = open_picker_harness(english_picker());
+        let search = harness.get_by_role(Role::TextInput);
+        assert!(search.is_focused());
+        harness.key_press(egui::Key::E);
+        harness.run();
+        assert!(harness.state().result.is_none());
+        harness.get_by_role(Role::TextInput).type_text("esc");
+        harness.run();
+        assert_eq!(harness.state().search.query, "esc");
+        assert!(!harness.state().search.results().is_empty());
+        assert!(harness.state().result.is_none());
+        assert!(harness.state().is_open());
+    }
+
+    #[test]
+    fn capture_escape_returns_to_search_and_reopening_resets_mode() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut harness = open_picker_harness(english_picker());
+        harness.get_by_role_and_label(Role::Button, "Use a physical key").focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(harness.state().search.physical_capture);
+        harness.key_press(egui::Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.state().is_open());
+        assert!(!harness.state().search.physical_capture);
+        assert!(harness.get_by_role(Role::TextInput).is_focused());
+        harness.state_mut().close_from_backdrop();
+        harness.state_mut().open_full_key_picker(KeycodeTab::Basic);
+        harness.run_steps(2);
+        assert!(!harness.state().search.physical_capture);
+        assert!(harness.get_by_role(Role::TextInput).is_focused());
     }
 
     #[test]
@@ -1346,6 +1413,10 @@ mod tests {
         assert_eq!(harness.state().selected_tab, KeycodeTab::Symbols);
         assert_eq!(harness.state().modifier_key_base(), Some(0x0100));
         assert!(harness.state().result.is_none());
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Use a physical key")
+            .click();
+        harness.run();
         harness.key_press(egui::Key::A);
         harness.run();
         assert_eq!(harness.state().result, Some(0x0104.into()));
@@ -2483,6 +2554,10 @@ impl KeycodePicker {
         }
 
         if allow_escape_close && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.search.physical_capture {
+                self.search.start_search();
+                return;
+            }
             // Escape backs out of one composition phase; otherwise it closes
             // the active selection without closing its parent feature editor.
             self.cancel_picker_selection(true);
@@ -2490,12 +2565,13 @@ impl KeycodePicker {
         }
 
         // The same admission/commit path serves physical keys and clicked rows.
-        // Never capture typing in the shared search field or behind a slot modal.
+        // Capture only after an explicit request and never behind a slot modal.
         let nested = self.macro_step_destination().is_some() || self.tap_dance_destination().is_some();
         if allow_physical_pick
+            && self.search.physical_capture
+            && !ctx.egui_wants_keyboard_input()
             && (!matches!(self.selected_tab, KeycodeTab::Macro | KeycodeTab::TapDance) || nested)
             && self.advanced_slot_kind().is_none()
-            && !ctx.egui_wants_keyboard_input()
         {
             let events = ctx.input(|input| input.events.clone());
             for event in events {
@@ -2506,7 +2582,7 @@ impl KeycodePicker {
                     ..
                 } = event
                 {
-                    if key != Key::Escape && (self.search.query.is_empty() || modifiers.any()) {
+                    if key != Key::Escape {
                         if let Some(value) = egui_key_to_qmk(key, modifiers) {
                             if self.assign_picker_binding(crate::keyboard::KeyBinding::Vial(value))
                             {
@@ -2548,6 +2624,12 @@ impl KeycodePicker {
                             bottom: 2,
                         }),
                 );
+                if std::mem::take(&mut self.search.focus_pending) && !self.search.physical_capture {
+                    search_resp.request_focus();
+                }
+                if (search_resp.clicked() || search_resp.gained_focus()) && self.search.physical_capture {
+                    self.search.physical_capture = false;
+                }
                 // Inline clear control, shown only while a query is present.
                 if !self.search.query.is_empty() {
                     let clear_rect = egui::Rect::from_center_size(
@@ -2577,6 +2659,26 @@ impl KeycodePicker {
                     );
                     if clear_resp.clicked() {
                         self.search.reset();
+                    }
+                }
+                if (!matches!(self.selected_tab, KeycodeTab::Macro | KeycodeTab::TapDance) || nested)
+                    && self.advanced_slot_kind().is_none() {
+                    let label = if self.search.physical_capture {
+                        tr_picker(self.language, "key_picker.physical_waiting")
+                    } else {
+                        tr_picker(self.language, "key_picker.physical_pick")
+                    };
+                    let capture = ui.add(egui::Button::selectable(self.search.physical_capture, label));
+                    if capture.clicked() {
+                        if self.search.physical_capture {
+                            self.search.start_search();
+                        } else {
+                            self.search.physical_capture = true;
+                            ui.memory_mut(|memory| {
+                                memory.surrender_focus(search_resp.id);
+                                memory.surrender_focus(capture.id);
+                            });
+                        }
                     }
                 }
             });
@@ -2612,6 +2714,7 @@ impl KeycodePicker {
                         selected_tab_id = Some(tab_resp.id);
                     }
                     if tab_resp.clicked() {
+                        self.search.physical_capture = false;
                         selected_tab_id = Some(tab_resp.id);
                         if self.selected_tab != *tab {
                             if *tab == KeycodeTab::Macro {
@@ -2638,7 +2741,7 @@ impl KeycodePicker {
             self.refresh_vial_search_results();
             let searching = self.search.is_active();
 
-            let content_height = key_picker_main_content_height(picker_size);
+            let content_height = (key_picker_main_content_height(picker_size) - 26.0).max(180.0);
             ui.scope_builder(egui::UiBuilder::new().scope_id(panel_id), |ui| {
                 ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                     node.set_role(egui::accesskit::Role::TabPanel);

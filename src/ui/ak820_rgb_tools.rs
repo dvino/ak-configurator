@@ -1,9 +1,11 @@
 use super::*;
 use crate::ak820_rgb::RGB_MAX_BRIGHTNESS;
+use crate::ak820_rgb_compositor::MAX_LAYERS;
 use crate::ui_style::{
     modern_button, modern_dropdown_select_sized, modern_primary_button_with_font,
     settings_switch_sized_stable,
 };
+use std::sync::LazyLock;
 
 pub(in crate::app) fn button(ui: &mut egui::Ui, text: &str, w: f32, enabled: bool) -> bool {
     modern_button(ui, text, egui::vec2(w, 32.), enabled).clicked()
@@ -53,12 +55,67 @@ pub(in crate::app) fn percent(ui: &mut egui::Ui, label: &str, val: &mut u8, limi
     });
 }
 
-fn group_slots() -> [Vec<usize>; 6] {
+// These groups describe the fixed factory legends. User edits and layer
+// assignments do not move the physical key positions.
+static GROUPS: LazyLock<[Vec<usize>; 6]> = LazyLock::new(|| {
     base_key_groups().map(|g| {
-        g.iter()
-            .filter_map(|&(row, col)| slot_for_matrix(row, col))
-            .collect()
+        let mut leds: Vec<_> = g
+            .into_iter()
+            .filter_map(|(row, col)| slot_for_matrix(row, col))
+            .collect();
+        leds.sort_unstable();
+        leds
     })
+});
+
+fn matching_look(scene: &Scene) -> Option<usize> {
+    static LOOKS: LazyLock<[Scene; Look::ALL.len()]> = LazyLock::new(|| Look::ALL.map(Look::scene));
+    // with_limits() adopts the user's brightness and quiet hours.
+    LOOKS
+        .iter()
+        .position(|look| look.base.colors == scene.base.colors && look.layers == scene.layers)
+}
+
+// A color edit changes only the chosen layer, including disabled or animated layers.
+fn set_layer_color(scene: &mut Scene, active: usize, color: Rgb) -> bool {
+    let Some(layer) = scene.layers.get_mut(active) else {
+        return false;
+    };
+    layer.color = color;
+    true
+}
+
+// Pinning is deliberately separate from editing: the new top layer can be
+// removed or undone without changing the base or any existing layer masks.
+fn pin_selection(
+    scene: &mut Scene,
+    selected: &[usize],
+    color: Rgb,
+    ru: bool,
+) -> Result<usize, &'static str> {
+    if selected.is_empty() || selected.len() > LED_COUNT {
+        return Err("Select at least one key");
+    }
+    let mask = normalized_mask(selected);
+    if mask.len() != selected.len() {
+        return Err("Invalid key selection");
+    }
+    if scene.layers.len() >= MAX_LAYERS {
+        return Err("Scene has 16 layers");
+    }
+    let index = scene.layers.len();
+    scene.layers.push(Layer {
+        name: if ru {
+            "Закреплённый цвет"
+        } else {
+            "Pinned color"
+        }
+        .into(),
+        mask,
+        color,
+        ..Layer::default()
+    });
+    Ok(index)
 }
 
 impl Editor {
@@ -84,10 +141,122 @@ impl Editor {
             }
             self.anchor = Some(index);
         }
+        self.select_group_layer();
+    }
+
+    // One key follows the top visible layer. A group must match the entire
+    // mask, or its next swatch only prepares a color for a new pinned layer.
+    pub(super) fn select_group_layer(&mut self) {
+        if self.selected.is_empty() {
+            self.normalize_active_layer();
+            return;
+        }
+        self.active_layer = self.scene.layers.iter().rposition(|layer| {
+            layer.enabled
+                && layer.opacity != 0
+                && match self.selected.as_slice() {
+                    [key] => layer.mask.contains(key),
+                    keys => {
+                        layer.mask.len() == keys.len()
+                            && layer.mask.iter().all(|i| keys.binary_search(i).is_ok())
+                    }
+                }
+        });
+    }
+
+    fn choose_color(&mut self, rgb: [u8; 3]) {
+        self.draft = rgb;
+        if let Some(index) = self.active_layer {
+            set_layer_color(&mut self.scene, index, Rgb(rgb));
+        }
+    }
+
+    fn color_target(&mut self, ui: &mut egui::Ui, id: egui::Id, ru: bool, width: f32) {
+        self.normalize_active_layer();
+        if self.scene.layers.is_empty() {
+            ui.add_sized(
+                [width, 33.],
+                egui::Label::new(if ru {
+                    "Новый слой"
+                } else {
+                    "New layer"
+                }),
+            );
+            return;
+        }
+        let mut labels: Vec<_> = self
+            .scene
+            .layers
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, layer)| {
+                let state = match (layer.enabled, ru) {
+                    (true, _) => "",
+                    (false, true) => "выкл. ",
+                    (false, false) => "off ",
+                };
+                let label = if i == 0
+                    && layer.name == Look::Game.label(false)
+                    && layer.mask.len() == LED_COUNT
+                {
+                    if ru {
+                        "Фон"
+                    } else {
+                        "Background"
+                    }
+                } else {
+                    &layer.name
+                };
+                format!("{} · {state}{label}", i + 1)
+            })
+            .collect();
+        let top = labels.len() - 1;
+        let selected = match self.active_layer {
+            Some(i) => top - i,
+            None => {
+                labels.push(
+                    if ru {
+                        "Для закрепления"
+                    } else {
+                        "For pinning"
+                    }
+                    .to_owned(),
+                );
+                labels.len() - 1
+            }
+        };
+        let (control, choice) =
+            modern_dropdown_select_sized(ui, id, &labels, selected, width, 34., 13.);
+        if let Some(choice) = choice {
+            self.active_layer = top.checked_sub(choice);
+        }
+        let Some(active) = self.active_layer else {
+            control.on_hover_text(if ru {
+                "Свой слой для этого набора не найден. Закрепите цвет или выберите слой для правки."
+            } else {
+                "No layer matches these keys. Pin a color or choose a layer to edit."
+            });
+            return;
+        };
+        let layer = &self.scene.layers[active];
+        control.on_hover_text(if ru {
+            format!(
+                "{} · Клавиш {}. Палитра меняет первый цвет этого слоя.",
+                layer.name,
+                layer.mask.len()
+            )
+        } else {
+            format!(
+                "{} · {} keys. Swatches change the first color of this layer.",
+                layer.name,
+                layer.mask.len()
+            )
+        });
     }
 
     fn group_picker(&mut self, ui: &mut egui::Ui, id: egui::Id, ru: bool, width: f32) {
-        let groups = group_slots();
+        let groups = &*GROUPS;
         let mut labels = if ru {
             [
                 "Все клавиши",
@@ -117,7 +286,7 @@ impl Editor {
             0
         } else if let Some(i) = groups
             .iter()
-            .position(|g| !g.is_empty() && normalized_mask(g) == self.selected)
+            .position(|g| !g.is_empty() && g == &self.selected)
         {
             i + 1
         } else {
@@ -132,25 +301,33 @@ impl Editor {
         if let Some(i) = modern_dropdown_select_sized(ui, id, &labels, current, width, 34., 13.).1 {
             self.selected = match i {
                 0 => (0..LED_COUNT).collect(),
-                1..=6 => normalized_mask(&groups[i - 1]),
+                1..=6 => groups[i - 1].clone(),
                 7 => Vec::new(),
                 _ => return,
             };
             self.anchor = self.selected.first().copied();
+            self.select_group_layer();
         }
     }
 
     pub(super) fn paint_bar(&mut self, ui: &mut egui::Ui, id: egui::Id, ru: bool) -> bool {
         let mut history = false;
         let width = ui.available_width();
-        let compact = width < 630.;
         let mut brush = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 34.;
-            ui.spacing_mut().item_spacing.x = if compact { 4. } else { 7. };
-            self.group_picker(ui, id.with("select"), ru, (width * 0.24).clamp(136., 190.));
-            // Paint with one click. The custom picker has no alpha channel.
-            let has_selection = !self.selected.is_empty();
+            ui.spacing_mut().item_spacing.x = 4.;
+            self.group_picker(ui, id.with("select"), ru, (width * 0.175).clamp(114., 132.));
+            self.color_target(
+                ui,
+                id.with("color-layer"),
+                ru,
+                (width * 0.20).clamp(116., 150.),
+            );
+            let mut custom_color = self
+                .active_layer
+                .and_then(|i| self.scene.layers.get(i))
+                .map_or(self.draft, |layer| layer.color.0);
             let colors = [
                 ([252, 77, 107], "Красный", "Red"),
                 ([255, 151, 35], "Оранжевый", "Orange"),
@@ -159,66 +336,108 @@ impl Editor {
                 ([50, 155, 255], "Синий", "Blue"),
                 ([140, 90, 255], "Фиолетовый", "Violet"),
                 ([253, 253, 255], "Белый", "White"),
-                (
-                    [0, 0, 0],
-                    "Погасить выбранные клавиши",
-                    "Turn off selected keys",
-                ),
+                ([0, 0, 0], "Чёрный", "Black"),
             ];
-            let side = if compact { 22. } else { 26. };
-            ui.add_enabled_ui(has_selection, |ui| {
-                ui.horizontal(|ui| {
-                    for (rgb, russian, english) in colors {
-                        let (r, resp) =
-                            ui.allocate_exact_size(egui::vec2(side, 34.), egui::Sense::click());
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Button,
-                                ui.is_enabled(),
-                                if ru { russian } else { english },
-                            )
-                        });
-                        let radius = if resp.hovered() {
-                            side * 0.49
-                        } else {
-                            side * 0.424
-                        };
-                        let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        ui.painter().circle(
+            let side = ((width - 553.) / 8.).clamp(17., 22.);
+            ui.horizontal(|ui| {
+                for (rgb, russian, english) in colors {
+                    let (r, resp) =
+                        ui.allocate_exact_size(egui::vec2(side, 34.), egui::Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            if ru { russian } else { english },
+                        )
+                    });
+                    let radius = if resp.hovered() {
+                        side * 0.49
+                    } else {
+                        side * 0.424
+                    };
+                    let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    ui.painter().circle(
+                        r.center(),
+                        radius,
+                        fill,
+                        Stroke::new(1., ui.visuals().widgets.noninteractive.bg_stroke.color),
+                    );
+                    if resp.hovered() || resp.has_focus() {
+                        ui.painter().circle_stroke(
                             r.center(),
-                            radius,
-                            fill,
-                            Stroke::new(1., ui.visuals().widgets.noninteractive.bg_stroke.color),
+                            radius + 1.5,
+                            Stroke::new(1., ui.visuals().text_color()),
                         );
-                        if resp.hovered() || resp.has_focus() {
-                            ui.painter().circle_stroke(
-                                r.center(),
-                                radius + 1.5,
-                                Stroke::new(1., ui.visuals().text_color()),
-                            );
-                        }
-                        if resp.clicked() {
-                            brush = Some(rgb);
-                        }
-                        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(if ru { russian } else { english });
                     }
-                    if ui
-                        .color_edit_button_srgb(&mut self.draft)
-                        .on_hover_text(if ru {
-                            "Свой цвет"
-                        } else {
-                            "Custom color"
-                        })
-                        .changed()
-                    {
-                        brush = Some(self.draft);
+                    if resp.clicked() {
+                        brush = Some(rgb);
                     }
-                });
+                    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if ru { russian } else { english });
+                }
+                if ui
+                    .color_edit_button_srgb(&mut custom_color)
+                    .on_hover_text(if ru {
+                        "Свой цвет"
+                    } else {
+                        "Custom color"
+                    })
+                    .changed()
+                {
+                    brush = Some(custom_color);
+                }
             });
+            let valid_selection = !self.selected.is_empty()
+                && self.selected.last().is_some_and(|&last| last < LED_COUNT)
+                && self.selected.windows(2).all(|pair| pair[0] < pair[1]);
+            let can_pin = valid_selection && self.scene.layers.len() < MAX_LAYERS;
+            if modern_button(
+                ui,
+                if ru {
+                    "Закрепить"
+                } else {
+                    "Pin color"
+                },
+                egui::vec2(104., 32.),
+                can_pin,
+            )
+            .on_hover_text(if self.selected.is_empty() {
+                if ru {
+                    "Сначала выберите клавиши"
+                } else {
+                    "Select keys first"
+                }
+            } else if !valid_selection {
+                if ru {
+                    "Недопустимый выбор клавиш"
+                } else {
+                    "Invalid key selection"
+                }
+            } else if self.scene.layers.len() >= MAX_LAYERS {
+                if ru {
+                    "Уже есть 16 слоёв"
+                } else {
+                    "The scene already has 16 layers"
+                }
+            } else if ru {
+                "Добавить сплошной слой поверх остальных. Действие можно отменить"
+            } else {
+                "Add a solid layer above the others. Remove it or undo to revert"
+            })
+            .clicked()
+            {
+                if let Ok(index) = pin_selection(
+                    &mut self.scene,
+                    &self.selected,
+                    Rgb(brush.unwrap_or(custom_color)),
+                    ru,
+                ) {
+                    self.active_layer = Some(index);
+                }
+            }
             let remaining = ui.available_size_before_wrap().x;
-            if remaining > 92. {
-                ui.add_space(remaining - 92.);
+            if remaining > 96. {
+                ui.add_space(remaining - 96.);
             }
             for (redo, text, label) in [
                 (false, "↶", if ru { "Отменить" } else { "Undo" }),
@@ -242,9 +461,7 @@ impl Editor {
             }
         });
         if let Some(rgb) = brush {
-            if self.scene.paint(&self.selected, Rgb(rgb)).is_ok() {
-                self.draft = rgb;
-            }
+            self.choose_color(rgb);
         }
         history
     }
@@ -258,29 +475,26 @@ impl Editor {
             }
             .into(),
         );
-        let index = Look::ALL
-            .iter()
-            .position(|l| l.with_limits(&self.scene) == self.scene)
-            .unwrap_or_else(|| {
-                if !self.scene.layers.is_empty() {
-                    labels.push(
-                        if ru {
-                            "Своя сцена"
-                        } else {
-                            "Custom scene"
-                        }
-                        .into(),
-                    );
-                }
-                labels.len() - 1
-            });
+        let index = matching_look(&self.scene).unwrap_or_else(|| {
+            if !self.scene.layers.is_empty() {
+                labels.push(
+                    if ru {
+                        "Своя сцена"
+                    } else {
+                        "Custom scene"
+                    }
+                    .into(),
+                );
+            }
+            labels.len() - 1
+        });
         if let Some(i) = modern_dropdown_select_sized(ui, id, &labels, index, width, 34., 13.).1 {
             if let Some(look) = Look::ALL.get(i) {
                 self.scene = look.with_limits(&self.scene);
             } else if i == Look::ALL.len() {
                 self.scene.layers.clear();
             }
-            self.active_layer = 0;
+            self.reset_selection();
         }
     }
 
@@ -316,7 +530,9 @@ impl Editor {
                     ui,
                     if ru { "Включить" } else { "Start" },
                     116.,
-                    app.ak820_rgb_controls_ready() && self.scene.validate().is_ok(),
+                    self.preview_layers == 0
+                        && app.ak820_rgb_controls_ready()
+                        && self.scene.validate().is_ok(),
                 ) {
                     app.ak820_rgb_scene_start(self.scene.clone());
                 }
@@ -334,13 +550,7 @@ pub(super) enum Detail {
 }
 
 impl Editor {
-    pub(super) fn details(
-        &mut self,
-        app: &mut EntropyApp,
-        ui: &mut egui::Ui,
-        id: egui::Id,
-        ru: bool,
-    ) {
+    pub(super) fn details(&mut self, app: &mut EntropyApp, ui: &mut egui::Ui, ru: bool) {
         use Detail::*;
         ui.horizontal_wrapped(|ui| {
             let tools = [
@@ -371,6 +581,19 @@ impl Editor {
                     self.detail = if active { None } else { Some(p) };
                 }
             }
+            if !app.ak820_rgb_scene_running() {
+                let active = self.preview_layers != 0;
+                let label = match (ru, active) {
+                    (true, false) => "Примерить Fn",
+                    (true, true) => "Скрыть Fn",
+                    (false, false) => "Preview Fn",
+                    (false, true) => "Hide Fn",
+                };
+                if button(ui, label, 130., !locked) {
+                    self.preview_layers = if active { 0 } else { 1 << 1 };
+                    ui.ctx().request_repaint();
+                }
+            }
             if !app.ak820_demo && !app.ak820_rgb_scene_running() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if button(
@@ -384,42 +607,111 @@ impl Editor {
                 });
             }
         });
+        if self.preview_layers != 0 {
+            ui.add_enabled_ui(self.file.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if ru {
+                        "Слои раскладки"
+                    } else {
+                        "Keymap layers"
+                    });
+                    for layer in 1..=5 {
+                        let bit = 1 << layer;
+                        let on = self.preview_layers & bit != 0;
+                        if ui.selectable_label(on, layer.to_string()).clicked() {
+                            self.preview_layers ^= bit;
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    ui.weak(if ru {
+                        "Только на экране"
+                    } else {
+                        "Preview only"
+                    });
+                    if self.visible_frame.is_none() {
+                        ui.weak(if ru {
+                            "Нет полной раскладки для предпросмотра."
+                        } else {
+                            "A complete keymap is needed for this preview."
+                        });
+                    } else {
+                        for (color, caption) in [
+                            (
+                                [0, 205, 215],
+                                if ru {
+                                    "Система и медиа"
+                                } else {
+                                    "System and media"
+                                },
+                            ),
+                            ([214, 87, 226], "RGB"),
+                            (
+                                [169, 169, 169],
+                                if ru {
+                                    "Другие действия"
+                                } else {
+                                    "Other actions"
+                                },
+                            ),
+                        ] {
+                            let (area, _) =
+                                ui.allocate_exact_size(egui::vec2(11., 15.), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                area.center(),
+                                4.5,
+                                egui::Color32::from_rgb(color[0], color[1], color[2]),
+                            );
+                            ui.label(caption);
+                        }
+                    }
+                });
+            });
+        }
+    }
+
+    pub(super) fn properties(
+        &mut self,
+        app: &mut EntropyApp,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        ru: bool,
+        height: f32,
+    ) {
+        use Detail::*;
         if let Some(detail) = self.detail {
-            ui.add_space(5.);
-            match detail {
-                Layers => self.layer_panel(ui, id, ru),
-                Schedule => self.schedule_panel(ui, id, ru),
-                Files => self.files_panel(app, ui, ru),
-            }
+            egui::ScrollArea::vertical()
+                .id_salt(id.with(("properties", detail as u8)))
+                .min_scrolled_height(78.)
+                .max_height(height.max(78.))
+                .auto_shrink([false, true])
+                .show(ui, |ui| match detail {
+                    Layers => self.layer_panel(ui, id, ru),
+                    Schedule => self.schedule_panel(ui, id, ru),
+                    Files => self.files_panel(app, ui, ru),
+                });
         }
     }
 
     fn layer_panel(&mut self, ui: &mut egui::Ui, id: egui::Id, ru: bool) {
         self.normalize_active_layer();
         let n = self.scene.layers.len();
-        let names: Vec<_> = self
-            .scene
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, l)| format!("{} · {}", i + 1, l.name))
-            .collect();
         ui.horizontal_wrapped(|ui| {
-            if n > 0 {
-                if let Some(i) = modern_dropdown_select_sized(
+            if let Some(active) = self.active_layer {
+                let current = &self.scene.layers[active];
+                if button(
                     ui,
-                    id.with("layer"),
-                    &names,
-                    self.active_layer,
-                    (ui.available_width() * 0.32).clamp(136., 244.),
-                    34.,
-                    13.,
-                )
-                .1
-                {
-                    self.active_layer = i;
+                    if ru {
+                        "Выбрать клавиши слоя"
+                    } else {
+                        "Select layer keys"
+                    },
+                    168.,
+                    !current.mask.is_empty(),
+                ) {
+                    self.selected = normalized_mask(&current.mask);
+                    self.anchor = self.selected.first().copied();
                 }
-                let layer = &mut self.scene.layers[self.active_layer];
+                let layer = &mut self.scene.layers[active];
                 lighting_switch(
                     ui,
                     id.with("enabled"),
@@ -431,29 +723,30 @@ impl Editor {
                         "Enable this layer"
                     },
                 );
-                if modern_button(ui, "↑", egui::vec2(36., 32.), self.active_layer > 0)
+                // The selector lists the last painted layer at the top.
+                if modern_button(ui, "↑", egui::vec2(36., 32.), active + 1 < n)
                     .on_hover_text(if ru {
-                        "Рисовать раньше"
+                        "Поднять слой"
                     } else {
-                        "Draw earlier"
-                    })
-                    .clicked()
-                {
-                    self.move_active_layer(-1);
-                }
-                if modern_button(ui, "↓", egui::vec2(36., 32.), self.active_layer + 1 < n)
-                    .on_hover_text(if ru {
-                        "Рисовать позже"
-                    } else {
-                        "Draw later"
+                        "Raise layer"
                     })
                     .clicked()
                 {
                     self.move_active_layer(1);
                 }
+                if modern_button(ui, "↓", egui::vec2(36., 32.), active > 0)
+                    .on_hover_text(if ru {
+                        "Опустить слой"
+                    } else {
+                        "Lower layer"
+                    })
+                    .clicked()
+                {
+                    self.move_active_layer(-1);
+                }
                 if button(ui, if ru { "Удалить" } else { "Remove" }, 90., true) {
-                    self.scene.layers.remove(self.active_layer);
-                    self.normalize_active_layer();
+                    self.scene.layers.remove(active);
+                    self.select_group_layer();
                 }
             }
             if button(
@@ -464,14 +757,14 @@ impl Editor {
                     "+ New layer"
                 },
                 142.,
-                n < 16,
+                n < MAX_LAYERS,
             ) {
                 let name = if ru {
                     format!("Слой {}", n + 1)
                 } else {
                     format!("Layer {}", n + 1)
                 };
-                self.active_layer = self.scene.layers.len();
+                self.active_layer = Some(self.scene.layers.len());
                 self.scene.layers.push(Layer {
                     name,
                     mask: if self.selected.is_empty() {
@@ -486,11 +779,11 @@ impl Editor {
                 });
             }
         });
-        let Some(layer) = self.scene.layers.get_mut(self.active_layer) else {
+        let Some(layer) = self.active_layer.and_then(|i| self.scene.layers.get_mut(i)) else {
             ui.weak(if ru {
-                "Выберите клавиши и добавьте первый эффект."
+                "Выберите слой для правки или добавьте новый."
             } else {
-                "Select keys and add the first effect."
+                "Select a layer to edit or add a new one."
             });
             return;
         };
@@ -561,7 +854,11 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             percent(
                 ui,
-                if ru { "Плотность" } else { "Opacity" },
+                if ru {
+                    "Непрозрачность"
+                } else {
+                    "Opacity"
+                },
                 &mut layer.opacity,
                 255,
                 110.,
@@ -686,5 +983,154 @@ impl Editor {
             }
         }
         self.scene.quiet_hours = enabled.then_some(q);
+    }
+}
+
+#[cfg(test)]
+mod color_edit_tests {
+    use super::*;
+
+    #[test]
+    fn selecting_keys_finds_the_top_visible_layer_and_preserves_every_mask() {
+        let mut editor = Editor {
+            scene: Look::Game.scene(),
+            ..Default::default()
+        };
+        let original = editor.scene.clone();
+        let wasd = GROUPS[0].clone();
+        assert_eq!(wasd.len(), 4);
+        editor.choose_key(wasd[1], egui::Modifiers::NONE);
+        assert_eq!(editor.active_layer, Some(1));
+        editor.active_layer = Some(0);
+        editor.selected = wasd.clone();
+        editor.select_group_layer();
+        assert_eq!(editor.active_layer, Some(1));
+        assert_eq!(editor.scene, original);
+        let pin = pin_selection(&mut editor.scene, &wasd, Rgb([100; 3]), false).unwrap();
+        editor.select_group_layer();
+        assert_eq!(editor.active_layer, Some(pin));
+        editor.scene.layers[pin].enabled = false;
+        editor.select_group_layer();
+        assert_eq!(editor.active_layer, Some(1));
+    }
+
+    #[test]
+    fn unmatched_selection_edits_only_the_pending_pin_color() {
+        let mut editor = Editor {
+            scene: Look::Game.scene(),
+            active_layer: Some(1),
+            ..Default::default()
+        };
+        let original = editor.scene.clone();
+        editor.selected = GROUPS[2].clone();
+        editor.select_group_layer();
+        assert_eq!(editor.active_layer, None);
+        editor.choose_color([222, 11, 33]);
+        assert_eq!(editor.draft, [222, 11, 33]);
+        assert_eq!(editor.scene, original);
+        let pin = pin_selection(
+            &mut editor.scene,
+            &editor.selected,
+            Rgb(editor.draft),
+            false,
+        )
+        .unwrap();
+        editor.active_layer = Some(pin);
+        editor.push_undo(original.clone());
+        assert!(editor.undo_scene());
+        assert_eq!(editor.active_layer, None);
+        editor.choose_color([0, 0, 0]);
+        assert_eq!(editor.scene, original);
+        assert!(editor.redo_scene());
+        assert_eq!(editor.active_layer, Some(pin));
+        assert_eq!(editor.scene.layers[pin].color, Rgb([222, 11, 33]));
+        editor.scene.layers[0].enabled = false;
+        editor.choose_key(0, egui::Modifiers::NONE);
+        assert_eq!(editor.active_layer, None);
+        let before = editor.scene.clone();
+        editor.choose_color([15; 3]);
+        assert_eq!(editor.scene, before);
+    }
+
+    #[test]
+    fn cached_looks_ignore_only_brightness_and_schedule() {
+        for (index, look) in Look::ALL.into_iter().enumerate() {
+            let mut scene = look.scene();
+            scene.base.brightness = 42;
+            scene.quiet_hours = Some(QuietHours {
+                start_minute: 1200,
+                end_minute: 600,
+                brightness: 19,
+            });
+            assert_eq!(matching_look(&scene), Some(index));
+            scene.base.colors[0] = Rgb([127, 123, 47]);
+            assert_eq!(matching_look(&scene), None);
+            scene = look.scene();
+            scene.layers[0].mask.pop();
+            assert_eq!(matching_look(&scene), None);
+        }
+        for (group, leds) in base_key_groups().into_iter().zip(GROUPS.iter()) {
+            let expected = group
+                .into_iter()
+                .filter_map(|(r, c)| slot_for_matrix(r, c))
+                .collect::<Vec<_>>();
+            assert_eq!(normalized_mask(&expected), *leds);
+        }
+    }
+
+    #[test]
+    fn edits_preserve_all_masks_and_other_layer_properties() {
+        let mut scene = Scene::default();
+        scene.layers = vec![
+            Layer::default(),
+            Layer {
+                enabled: false,
+                effect: Effect::Gradient,
+                mask: vec![1, 2, 3, 4],
+                ..Layer::default()
+            },
+        ];
+        let original = scene.clone();
+        assert!(set_layer_color(&mut scene, 1, Rgb([255, 0, 0])));
+        assert!(set_layer_color(&mut scene, 1, Rgb([0, 0, 255])));
+        assert_eq!(scene.layers[0], original.layers[0]);
+        let mut expected = original.layers[1].clone();
+        expected.color = Rgb([0, 0, 255]);
+        assert_eq!(scene.layers[1], expected);
+        assert_eq!(scene.base, original.base);
+        assert!(!set_layer_color(&mut scene, 2, Rgb([0; 3])));
+    }
+
+    #[test]
+    fn pin_adds_reversible_top_layer_without_touching_existing_masks() {
+        let mut scene = Scene::default();
+        scene.layers.push(Layer {
+            effect: Effect::Wave,
+            ..Layer::default()
+        });
+        scene.layers.push(Layer {
+            enabled: false,
+            mask: vec![1, 2],
+            ..Layer::default()
+        });
+        let original = scene.clone();
+        assert_eq!(
+            pin_selection(&mut scene, &[4, 1], Rgb([9, 8, 7]), false),
+            Ok(2)
+        );
+        assert_eq!(&scene.layers[..2], &original.layers);
+        assert_eq!(scene.layers[2].mask, vec![1, 4]);
+        assert_eq!(scene.layers[2].effect, Effect::Solid);
+        assert_eq!(scene.layers[2].color, Rgb([9, 8, 7]));
+        scene.layers.pop();
+        assert_eq!(scene, original);
+        assert!(pin_selection(&mut scene, &[], Rgb([0; 3]), false).is_err());
+        assert!(pin_selection(&mut scene, &[1, 1], Rgb([0; 3]), false).is_err());
+        assert!(pin_selection(&mut scene, &[LED_COUNT], Rgb([0; 3]), false).is_err());
+        assert_eq!(scene, original);
+        scene.layers = vec![Layer::default(); 16];
+        let full = scene.clone();
+        assert!(pin_selection(&mut scene, &[1], Rgb([0; 3]), false).is_err());
+        assert_eq!(scene, full);
     }
 }

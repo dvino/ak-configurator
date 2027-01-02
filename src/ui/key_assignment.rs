@@ -1202,6 +1202,7 @@ mod tests {
             assert!(app.secondary_click_handled);
             assert!(app.keycode_picker.is_open());
             assert_eq!(app.keycode_picker.tap_key_base(), Some(base));
+            let ctx = crate::keycode_picker::activate_physical_capture(&mut app.keycode_picker);
             let _ = crate::app::discard_texture_deltas(
                 ctx.run_ui(
                     egui::RawInput {

@@ -121,6 +121,7 @@ impl KeycodePicker {
         };
         session.phase = phase;
         self.search.reset();
+        self.search.start_search();
         true
     }
     pub(crate) fn native_endpoint_permission(&self) -> bool {
@@ -227,6 +228,7 @@ impl KeycodePicker {
         self.session = Some(PickerSession::external(target, grammar, false));
         self.result = None;
         self.search.reset();
+        self.search.start_search();
     }
     fn open_nested_session(&mut self, destination: PickerDestination) {
         let suspended = self.session.take().map(|session| {
@@ -243,6 +245,7 @@ impl KeycodePicker {
         });
         self.result = None;
         self.search.reset();
+        self.search.start_search();
         self.selected_tab = KeycodeTab::Basic;
     }
     pub(crate) fn open_macro_step_picker(&mut self, slot: usize, action: usize) {
@@ -274,6 +277,7 @@ impl KeycodePicker {
             self.selected_tab = parent.tab;
         }
         self.search.reset();
+        self.search.start_search();
     }
     pub(crate) fn cancel_picker_selection(&mut self, back_one_phase: bool) {
         self.result = None;

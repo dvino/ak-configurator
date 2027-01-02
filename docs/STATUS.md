@@ -64,3 +64,15 @@ The editor and MCP share search over the same help topics. An empty query return
 ## Local pictogram library
 
 On first launch the app writes compact JSON for the local library. User exports keep their indentation. Both forms use the same schema and preserve pixel data and origin. With 189 stock icons the file shrank from 367,882 to 90,217 bytes. In 30 alternating pairs on Linux x86_64, median serialization time fell from 1.21 to 0.67 ms and parsing from 0.94 to 0.68 ms. These measurements exclude disk access and window startup.
+
+## Lighting on desktop-dev
+
+The 1–2 January 2027 comparison used the 0.2.0-beta.1 source at `19e27c61` and the first lighting changes on `desktop-dev`. Both Linux x86_64 demo builds used Rust 1.97.0, optimization level 2, 16 codegen units, no LTO and software rendering on a private Xvfb display. Eight paired runs alternated the launch order. Large updates count XDamage rectangles of at least 1000×600 pixels separated by more than 3 ms in a 1200×700 window.
+
+The static Game · WASD scene produced 52–53 large updates in four seconds before the change and none after it. The median process CPU load during that interval went from 48.9% of one logical CPU to below the 10 ms counter resolution. Both versions recorded 26 large updates in two seconds of animation and none in two seconds on pause. Animation CPU medians were 49.5% and 50.25%. These measurements do not show a reduction in the overall cost of rendering moving scenes.
+
+In a separate CPU benchmark, all 82 colors matched for each of 40,960 frames across ten workloads, including quiet hours. After warmup, 22 alternating pairs of 3,000 frames per workload measured composition with validation and brightness. The paired median time fell by 28.5% for Polar Night, 42.3% for Reading Room and 22.9% for eight overlapping waves at opacity 127. The largest absolute median change when comparing the baseline with itself was 0.41%. The benchmark excludes window rendering and USB.
+
+The offline test binary passed 3,598 tests and skipped 49. Separate fixtures checked focus changes and desktop-scene recovery on X11, language and focus on private D-Bus sessions, and a synthetic audio source. The production self-check and MCP metadata check passed. The English and Russian demo showed the editor in both themes at 800×500 and 1200×700. Pixel samples checked the WASD color, pinning W and E, undo and redo. After typing `esc` in the action picker, choosing Esc and undoing the assignment restored the original screenshot.
+
+The [firmware experiment](PLAN.md#firmware-decision) used a separate simulator and a test-only request adapter. A clean rebuild reproduced all eleven linked variants, including the control. The model checked all 64 layer masks, the previous status request and unlock rejection. Eight Direct exchanges per reporting variant reproduced the committed HSV bytes on readback. The editor still targets the exact 0.7.0-beta.1 Main image at this checkpoint. The tests do not establish device latency, physical input or retention. These lighting measurements cover Linux only.
