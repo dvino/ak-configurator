@@ -17,6 +17,17 @@ The following controls are in the development branch. In 0.2.0-beta.1, a swatch 
 3. Open **Layers** to select a layer's keys or replace its membership with the current selection. The last layer drawn is first in the selector. Move it up or down, turn it off, rename it or adjust opacity. Choose a solid color, gradient, wave, breathing or rain. A scene holds up to 16 layers. The period is 250 ms to 60 s. **Quiet hours** can cross midnight.
 4. Use the curved arrows, Ctrl+Z and Ctrl+Shift+Z to undo and redo up to 32 scene edits. On macOS use Cmd. Text fields keep their editing shortcuts. While PC playback is on, edits to the playing scene also update the keyboard.
 
+### Paint, sample and organize
+
+- Drag a rectangle in **Layers → Select**. **Add** and **Remove** change the keys in the active lighting layer. One drag makes one entry in scene history. **Duplicate** places a copy above the selected layer.
+- To copy the color of Shift to the WASD layer, click W, then the eyedropper and Shift on the diagram. W stays selected. Esc cancels the eyedropper. To sample just one key without recoloring the layer, pin that key first. At zero brightness there is no color to sample.
+- The palette icon opens HEX entry and the six most recent colors. Enter six digits, for example `#32D1BF`. The eyedropper accounts for brightness. Different source colors can give the same displayed value after dimming.
+- The timer opens the preview timeline. Scrub within the current cycle to pause the preview. **Rewind** goes to the start. **Selected layer and base only** isolates a layer, even if it is turned off. This affects the preview and **Visible frame** export. Scene files always keep all layers. Leave this view before streaming.
+- Under **Blending and effect options**, choose Normal, Additive, Multiply or Screen. A gradient accepts up to three intermediate colors. Adjust the wave direction and phase, rain lanes and trail length, or breathing attack and hold. Release uses the rest of the cycle. Changing the effect clears its extra options and keeps the blend mode.
+- In **Library**, save up to 16 groups and 12 scenes. A name must be unique within its list and fit in 48 UTF-8 bytes. Starred scenes come first. Select a saved scene to compare all 82 colors with the current frame at the same time. Click **Open in editor** to replace the current scene. You can undo that edit.
+
+Ordinary scenes use format 2. Advanced parameters require format 3. Both can be opened in this version. Static palettes keep format 1. Each scene file is limited to 64 KiB.
+
 ### Preview Fn
 
 With playback stopped, click **Preview Fn**. The base is layer 0. Layer 1 starts selected. Combine keymap layers 1–5 to try other assignments. The highest selected layer with an explicit assignment wins. Transparent keys inherit, blocked keys go dark and keys inherited from the base keep a dim version of the scene. Cyan indicates system and media controls, magenta indicates RGB and white indicates other assignments. Hover to see the source layer and action.
@@ -37,7 +48,7 @@ Save to a new name. The file must match the AK820 LED map. Stop playback to impo
 ## Apps and games
 
 1. Set the everyday scene in **Scenes**. In **Apps**, select a program or enter its process name, for example `game.exe`. If several Linux apps share an executable, select the entry with the corresponding app ID or window class.
-2. Select **Game · WASD** and click **Assign**. The preset highlights WASD, arrows, modifiers and Space. Alternatively, choose **From editor** to store a snapshot of a custom scene. Save the assignment again to replace that snapshot after editing.
+2. Select **Game · WASD** and click **Assign**. The preset highlights WASD, arrows, modifiers and Space. For a custom scene, choose **From editor** or select a snapshot from **Library**. The rule stores an independent copy. Before deleting a library scene, review the matching desktop and app copies. They remain available after deletion. Save the assignment again to replace that snapshot after editing.
 3. Compare **In the app** and **Desktop**. With a verified device, click **Start**, then switch to the assigned window. Switching away or closing it returns to the ordinary desktop scene. A missing or ambiguous match uses the same fallback.
 
 Up to 16 applications can be assigned. Rules are local and identify the program without storing window titles. The same procedure works with an editor or browser. It needs no game plug-in and reads no in-game events. The desktop brightness and quiet-hours limits still apply.

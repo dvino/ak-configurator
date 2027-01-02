@@ -70,6 +70,9 @@ pub(crate) struct AppSettings {
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ak820_lighting: Option<crate::ak820_rgb_apps::Rules>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) ak820_library: Option<std::sync::Arc<crate::ak820_rgb_library::Library>>,
     #[cfg(not(target_arch="wasm32"))]
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub(crate) ak820_music: Option<crate::ak820_rgb_audio::Options>,
@@ -285,6 +288,8 @@ impl Default for AppSettings {
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             ak820_lighting: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            ak820_library: None,
             #[cfg(not(target_arch="wasm32"))]
             ak820_music:None,
             ak820_os_indicator: Default::default(),
@@ -1133,6 +1138,14 @@ impl DeferredDeviceLoadState {
             .enumerate()
             .find(|(_, status)| !status.ready())
             .map(|(layer, status)| (layer, status.clone()))
+    }
+
+    /// A preview may fall back to a partial keymap. Lighting a real board
+    /// requires every assignment to be loaded and no uncertain imports.
+    pub(crate) fn confirmed_ak820_layers(&self) -> bool {
+        self.layer_statuses.len() == 6
+            && self.unconfirmed_import_layers.is_empty()
+            && self.all_layers_ready()
     }
 
     pub(crate) fn all_layers_ready(&self) -> bool {
@@ -4086,6 +4099,8 @@ pub(crate) fn is_alt_repeat_keycode(kc: u16) -> bool {
 
 #[derive(Clone, Debug)]
 pub(super) enum UndoAction {
+    #[cfg(not(target_arch = "wasm32"))]
+    Assignment(AssignmentChange),
     ApplicationLayoutLayer {
         device_key: String,
         layout_id: String,
@@ -6290,6 +6305,10 @@ pub struct EntropyApp {
     pub(super) supported_qmk_settings: Vec<u16>,
     /// Undo stack for key, encoder, and whole-layer assignments
     pub(super) undo_stack: Vec<UndoAction>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) assignment_redo: Vec<AssignmentChange>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) assignment_redo_depth: usize,
     /// In-memory whole-layer clipboard. Kept across device reconnects so keyboards
     /// with compatible geometry can exchange layers during one Entropy session.
     pub(super) layer_clipboard: Option<LayerClipboard>,

@@ -458,11 +458,14 @@ impl EntropyApp {
                 }
                 section_index = rgb_section_for_availability(section_index, scene_available);
                 ui.horizontal(|ui| {
-                    let nav_width = (ui.available_width() - 88.0).max(120.0);
-                    if let Some(index) = crate::ui_style::settings_segmented_control(
+                    let nav_width = (ui.available_width() - 107.0).max(120.0);
+                    use crate::ui_icons::Icon;
+                    let icons = [Icon::Lightbulb, Icon::Layers, Icon::AudioLines, Icon::Cable, Icon::AppWindow];
+                    if let Some(index) = crate::ui_style::icon_segmented_control(
                         ui,
                         "rgb_page_section_tabs",
                         &labels,
+                        &icons[..labels.len()],
                         section_index,
                         Vec2::new(nav_width, 36.0),
                     ) {
@@ -473,7 +476,7 @@ impl EntropyApp {
                     } else {
                         "Help"
                     };
-                    if crate::ui_style::modern_button(ui, help, Vec2::new(78.0, 36.0), true)
+                    if crate::ui_style::icon_button(ui, Icon::CircleHelp, help, Vec2::new(97.0, 36.0), true)
                         .clicked()
                     {
                         super::ak820_help_ui::open_section(ui.ctx(), "lighting-palettes");
@@ -500,7 +503,7 @@ impl EntropyApp {
                         } else {
                             "Stop"
                         };
-                        if crate::ui_style::modern_button(ui, stop, Vec2::new(96.0, 32.0), true)
+                        if crate::ui_style::icon_button(ui, crate::ui_icons::Icon::Square, stop, Vec2::new(110.0, 32.0), true)
                             .clicked()
                         {
                             self.ak820_rgb_scene_stop();
@@ -511,8 +514,9 @@ impl EntropyApp {
                             } else {
                                 "Stop and restore effect"
                             };
-                            if crate::ui_style::modern_button(
+                            if crate::ui_style::icon_button(
                                 ui,
+                                crate::ui_icons::Icon::RotateCcw,
                                 restore,
                                 Vec2::new(196.0, 32.0),
                                 true,

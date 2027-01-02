@@ -1,23 +1,21 @@
 use super::KeycodeTab;
 use egui::Color32;
+use crate::ui_icons::Icon;
 
 /// Visual identity of a picker tab: the glyph drawn in front of the label
 /// and the category tint per theme. The tab bar, the search result headings
 /// and the tests all read it from here; no other module keeps its own table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TabStyle {
-    /// Monochrome glyph present in the embedded fonts (Roboto, DejaVu,
-    /// Noto Sans Symbols 2, Noto Emoji). It takes whatever color the caller
-    /// paints it with.
-    pub glyph: &'static str,
+    pub icon: Icon,
     dark_tint: Color32,
     light_tint: Color32,
 }
 
 impl TabStyle {
-    const fn new(glyph: &'static str, dark: [u8; 3], light: [u8; 3]) -> Self {
+    const fn new(icon: Icon, dark: [u8; 3], light: [u8; 3]) -> Self {
         Self {
-            glyph,
+            icon,
             dark_tint: Color32::from_rgb(dark[0], dark[1], dark[2]),
             light_tint: Color32::from_rgb(light[0], light[1], light[2]),
         }
@@ -40,19 +38,19 @@ impl TabStyle {
 // the tests below verify that.
 pub(super) const fn tab_style(tab: KeycodeTab) -> TabStyle {
     match tab {
-        KeycodeTab::CurrentKeyboard => TabStyle::new("▦", [219, 180, 191], [134, 70, 96]),
-        KeycodeTab::Basic => TabStyle::new("⌨", [150, 196, 235], [44, 104, 150]),
-        KeycodeTab::Symbols => TabStyle::new("@", [232, 194, 130], [146, 96, 24]),
-        KeycodeTab::UniversalSymbols => TabStyle::new("🌐", [140, 208, 178], [26, 118, 84]),
-        KeycodeTab::Modifiers => TabStyle::new("⇧", [198, 178, 232], [108, 78, 164]),
-        KeycodeTab::Layers => TabStyle::new("☰", [178, 170, 226], [92, 92, 158]),
-        KeycodeTab::Media => TabStyle::new("🎵", [132, 202, 196], [20, 108, 104]),
-        KeycodeTab::Special => TabStyle::new("✦", [240, 176, 140], [170, 84, 44]),
-        KeycodeTab::Rgb => TabStyle::new("💡", [226, 208, 134], [132, 102, 24]),
-        KeycodeTab::Macro => TabStyle::new("⏺", [236, 166, 166], [172, 56, 62]),
-        KeycodeTab::TapDance => TabStyle::new("👆", [150, 212, 222], [24, 112, 128]),
-        KeycodeTab::Bluetooth => TabStyle::new("📶", [164, 180, 240], [62, 90, 184]),
-        KeycodeTab::Custom => TabStyle::new("🧩", [186, 186, 192], [104, 104, 114]),
+        KeycodeTab::CurrentKeyboard => TabStyle::new(Icon::LayoutGrid, [219, 180, 191], [134, 70, 96]),
+        KeycodeTab::Basic => TabStyle::new(Icon::Keyboard, [150, 196, 235], [44, 104, 150]),
+        KeycodeTab::Symbols => TabStyle::new(Icon::Hash, [232, 194, 130], [146, 96, 24]),
+        KeycodeTab::UniversalSymbols => TabStyle::new(Icon::Globe, [140, 208, 178], [26, 118, 84]),
+        KeycodeTab::Modifiers => TabStyle::new(Icon::ArrowUp, [198, 178, 232], [108, 78, 164]),
+        KeycodeTab::Layers => TabStyle::new(Icon::Layers, [178, 170, 226], [92, 92, 158]),
+        KeycodeTab::Media => TabStyle::new(Icon::Music, [132, 202, 196], [20, 108, 104]),
+        KeycodeTab::Special => TabStyle::new(Icon::Sparkles, [240, 176, 140], [170, 84, 44]),
+        KeycodeTab::Rgb => TabStyle::new(Icon::Lightbulb, [226, 208, 134], [132, 102, 24]),
+        KeycodeTab::Macro => TabStyle::new(Icon::Radio, [236, 166, 166], [172, 56, 62]),
+        KeycodeTab::TapDance => TabStyle::new(Icon::MousePointerClick, [150, 212, 222], [24, 112, 128]),
+        KeycodeTab::Bluetooth => TabStyle::new(Icon::Bluetooth, [164, 180, 240], [62, 90, 184]),
+        KeycodeTab::Custom => TabStyle::new(Icon::Blocks, [186, 186, 192], [104, 104, 114]),
     }
 }
 
@@ -96,12 +94,26 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_has_a_unique_glyph() {
+    fn every_tab_has_a_unique_icon() {
         let mut seen = HashSet::new();
         for tab in KeycodeTab::ALL {
-            let glyph = tab.style().glyph;
-            assert!(!glyph.is_empty(), "tab {tab:?} has no glyph");
-            assert!(seen.insert(glyph), "duplicate glyph for {tab:?}");
+            let icon = tab.style().icon;
+            assert!(seen.insert(icon), "duplicate icon for {tab:?}");
+        }
+    }
+
+    #[test]
+    fn selected_picker_content_keeps_contrast_for_custom_accents() {
+        use crate::ui_style::contrast_ink;
+        let rose = Color32::from_rgb(196, 132, 144);
+        assert_eq!(contrast_ink(rose), Color32::BLACK);
+        for r in (0..=255).step_by(15) {
+            for g in (0..=255).step_by(15) {
+                for b in (0..=255).step_by(15) {
+                    let fill = Color32::from_rgb(r, g, b);
+                    assert!(contrast_ratio(contrast_ink(fill), fill) >= 4.5, "{fill:?}");
+                }
+            }
         }
     }
 

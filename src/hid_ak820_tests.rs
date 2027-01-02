@@ -539,16 +539,143 @@ fn shared_frame_gap_retains_the_original_direct_owner_only_during_revalidation()
     hid.ak820_enable_settings().unwrap();
     hid.ak820_shared_frame_gap(false);
     assert!(matches!(
-        hid.ak820_stream_rgb_frame(&frame, Some(&owner), &cancel).unwrap(),
+        hid.ak820_stream_rgb_frame(&frame, Some(&owner), &cancel)
+            .unwrap(),
         Ak820RgbStreamResult::Applied(_)
     ));
     hid.ak820_enable_settings().unwrap();
     let before = log.requests().len();
     assert!(matches!(
-        hid.ak820_stream_rgb_frame(&frame, Some(&owner), &cancel).unwrap(),
+        hid.ak820_stream_rgb_frame(&frame, Some(&owner), &cancel)
+            .unwrap(),
         Ak820RgbStreamResult::OwnershipLost
     ));
     assert_eq!(log.requests().len(), before);
+}
+
+#[test]
+fn rgb_stream_skips_only_a_verified_repeat_and_keeps_polling_the_owner() {
+    let (hid, log) = palette_device(None);
+    let cancel = AtomicBool::new(false);
+    let a = [[75, 120, 0]; 82];
+    let Ak820RgbStreamResult::Applied(first) = hid
+        .ak820_stream_playback_frame(&a, None, &cancel, None)
+        .unwrap()
+    else {
+        panic!("start");
+    };
+    assert_eq!(first.displayed(), Some((&a, None)));
+    let before = log.requests().len();
+    let Ak820RgbStreamResult::Applied(second) = hid
+        .ak820_stream_playback_frame(&a, Some(&first), &cancel, None)
+        .unwrap()
+    else {
+        panic!("repeat");
+    };
+    let sent = log.requests();
+    assert_eq!(
+        sent[before..]
+            .iter()
+            .map(|p| [p[0], p[1]])
+            .collect::<Vec<_>>(),
+        [[0xfd, 1], [8, 0x41], [8, 0x47], [8, 0x41], [0xfd, 1]]
+    );
+    assert!(sent
+        .iter()
+        .filter(|p| p[..2] == [8, 0x47])
+        .all(|p| p[11] == 0));
+    assert_eq!(second.direct_generation, first.direct_generation);
+    assert_eq!(second.displayed(), Some((&a, None)));
+    let mut b = a;
+    b[81][2] = 9;
+    let Ak820RgbStreamResult::Applied(third) = hid
+        .ak820_stream_playback_frame(&b, Some(&second), &cancel, None)
+        .unwrap()
+    else {
+        panic!("changed");
+    };
+    let changed = log.requests();
+    let sent_change = &changed[sent.len()..];
+    assert_eq!(sent_change.len(), 35);
+    assert_eq!(
+        sent_change.iter().filter(|p| p[..2] == [7, 0x44]).count(),
+        11
+    );
+    assert_eq!(
+        sent_change.iter().filter(|p| p[..2] == [8, 0x46]).count(),
+        12
+    );
+    assert_ne!(third.direct_generation, second.direct_generation);
+    // One-shot callers always demand a fresh logical commit and readback.
+    let Ak820RgbStreamResult::Applied(explicit) = hid
+        .ak820_stream_rgb_frame(&b, Some(&third), &cancel)
+        .unwrap()
+    else {
+        panic!("explicit");
+    };
+    assert_eq!(log.requests().len() - changed.len(), 35);
+    assert!(explicit.displayed().is_none());
+    assert!(!log.requests().iter().any(|p| p[0] == 9));
+}
+
+#[test]
+fn rgb_stream_same_rgb_yields_to_generation_changes_and_never_retries_on_cancel() {
+    for cancel in [false, true] {
+        let (hid, log) = palette_device(None);
+        let frame = [[21; 3]; 82];
+        let Ak820RgbStreamResult::Applied(mut first) = hid
+            .ak820_stream_playback_frame(&frame, None, &AtomicBool::new(false), None)
+            .unwrap()
+        else {
+            panic!("start");
+        };
+        first.direct_generation = Some(first.direct_generation.unwrap().wrapping_sub(1));
+        let before = log.requests().len();
+        let result = hid
+            .ak820_stream_playback_frame(&frame, Some(&first), &AtomicBool::new(cancel), None)
+            .unwrap();
+        assert!(matches!(
+            (cancel, result),
+            (true, Ak820RgbStreamResult::Cancelled) | (false, Ak820RgbStreamResult::OwnershipLost)
+        ));
+        assert_eq!(log.requests().len() - before, if cancel { 0 } else { 3 });
+        assert!(log.requests()[before..].iter().all(|p| p[0] != 7));
+    }
+}
+
+fn test_layer_hints() -> LayerHints {
+    let json = serde_json::from_slice(include_bytes!("../assets/ak820/layout.json")).unwrap();
+    let mut layout = crate::keyboard::KeyboardLayout::from_vial_json(&json).unwrap();
+    layout.layers = vec![vec![crate::keyboard::KeyBinding::Vial(1); layout.keys.len()]; 6];
+    layout.layers[5].fill(crate::keyboard::KeyBinding::Vial(0x7820));
+    LayerHints::from_layout(&layout, 19).unwrap()
+}
+
+#[test]
+fn rgb_stream_rejects_unsolicited_and_missing_masks_and_caps_the_sampled_layer() {
+    let f = [[30, 70, 50]; 82];
+    let hints = test_layer_hints();
+    let source = FrameSource::Playback(Some(&hints));
+    assert!(FrameSource::Explicit.compose(f, Some(1)).is_err());
+    assert!(FrameSource::Playback(None).compose(f, Some(1)).is_err());
+    assert!(source.compose(f, None).is_err());
+    assert!(source.compose(f, Some(0x80)).is_err());
+    assert_eq!(source.compose(f, Some(1)).unwrap(), f);
+    assert_eq!(source.compose(f, Some(0x20)).unwrap(), [[19, 0, 19]; 82]);
+    let (hid, log) = palette_device(None);
+    assert!(hid
+        .ak820_stream_playback_frame(&f, None, &AtomicBool::new(false), Some(&hints))
+        .is_err());
+    if !ImageContract::CurrentMain.layer_status() {
+        assert!(
+            log.requests().is_empty(),
+            "unqualified exact image must not be queried"
+        );
+    } else {
+        // The script models a legacy status echo. Stop before any setter.
+        assert_eq!(log.requests().last().unwrap()[11], 1);
+        assert!(log.requests().iter().all(|p| p[0] != 7));
+    }
 }
 
 #[test]
@@ -1341,4 +1468,180 @@ fn full_verification_rejects_zero_code_trial_and_unknown_manifest_hash() {
             "unverified session must block setters"
         );
     }
+}
+
+#[test]
+fn ak820_assignment_denies_stale_or_malformed_reads_storage_failure_and_bad_readback() {
+    use crate::ak820::AssignmentSlot;
+    for slot in [
+        AssignmentSlot::Key { row: 0, col: 0 },
+        AssignmentSlot::Encoder {
+            index: 0,
+            direction: 0,
+        },
+        AssignmentSlot::Encoder {
+            index: 0,
+            direction: 1,
+        },
+    ] {
+        for failure in [
+            "timeout", "address", "storage", "value", "set", "readback", "cancel",
+            "source_padding", "readback_padding",
+        ] {
+            let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
+            let mut wrote = false;
+            let flag = std::sync::Arc::new(AtomicBool::new(false));
+            let cancel = flag.clone();
+            log.respond_by(move |p| {
+                let mut r = *p;
+                match (p[0], p[1]) {
+                    (0xfd, 1) => {
+                        if failure != "storage" {
+                            r[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]);
+                        }
+                    }
+                    (4, _) | (0xfe, 3) => {
+                        if failure == "timeout" {
+                            return Some(Err("scripted timeout".into()));
+                        }
+                        if failure == "cancel" {
+                            cancel.store(true, Ordering::Release);
+                        }
+                        if failure == "address" {
+                            if p[0] == 4 {
+                                r[1] ^= 1;
+                            }
+                            return Some(Ok(r));
+                        }
+                        let value: u16 = if failure == "value" {
+                            6
+                        } else if wrote && failure != "readback" {
+                            5
+                        } else {
+                            4
+                        };
+                        if p[0] == 4 {
+                            r[4..6].copy_from_slice(&value.to_be_bytes());
+                        } else {
+                            r[..2].copy_from_slice(&value.to_be_bytes());
+                            r[2..4].copy_from_slice(&value.to_be_bytes());
+                        }
+                        if (!wrote && failure == "source_padding")
+                            || (wrote && failure == "readback_padding")
+                        {
+                            r[31] = 1;
+                        }
+                    }
+                    (5, _) | (0xfe, 4) => {
+                        assert!(!wrote, "unexpected retry");
+                        wrote = true;
+                        if failure == "set" {
+                            r[0] ^= 1;
+                        }
+                    }
+                    _ => panic!("unexpected history operation"),
+                }
+                Some(Ok(r))
+            });
+            assert!(
+                hid.ak820_replace_assignment(0, slot, 4, 5, &flag).is_err(),
+                "{failure}"
+            );
+            let requests = log.requests();
+            assert_eq!(
+                requests
+                    .iter()
+                    .filter(|p| p[0] == 5 || p[..2] == [0xfe, 4])
+                    .count(),
+                usize::from(matches!(failure, "set" | "readback" | "readback_padding")),
+                "{failure}"
+            );
+            assert!(hid
+                .ak820_replace_assignment(0, slot, 4, 5, &AtomicBool::new(false))
+                .is_err());
+            assert_eq!(log.requests().len(), requests.len());
+        }
+    }
+}
+
+#[test]
+fn ak820_assignment_zero_requires_a_real_reply_before_and_after_set() {
+    use crate::ak820::AssignmentSlot::Key;
+    for (from, to) in [(0_u16, 4_u16), (4, 0)] {
+        for failure in ["none", "echo", "padding"] {
+            let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
+            let mut wrote = false;
+            log.respond_by(move |p| {
+                let mut r = *p;
+                match p[0] {
+                    0xfd => r[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]),
+                    4 => {
+                        let value = if wrote { to } else { from };
+                        let seed = if value == 0 { 0xff } else { 0 };
+                        assert_eq!(p[..6], [4, 0, 0, 0, seed, seed]);
+                        assert!(p[6..].iter().all(|&b| b == 0));
+                        if value != 0 || failure != "echo" {
+                            r[4..6].copy_from_slice(&value.to_be_bytes());
+                        }
+                        if value == 0 && failure == "padding" {
+                            r[31] = 1;
+                        }
+                    }
+                    5 => {
+                        assert!(!wrote);
+                        wrote = true;
+                    }
+                    _ => panic!("unexpected assignment operation"),
+                }
+                Some(Ok(r))
+            });
+            let slot = Key { row: 0, col: 0 };
+            let cancel = AtomicBool::new(false);
+            let result = hid.ak820_replace_assignment(0, slot, from, to, &cancel);
+            assert_eq!(result.is_ok(), failure == "none", "{from} -> {to}: {result:?}");
+            let requests = log.requests();
+            assert_eq!(
+                requests.iter().filter(|p| p[0] == 5).count(),
+                usize::from(from != 0 || failure == "none")
+            );
+            if result.is_err() {
+                assert!(hid.ak820_replace_assignment(0, slot, from, to, &cancel).is_err());
+                assert_eq!(requests.len(), log.requests().len());
+            }
+        }
+    }
+}
+
+#[test]
+fn ak820_assignment_invalid_slot_and_unsupported_image_send_nothing() {
+    use crate::ak820::AssignmentSlot::{Encoder, Key};
+    let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
+    for (layer, slot) in [
+        (6, Key { row: 1, col: 0 }),
+        (0, Key { row: 16, col: 0 }),
+        (
+            0,
+            Encoder {
+                index: 0,
+                direction: 2,
+            },
+        ),
+        (
+            0,
+            Encoder {
+                index: 1,
+                direction: 0,
+            },
+        ),
+    ] {
+        assert!(hid
+            .ak820_replace_assignment(layer, slot, 4, 5, &AtomicBool::new(false))
+            .is_err());
+    }
+    assert!(log.requests().is_empty());
+    let (hid, log) = HidDevice::test_ak820_device(false);
+    assert!(hid
+        .ak820_replace_assignment(0, Key { row: 0, col: 0 }, 4, 5, &AtomicBool::new(false))
+        .is_err());
+    assert!(log.requests().is_empty());
 }

@@ -2,6 +2,8 @@
 //! session serializes a setter with its storage check and exact readback.
 use super::{padded_request, HidDevice, MSG_LEN};
 use crate::ak820::ImageContract;
+use crate::ak820_rgb_layers::LayerHints;
+use crate::ak820_rgb_scheduler::Frame;
 use crate::ak820_storage as storage;
 use crate::app::ak820_profile::KeycodeSource;
 use anyhow::{bail, ensure, Context, Result};
@@ -18,9 +20,46 @@ pub(crate) struct Ak820RgbStream {
     owner: std::sync::Arc<()>,
     direct_previous: Option<std::sync::Arc<crate::ak820_rgb::direct::Snapshot>>,
     direct_generation: Option<u32>,
+    // Only the continuing editor stream can coalesce a verified repeat.
+    displayed: Option<std::sync::Arc<DisplayedFrame>>,
+}
+
+#[derive(Debug)]
+struct DisplayedFrame {
+    rgb: Frame,
+    frame_id: u16,
+    layers: Option<u8>,
+}
+
+enum FrameSource<'a> {
+    Explicit,
+    Playback(Option<&'a LayerHints>),
+}
+
+impl FrameSource<'_> {
+    fn hints(&self) -> Option<&LayerHints> {
+        match self {
+            Self::Playback(hints) => *hints,
+            Self::Explicit => None,
+        }
+    }
+
+    fn compose(&self, frame: Frame, layers: Option<u8>) -> Result<Frame> {
+        match (self.hints(), layers) {
+            (Some(hints), Some(mask)) => hints
+                .overlay(mask, frame)
+                .context("Invalid RGB layer frame"),
+            (None, None) => Ok(frame),
+            _ => bail!("Missing or unsolicited RGB layer status"),
+        }
+    }
 }
 
 impl Ak820RgbStream {
+    pub(crate) fn displayed(&self) -> Option<(&Frame, Option<u8>)> {
+        self.displayed.as_ref().map(|f| (&f.rgb, f.layers))
+    }
+
     #[cfg(feature = "mcp")]
     pub(crate) fn mode_values(&self) -> [u8; 6] {
         self.mode[2..8].try_into().expect("fixed RGB mode")
@@ -105,6 +144,41 @@ fn verify_lock_exchange(mut send: impl FnMut(&[u8]) -> Result<[u8; MSG_LEN]>) ->
     validate_unlock_reply(5, &status)?;
     ensure!(status[..2] == [0, 0], "AK820 lock was not confirmed");
     Ok(())
+}
+
+/// Internal GET for a previously validated matrix SET. VIA overwrites bytes
+/// 4 and 5, so prefill its output with a different value when checking KC_NO.
+/// Keep the public raw request whitelist and all unused bytes unchanged.
+fn read_assignment_key(
+    setter: &[u8; MSG_LEN],
+    expected: [u8; 2],
+    send: impl FnOnce(&[u8]) -> Result<[u8; MSG_LEN]>,
+) -> Result<[u8; 2]> {
+    let seed = if expected == [0, 0] { 0xff } else { 0 };
+    let query = [4, setter[1], setter[2], setter[3], seed, seed];
+    let actual = send(&query)?;
+    ensure!(
+        actual[..4] == query[..4] && actual[6..].iter().all(|&b| b == 0),
+        "AK820 key readback address or padding mismatch"
+    );
+    ensure!(actual[4..6] != query[4..6], "AK820 key readback is an echo");
+    Ok([actual[4], actual[5]])
+}
+
+/// Vial returns both directions in the first four bytes. A rejected
+/// command can leave the layer and encoder number in the second binding.
+fn read_assignment_encoder(
+    setter: &[u8; MSG_LEN],
+    send: impl FnOnce(&[u8]) -> Result<[u8; MSG_LEN]>,
+) -> Result<[u8; 2]> {
+    let query = [0xfe, 3, setter[2], setter[3]];
+    let actual = send(&query)?;
+    ensure!(
+        actual[..4] != query && actual[4..].iter().all(|&b| b == 0),
+        "AK820 encoder readback is malformed"
+    );
+    let at = usize::from(setter[4]) * 2;
+    Ok([actual[at], actual[at + 1]])
 }
 
 fn storage_ready(response: &[u8; MSG_LEN]) -> Result<()> {
@@ -914,6 +988,26 @@ impl HidDevice {
         owned: Option<&Ak820RgbStream>,
         cancel: &AtomicBool,
     ) -> Result<Ak820RgbStreamResult> {
+        self.send_ak820_rgb_frame(frame, owned, cancel, FrameSource::Explicit)
+    }
+
+    pub(crate) fn ak820_stream_playback_frame(
+        &self,
+        frame: &Frame,
+        owned: Option<&Ak820RgbStream>,
+        cancel: &AtomicBool,
+        hints: Option<&LayerHints>,
+    ) -> Result<Ak820RgbStreamResult> {
+        self.send_ak820_rgb_frame(frame, owned, cancel, FrameSource::Playback(hints))
+    }
+
+    fn send_ak820_rgb_frame(
+        &self,
+        frame: &Frame,
+        owned: Option<&Ak820RgbStream>,
+        cancel: &AtomicBool,
+        source: FrameSource<'_>,
+    ) -> Result<Ak820RgbStreamResult> {
         crate::ak820_rgb::validate_frame(frame).map_err(anyhow::Error::msg)?;
         if let Some(read_only) = &self.read_only {
             return Err(read_only.refuse(&[7, 0x43]));
@@ -928,6 +1022,11 @@ impl HidDevice {
         ensure!(
             state.loaded && state.failure.is_none(),
             "Read complete AK820 settings before applying RGB"
+        );
+        let request_layers = source.hints().is_some();
+        ensure!(
+            !request_layers || image.layer_status(),
+            "Layer status requires an approved image"
         );
         if owned.is_some_and(|stream| {
             stream.image != image
@@ -960,27 +1059,67 @@ impl HidDevice {
             }
             let mut direct_previous = owned.and_then(|stream| stream.direct_previous.clone());
             let direct_generation;
+            let displayed;
             {
                 use crate::ak820_rgb::direct;
                 let mut send = |p: &[u8]| {
                     direct::check_cancel(cancel)?;
                     self.usb_send_traced(p)
                 };
-                let generation = if let Some(generation) = owned.and_then(|s| s.direct_generation) {
-                    if !direct::wait_ready(&mut send, generation, cancel)? {
+                let ready = if let Some(generation) = owned.and_then(|s| s.direct_generation) {
+                    let Some(status) =
+                        direct::wait_for_frame(&mut send, generation, cancel, request_layers)?
+                    else {
+                        return Ok(Ak820RgbStreamResult::OwnershipLost);
+                    };
+                    if status.flags & 4 != 0 || status.state == 6 {
                         return Ok(Ak820RgbStreamResult::OwnershipLost);
                     }
-                    generation
+                    status
                 } else {
-                    let captured = direct::snapshot(&mut send)?;
-                    let generation = captured.generation;
+                    let (captured, status) =
+                        direct::snapshot_before_frame(&mut send, request_layers)?;
+                    if status.flags & 4 != 0 || !matches!(status.state, 0 | 5 | 6) {
+                        return Ok(Ak820RgbStreamResult::OwnershipLost);
+                    }
                     direct_previous = Some(std::sync::Arc::new(captured));
-                    generation
+                    status
                 };
-                let hsv = frame.map(crate::ak820_rgb::rgb_to_hsv);
-                let frame_id = (generation as u16).wrapping_add(1).max(1);
-                let accepted = direct::commit(&mut send, &hsv, frame_id, generation, cancel)?;
-                direct_generation = Some(accepted.generation);
+                direct::check_cancel(cancel)?;
+                let rgb = source.compose(*frame, ready.active_layers)?;
+                // Skip only a fully published, identical frame with the same
+                // owner, generation, coverage, mode and frame id. Keep reading
+                // status even if colors did not change so Fn remains responsive.
+                let last = owned.and_then(|s| s.displayed.as_ref());
+                let unchanged = matches!(source, FrameSource::Playback(_))
+                    && ready.state == 5
+                    && ready.coverage == 82
+                    && ready.flags == 3
+                    && last.is_some_and(|f| f.frame_id == ready.frame_id && f.rgb == rgb);
+                let frame_id = if unchanged {
+                    direct_generation = Some(ready.generation);
+                    ready.frame_id
+                } else {
+                    let hsv = rgb.map(crate::ak820_rgb::rgb_to_hsv);
+                    let frame_id = (ready.generation as u16).wrapping_add(1).max(1);
+                    let accepted =
+                        direct::commit(&mut send, &hsv, frame_id, ready.generation, cancel)?;
+                    direct_generation = Some(accepted.generation);
+                    frame_id
+                };
+                displayed = match source {
+                    FrameSource::Explicit => None,
+                    FrameSource::Playback(_) => Some(match last {
+                        Some(last) if unchanged && last.layers == ready.active_layers => {
+                            last.clone()
+                        }
+                        _ => std::sync::Arc::new(DisplayedFrame {
+                            rgb,
+                            frame_id,
+                            layers: ready.active_layers,
+                        }),
+                    }),
+                };
             }
             let mut mode = previous;
             mode[2] = 1;
@@ -1017,6 +1156,7 @@ impl HidDevice {
                 owner,
                 direct_previous,
                 direct_generation,
+                displayed,
             }))
         })();
         let result = match result {
@@ -1311,7 +1451,10 @@ impl HidDevice {
     #[cfg(feature = "mcp")]
     pub(crate) fn ak820_shared_frame_gap(&self, active: bool) {
         if let Some(state) = &self.ak820 {
-            state.lock().unwrap_or_else(|e| e.into_inner()).shared_frame_gap = active;
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shared_frame_gap = active;
         }
     }
 
@@ -1627,12 +1770,54 @@ impl HidDevice {
         self.ak820_send_cancellable(data, None)
     }
 
+    /// Undo and redo submit both values to the same serialized transport.
+    /// Always verify the addressed source after the storage check, adjacent
+    /// to the setter. The normal setter still verifies the full readback.
+    pub(crate) fn ak820_replace_assignment(
+        &self,
+        layer: u8,
+        slot: crate::ak820::AssignmentSlot,
+        expected: u16,
+        replacement: u16,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        use crate::ak820::AssignmentSlot;
+        ensure!(
+            self.ak820_saved_writes_allowed(),
+            "AK820 history requires a verified writable keyboard"
+        );
+        ensure!(expected != replacement, "Empty AK820 assignment change");
+        self.validate_vial_magic_keycode(replacement)?;
+        let [hi, lo] = replacement.to_be_bytes();
+        let data = match slot {
+            AssignmentSlot::Key { row, col } => [5, layer, row, col, hi, lo, 0],
+            AssignmentSlot::Encoder { index, direction } => {
+                [0xfe, 4, layer, index, direction, hi, lo]
+            }
+        };
+        self.ak820_checked_send(&data, Some(cancel), Some(expected))?;
+        Ok(())
+    }
+
     fn ak820_send_cancellable(
         &self,
         data: &[u8],
         cancel: Option<&AtomicBool>,
     ) -> Result<[u8; MSG_LEN]> {
+        self.ak820_checked_send(data, cancel, None)
+    }
+
+    fn ak820_checked_send(
+        &self,
+        data: &[u8],
+        cancel: Option<&AtomicBool>,
+        expected_assignment: Option<u16>,
+    ) -> Result<[u8; MSG_LEN]> {
         let Some(state) = &self.ak820 else {
+            ensure!(
+                expected_assignment.is_none(),
+                "History requires an AK820 session"
+            );
             return self.usb_send_traced(data);
         };
         ensure!(
@@ -1645,10 +1830,22 @@ impl HidDevice {
             bail!("AK820 operation stopped: {reason}. Select Read settings again before editing");
         }
         let write = validate_request(&p, state.image, state.permits_settings())?;
+        if expected_assignment.is_some() {
+            ensure!(
+                state.image == Some(ImageContract::CurrentMain)
+                    && self.read_only.is_none()
+                    && write
+                    && matches!((p[0], p[1]), (5, _) | (0xfe, 4)),
+                "Invalid AK820 assignment history request"
+            );
+        }
         if write {
             // Only already validated, non-lighting requests may run in a frame gap.
             if state.shared_frame_gap {
-                ensure!(matches!(p[0], 0x03 | 0x05 | 0x0F | 0xFD | 0xFE), "Lighting is active");
+                ensure!(
+                    matches!(p[0], 0x03 | 0x05 | 0x0F | 0xFD | 0xFE),
+                    "Lighting is active"
+                );
             } else {
                 state.rgb_owner = None;
             }
@@ -1660,7 +1857,7 @@ impl HidDevice {
         let send = |data: &[u8]| {
             ensure!(
                 !cancel.is_some_and(|flag| flag.load(Ordering::Acquire)),
-                "AK820 RGB operation cancelled; state may be uncertain"
+                "AK820 operation cancelled; state may be uncertain"
             );
             self.usb_send_traced(data)
         };
@@ -1687,11 +1884,24 @@ impl HidDevice {
             } else {
                 None
             };
+            if let Some(expected) = expected_assignment {
+                let current = if p[0] == 5 {
+                    read_assignment_key(&p, expected.to_be_bytes(), send)?
+                } else {
+                    read_assignment_encoder(&p, send)?
+                };
+                ensure!(
+                    current == expected.to_be_bytes(),
+                    "AK820 assignment changed since the edit"
+                );
+            }
             let reply = send(data)?;
             if !super::response_matches_command(data, &reply) {
                 bail!("AK820 reply does not match the request");
             }
-            if state.image == Some(ImageContract::CurrentMain) && p[0] == 0xfe && (5..=8).contains(&p[1])
+            if state.image == Some(ImageContract::CurrentMain)
+                && p[0] == 0xfe
+                && (5..=8).contains(&p[1])
             {
                 validate_unlock_reply(p[1], &reply)?;
             }
@@ -1710,7 +1920,7 @@ impl HidDevice {
             }
             ensure!(
                 !cancel.is_some_and(|flag| flag.load(Ordering::Acquire)),
-                "AK820 RGB operation cancelled; state may be uncertain"
+                "AK820 operation cancelled; state may be uncertain"
             );
             Ok(reply)
         })();
@@ -1758,7 +1968,7 @@ impl HidDevice {
         let send = |data: &[u8]| {
             ensure!(
                 !cancel.is_some_and(|flag| flag.load(Ordering::Acquire)),
-                "AK820 RGB operation cancelled; state may be uncertain"
+                "AK820 operation cancelled; state may be uncertain"
             );
             self.usb_send_traced(data)
         };
@@ -1773,18 +1983,16 @@ impl HidDevice {
             }
             (0x05, _) => {
                 ensure!(reply == p, "AK820 key setter was rejected");
-                let actual = self.usb_send_traced(&[4, p[1], p[2], p[3]])?;
+                let expected = [p[4], p[5]];
                 ensure!(
-                    actual[..4] == [4, p[1], p[2], p[3]] && actual[4..6] == p[4..6],
+                    read_assignment_key(p, expected, send)? == expected,
                     "AK820 key readback differs"
                 );
             }
             (0xFE, 4) => {
                 ensure!(reply == p, "AK820 encoder setter was rejected");
-                let actual = self.usb_send_traced(&[0xFE, 3, p[2], p[3]])?;
-                let at = p[4] as usize * 2;
                 ensure!(
-                    actual[at..at + 2] == p[5..7],
+                    read_assignment_encoder(p, send)? == p[5..7],
                     "AK820 encoder readback differs"
                 );
             }
@@ -1975,6 +2183,7 @@ mod settings_write_policy_tests {
             owner,
             direct_previous: None,
             direct_generation: None,
+            displayed: None,
         };
         assert_eq!(
             hid.ak820_restore_rgb_stream(&stream, &AtomicBool::new(false))
@@ -2125,7 +2334,8 @@ mod os_indicator_tests {
 
     #[test]
     fn fd02_has_one_exchange_and_never_touches_nvm() {
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
+        let (hid, log) =
+            HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         log.respond_by(|p| {
             let mut reply = [0; 32];
             reply[..10].copy_from_slice(&[0xfd, 2, 1, 0, p[4], 0xa8, 0xb8, 0x0b, 0, 0x10]);
@@ -2142,7 +2352,8 @@ mod os_indicator_tests {
 
     #[test]
     fn fd02_bad_reply_latches_without_retry_or_next_refresh() {
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
+        let (hid, log) =
+            HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         log.respond_by(|_| Some(Ok([0; 32])));
         assert!(hid.ak820_os_indicator_set(Mode::On).is_err());
         assert!(hid.ak820_os_indicator_set(Mode::Normal).is_err());

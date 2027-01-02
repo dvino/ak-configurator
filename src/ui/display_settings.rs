@@ -5385,9 +5385,12 @@ mod tests {
                     _ => None,
                 })
                 .expect("shared settings heading");
-            // Only the two previews are relevant: shared control meshes are
-            // not display image content.
-            let meshes=output.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Mesh(m) if m.vertices.iter().all(|v| v.pos.y < shared_y))).count();
+            // The profile dropdowns above the shared heading draw glyphs
+            // even with both screens off. Count only display content.
+            let meshes = output.shapes.iter().filter(|s| matches!(&s.shape,
+                egui::Shape::Mesh(m) if !crate::ui_icons::is_ui_atlas(&ctx, m.texture_id)
+                    && m.vertices.iter().all(|v| v.pos.y < shared_y)
+            )).count();
             if off {
                 assert_eq!(meshes, 0, "screens off hides all content, including ship");
             } else {

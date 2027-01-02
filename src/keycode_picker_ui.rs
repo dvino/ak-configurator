@@ -302,7 +302,7 @@ pub(super) fn picker_keycap_button_in_rect(
         .rect(rect, 9.0, fill, stroke, egui::StrokeKind::Inside);
 
     let text_color = if active {
-        Color32::WHITE
+        crate::ui_style::contrast_ink(fill)
     } else if enabled {
         picker_keycap_text(dark)
     } else {
@@ -315,7 +315,7 @@ pub(super) fn picker_keycap_button_in_rect(
     let text_width = (rect.width() - 8.0 * label_scale).max(1.0);
     if let Some((top, bottom)) = label.split_once('\n') {
         let top_color = if active {
-            text_color.gamma_multiply(0.75)
+            text_color
         } else if enabled {
             picker_keycap_secondary_text(dark)
         } else {
@@ -495,7 +495,7 @@ pub(super) fn picker_button(
         egui::StrokeKind::Inside,
     );
     let color = if active {
-        Color32::WHITE
+        crate::ui_style::contrast_ink(fill)
     } else if enabled {
         ui.visuals().text_color()
     } else {
@@ -549,7 +549,8 @@ pub(super) fn picker_tab_button(
     });
     let rect = resp.rect;
     let (glyph_color, label_color) = if active {
-        (Color32::WHITE, Color32::WHITE)
+        let ink = crate::ui_style::contrast_ink(crate::ui_style::accent());
+        (ink, ink)
     } else {
         (
             style.tint(ui.visuals().dark_mode),
@@ -557,25 +558,16 @@ pub(super) fn picker_tab_button(
         )
     };
     let painter = ui.painter();
-    let glyph_galley = painter.layout_no_wrap(
-        style.glyph.to_owned(),
-        egui::FontId::proportional(13.0),
-        glyph_color,
-    );
     let label_galley = painter.layout_no_wrap(
         label.to_owned(),
         egui::FontId::proportional(12.0),
         label_color,
     );
     let gap = 6.0;
-    let glyph_size = glyph_galley.size();
+    let glyph_size = egui::vec2(14.0, 14.0);
     let label_size = label_galley.size();
     let left = rect.center().x - (glyph_size.x + gap + label_size.x) * 0.5;
-    painter.galley(
-        egui::pos2(left, rect.center().y - glyph_size.y * 0.5),
-        glyph_galley,
-        glyph_color,
-    );
+    style.icon.paint(ui, egui::pos2(left + glyph_size.x * 0.5, rect.center().y), glyph_size.x, glyph_color);
     painter.galley(
         egui::pos2(
             left + glyph_size.x + gap,
@@ -674,7 +666,7 @@ pub(super) fn picker_slot_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let text_color = if active {
-        Color32::WHITE
+        crate::ui_style::contrast_ink(fill)
     } else if has_content {
         ui.visuals().text_color()
     } else {

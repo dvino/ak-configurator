@@ -4,6 +4,7 @@ use super::*;
 use crate::ak820_openrgb_bridge::Bridge;
 use crate::ak820_rgb_audio::{Capture, Options as AudioOptions};
 use crate::ak820_rgb_compositor::Scene;
+use crate::ak820_rgb_layers::LayerHints;
 use crate::ak820_rgb_scheduler::{Frame, FrameScheduler, FRAME_INTERVAL_MS, SUSPEND_GAP_MS};
 use crate::ak820_rgb_source::Input;
 #[cfg(test)]
@@ -115,6 +116,9 @@ pub(super) struct Runtime {
     )>,
     preview: Option<Frame>,
     last_frame_ms: Option<u64>,
+    // A user can opt out for this connection. The preference must never
+    // arm or start playback, nor attach a stale choice to another board.
+    hints_disabled: Option<u64>,
 }
 
 impl Default for Runtime {
@@ -133,6 +137,7 @@ impl Default for Runtime {
             direct_capture: None,
             preview: None,
             last_frame_ms: None,
+            hints_disabled: None,
         }
     }
 }
@@ -285,6 +290,12 @@ impl EntropyApp {
             || self.ak820_rgb_runtime.palette_task.is_some()
     }
 
+    pub(super) fn ak820_rgb_local_edit_busy(&self) -> bool {
+        let runtime = &self.ak820_rgb_runtime;
+        runtime.pending.is_some() || runtime.off.is_some() || runtime.restore.is_some()
+            || self.ak820_rgb_scene_owns_hid() || self.ak820_rgb_scene_running()
+    }
+
     pub(crate) fn ak820_rgb_scene_running(&self) -> bool {
         self.ak820_rgb_runtime.playback.is_some()
     }
@@ -315,6 +326,35 @@ impl EntropyApp {
             || self.pending_device_connect.is_some()
             || self.unlock_open
             || self.exit_after_hid_write
+    }
+
+    fn ak820_rgb_hint_layout(&self) -> Option<&crate::keyboard::KeyboardLayout> {
+        if self.ak820_demo || !self.deferred_device_load.confirmed_ak820_layers() {
+            return None;
+        }
+        self.layout.as_ref()
+    }
+
+    pub(super) fn ak820_rgb_hint_enabled(&self) -> bool {
+        self.ak820_rgb_runtime.hints_disabled != Some(self.connection_generation)
+    }
+
+    pub(super) fn ak820_rgb_set_hints(&mut self, enabled: bool) {
+        self.ak820_rgb_runtime.hints_disabled = (!enabled).then_some(self.connection_generation);
+    }
+
+    pub(super) fn ak820_rgb_hints_ready(&self) -> bool {
+        self.ak820_rgb_hint_layout()
+            .and_then(|layout| LayerHints::from_layout(layout, 0))
+            .is_some()
+    }
+
+    pub(super) fn ak820_rgb_sampled_layers(&self) -> Option<u8> {
+        let p = self.ak820_rgb_runtime.playback.as_ref()?;
+        if p.generation != self.connection_generation || p.demo || p.once.is_some() {
+            return None;
+        }
+        p.owned.as_ref()?.displayed()?.1
     }
 
     pub(crate) fn ak820_rgb_scene_can_start(&self) -> bool {
@@ -386,6 +426,7 @@ impl EntropyApp {
             return;
         }
         self.ak820_rgb_scene_stop();
+        self.ak820_rgb_runtime.preview = None;
         let now = Instant::now();
         self.ak820_rgb_runtime.playback = Some(Playback {
             scene,
@@ -611,13 +652,20 @@ impl EntropyApp {
             .playback
             .as_ref()
             .map(|p| match &p.input {
-                Input::Applications { active, .. } => match (active.is_some(), ru) {
-                    (true, true) => "Сцена приложения",
-                    (true, false) => "App scene",
-                    (false, true) => "Обычная сцена",
-                    (false, false) => "Desktop scene",
+                Input::Applications { rules, active, .. } => {
+                    match active.and_then(|i| rules.active_name(i)) {
+                        Some(name) => {
+                            let name: String = name.chars().take(26).collect();
+                            format!("{} · {name}", if ru { "Программа" } else { "App" })
+                        }
+                        None => if ru {
+                            "Рабочий стол"
+                        } else {
+                            "Desktop scene"
+                        }
+                        .into(),
+                    }
                 }
-                .into(),
                 Input::Scene => if ru { "Сцена" } else { "Scene" }.into(),
                 Input::Static(_) => if ru {
                     "Основа RGB"
@@ -735,7 +783,22 @@ impl EntropyApp {
         }
     }
 
+    pub(super) fn ak820_rgb_input_cap(&self, minute: u16) -> Option<u8> {
+        let p = self.ak820_rgb_runtime.playback.as_ref()?;
+        Some(p.input.brightness_at(&p.scene, minute))
+    }
+
     pub(crate) fn ak820_rgb_scene_preview(&self) -> Option<Frame> {
+        // Keep the frame confirmed by the last RAM readback on screen until
+        // the next worker finishes. Pending frames have no layer sample yet.
+        if let Some(p) = &self.ak820_rgb_runtime.playback {
+            if p.generation != self.connection_generation {
+                return None;
+            }
+            if let Some((frame, _)) = p.owned.as_ref().and_then(Ak820RgbStream::displayed) {
+                return Some(*frame);
+            }
+        }
         self.ak820_rgb_runtime.preview
     }
 
@@ -1086,13 +1149,23 @@ impl EntropyApp {
             );
             return;
         }
+        let use_hints = self.ak820_rgb_continuous()
+            && self.ak820_rgb_hint_enabled()
+            && self
+                .hid_device
+                .as_ref()
+                .and_then(|device| device.ak820_image())
+                .is_some_and(|image| image.layer_status());
+        // A final sample also clears the last overlay when the user turns hints off.
+        let sample_layers = use_hints || self.ak820_rgb_sampled_layers().is_some();
         let p = self.ak820_rgb_runtime.playback.as_mut().unwrap();
-        let frame = match p.input.frame(
+        let frame = match p.input.playback_frame(
             &p.scene,
             now.saturating_duration_since(p.started)
                 .as_millis()
                 .min(u128::from(u64::MAX)) as u64,
             minute,
+            sample_layers,
         ) {
             Ok(frame) => frame,
             Err(error) => {
@@ -1134,17 +1207,30 @@ impl EntropyApp {
         let Some(frame) = self.ak820_rgb_runtime.scheduler.take_due(ms) else {
             return;
         };
+        let playback = self.ak820_rgb_runtime.playback.as_ref().unwrap();
+        let owned = playback.owned.clone();
+        let continuous = playback.once.is_none();
+        let hints = if use_hints {
+            let cap = playback.input.brightness_at(&playback.scene, minute);
+            let hints = self
+                .ak820_rgb_hint_layout()
+                .and_then(|layout| LayerHints::from_layout(layout, cap));
+            if hints.is_none() && self.ak820_rgb_sampled_layers().is_some() {
+                self.ak820_rgb_scene_stop();
+                self.ak820_rgb_status(
+                    "Подсветка остановлена. Прочитайте раскладку заново.",
+                    "Lighting stopped. Read the keymap again.",
+                );
+                return;
+            }
+            hints
+        } else {
+            None
+        };
         let Some(hid) = self.hid_device.take() else {
             self.ak820_rgb_scene_stop();
             return;
         };
-        let owned = self
-            .ak820_rgb_runtime
-            .playback
-            .as_ref()
-            .unwrap()
-            .owned
-            .clone();
         let generation = self.connection_generation;
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -1156,7 +1242,18 @@ impl EntropyApp {
             let _hid_lock = hid.as_vial().map(|h| h.macos_hid_operation_lock());
             let outcome = hid
                 .require_vial()
-                .and_then(|h| h.ak820_stream_rgb_frame(&frame, owned.as_ref(), &worker_cancel))
+                .and_then(|h| {
+                    if continuous {
+                        h.ak820_stream_playback_frame(
+                            &frame,
+                            owned.as_ref(),
+                            &worker_cancel,
+                            hints.as_ref(),
+                        )
+                    } else {
+                        h.ak820_stream_rgb_frame(&frame, owned.as_ref(), &worker_cancel)
+                    }
+                })
                 .map_err(|e| format!("{e:#}"));
             let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
             let _ = sender.send(FrameResult {
@@ -1217,7 +1314,8 @@ mod tests {
     }
     fn live_app(fail: bool) -> (EntropyApp, crate::hid::TestHidRecorder) {
         let mut app = EntropyApp::new_inert_for_test();
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
+        let (hid, log) =
+            HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         script_lighting(&log, fail, false);
         app.hid_device = Some(hid.into());
         app.connect_state = ConnectState::Idle;
@@ -1401,6 +1499,35 @@ mod tests {
             !app.ak820_rgb_scene_owns_hid(),
             "scripted RGB worker did not complete"
         );
+    }
+
+    #[test]
+    fn rgb_runtime_layer_hints_are_session_scoped_and_need_a_confirmed_map() {
+        let (mut app, log) = live_app(false);
+        assert!(app.ak820_rgb_hint_enabled());
+        assert!(!app.ak820_rgb_hints_ready());
+        let json =
+            serde_json::from_slice(include_bytes!("../../assets/ak820/layout.json")).unwrap();
+        let mut layout = crate::keyboard::KeyboardLayout::from_vial_json(&json).unwrap();
+        layout.layers = vec![vec![crate::keyboard::KeyBinding::Vial(1); layout.keys.len()]; 6];
+        app.layout = Some(layout);
+        app.deferred_device_load = DeferredDeviceLoadState::complete(5);
+        assert!(!app.ak820_rgb_hints_ready());
+        app.deferred_device_load = DeferredDeviceLoadState::complete(6);
+        assert!(app.ak820_rgb_hints_ready());
+        app.deferred_device_load.mark_import_layer_unconfirmed(5);
+        assert!(!app.ak820_rgb_hints_ready());
+        app.deferred_device_load
+            .set_layer_status(5, DeferredLoadStatus::Loaded);
+        assert!(app.ak820_rgb_hints_ready());
+        app.ak820_rgb_set_hints(false);
+        assert!(!app.ak820_rgb_hint_enabled());
+        app.connection_generation += 1;
+        assert!(app.ak820_rgb_hint_enabled());
+        assert_eq!(app.ak820_rgb_sampled_layers(), None);
+        app.ak820_demo = true;
+        assert!(!app.ak820_rgb_hints_ready());
+        assert!(log.requests().is_empty());
     }
 
     #[test]

@@ -2,13 +2,17 @@ use super::*;
 use crate::ak820_rgb::RGB_MAX_BRIGHTNESS;
 use crate::ak820_rgb_compositor::MAX_LAYERS;
 use crate::ui_style::{
-    modern_button, modern_dropdown_select_sized, modern_primary_button_with_font,
+    icon_button, icon_only_button, modern_dropdown_select_sized, primary_icon_button,
     settings_switch_sized_stable,
 };
 use std::sync::LazyLock;
+#[path = "ak820_rgb_colors.rs"]
+mod colors;
+#[path = "ak820_rgb_effect_controls.rs"]
+mod effect_controls;
 
-pub(in crate::app) fn button(ui: &mut egui::Ui, text: &str, w: f32, enabled: bool) -> bool {
-    modern_button(ui, text, egui::vec2(w, 32.), enabled).clicked()
+pub(in crate::app) fn tool(ui: &mut egui::Ui, icon: Icon, text: &str, w: f32, enabled: bool) -> bool {
+    icon_button(ui, icon, text, egui::vec2(w, 32.), enabled).clicked()
 }
 
 pub(in crate::app) fn lighting_primary(
@@ -17,7 +21,7 @@ pub(in crate::app) fn lighting_primary(
     w: f32,
     enabled: bool,
 ) -> bool {
-    modern_primary_button_with_font(ui, text, egui::vec2(w, 34.), w, 13., enabled).clicked()
+    primary_icon_button(ui, Icon::Play, text, egui::vec2(w, 34.), enabled).clicked()
 }
 
 pub(in crate::app) fn lighting_switch(
@@ -164,7 +168,17 @@ impl Editor {
         });
     }
 
+    pub(super) fn sample_key(&mut self, ctx: &egui::Context, id: egui::Id, index: usize, cap: u8) {
+        self.sampling = false;
+        if let Some(rgb) = self.visible_frame.as_ref().and_then(|frame| frame.get(index))
+            .and_then(|&rgb| colors::tone(rgb,cap)) {
+            self.choose_color(rgb);
+            colors::record(ctx, id.with("color-controls"), rgb);
+        }
+    }
+
     fn choose_color(&mut self, rgb: [u8; 3]) {
+        self.sampling = false;
         self.draft = rgb;
         if let Some(index) = self.active_layer {
             set_layer_color(&mut self.scene, index, Rgb(rgb));
@@ -291,7 +305,7 @@ impl Editor {
             i + 1
         } else {
             labels.push(match (ru, self.selected.len()) {
-                (true, 0) => "Группа клавиш".into(),
+                (true, 0) => "Группы".into(),
                 (false, 0) => "Select keys".into(),
                 (true, n) => format!("Выбрано  ·  {n}"),
                 (false, n) => format!("Selected  ·  {n}"),
@@ -310,21 +324,22 @@ impl Editor {
         }
     }
 
-    pub(super) fn paint_bar(&mut self, ui: &mut egui::Ui, id: egui::Id, ru: bool) -> bool {
+    pub(super) fn paint_bar(&mut self, ui: &mut egui::Ui, id: egui::Id, ru: bool, cap: u8) -> bool {
         let mut history = false;
         let width = ui.available_width();
         let mut brush = None;
+        let mut remember_brush = true;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 34.;
             ui.spacing_mut().item_spacing.x = 4.;
-            self.group_picker(ui, id.with("select"), ru, (width * 0.175).clamp(114., 132.));
+            self.group_picker(ui, id.with("select"), ru, (width * 0.17).clamp(104., 124.));
             self.color_target(
                 ui,
                 id.with("color-layer"),
                 ru,
-                (width * 0.20).clamp(116., 150.),
+                (width * 0.20).clamp(108., 149.),
             );
-            let mut custom_color = self
+            let custom_color = self
                 .active_layer
                 .and_then(|i| self.scene.layers.get(i))
                 .map_or(self.draft, |layer| layer.color.0);
@@ -338,15 +353,16 @@ impl Editor {
                 ([253, 253, 255], "Белый", "White"),
                 ([0, 0, 0], "Чёрный", "Black"),
             ];
-            let side = ((width - 553.) / 8.).clamp(17., 22.);
+            let side = ((width - 584.) / 8.).clamp(15., 20.);
             ui.horizontal(|ui| {
                 for (rgb, russian, english) in colors {
                     let (r, resp) =
                         ui.allocate_exact_size(egui::vec2(side, 34.), egui::Sense::click());
                     resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
+                        egui::WidgetInfo::selected(
                             egui::Role::Button,
                             ui.is_enabled(),
+                            rgb == custom_color,
                             if ru { russian } else { english },
                         )
                     });
@@ -362,6 +378,9 @@ impl Editor {
                         fill,
                         Stroke::new(1., ui.visuals().widgets.noninteractive.bg_stroke.color),
                     );
+                    if rgb == custom_color {
+                        Icon::Check.paint(ui, r.center(), side * 0.72, crate::ui_style::contrast_ink(fill));
+                    }
                     if resp.hovered() || resp.has_focus() {
                         ui.painter().circle_stroke(
                             r.center(),
@@ -375,24 +394,40 @@ impl Editor {
                     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(if ru { russian } else { english });
                 }
-                if ui
-                    .color_edit_button_srgb(&mut custom_color)
-                    .on_hover_text(if ru {
-                        "Свой цвет"
-                    } else {
-                        "Custom color"
-                    })
-                    .changed()
+                let pipette = if self.sampling {
+                    if ru { "Пипетка · Отменить (Esc)" } else { "Eyedropper · Cancel (Esc)" }
+                } else if ru { "Пипетка · Взять цвет с клавиши" } else { "Eyedropper · Sample a key" };
+                let response = icon_only_button(ui, Icon::Pipette, pipette, egui::vec2(34.,32.),
+                    self.visible_frame.is_some() && cap != 0);
+                if response.clicked() {
+                    self.sampling = !self.sampling;
+                    self.board_gesture = None;
+                }
+                if self.sampling {
+                    ui.painter().rect_stroke(response.rect.shrink(1.), 8.,
+                        egui::Stroke::new(1.7,crate::ui_style::accent()),egui::StrokeKind::Inside);
+                }
+                let sample = match self.selected.as_slice() {
+                    [key] => self
+                        .visible_frame
+                        .as_ref()
+                        .and_then(|frame| frame.get(*key))
+                        .and_then(|&rgb| colors::tone(rgb, cap)),
+                    _ => None,
+                };
+                if let Some((rgb, remember)) =
+                    colors::controls(ui, id.with("color-controls"), ru, custom_color, sample)
                 {
-                    brush = Some(custom_color);
+                    brush = Some(rgb);
+                    remember_brush = remember;
                 }
             });
             let valid_selection = !self.selected.is_empty()
                 && self.selected.last().is_some_and(|&last| last < LED_COUNT)
                 && self.selected.windows(2).all(|pair| pair[0] < pair[1]);
             let can_pin = valid_selection && self.scene.layers.len() < MAX_LAYERS;
-            if modern_button(
-                ui,
+            if icon_button(
+                ui, Icon::Pin,
                 if ru {
                     "Закрепить"
                 } else {
@@ -439,17 +474,16 @@ impl Editor {
             if remaining > 96. {
                 ui.add_space(remaining - 96.);
             }
-            for (redo, text, label) in [
-                (false, "↶", if ru { "Отменить" } else { "Undo" }),
-                (true, "↷", if ru { "Повторить" } else { "Redo" }),
+            for (redo, icon, label) in [
+                (false, Icon::Undo2, if ru { "Отменить правку сцены" } else { "Undo scene edit" }),
+                (true, Icon::Redo2, if ru { "Повторить правку сцены" } else { "Redo scene edit" }),
             ] {
                 let enabled = if redo {
                     !self.redo.is_empty()
                 } else {
                     !self.undo.is_empty()
                 };
-                if modern_button(ui, text, egui::vec2(38., 32.), enabled)
-                    .on_hover_text(label)
+                if icon_only_button(ui, icon, label, egui::vec2(36., 32.), enabled)
                     .clicked()
                 {
                     history = if redo {
@@ -461,6 +495,9 @@ impl Editor {
             }
         });
         if let Some(rgb) = brush {
+            if remember_brush {
+                colors::record(ui.ctx(), id.with("color-controls"), rgb);
+            }
             self.choose_color(rgb);
         }
         history
@@ -511,7 +548,7 @@ impl Editor {
             self.choose_look(ui, id.with("look"), ru, look);
             ui.add_space(6.);
             let playing = app.ak820_rgb_scene_running();
-            let offset = if playing { 0. } else { 130. };
+            let offset = if playing { 0. } else { 174. };
             percent(
                 ui,
                 if ru { "Яркость" } else { "Brightness" },
@@ -521,16 +558,17 @@ impl Editor {
             );
             if !playing {
                 let remaining = ui.available_size_before_wrap().x;
-                if remaining > 124. {
-                    ui.add_space(remaining - 124.);
+                if remaining > 166. {
+                    ui.add_space(remaining - 166.);
                 }
+                timeline::controls(ui, self, id, ru);
                 if app.ak820_demo {
                     super::pause_button(ui, ru);
                 } else if lighting_primary(
                     ui,
                     if ru { "Включить" } else { "Start" },
                     116.,
-                    self.preview_layers == 0
+                    self.preview_layers == 0 && !self.solo
                         && app.ak820_rgb_controls_ready()
                         && self.scene.validate().is_ok(),
                 ) {
@@ -545,6 +583,7 @@ impl Editor {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Detail {
     Layers,
+    Library,
     Schedule,
     Files,
 }
@@ -571,13 +610,17 @@ impl Editor {
                     }
                     .to_owned(),
                 ),
+                (Library, if ru { "Библиотека" } else { "Library" }.to_owned()),
                 (Files, if ru { "Файлы" } else { "Files" }.to_owned()),
             ];
             let locked = self.file.is_some();
             for (p, name) in tools {
                 let active = self.detail == Some(p);
-                let label = format!("{name}  {}", if active { "⌃" } else { "⌄" });
-                if button(ui, &label, if p == Schedule { 142. } else { 104. }, !locked) {
+                let icon = match p { Layers => Icon::Layers, Schedule => Icon::Moon, Files => Icon::FolderOpen, Library => Icon::Library };
+                let size=egui::vec2(match p { Schedule => 136., Library => 120., Files => 90., Layers => 104. },32.);
+                let response=if active { primary_icon_button(ui, icon, &name, size, !locked) }
+                    else { icon_button(ui,icon,&name,size,!locked) };
+                if response.clicked() {
                     self.detail = if active { None } else { Some(p) };
                 }
             }
@@ -589,19 +632,44 @@ impl Editor {
                     (false, false) => "Preview Fn",
                     (false, true) => "Hide Fn",
                 };
-                if button(ui, label, 130., !locked) {
+                let icon=if active { Icon::EyeOff } else { Icon::Eye };
+                if tool(ui, icon, label, 130., !locked) {
+                    self.solo = false;
                     self.preview_layers = if active { 0 } else { 1 << 1 };
                     ui.ctx().request_repaint();
                 }
             }
+            let supports_hints = !app.ak820_demo && app.ak820_display_image().is_some_and(|image| image.layer_status());
+            if supports_hints {
+                let ready = app.ak820_rgb_hints_ready();
+                let mut enabled = app.ak820_rgb_hint_enabled();
+                let raw = app.ak820_rgb_sampled_layers();
+                let label = if let Some(bits) = raw {
+                    let layers = (0..6).filter(|i| bits & (1 << i) != 0)
+                        .map(|i| i.to_string()).collect::<Vec<_>>().join("+");
+                    format!("Fn · {}", if layers.is_empty() { "–" } else { &layers })
+                } else if ru { "Авто Fn".into() } else { "Auto Fn".into() };
+                let response = ui.add_enabled(ready && !locked, egui::Checkbox::new(&mut enabled, label));
+                if response.changed() {
+                    app.ak820_rgb_set_hints(enabled);
+                }
+                response.on_hover_text(match (ready, ru) {
+                    (true, true) => "При передаче с ПК подсвечивать действия активных слоёв. Настройка действует до переподключения.",
+                    (true, false) => "Highlight active layers during PC playback until the keyboard is reconnected.",
+                    (false, true) => "Сначала прочитайте все шесть слоёв раскладки.",
+                    (false, false) => "Read all six keymap layers first.",
+                });
+            }
             if !app.ak820_demo && !app.ak820_rgb_scene_running() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if button(
-                        ui,
-                        if ru { "Погасить" } else { "Lights off" },
-                        102.,
-                        app.ak820_rgb_controls_ready() && !locked,
-                    ) {
+                    let title = if ru { "Погасить" } else { "Lights off" };
+                    let ready = app.ak820_rgb_controls_ready() && !locked;
+                    let off = if supports_hints {
+                        icon_only_button(ui, Icon::Power, title, egui::vec2(34., 32.), ready).clicked()
+                    } else {
+                        tool(ui, Icon::Power, title, 102., ready)
+                    };
+                    if off {
                         app.ak820_rgb_scene_off();
                     }
                 });
@@ -688,6 +756,7 @@ impl Editor {
                     Layers => self.layer_panel(ui, id, ru),
                     Schedule => self.schedule_panel(ui, id, ru),
                     Files => self.files_panel(app, ui, ru),
+                    Library => library_ui::show(self, app, ui, id.with("library"), ru),
                 });
         }
     }
@@ -696,16 +765,54 @@ impl Editor {
         self.normalize_active_layer();
         let n = self.scene.layers.len();
         ui.horizontal_wrapped(|ui| {
+            ui.label(if ru {
+                "Кисть слоя"
+            } else {
+                "Layer brush"
+            });
+            for (mode, icon, label) in [
+                (
+                    keyboard::MembershipMode::Select,
+                    Icon::SquareDashedMousePointer,
+                    if ru { "Выбор" } else { "Select" },
+                ),
+                (
+                    keyboard::MembershipMode::Add,
+                    Icon::Paintbrush,
+                    if ru { "Добавить" } else { "Add" },
+                ),
+                (
+                    keyboard::MembershipMode::Remove,
+                    Icon::Eraser,
+                    if ru { "Убрать" } else { "Remove" },
+                ),
+            ] {
+                let available =
+                    mode == keyboard::MembershipMode::Select || self.active_layer.is_some();
+                if crate::ui_style::icon_toggle_button(
+                    ui, icon, label, self.membership_mode == mode, available,
+                )
+                    .on_hover_text(if ru {
+                        "Проведите по клавишам. В режиме выбора можно обвести их рамкой."
+                    } else {
+                        "Drag across keys. Select mode also supports a rectangle."
+                    })
+                    .clicked()
+                {
+                    self.membership_mode = mode;
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
             if let Some(active) = self.active_layer {
                 let current = &self.scene.layers[active];
-                if button(
-                    ui,
+                if tool(ui,Icon::Lasso,
                     if ru {
                         "Выбрать клавиши слоя"
                     } else {
                         "Select layer keys"
                     },
-                    168.,
+                    191.,
                     !current.mask.is_empty(),
                 ) {
                     self.selected = normalized_mask(&current.mask);
@@ -724,37 +831,47 @@ impl Editor {
                     },
                 );
                 // The selector lists the last painted layer at the top.
-                if modern_button(ui, "↑", egui::vec2(36., 32.), active + 1 < n)
-                    .on_hover_text(if ru {
+                if icon_only_button(ui, Icon::ArrowUp, if ru {
                         "Поднять слой"
                     } else {
                         "Raise layer"
-                    })
+                    },egui::vec2(36.,32.),active + 1 < n)
                     .clicked()
                 {
                     self.move_active_layer(1);
                 }
-                if modern_button(ui, "↓", egui::vec2(36., 32.), active > 0)
-                    .on_hover_text(if ru {
+                if icon_only_button(ui, Icon::ArrowDown, if ru {
                         "Опустить слой"
                     } else {
                         "Lower layer"
-                    })
+                    },egui::vec2(36.,32.),active > 0)
                     .clicked()
                 {
                     self.move_active_layer(-1);
                 }
-                if button(ui, if ru { "Удалить" } else { "Remove" }, 90., true) {
+                if tool(ui,Icon::Copy,
+                    if ru {
+                        "Дублировать"
+                    } else {
+                        "Duplicate"
+                    },
+                    112.,
+                    n < MAX_LAYERS,
+                ) {
+                    let copy = self.scene.layers[active].clone();
+                    self.scene.layers.insert(active + 1, copy);
+                    self.active_layer = Some(active + 1);
+                }
+                if tool(ui, Icon::Trash2, if ru { "Удалить" } else { "Remove" }, 90., true) {
                     self.scene.layers.remove(active);
                     self.select_group_layer();
                 }
             }
-            if button(
-                ui,
+            if tool(ui,Icon::LayersPlus,
                 if ru {
-                    "+ Добавить слой"
+                    "Добавить слой"
                 } else {
-                    "+ New layer"
+                    "New layer"
                 },
                 142.,
                 n < MAX_LAYERS,
@@ -800,7 +917,7 @@ impl Editor {
             if let Some(i) =
                 modern_dropdown_select_sized(ui, id.with("fx"), &labels, i, 146., 34., 13.).1
             {
-                layer.effect = effects[i];
+                effect_controls::set_effect(layer, effects[i]);
             }
             ui.color_edit_button_srgb(&mut layer.color.0)
                 .on_hover_text(if ru {
@@ -868,8 +985,7 @@ impl Editor {
             } else {
                 format!("Keys · {}", layer.mask.len())
             });
-            if button(
-                ui,
+            if tool(ui,Icon::SquareDashed,
                 if ru {
                     "По выбору"
                 } else {
@@ -880,7 +996,7 @@ impl Editor {
             ) {
                 layer.mask = normalized_mask(&self.selected);
             }
-            if button(ui, if ru { "Все" } else { "All" }, 58., true) {
+            if tool(ui, Icon::Grid3x3, if ru { "Все" } else { "All" }, 58., true) {
                 layer.mask = (0..LED_COUNT).collect();
             }
         });
@@ -901,6 +1017,7 @@ impl Editor {
             }
             layer.name.retain(|c| !c.is_control());
         });
+        effect_controls::panel(ui, id.with(("parameters", self.active_layer)), layer, ru);
     }
 
     fn schedule_panel(&mut self, ui: &mut egui::Ui, id: egui::Id, ru: bool) {

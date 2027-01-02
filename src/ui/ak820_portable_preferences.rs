@@ -38,6 +38,9 @@ pub(super) struct Portable {
     guided_settings_enabled: bool,
     reduce_guided_motion: bool,
     ak820_lighting: Option<crate::ak820_rgb_apps::Rules>,
+    // Older exports have no library. An omitted field preserves local scenes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ak820_library: Option<std::sync::Arc<crate::ak820_rgb_library::Library>>,
     ak820_music: Option<crate::ak820_rgb_audio::Options>,
 }
 
@@ -91,6 +94,8 @@ impl Portable {
             guided_settings_enabled: settings.guided_settings_enabled,
             reduce_guided_motion: settings.reduce_guided_motion,
             ak820_lighting: settings.ak820_lighting.clone(),
+            // Backups must be able to restore an empty library after an import.
+            ak820_library: Some(settings.ak820_library.clone().unwrap_or_default()),
             ak820_music: settings.ak820_music.clone(),
         }
         .validated()
@@ -108,6 +113,9 @@ impl Portable {
             if rules.desktop.is_some() && rules.desktop_scene().is_none() {
                 return Err(Error::Invalid);
             }
+        }
+        if let Some(library) = &self.ak820_library {
+            library.validate().map_err(|_| Error::Invalid)?;
         }
         if let Some(music) = &self.ak820_music {
             music.validate().map_err(|_| Error::Invalid)?;
@@ -229,7 +237,10 @@ impl super::EntropyApp {
         {
             return Err(Error::Busy);
         }
-        let incoming = Portable::read(path)?;
+        let mut incoming = Portable::read(path)?;
+        if incoming.ak820_library.is_none() {
+            incoming.ak820_library = Some(self.app_settings.ak820_library.clone().unwrap_or_default());
+        }
         let current = serde_json::to_value(&self.app_settings).map_err(|_| Error::Backup)?;
         let settings: AppSettings =
             serde_json::from_value(incoming.merge(current)?).map_err(|_| Error::Invalid)?;
@@ -288,6 +299,12 @@ mod tests {
             ak820_lighting: Some(Rules {
                 entries: Vec::new(),
                 desktop: Some(Look::Sunset.scene().encode_preset().unwrap()),
+            }),
+            ak820_library: Some({
+                let mut library = crate::ak820_rgb_library::Library::default();
+                library.add_group("Arrows", &[2, 4, 6]).unwrap();
+                library.add_scene("Dusk", &Look::Sunset.scene()).unwrap();
+                std::sync::Arc::new(library)
             }),
             ak820_music: Some(crate::ak820_rgb_audio::Options {
                 sensitivity: 201,
@@ -356,6 +373,7 @@ mod tests {
             assert_eq!(local.ak820_backup_folder, Some("local".into()));
             assert_eq!(local.ak820_lighting, settings.ak820_lighting);
             assert_eq!(local.ak820_music, settings.ak820_music);
+            assert_eq!(local.ak820_library, settings.ak820_library);
             assert_eq!(local.theme_preference, egui::ThemePreference::Dark);
             assert_eq!(local.language, Language::Russian);
             assert!(local.minimize_to_tray_on_close);
@@ -371,6 +389,9 @@ mod tests {
             ("/settings", json!({})),
             ("/settings/key_legend_layout/layout", json!("unknown")),
             ("/settings/ui_scale", json!(0.7 + 0.05)),
+            ("/settings/ak820_library/groups/0/leds", json!([82])),
+            ("/settings/ak820_library/scenes/0/preset", json!("bad")),
+            ("/settings/ak820_library/version", json!(2)),
             ("/settings/ak820_music/sensitivity", json!(0)),
             ("/settings/ak820_lighting/desktop", json!("invalid")),
             ("/settings/ak820_lighting/entries", json!([{}])),
@@ -395,6 +416,21 @@ mod tests {
             .unwrap();
         assert_eq!(Portable::read(&path).err(), Some(Error::Read));
         assert_eq!(Portable::read(dir.path()).err(), Some(Error::Read));
+    }
+
+    #[test]
+    fn missing_library_preserves_local_groups_and_backup_can_restore_an_empty_library() {
+        let settings = portable_example();
+        let mut legacy = document();
+        legacy["settings"].as_object_mut().unwrap().remove("ak820_library");
+        let incoming = Portable::decode(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let current = serde_json::to_value(&settings).unwrap();
+        let merged = incoming.merge(current.clone()).unwrap();
+        assert_eq!(current["ak820_library"], merged["ak820_library"]);
+        let empty = Portable::from_settings(&AppSettings::default()).unwrap().encode().unwrap();
+        let restored = Portable::decode(&empty).unwrap().merge(merged).unwrap();
+        assert_eq!(restored["ak820_library"]["groups"], json!([]));
+        assert_eq!(restored["ak820_library"]["scenes"], json!([]));
     }
 
     #[test]
@@ -525,6 +561,7 @@ mod tests {
         let backup = app.import_ak820_preferences(&ctx, &path).unwrap();
         assert_eq!(app.app_settings.language, Language::Russian);
         assert_eq!(app.app_settings.ak820_lighting, new.ak820_lighting);
+        assert_eq!(app.app_settings.ak820_library, new.ak820_library);
         assert_eq!(app.app_settings.ui_scale, 1.4);
         assert!(
             app.app_settings.ak820_os_indicator.enabled && app.app_settings.diagnostics_enabled

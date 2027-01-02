@@ -124,6 +124,7 @@ pub(crate) fn bundled_helper() -> Result<PathBuf, String> {
 #[derive(Default)]
 struct Shared {
     latest: Option<Bars>,
+    fresh: bool,
     received: Option<Instant>,
     fault: Option<&'static str>,
     diagnostic: Vec<u8>,
@@ -183,6 +184,7 @@ impl Capture {
                         Ok(Some(bars)) => {
                             let mut state = output.lock().unwrap_or_else(|e| e.into_inner());
                             state.latest = Some(bars);
+                            state.fresh = true;
                             state.received = Some(Instant::now());
                         }
                         Ok(None) => {
@@ -243,6 +245,12 @@ impl Capture {
     /// A timeout, bad frame or helper exit is terminal. The caller stops RGB
     /// and must obtain a new explicit start; no helper is silently respawned.
     pub(crate) fn poll(&mut self) -> Result<Option<Bars>, String> {
+        self.poll_spectrum(false)
+    }
+
+    /// Layer changes need a status sample even between two CAVA updates.
+    /// Always check liveness first and keep only the latest unscaled bars.
+    pub(crate) fn poll_spectrum(&mut self, reuse: bool) -> Result<Option<Bars>, String> {
         let child = self.child.as_mut().ok_or("CAVA is stopped")?;
         let exited = child.try_wait().map_err(|e| e.to_string())?;
         let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -269,7 +277,8 @@ impl Capture {
                 format!("{error}: {diagnostic}")
             });
         }
-        Ok(state.latest.take())
+        let fresh = std::mem::take(&mut state.fresh);
+        Ok(if fresh || reuse { state.latest } else { None })
     }
 
     pub(crate) fn stop(&mut self) {
@@ -569,6 +578,38 @@ mod tests {
         drop(capture);
         assert!(!Path::new(&format!("/proc/{pid}")).exists());
         assert!(!config.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn layer_sampling_reuses_only_live_spectra_and_keeps_cava_errors_terminal() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("fake-cava");
+        std::fs::write(&helper, b"#!/usr/bin/python3
+import time
+time.sleep(30)
+").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut capture = Capture::start_at(&helper, &Options::default()).unwrap();
+        assert_eq!(capture.poll_spectrum(true).unwrap(), None);
+        let push = |capture: &Capture, level| {
+            let mut s = capture.shared.lock().unwrap();
+            s.latest = Some([level; BAR_COUNT]);
+            s.received = Some(Instant::now());
+            s.fresh = true;
+        };
+        push(&capture, 35);
+        assert_eq!(capture.poll().unwrap(), Some([35; BAR_COUNT]));
+        assert_eq!(capture.poll().unwrap(), None);
+        assert_eq!(capture.poll_spectrum(true).unwrap(), Some([35; BAR_COUNT]));
+        push(&capture, 94);
+        assert_eq!(capture.poll_spectrum(true).unwrap(), Some([94; BAR_COUNT]));
+        assert_eq!(capture.poll().unwrap(), None);
+        capture.shared.lock().unwrap().received = Some(Instant::now() - FRAME_TIMEOUT - Duration::from_secs(1));
+        assert!(capture.poll_spectrum(true).is_err());
+        capture.stop();
+        assert!(capture.poll_spectrum(true).is_err());
     }
 
     #[cfg(target_os = "linux")]

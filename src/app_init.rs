@@ -252,6 +252,8 @@ impl EntropyApp {
             .ak820_contract_revision
             .wrapping_add(1);
         self.undo_stack.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.assignment_redo.clear();
         self.layer_clipboard = None;
         self.editing_layer = None;
         self.editing_layer_text.clear();
@@ -541,6 +543,10 @@ impl EntropyApp {
             #[cfg(not(target_arch = "wasm32"))]
             supported_qmk_settings: Vec::new(),
             undo_stack: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            assignment_redo: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            assignment_redo_depth: 0,
             layer_clipboard: None,
             scan_frame: 0,
             last_device_scan_at: 0.0,

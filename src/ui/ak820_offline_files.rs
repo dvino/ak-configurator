@@ -105,6 +105,7 @@ impl EntropyApp {
         self.load_local_editors();
         self.keycode_picker.reset_offline_profile_context();
         self.undo_stack.clear();
+        self.assignment_redo.clear();
         self.layer_clipboard = None;
         self.editing_layer = None;
         self.editing_layer_text.clear();
@@ -294,7 +295,8 @@ fn choose_project_file(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn project_file_actions(ui: &mut egui::Ui, caption: &str, open: &str, save: &str) -> Option<bool> {
-    use crate::ui_style::{modern_button, settings_list_row, ResponsiveMetrics};
+    use crate::ui_icons::Icon;
+    use crate::ui_style::{icon_button, settings_list_row, ResponsiveMetrics};
     let metrics = ResponsiveMetrics::from_ctx(ui.ctx());
     let row_width = ui.available_width();
     let controls = (row_width * 0.62).min(metrics.value(280.0));
@@ -310,10 +312,10 @@ fn project_file_actions(ui: &mut egui::Ui, caption: &str, open: &str, save: &str
         |ui| {
             ui.spacing_mut().item_spacing.x = gap;
             let size = egui::vec2((controls - gap) * 0.5, metrics.settings_control_height());
-            if modern_button(ui, open, size, true).clicked() {
+            if icon_button(ui, Icon::FolderOpen, open, size, true).clicked() {
                 choice = Some(false);
             }
-            if modern_button(ui, save, size, true).clicked() {
+            if icon_button(ui, Icon::Save, save, size, true).clicked() {
                 choice = Some(true);
             }
         },
@@ -498,7 +500,7 @@ pub(crate) fn show(app: &mut EntropyApp, ui: &mut egui::Ui) {
                             }
                             ui.horizontal_wrapped(|ui| {
                                 let label = if form.save { tr("Save", "Сохранить") } else { tr("Open", "Открыть") };
-                                if crate::ui_style::modern_button(ui, label, egui::vec2(150.0, 34.0), !form.path.trim().is_empty() && form.browser.is_none()).clicked() {
+                                if crate::ui_style::icon_button(ui, if form.save { crate::ui_icons::Icon::Save } else { crate::ui_icons::Icon::FolderOpen }, label, egui::vec2(150.0, 34.0), !form.path.trim().is_empty() && form.browser.is_none()).clicked() {
                                     if form.save && !form.confirm { form.confirm = true; } else { action = Some(form.save); }
                                 }
                                 if crate::ui_style::modern_button(ui, tr("Cancel", "Отмена"), egui::vec2(150.0, 34.0), form.browser.is_none()).clicked() { cancel_entry = true; }

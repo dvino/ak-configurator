@@ -22,6 +22,36 @@ pub(crate) enum Axis {
     Vertical,
 }
 
+/// Optional controls. Absence preserves the version 2 renderer exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BlendMode {
+    #[default]
+    Normal,
+    Additive,
+    Multiply,
+    Screen,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Advanced {
+    pub blend: BlendMode,
+    pub wave_reverse: bool,
+    /// Wave phase in 1/512 of a cycle.
+    pub wave_phase: u16,
+    /// Equally spaced intermediate gradient stops.
+    pub gradient_colors: Vec<[u8; 3]>,
+    /// Number of alternating rain lanes (1..=16).
+    pub rain_density: Option<u8>,
+    /// Rain trail length in 1/256 of the axis (1..=255).
+    pub rain_trail: Option<u8>,
+    /// Fractions of the period; attack and release must be nonzero and sum with hold to 255.
+    pub breathing: Option<[u8; 3]>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Layer {
@@ -34,7 +64,20 @@ pub(crate) struct Layer {
     pub opacity: u8,
     pub period_ms: u32,
     pub axis: Axis,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_advanced"
+    )]
+    pub advanced: Option<Advanced>,
 }
+
+// Only an omitted field denotes a plain layer. An explicit null is invalid,
+// including in a v2 file. Parse once to preserve serde's duplicate-field checks.
+fn present_advanced<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Advanced>, D::Error> {
+    Advanced::deserialize(d).map(Some)
+}
+
 impl Default for Layer {
     fn default() -> Self {
         Self {
@@ -47,6 +90,7 @@ impl Default for Layer {
             opacity: 255,
             period_ms: 1000,
             axis: Axis::Horizontal,
+            advanced: None,
         }
     }
 }
@@ -154,6 +198,37 @@ impl Scene {
                 }
                 seen[i] = true;
             }
+            if let Some(a) = &l.advanced {
+                if *a == Advanced::default() {
+                    return Err("empty advanced configuration");
+                }
+                if a.wave_phase >= 512
+                    || ((a.wave_reverse || a.wave_phase != 0) && l.effect != Effect::Wave)
+                {
+                    return Err("invalid wave options");
+                }
+                if a.gradient_colors.len() > 3
+                    || (!a.gradient_colors.is_empty() && l.effect != Effect::Gradient)
+                {
+                    return Err("invalid gradient stops");
+                }
+                if a.rain_density.is_some_and(|v| !(1..=16).contains(&v))
+                    || a.rain_trail == Some(0)
+                    || ((a.rain_density.is_some() || a.rain_trail.is_some())
+                        && l.effect != Effect::Rain)
+                {
+                    return Err("invalid rain options");
+                }
+                if let Some([attack, hold, release]) = a.breathing {
+                    if l.effect != Effect::Breathing
+                        || attack == 0
+                        || release == 0
+                        || u16::from(attack) + u16::from(hold) + u16::from(release) != 255
+                    {
+                        return Err("invalid breathing envelope");
+                    }
+                }
+            }
             if !(250..=60_000).contains(&l.period_ms) {
                 return Err("layer period must be 250..60000 ms");
             }
@@ -186,19 +261,37 @@ impl Scene {
         local_minute: u16,
         limit: u8,
     ) -> Result<[[u8; 3]; LED_COUNT], &'static str> {
+        self.render_view(elapsed_ms, local_minute, limit, None)
+    }
+
+    /// The inspector can isolate one layer over the unmodified base. Neither
+    /// its mask nor its enabled state is persisted by this preview.
+    pub(crate) fn render_view(
+        &self,
+        elapsed_ms: u64,
+        local_minute: u16,
+        limit: u8,
+        solo: Option<usize>,
+    ) -> Result<[[u8; 3]; LED_COUNT], &'static str> {
         self.validate()?;
         if local_minute >= 1440 {
             return Err("local minute must be below 1440");
         }
         let mut frame = std::array::from_fn(|i| self.base.colors[i].0);
-        for layer in &self.layers {
-            if !layer.enabled || layer.opacity == 0 || layer.mask.is_empty() {
+        let layers = match solo {
+            Some(i) => std::slice::from_ref(self.layers.get(i).ok_or("unknown preview layer")?),
+            None => self.layers.as_slice(),
+        };
+        for layer in layers {
+            if (solo.is_none() && !layer.enabled) || layer.opacity == 0 || layer.mask.is_empty() {
                 continue;
             }
-            let period = u64::from(layer.period_ms);
-            let time = elapsed_ms % period;
-            // Each effect shares one clock across all selected keys.
-            let step = |span| (time * span / period) as u32;
+            // Compute time only for a moving effect, once for the whole layer.
+            let step = |span| {
+                let period = u64::from(layer.period_ms);
+                ((elapsed_ms % period) * span / period) as u32
+            };
+            let options = layer.advanced.as_ref();
             let a = layer.color.0;
             let b = layer.color2.0;
             let coords = |i: usize| {
@@ -211,27 +304,60 @@ impl Scene {
             match layer.effect {
                 Effect::Solid => paint_layer(&mut frame, layer, |_| a),
                 Effect::Breathing => {
-                    let t = step(510);
-                    let gain = t.min(510 - t);
+                    let gain = match options.and_then(|v| v.breathing) {
+                        Some(envelope) => envelope_gain(step(255), envelope),
+                        None => {
+                            let t = step(510);
+                            t.min(510 - t)
+                        }
+                    };
                     let value = a.map(|c| (u32::from(c) * gain / 255) as u8);
                     paint_layer(&mut frame, layer, |_| value);
                 }
                 Effect::Gradient => {
-                    paint_layer(&mut frame, layer, |i| mix(a, b, coords(i).0));
+                    let stops = options.map_or(&[][..], |v| v.gradient_colors.as_slice());
+                    if stops.is_empty() {
+                        paint_layer(&mut frame, layer, |i| mix(a, b, coords(i).0));
+                    } else {
+                        let segments = stops.len() + 1;
+                        // Build consecutive color pairs once. At the last
+                        // coordinate the final pair has weight 255.
+                        let mut pairs = [(a, b); 4];
+                        for (i, &stop) in stops.iter().enumerate() {
+                            pairs[i].1 = stop;
+                            pairs[i + 1].0 = stop;
+                        }
+                        paint_layer(&mut frame, layer, |i| {
+                            let scaled = coords(i).0 * segments as u32;
+                            let index = (scaled / 255).min(segments as u32 - 1);
+                            let (from, to) = pairs[index as usize];
+                            mix(from, to, scaled - 255 * index)
+                        });
+                    }
                 }
                 Effect::Wave => {
                     let t = step(512);
+                    let offset = options.map_or(t, |v| {
+                        u32::from(v.wave_phase) + if v.wave_reverse { 512 - t } else { t }
+                    });
                     paint_layer(&mut frame, layer, |i| {
-                        let phase = (coords(i).0 + t) % 512;
+                        let phase = (coords(i).0 + offset) % 512;
                         mix(a, b, phase.min(512 - phase).min(255))
                     });
                 }
                 Effect::Rain => {
                     let t = step(256);
+                    let trail = u32::from(options.and_then(|v| v.rain_trail).unwrap_or(48));
+                    let density = options.and_then(|v| v.rain_density).map(u32::from);
                     paint_layer(&mut frame, layer, |i| {
                         let (axis, orth) = coords(i);
-                        let behind = (t + orth * 128 / 255 + 256 - axis) % 256;
-                        mix(b, a, 48u32.saturating_sub(behind) * 255 / 48)
+                        let lane = rain_offset(orth, density);
+                        let behind = (t + lane + 256 - axis) % 256;
+                        if behind >= trail {
+                            b
+                        } else {
+                            mix(b, a, (trail - behind) * 255 / trail)
+                        }
                     });
                 }
             }
@@ -259,7 +385,11 @@ impl Scene {
         self.validate()?;
         let s = serde_json::to_string(&ScenePreset {
             format: "ak820-rgb-scene".into(),
-            version: 2,
+            version: if self.layers.iter().any(|l| l.advanced.is_some()) {
+                3
+            } else {
+                2
+            },
             model: MODEL.into(),
             mapping: MAPPING_ID.into(),
             base: PaletteData::from(&self.base),
@@ -278,7 +408,8 @@ impl Scene {
         }
         let p: ScenePreset = serde_json::from_str(text).map_err(|_| "invalid scene preset")?;
         if p.format != "ak820-rgb-scene"
-            || p.version != 2
+            || !matches!(p.version, 2 | 3)
+            || (p.version == 2 && p.layers.iter().any(|l| l.advanced.is_some()))
             || p.model != MODEL
             || p.mapping != MAPPING_ID
         {
@@ -399,8 +530,47 @@ fn mix(a: [u8; 3], b: [u8; 3], amount: u32) -> [u8; 3] {
     })
 }
 
+fn rain_offset(orth: u32, density: Option<u32>) -> u32 {
+    // At most 16 lanes. A quantized lane starts at 0..=240, where
+    // floor(x * 128 / 255) == floor(x / 2). Combine the two divisions.
+    density.map_or(orth * 128 / 255, |n| (orth * n / 256) * 128 / n)
+}
+
+fn envelope_gain(t: u32, [attack, hold, release]: [u8; 3]) -> u32 {
+    if t < u32::from(attack) {
+        t * 255 / u32::from(attack)
+    } else if t < u32::from(attack) + u32::from(hold) {
+        255
+    } else {
+        (255 - t) * 255 / u32::from(release)
+    }
+}
+
+#[inline(always)]
 fn paint_layer(frame: &mut [[u8; 3]; LED_COUNT], layer: &Layer, color: impl Fn(usize) -> [u8; 3]) {
-    if layer.opacity == 255 {
+    let blend = layer
+        .advanced
+        .as_ref()
+        .map_or(BlendMode::Normal, |v| v.blend);
+    if blend != BlendMode::Normal {
+        for &i in &layer.mask {
+            let below = frame[i];
+            let top = color(i);
+            let blended = std::array::from_fn(|c| match blend {
+                BlendMode::Normal => top[c],
+                BlendMode::Additive => below[c].saturating_add(top[c]),
+                BlendMode::Multiply => (u16::from(below[c]) * u16::from(top[c]) / 255) as u8,
+                BlendMode::Screen => {
+                    255 - ((255 - u16::from(below[c])) * (255 - u16::from(top[c])) / 255) as u8
+                }
+            });
+            frame[i] = if layer.opacity == 255 {
+                blended
+            } else {
+                mix(below, blended, u32::from(layer.opacity))
+            };
+        }
+    } else if layer.opacity == 255 {
         for &i in &layer.mask {
             frame[i] = color(i);
         }
@@ -414,6 +584,215 @@ fn paint_layer(frame: &mut [[u8; 3]; LED_COUNT], layer: &Layer, color: impl Fn(u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantized_rain_offsets_keep_the_original_two_roundings() {
+        for position in 0..=255 {
+            assert_eq!(rain_offset(position, None), position * 128 / 255);
+            for lanes in 1..=16 {
+                let quantized = (position * lanes / 256) * 256 / lanes;
+                assert_eq!(rain_offset(position, Some(lanes)), quantized * 128 / 255);
+            }
+        }
+    }
+
+    #[test]
+    fn multistop_gradients_cover_both_endpoints_and_each_segment() {
+        let stops = [[217, 51, 2], [110, 125, 176], [40, 191, 248]];
+        let start = [201, 202, 220];
+        let end = [0, 15, 25];
+        for count in 1..=stops.len() {
+            let mut scene = Scene::default();
+            scene.layers.push(Layer {
+                color: Rgb(start),
+                color2: Rgb(end),
+                effect: Effect::Gradient,
+                advanced: Some(Advanced {
+                    gradient_colors: stops[..count].to_vec(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let colors: Vec<_> = [start]
+                .into_iter()
+                .chain(stops[..count].iter().copied())
+                .chain([end])
+                .collect();
+            for axis in [Axis::Horizontal, Axis::Vertical] {
+                scene.layers[0].axis = axis;
+                let frame = scene.render(u64::MAX, 600).unwrap();
+                for (i, &(x, y)) in NORMALIZED.iter().enumerate() {
+                    let pos = if axis == Axis::Horizontal { x } else { y };
+                    let at = pos as usize * (count + 1);
+                    let left = (at / 255).min(count);
+                    let amount = (at - left * 255) as u32;
+                    let rgb = mix(colors[left], colors[left + 1], amount);
+                    assert_eq!(frame[i], rgb.map(|c| (u32::from(c) * 160 / 255) as u8));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solo_is_local_and_keeps_base_brightness_and_other_layers_intact() {
+        let mut scene = Scene::default();
+        scene.base.brightness = 160;
+        scene.base.colors[0] = Rgb([255, 0, 0]);
+        scene.quiet_hours = Some(QuietHours {
+            start_minute: 10,
+            end_minute: 60,
+            brightness: 45,
+        });
+        scene.layers.push(Layer {
+            enabled: false,
+            mask: vec![1],
+            color: Rgb([0, 255, 0]),
+            ..Default::default()
+        });
+        scene.layers.push(Layer {
+            color: Rgb([0, 0, 255]),
+            ..Default::default()
+        });
+        let original = scene.clone();
+        let frame = scene.render_view(24, 18, 160, Some(0)).unwrap();
+        assert_eq!(frame[0], [45, 0, 0]);
+        assert_eq!(frame[1], [0, 45, 0]);
+        assert!(scene.render_view(24, 18, 160, Some(2)).is_err());
+        assert_eq!(scene.render(24, 18).unwrap()[1], [0, 0, 45]);
+        assert_eq!(scene, original);
+    }
+
+    #[test]
+    fn advanced_versions_validation_and_boundaries() {
+        let mut scene = Scene::default();
+        scene.layers.push(Layer {
+            effect: Effect::Wave,
+            ..Default::default()
+        });
+        let old = scene.encode_preset().unwrap();
+        assert!(old.contains("\"version\":2"));
+        assert_eq!(Scene::decode_preset(&old).unwrap(), scene);
+        let injected = old.replacen(
+            "\"axis\":\"Horizontal\"",
+            "\"axis\":\"Horizontal\",\"advanced\":null",
+            1,
+        );
+        assert!(Scene::decode_preset(&injected).is_err());
+        scene.layers[0].advanced = Some(Advanced {
+            wave_reverse: true,
+            wave_phase: 511,
+            ..Default::default()
+        });
+        let encoded = scene.encode_preset().unwrap();
+        assert!(encoded.contains("\"version\":3"));
+        assert_eq!(Scene::decode_preset(&encoded).unwrap(), scene);
+        assert!(
+            Scene::decode_preset(&encoded.replace("\"wave_phase\":511", "\"wave_phase\":512"))
+                .is_err()
+        );
+        assert!(Scene::decode_preset(
+            &encoded.replace("\"wave_phase\":511", "\"wave_phase\":511,\"unknown\":1")
+        )
+        .is_err());
+        assert!(Scene::decode_preset(&" ".repeat(MAX_SCENE_BYTES + 1)).is_err());
+        scene.layers[0].advanced = Some(Advanced::default());
+        assert!(scene.validate().is_err());
+        scene.layers[0].advanced = Some(Advanced {
+            gradient_colors: vec![[0; 3]],
+            ..Default::default()
+        });
+        assert!(scene.validate().is_err());
+        scene.layers[0].effect = Effect::Gradient;
+        scene.layers[0].advanced.as_mut().unwrap().gradient_colors = vec![[0; 3]; 4];
+        assert!(scene.validate().is_err());
+        scene.layers[0].effect = Effect::Rain;
+        scene.layers[0].advanced = Some(Advanced {
+            rain_density: Some(0),
+            ..Default::default()
+        });
+        assert!(scene.validate().is_err());
+        scene.layers[0].advanced = Some(Advanced {
+            rain_density: Some(16),
+            rain_trail: Some(255),
+            ..Default::default()
+        });
+        assert!(scene.validate().is_ok());
+        scene.layers[0].effect = Effect::Breathing;
+        scene.layers[0].advanced = Some(Advanced {
+            breathing: Some([1, 253, 1]),
+            ..Default::default()
+        });
+        assert!(scene.validate().is_ok());
+        scene.layers[0].advanced.as_mut().unwrap().breathing = Some([0, 254, 1]);
+        assert!(scene.validate().is_err());
+    }
+
+    #[test]
+    fn advanced_effects_are_periodic_and_reverse_wave_time() {
+        let mut scene = Scene::default();
+        scene.layers.push(Layer {
+            effect: Effect::Wave,
+            advanced: Some(Advanced {
+                wave_phase: 17,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let forward = scene.render(125, 0).unwrap();
+        assert_eq!(forward, scene.render(1125, 0).unwrap());
+        scene.layers[0].advanced.as_mut().unwrap().wave_reverse = true;
+        assert_eq!(forward, scene.render(875, 0).unwrap());
+        scene.layers[0].axis = Axis::Vertical;
+        assert_ne!(forward, scene.render(875, 0).unwrap());
+        for effect in [Effect::Gradient, Effect::Rain, Effect::Breathing] {
+            scene.layers[0].effect = effect;
+            scene.layers[0].advanced = Some(match effect {
+                Effect::Gradient => Advanced {
+                    gradient_colors: vec![[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+                    ..Default::default()
+                },
+                Effect::Rain => Advanced {
+                    rain_density: Some(4),
+                    rain_trail: Some(100),
+                    ..Default::default()
+                },
+                _ => Advanced {
+                    breathing: Some([64, 127, 64]),
+                    ..Default::default()
+                },
+            });
+            assert_eq!(
+                scene.render(123, 0).unwrap(),
+                scene.render(1123, 0).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn advanced_blends_and_quiet_hours_apply_once() {
+        let mut scene = Scene::default();
+        scene.base.colors[0] = Rgb([100, 100, 100]);
+        scene.base.brightness = 160;
+        scene.quiet_hours = Some(QuietHours {
+            start_minute: 0,
+            end_minute: 60,
+            brightness: 100,
+        });
+        scene.layers.push(Layer {
+            mask: vec![0],
+            color: Rgb([200, 128, 0]),
+            advanced: Some(Advanced {
+                blend: BlendMode::Additive,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(scene.render(0, 0).unwrap()[0], [100, 89, 39]);
+        scene.layers[0].advanced.as_mut().unwrap().blend = BlendMode::Multiply;
+        assert_eq!(scene.render(0, 0).unwrap()[0], [30, 19, 0]);
+        scene.layers[0].advanced.as_mut().unwrap().blend = BlendMode::Screen;
+        assert_eq!(scene.render(0, 0).unwrap()[0], [87, 69, 39]);
+    }
 
     // Independent reference for the original effect math and composition order.
     fn geometry(i: usize) -> (u16, u16) {

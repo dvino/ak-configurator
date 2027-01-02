@@ -7,7 +7,7 @@ use super::*;
 use crate::ak820_rgb::{direct::Snapshot, RGB_MAX_BRIGHTNESS};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
-use tools::button;
+use tools::tool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -198,8 +198,7 @@ impl Pending {
                 });
                 let mut result = None;
                 ui.horizontal_wrapped(|ui| {
-                    if button(
-                        ui,
+                    if tool(ui, Icon::Replace,
                         if ru {
                             "Заменить сцену"
                         } else {
@@ -210,7 +209,7 @@ impl Pending {
                     ) {
                         result = Some(Some(Outcome::Accepted(next.clone())));
                     }
-                    if button(ui, if ru { "Отмена" } else { "Cancel" }, 100., true) {
+                    if tool(ui, Icon::X, if ru { "Отмена" } else { "Cancel" }, 100., true) {
                         result = Some(None);
                     }
                 });
@@ -392,8 +391,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 ui.add_sized([168., 34.], egui::Label::new(label));
                 if kind != Kind::Preview
-                    && button(
-                        ui,
+                    && tool(ui, Icon::FolderOpen,
                         if ru { "Открыть…" } else { "Open…" },
                         106.,
                         if palette { direct_ready } else { can_open },
@@ -401,8 +399,7 @@ impl Editor {
                 {
                     start = Some((kind, false));
                 }
-                if button(
-                    ui,
+                if tool(ui, Icon::Save,
                     if ru {
                         "Сохранить…"
                     } else {
@@ -422,15 +419,14 @@ impl Editor {
                 ) {
                     start = Some((kind, true));
                 }
-                if palette && button(ui, if ru { "Считать" } else { "Read" }, 100., direct_ready)
+                if palette && tool(ui, Icon::RefreshCw, if ru { "Считать" } else { "Read" }, 100., direct_ready)
                 {
                     self.file_note = None;
                     app.ak820_rgb_palette_request(ui.ctx(), None);
                 }
                 if kind == Kind::Colors
                     && !app.ak820_demo
-                    && button(
-                        ui,
+                    && tool(ui, Icon::Eye,
                         if ru { "Показать" } else { "Show" },
                         100.,
                         direct_ready && valid,
@@ -457,8 +453,7 @@ impl Editor {
             if *generation != app.connection_generation || app.ak820_demo {
                 self.loaded_direct = None;
                 self.file_note = None;
-            } else if button(
-                ui,
+            } else if tool(ui, Icon::Check,
                 if ru {
                     "Применить до отключения"
                 } else {

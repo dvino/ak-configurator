@@ -212,11 +212,12 @@ impl EntropyApp {
             name_font,
             text_color,
         );
-        crate::ui_style::paint_dropdown_chevron(
-            ui.painter(),
-            egui::pos2(chevron_x, chevron_y),
-            arrow_color,
-        );
+        let arrow = if egui::Popup::is_id_open(ui.ctx(), dropdown_id) {
+            crate::ui_icons::Icon::ChevronUp
+        } else {
+            crate::ui_icons::Icon::ChevronDown
+        };
+        arrow.paint(ui, egui::pos2(chevron_x, chevron_y), 16., arrow_color);
 
         let groups = if egui::Popup::is_id_open(ui.ctx(), dropdown_id) {
             self.application_layout_editor_labeled_groups(&options, language)
@@ -553,23 +554,12 @@ impl EntropyApp {
                 } else {
                     Color32::from_gray(120)
                 };
-                ui.painter().text(
-                    left_center,
-                    egui::Align2::CENTER_CENTER,
-                    "‹",
-                    FontId::proportional(52.0),
-                    if selected == 0 { dis } else { ac_l },
+                crate::ui_icons::Icon::ChevronLeft.paint(
+                    ui, left_center, 24.0, if selected == 0 { dis } else { ac_l },
                 );
-                ui.painter().text(
-                    right_center,
-                    egui::Align2::CENTER_CENTER,
-                    "›",
-                    FontId::proportional(52.0),
-                    if selected + 1 >= layer_count {
-                        dis
-                    } else {
-                        ac_r
-                    },
+                crate::ui_icons::Icon::ChevronRight.paint(
+                    ui, right_center, 24.0,
+                    if selected + 1 >= layer_count { dis } else { ac_r },
                 );
                 let pos = egui::Align2::CENTER_CENTER
                     .align_size_within_rect(title.size(), name_rect)
@@ -964,14 +954,9 @@ mod tests {
                 _ => None,
             })
             .expect("full name must be painted without the former 14-character cutoff");
-        let chevron_left = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::LineSegment { points, .. } => Some(points[0].x.min(points[1].x)),
-                _ => None,
-            })
-            .fold(f32::INFINITY, f32::min);
+        let chevron_left = output.shapes.iter()
+            .find_map(|s| crate::ui_icons::Icon::ChevronDown.test_ink(&s.shape))
+            .expect("visible dropdown arrow").0.left();
         let gap = chevron_left - name.visual_bounding_rect().right();
         assert!((8.0..=10.0).contains(&gap), "chevron gap: {gap}");
     }
@@ -1032,35 +1017,21 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let chevron = output
-            .shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::LineSegment { points, stroke } => Some((points, stroke)),
-                _ => None,
-            })
+        let chevron = output.shapes.iter()
+            .filter_map(|s| crate::ui_icons::Icon::ChevronDown.test_ink(&s.shape))
             .collect::<Vec<_>>();
-        assert_eq!(chevron.len(), 2, "one unfilled, two-stroke chevron");
-        let chevron_left = chevron
-            .iter()
-            .flat_map(|(points, _)| points.iter())
-            .map(|p| p.x)
-            .fold(f32::INFINITY, f32::min);
-        let gap = chevron_left - (name.pos.x + name.galley.size().x);
+        assert_eq!(chevron.len(), 1, "one atlas chevron");
+        let bounds = chevron[0].0;
+        let gap = bounds.left() - (name.pos.x + name.galley.size().x);
         assert!((8.0..=10.0).contains(&gap), "chevron gap: {gap}");
-        assert!(chevron.iter().all(|(_, stroke)| stroke.width > 0.0));
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if matches!(text.galley.text(), "▾" | "‹" | "›"))));
-        let chevron_tip = chevron
-            .iter()
-            .flat_map(|(points, _)| points.iter())
-            .map(|p| p.y)
-            .fold(f32::NEG_INFINITY, f32::max);
+        let chevron_tip = bounds.bottom();
         let ink_bottom = name.visual_bounding_rect().bottom();
         assert!(
             (chevron_tip - ink_bottom).abs() < 1.0,
             "chevron tip {chevron_tip} versus visible text bottom {ink_bottom}"
         );
-        let arrow_click = egui::pos2(chevron_left + 4.5, chevron_tip - 2.5);
+        let arrow_click = bounds.center();
 
         // The former left-arrow area no longer changes profiles or opens the menu.
         for pressed in [true, false] {
@@ -1091,20 +1062,10 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(text.fallback_color, crate::ui_style::accent());
-            let strokes = hover
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::LineSegment { stroke, .. } => Some(stroke),
-                    _ => None,
-                })
+            let arrows = hover.shapes.iter()
+                .filter_map(|s| crate::ui_icons::Icon::ChevronDown.test_ink(&s.shape))
                 .collect::<Vec<_>>();
-            assert_eq!(strokes.len(), 2);
-            assert!(
-                strokes
-                    .iter()
-                    .all(|stroke| stroke.color == crate::ui_style::accent())
-            );
+            assert_eq!(arrows, [(bounds, crate::ui_style::accent())]);
         }
 
         // The arrow opens the dropdown through the existing selector response.
@@ -1130,6 +1091,9 @@ mod tests {
             &mut app,
             vec![egui::Event::PointerMoved(egui::pos2(50.0, 50.0))],
         );
+        assert_eq!(popup.shapes.iter()
+            .filter_map(|s| crate::ui_icons::Icon::ChevronUp.test_ink(&s.shape))
+            .count(), 1, "the selector points up while open");
         let category_pos = popup
             .shapes
             .iter()

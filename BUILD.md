@@ -37,6 +37,17 @@ python scripts/test_mcp_production_metadata.py --binary .\target\release\ak-conf
 
 For the helper, initialize the pinned vcpkg checkout, set `VCPKG_ROOT` and follow the [audio build instructions](docs/THIRD-PARTY-AUDIO.md). Place `cava.exe` in `target\release\audio` or pass the original helper directory's executable to the packager. Keep its dependency source archive alongside it.
 
+## Interface icons
+
+The repository includes the icon atlas and its index. Building the app requires no Node.js installation. Reference new icons by name, for example `Icon::Pipette`. The generator scans Rust files in `src` and creates 16 and 32 pixel variants. See `assets/LUCIDE-LICENSE.txt` for notices. The display pictogram library is separate.
+
+The atlas was generated with Node.js 24.22.2, `lucide@1.8.0` and `sharp@0.35.5` with libvips 8.18.7. Point `NODE_PATH` at the `node_modules` directory containing those packages. The first command updates the files. The second checks them without writing.
+
+```sh
+node tools/generate_ui_icons.cjs
+node tools/generate_ui_icons.cjs --check
+```
+
 ## Check the 0.7.0-beta.1 contract
 
 Run `python3 -B scripts/test_ak820_next_contract.py --candidate MAIN_JSON --linked-build BUILD` with the derived definition and qualified public CI build profile. Both arguments are required for linked C52 predicate checks; `--output domains.json` also records domain counts and digests. The public IHX SHA-256 is `812c84353b2756f1739bf905368555fb204f5fa1821d396c11d1138e93cef82b`; packed CODE SHA-256 is `653a3e11c7df702fe675c20e0b6f3240b8e215ceb5851f3fd543b6d719164f26`. Firmware source commit `167a845a36d6c03f8dfd7f439cc2be2d829335a9` and [CI run 53177305034](https://github.com/dvino/ak820/actions/runs/53177305034) identify the release evidence. Model checks do not prove device behavior.

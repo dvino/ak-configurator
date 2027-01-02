@@ -15,6 +15,9 @@ pub(crate) const CAPABILITIES: &[u8] = include_bytes!("../assets/ak820/beta0701-
 /// Only change with the reviewed packed image, IHX and matching catalogs.
 /// Never infer these actions from the shared v4 schema or a server response.
 pub(crate) const EXPANDED_ACTIONS: bool = true;
+/// An extension of GET 08 47, separately qualified for the exact packed
+/// image. An untagged status or ordinary Direct v1 does not imply support.
+pub(crate) const ACTIVE_LAYER_STATUS: bool = false;
 pub(crate) const MODULES: &[&str] = &[
     "nkro",
     "grave-escape",

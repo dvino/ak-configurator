@@ -229,6 +229,11 @@ mod file_dialog;
 #[cfg(test)]
 #[path = "ui/grave_escape_settings.rs"]
 mod grave_escape_settings_ui;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ui/ak820_assignment_history.rs"]
+mod ak820_assignment_history;
+#[cfg(not(target_arch = "wasm32"))]
+use ak820_assignment_history::{AssignmentChange, AssignmentStep};
 #[path = "ui/key_assignment.rs"]
 mod key_assignment;
 #[path = "ui/layer_operations.rs"]

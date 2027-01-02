@@ -297,7 +297,14 @@ pub(super) fn show(ctx: &Context, lang: Language) {
                 ui.add_space(8.0);
             }
             ui.horizontal(|ui| {
-                if ui_style::action_button(ui, text(lang, "Очистить", "Clear"), true).clicked()
+                if ui_style::icon_button(
+                    ui,
+                    crate::ui_icons::Icon::Trash2,
+                    text(lang, "Очистить", "Clear"),
+                    egui::vec2(90.0, 32.0),
+                    true,
+                )
+                .clicked()
                 {
                     s = State {
                         open: true,
@@ -308,12 +315,11 @@ pub(super) fn show(ctx: &Context, lang: Language) {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let size = egui::vec2(102.0, 32.0);
-                    if ui_style::modern_primary_button_with_font(
+                    if ui_style::primary_icon_button(
                         ui,
+                        crate::ui_icons::Icon::X,
                         text(lang, "Закрыть", "Close"),
                         size,
-                        size.x,
-                        12.5,
                         true,
                     )
                     .clicked()

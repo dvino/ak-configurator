@@ -505,6 +505,7 @@ fn battery_refresh_delay(battery: Option<crate::hid::BatteryHalves>) -> std::tim
 #[derive(Clone)]
 pub(super) enum VialHidOperation {
     Ak820RgbWrite(Ak820RgbWrite),
+    Ak820Assignment { change: AssignmentChange, step: AssignmentStep },
     Ak820Table(super::ak820_dynamic_write::Write),
     Ak820BackupCapture {
         request_id: u64,
@@ -995,6 +996,7 @@ enum VialHidOutcome {
     Battery(Option<crate::hid::BatteryHalves>),
     KeyWritten,
     EncoderWritten,
+    Ak820AssignmentWritten,
     /// What of the macros the board does not run, by macro.
     MacrosWritten(Vec<(usize, crate::rynk::macros::MacroLoss)>),
     /// Nothing was written: the macros need more than the `capacity` the
@@ -1221,6 +1223,10 @@ fn run_vial_hid_operation_with_progress(
             .ok_or_else(|| anyhow::anyhow!("Rynk battery status requires a Rynk connection"))?
             .cached_split_battery()
             .map(|battery| VialHidOutcome::Battery(Some(battery))),
+        VialHidOperation::Ak820Assignment { change, step } => {
+            change.send(hid, step.forward(), cancel)?;
+            Ok(VialHidOutcome::Ak820AssignmentWritten)
+        }
         VialHidOperation::KeyWrite {
             layer,
             row,
@@ -1772,13 +1778,32 @@ impl EntropyApp {
         if self.vial_hid_task.is_some() || self.another_hid_owner_or_write_is_pending() {
             return VialHidTaskStart::Busy;
         }
+        let operation = if matches!(operation,
+            VialHidOperation::KeyWrite { .. } | VialHidOperation::EncoderWrite { .. }
+        ) && self.ak820_assignment_target() {
+            let Some(change) = self.initial_assignment(&operation) else {
+                self.invalidate_assignments();
+                return VialHidTaskStart::NoDevice;
+            };
+            VialHidOperation::Ak820Assignment { change, step: AssignmentStep::Initial }
+        } else { operation };
         if matches!(
             operation,
             VialHidOperation::Ak820RgbWrite(_) | VialHidOperation::UnlockSession(_)
-                | VialHidOperation::Ak820Table(_)
+                | VialHidOperation::Ak820Table(_) | VialHidOperation::Ak820Assignment { .. }
         ) && !self.validate_selected_hid_owner()
         {
+            if matches!(operation, VialHidOperation::Ak820Assignment { .. }) {
+                self.invalidate_assignments();
+            }
             return VialHidTaskStart::NoDevice;
+        }
+        if let VialHidOperation::Ak820Assignment { change, step } = operation {
+            if !self.assignment_matches(change, step) {
+                self.invalidate_assignments();
+                return VialHidTaskStart::NoDevice;
+            }
+            self.assignment_feedback(change, step.forward(), true);
         }
         if let VialHidOperation::Ak820RgbWrite(request) = &operation {
             if !self.rgb_target_matches(request)
@@ -2220,6 +2245,12 @@ impl EntropyApp {
             });
         self.vial_hid_task = None;
         if result.generation != self.connection_generation || !target_matches {
+            if result.generation == self.connection_generation
+                && matches!(result.operation, VialHidOperation::Ak820Assignment { .. })
+            {
+                self.retire_unconfirmed_hid_loan(result.hid_device.as_ref());
+                self.invalidate_assignments();
+            }
             if matches!(result.operation, VialHidOperation::Ak820Table(_))
                 && result.generation == self.connection_generation
             {
@@ -2572,6 +2603,11 @@ impl EntropyApp {
                     info.battery_halves = battery;
                 }
                 self.schedule_battery_refresh_for_result(battery);
+            }
+            Ok(VialHidOutcome::Ak820AssignmentWritten) => {
+                if let VialHidOperation::Ak820Assignment { change, step } = result.operation {
+                    self.complete_assignment(change, step);
+                }
             }
             Ok(VialHidOutcome::KeyWritten) => {
                 if let VialHidOperation::KeyWrite {
@@ -2965,6 +3001,13 @@ impl EntropyApp {
         error: String,
         disconnected: bool,
     ) {
+        if matches!(operation, VialHidOperation::Ak820Assignment { .. }) {
+            self.assignment_error(&error);
+            if disconnected {
+                self.clear_connected_keyboard_state(self.status_msg.clone());
+            }
+            return;
+        }
         if matches!(operation, VialHidOperation::Ak820Table(_)) {
             self.discard_unconfirmed_tables();
             if disconnected {
@@ -3165,7 +3208,8 @@ impl EntropyApp {
                 self.next_battery_refresh_at =
                     Some(std::time::Instant::now() + BATTERY_REFRESH_RETRY_INTERVAL);
             }
-            VialHidOperation::KeyWrite { .. } | VialHidOperation::EncoderWrite { .. } => {
+            VialHidOperation::KeyWrite { .. } | VialHidOperation::EncoderWrite { .. }
+            | VialHidOperation::Ak820Assignment { .. } => {
                 unreachable!("single writes are handled before disconnect processing")
             }
             VialHidOperation::MacroWrite { .. } => {

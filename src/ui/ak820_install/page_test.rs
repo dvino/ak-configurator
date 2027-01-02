@@ -634,6 +634,30 @@ fn gnome_lighting_setup_requires_a_deliberate_choice_and_never_touches_usb() {
 }
 
 #[test]
+fn demo_redo_shortcut_obeys_layout_scope() {
+    let _scope = ScopedTempConfig::new();
+    let mut app = EntropyApp::new_ak820_demo_for_context(&egui::Context::default());
+    let before = app.layout.as_ref().unwrap().get_key_binding(0, 0);
+    let after = if before == 4u16.into() { 5u16.into() } else { 4u16.into() };
+    assert!(app.assign_key_binding(&egui::Context::default(), 0, 0, after));
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(3);
+    assert_eq!(h.state().layout.as_ref().unwrap().get_key_binding(0, 0), before);
+    h.state_mut().main_menu_tab = MainMenuTab::Settings;
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    h.run_steps(3);
+    assert_eq!(h.state().layout.as_ref().unwrap().get_key_binding(0, 0), before);
+    h.state_mut().main_menu_tab = MainMenuTab::Keyboard;
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    h.run_steps(3);
+    assert_eq!(h.state().layout.as_ref().unwrap().get_key_binding(0, 0), after);
+}
+
+#[test]
 fn layout_undo_shortcut_respects_editor_scope_and_never_treats_redo_as_undo() {
     use crate::app::UndoAction;
     use crate::keyboard::KeyBinding;
@@ -663,6 +687,49 @@ fn layout_undo_shortcut_respects_editor_scope_and_never_treats_redo_as_undo() {
 }
 
 #[test]
+fn lighting_library_reveals_comparison_in_the_small_inspector() {
+    let _scope = ScopedTempConfig::new();
+    use crate::ak820_rgb_apps::Look;
+    use crate::ak820_rgb_library::Library;
+    for lang in [Language::Russian, Language::English] {
+        let ru = lang == Language::Russian;
+        let mut app = EntropyApp::new_ak820_demo_for_context(&egui::Context::default());
+        app.app_settings.language = lang;
+        let mut library = Library::default();
+        library.add_scene("Dusk", &Look::Game.scene()).unwrap();
+        app.app_settings.ak820_library = Some(Arc::new(library));
+        let mut h = harness(app);
+        h.run_steps(3);
+        for button in ["RGB", tr(ru, "Scenes", "Сцены"), tr(ru, "Library", "Библиотека")] {
+            h.get_by_role_and_label(egui::accesskit::Role::Button, button).click();
+            h.run_steps(4);
+        }
+        // A shelf can contain many rows. Scroll to the name only, then
+        // clicking it must reveal the comparison and its action by itself.
+        h.get_by_label("Dusk").scroll_to_me();
+        h.run_steps(16);
+        let row = h.get_by_label("Dusk").rect();
+        let toolbar = h.get_by_label(tr(ru, "Pin color", "Закрепить")).rect();
+        assert!(row.center().y < toolbar.top(), "scene {row:?}, controls {toolbar:?}");
+        h.get_by_label("Dusk").click();
+        h.run_steps(16);
+        assert_eq!(h.get_by_label("Dusk").accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True), "scene {row:?}, controls {toolbar:?}");
+        let open = h.get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            tr(ru, "Open in editor", "Открыть в редакторе"),
+        );
+        assert!(!open.accesskit_node().is_disabled());
+        assert!(open.rect().bottom() <= toolbar.top(), "{:?} below {toolbar:?}", open.rect());
+        open.click();
+        h.run_steps(4);
+        h.get_by_label(tr(ru, "Layers · 5", "Слои · 5"));
+        assert!(!h.state().ak820_rgb_scene_running());
+        assert!(h.state().hid_device.is_none());
+    }
+}
+
+#[test]
 fn lighting_preview_supports_paint_undo_and_advanced_tools_at_minimum_size() {
     let _scope = ScopedTempConfig::new();
     for lang in [Language::Russian, Language::English] {
@@ -689,26 +756,38 @@ fn lighting_preview_supports_paint_undo_and_advanced_tools_at_minimum_size() {
             Some(egui::accesskit::Toggled::True)
         );
         assert!(!h.get_by_label(pin).accesskit_node().is_disabled());
+        let dropper = tr(ru, "Eyedropper · Sample a key", "Пипетка · Взять цвет с клавиши");
+        let cancel = tr(ru, "Eyedropper · Cancel (Esc)", "Пипетка · Отменить (Esc)");
+        h.get_by_label(dropper).click();
+        h.run_steps(3);
+        h.get_by_label(cancel);
+        h.get_by_label("E").click();
+        h.run_steps(3);
+        h.get_by_label(dropper);
+        for (key, selected) in [("W", true), ("E", false)] {
+            assert_eq!(h.get_by_label(key).accesskit_node().toggled(),
+                Some(if selected { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False }));
+        }
         h.get_by_label(shade).click();
         h.run_steps(3);
-        assert!(!h.get_by_label("↶").accesskit_node().is_disabled());
-        h.get_by_label("↶").click();
+        assert!(!h.get_by_label(tr(ru, "Undo scene edit", "Отменить правку сцены")).accesskit_node().is_disabled());
+        h.get_by_label(tr(ru, "Undo scene edit", "Отменить правку сцены")).click();
         h.run_steps(3);
-        assert!(!h.get_by_label("↷").accesskit_node().is_disabled());
-        h.get_by_label("↷").click();
+        assert!(!h.get_by_label(tr(ru, "Redo scene edit", "Повторить правку сцены")).accesskit_node().is_disabled());
+        h.get_by_label(tr(ru, "Redo scene edit", "Повторить правку сцены")).click();
         h.run_steps(3);
-        let layers = tr(ru, "Layers · 1  ⌄", "Слои · 1  ⌄");
+        let layers = tr(ru, "Layers · 1", "Слои · 1");
         h.get_by_label(layers);
         h.get_by_label(pin).click();
         h.run_steps(3);
-        h.get_by_label(tr(ru, "Layers · 2  ⌄", "Слои · 2  ⌄"));
-        h.get_by_label("↶").click();
+        h.get_by_label(tr(ru, "Layers · 2", "Слои · 2"));
+        h.get_by_label(tr(ru, "Undo scene edit", "Отменить правку сцены")).click();
         h.run_steps(3);
         use egui::accesskit::Role;
         for (label, role, action) in [
             (layers, Role::Button, tr(ru, "Select layer keys", "Выбрать клавиши слоя")),
-            (tr(ru, "Quiet hours  ⌄", "Ночной режим  ⌄"), Role::Switch, tr(ru, "Dim lighting", "Приглушать свет")),
-            (tr(ru, "Files  ⌄", "Файлы  ⌄"), Role::Label, tr(ru, "Scene with effects", "Сцена с эффектами")),
+            (tr(ru, "Quiet hours", "Ночной режим"), Role::Switch, tr(ru, "Dim lighting", "Приглушать свет")),
+            (tr(ru, "Files", "Файлы"), Role::Label, tr(ru, "Scene with effects", "Сцена с эффектами")),
         ] {
             h.get_by_label(label).click();
             h.run_steps(3);

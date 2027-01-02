@@ -768,6 +768,7 @@ impl EntropyApp {
             self.hid_device = None;
             self.shared_hid_output = None;
             self.undo_stack.clear();
+            self.assignment_redo.clear();
             self.device_about_info = None;
             self.next_battery_refresh_at = None;
             self.combo_visible_count = 1;

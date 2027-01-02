@@ -75,6 +75,20 @@ Read `settings` in `ak820://catalog`. The 0.7.0-beta.1 contract has 30 settings:
 
 For Auto Shift, `qsid` 3 holds the full bit mask. Add the values of the desired flags. Enable is 1, modifiers 2, exclude Tab and symbols 4, exclude numbers 8, exclude letters 16, repeat 32 and single tap on hold 64. For letters alone with Auto Shift on, use 13. Set the hold time in milliseconds with `qsid` 4. Editing the project leaves device memory unchanged.
 
+### Scene parameters in desktop-dev
+
+`ak820_lighting` accepts a `layer.advanced` object in `set_layer`. Omit it for the original behavior. A wave can use `{"wave_phase":128,"wave_reverse":true,"blend":"screen"}`. Only use options matching the effect. The editor applies blending and opacity before the final brightness cap.
+
+| Field | Accepted values |
+| --- | --- |
+| `blend` | `normal`, `additive`, `multiply`, `screen` |
+| `wave_phase`, `wave_reverse` | 0–511 in units of 1/512 of a cycle, and a Boolean |
+| `gradient_colors` | Up to three equally spaced intermediate RGB triples with channels 0–255 |
+| `rain_density`, `rain_trail` | 1–16 lanes and trail length 1–255 in units of 1/256 of the axis |
+| `breathing` | Three integers for attack, hold and release totaling 255. Attack and release must be positive. |
+
+An empty or all-default object is invalid. The scene exporter uses version 3 for advanced layers and version 2 otherwise. The decoder rejects advanced fields in version 2 and files over 64 KiB. Static palettes keep their original format. Local preview time and layer isolation stay out of device streams.
+
 ## Desktop controls
 
 Read `ak820_preferences` before `set`. Include the current `revision` and only the fields to change. For example, `{"action":"set","revision":"…","theme":"system","accent":"teal"}` uses the system theme and a teal accent. Other accents are `rose`, `violet`, `blue`, `amber` and `copper`. For bilingual legends use `"key_legend_layout":{"layout":"ru","order":"english_first"}`. Alternatives are `ru-engineering`, `ru-typewriter` and `secondary_first`. English-only `en` uses `english_first`. The schema also lists switches for shifted number symbols, hover previews, middle click, the footer and guides. `diagnostics_enabled` changes local desktop logging on the next launch. Logs stay on the computer.

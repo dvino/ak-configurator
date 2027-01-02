@@ -186,8 +186,8 @@ impl Controls {
                     } else {
                         "Sensitivity"
                     };
-                    if crate::ui_style::modern_button(
-                        ui,
+                    if crate::ui_style::icon_button(
+                        ui, crate::ui_icons::Icon::SlidersHorizontal,
                         text,
                         egui::vec2(160., 32.),
                         !app.ak820_rgb_scene_running(),
@@ -317,8 +317,8 @@ impl Controls {
                 {
                     self.input_colors.fill(self.input_rgb);
                 }
-                if super::ak820_rgb_palette::tools::button(
-                    ui,
+                if super::ak820_rgb_palette::tools::tool(
+                    ui, crate::ui_icons::Icon::Eraser,
                     if ru { "Очистить" } else { "Clear" },
                     102.,
                     true,

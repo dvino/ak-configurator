@@ -2550,9 +2550,30 @@ mod background_tests {
             );
             assert!(!app.ak820_rgb_scene_owns_hid());
             finish_lighting_jobs(&mut app);
+            let after_language = log.requests().len();
             std::thread::sleep(Duration::from_millis(115));
             app.tick_ak820_rgb_scene(&ctx);
             finish_lighting_jobs(&mut app);
+            // An unchanged frame still verifies the owner. FD02 must not
+            // force another upload or allow any RGB query after a fault.
+            let checks: Vec<_> = log.requests()[after_language..]
+                .iter()
+                .map(|p| [p[0], p[1]])
+                .collect();
+            if failure {
+                assert!(checks.is_empty());
+            } else {
+                assert_eq!(
+                    checks,
+                    [[0xfd, 1], [8, 0x41], [8, 0x47], [8, 0x41], [0xfd, 1]]
+                );
+                let mut changed = crate::ak820_rgb_compositor::Scene::default();
+                changed.base.colors[0] = crate::ak820_rgb::Rgb([255, 0, 0]);
+                app.ak820_rgb_scene_update(changed);
+                std::thread::sleep(Duration::from_millis(115));
+                app.tick_ak820_rgb_scene(&ctx);
+                finish_lighting_jobs(&mut app);
+            }
             let operations: Vec<_> = log
                 .requests()
                 .iter()

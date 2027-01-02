@@ -15,6 +15,7 @@ struct LayoutTopTabMetrics {
     gap: f32,
     widths: [f32; 4],
     total_width: f32,
+    icons: bool,
 }
 
 fn top_tab_direct_navigation_target(tab: MainMenuTab) -> Option<MainMenuTab> {
@@ -38,10 +39,17 @@ fn layout_top_tab_metrics(
     ];
 
     let mut selected = None;
-    for (font_size, gap, padding, min_width) in ATTEMPTS {
+    for (font_size, gap, padding, min_width, icons) in ATTEMPTS
+        .into_iter()
+        .map(|(f, g, p, m)| (f, g, p, m, true))
+        .chain([(12.0, 6.0, 10.0, 0.0, false)])
+    {
         let widths = labels.map(|label| {
             label.map_or(0., |text| {
-                (top_menu_text_width(ui, text, font_size) + padding).max(min_width)
+                (top_menu_text_width(ui, text, font_size)
+                    + padding
+                    + if icons { 19.0 } else { 0.0 })
+                .max(min_width)
             })
         });
         let gaps = labels.iter().flatten().count().saturating_sub(1);
@@ -51,6 +59,7 @@ fn layout_top_tab_metrics(
             gap,
             widths,
             total_width,
+            icons,
         });
         if available_width <= 0.0 || total_width <= available_width {
             break;
@@ -58,6 +67,17 @@ fn layout_top_tab_metrics(
     }
 
     selected.expect("top tab metrics attempts are non-empty")
+}
+
+fn navigation_text(dark: bool, enabled: bool, emphasized: bool) -> Color32 {
+    Color32::from_gray(match (dark, enabled, emphasized) {
+        (true, false, _) => 102,
+        (false, false, _) => 164,
+        (true, true, true) => 232,
+        (false, true, true) => 45,
+        (true, true, false) => 163,
+        (false, true, false) => 104,
+    })
 }
 
 impl EntropyApp {
@@ -102,29 +122,23 @@ impl EntropyApp {
         ];
         let tab_labels =
             tabs.map(|(tab, name, _)| (tab.is_some() || show_rgb_shortcut).then_some(name));
-        let undo_label = crate::i18n::tr_catalog(lang, "alt_repeat_editor.undo_curved");
-        let undo_font = FontId::proportional(14.0);
-        let undo_text_w = ui.fonts_mut(|f| {
-            f.layout_no_wrap(
-                undo_label.to_owned(),
-                undo_font.clone(),
-                ui.visuals().widgets.inactive.fg_stroke.color,
-            )
-            .size()
-            .x
-        });
         let undo_rect = egui::Rect::from_min_size(
             egui::pos2(viewport.left() + 24.0, tabs_y),
-            Vec2::new(undo_text_w + 12.0, tab_height),
+            Vec2::new(28.0, tab_height),
+        );
+        let redo_rect = egui::Rect::from_min_size(
+            egui::pos2(undo_rect.right(), tabs_y),
+            Vec2::new(28.0, tab_height),
         );
         let zoom_width = 108.0;
         let zoom_left_top = egui::pos2(viewport.right() - 18.0 - zoom_width, tabs_y);
         let side_gap = 12.0;
-        let safe_left = undo_rect.right() + side_gap;
+        let safe_left = redo_rect.right() + side_gap;
         let safe_right = zoom_left_top.x - side_gap;
         let safe_width = (safe_right - safe_left).max(0.0);
         let metrics = layout_top_tab_metrics(ui, tab_labels, safe_width);
         let tab_font_size = metrics.font_size;
+        let tab_icons = metrics.icons;
         let tab_gap = metrics.gap;
         let tab_widths = metrics.widths;
         let total_w = metrics.total_width;
@@ -240,26 +254,50 @@ impl EntropyApp {
                 }
             }
 
-            let text_color = if is_active {
-                ui.visuals().widgets.inactive.fg_stroke.color
-            } else if resp.hovered() && enabled {
-                if ui.visuals().dark_mode {
-                    Color32::from_gray(135)
-                } else {
-                    Color32::from_gray(120)
-                }
-            } else if ui.visuals().dark_mode {
-                Color32::from_gray(90)
-            } else {
-                Color32::from_gray(150)
-            };
+            let text_color = navigation_text(
+                ui.visuals().dark_mode,
+                enabled,
+                is_active || resp.hovered() || resp.has_focus(),
+            );
+            if enabled && resp.has_focus() {
+                ui.painter().rect_stroke(
+                    slot_rect,
+                    6.,
+                    egui::Stroke::new(1.5, app_accent()),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let label_width = top_menu_text_width(ui, label, tab_font_size);
+            let icon_space = if tab_icons { 19.0 } else { 0.0 };
+            let content_left = slot_rect.center().x - (label_width + icon_space) / 2.0;
+            if tab_icons {
+                let icon = match tab {
+                    Some(MainMenuTab::Keyboard) => crate::ui_icons::Icon::Keyboard,
+                    Some(MainMenuTab::Advanced) => crate::ui_icons::Icon::SlidersHorizontal,
+                    Some(MainMenuTab::Settings) => crate::ui_icons::Icon::Settings,
+                    None => crate::ui_icons::Icon::Palette,
+                };
+                icon.paint(
+                    ui,
+                    egui::pos2(content_left + 7.0, slot_rect.center().y),
+                    14.0,
+                    text_color,
+                );
+            }
             let label_rect = ui.painter().text(
-                slot_rect.center(),
-                egui::Align2::CENTER_CENTER,
+                egui::pos2(content_left + icon_space, slot_rect.center().y),
+                egui::Align2::LEFT_CENTER,
                 label,
                 FontId::proportional(tab_font_size),
                 text_color,
             );
+            if is_active {
+                let underline = egui::Rect::from_center_size(
+                    slot_rect.center_bottom() - egui::vec2(0., 1.),
+                    egui::vec2(label_width + icon_space, 2.),
+                );
+                ui.painter().rect_filled(underline, 1., app_accent());
+            }
             if show_update {
                 let x = (label_rect.right() + 8.0).min(slot_rect.right() + tab_gap * 0.5 - 5.0);
                 ui.painter()
@@ -276,16 +314,20 @@ impl EntropyApp {
         #[cfg(not(target_arch = "wasm32"))]
         let undo_enabled = !self.undo_stack.is_empty()
             && !self.pending_layout_undo
+            && self.pending_middle_click_assignments.is_empty()
+            && !self.ak820_persistent_edits_blocked()
             && !self.hid_user_action_busy();
         #[cfg(target_arch = "wasm32")]
         let undo_enabled = !self.undo_stack.is_empty();
         let undo_enabled = undo_enabled && !rgb_active;
         let undo_resp = ui.allocate_rect(undo_rect, Sense::CLICK);
         if undo_enabled && !suppress_tooltips {
-            undo_resp.clone().on_hover_text(crate::i18n::tr_catalog(
-                lang,
-                "key_picker_text.undo_last_change",
-            ));
+            let text = crate::i18n::tr_catalog(lang, "key_picker_text.undo_last_change");
+            #[cfg(not(target_arch = "wasm32"))]
+            let text = self
+                .assignment_preview(false)
+                .map_or_else(|| text.to_owned(), |detail| format!("{text}\n{detail}"));
+            undo_resp.clone().on_hover_text(text);
         }
         if undo_resp.hovered() && undo_enabled {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -320,14 +362,57 @@ impl EntropyApp {
         } else {
             ui.visuals().widgets.inactive.fg_stroke.color
         };
-        let undo_text_pos = egui::pos2(undo_rect.left() + 6.0, undo_rect.center().y);
-        ui.painter().text(
-            undo_text_pos,
-            egui::Align2::LEFT_CENTER,
-            undo_label,
-            undo_font,
-            undo_color,
-        );
+        undo_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                undo_enabled,
+                crate::i18n::tr_catalog(lang, "key_picker_text.undo_last_change"),
+            )
+        });
+        crate::ui_icons::Icon::Undo2.paint(ui, undo_rect.center(), 16.0, undo_color);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let redo_enabled = self.assignment_redo_available()
+                && !rgb_active
+                && ui.is_enabled()
+                && self.main_menu_tab == MainMenuTab::Keyboard
+                && can_navigate
+                && self.editing_layer.is_none()
+                && !self.modal_or_popup_open(ctx);
+            let response = ui.allocate_rect(redo_rect, Sense::CLICK);
+            let title = match lang {
+                crate::i18n::Language::Russian => "Повторить назначение (Ctrl/Cmd+Shift+Z)",
+                _ => "Redo assignment (Ctrl/Cmd+Shift+Z)",
+            };
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, redo_enabled, title));
+            if redo_enabled && !suppress_tooltips {
+                response.clone().on_hover_text(format!(
+                    "{title}\n{}",
+                    self.assignment_preview(true).unwrap_or_default()
+                ));
+            }
+            let shortcut = redo_enabled && !ctx.egui_wants_keyboard_input()
+                && ctx.input_mut(|input| {
+                    let single = input.events.iter().any(|event| matches!(event,
+                        egui::Event::Key { key: egui::Key::Z, pressed: true, repeat: false, modifiers, .. }
+                            if modifiers.command && !modifiers.alt && modifiers.shift));
+                    single && input.consume_key(egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND }, egui::Key::Z)
+                });
+            if redo_enabled && (response.clicked() || shortcut) {
+                self.replay_assignment(ctx, true);
+                ctx.request_repaint();
+            }
+            let color = if !redo_enabled {
+                app_top_bar_quiet_text(ui.visuals().dark_mode)
+            } else if response.hovered() {
+                app_accent()
+            } else {
+                ui.visuals().widgets.inactive.fg_stroke.color
+            };
+            crate::ui_icons::Icon::Redo2.paint(ui, redo_rect.center(), 16.0, color);
+        }
 
         let divider_stroke = top_menu_divider_stroke(ui.visuals().dark_mode);
         let divider_top = tabs_y + 4.0;
@@ -358,6 +443,17 @@ impl EntropyApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_navigation_labels_remain_legible_in_both_themes() {
+        for (dark, background) in [(false, 247), (true, 31)] {
+            let bg = egui::Rgba::from(Color32::from_gray(background)).r();
+            for active in [false, true] {
+                let fg = egui::Rgba::from(navigation_text(dark, true, active)).r();
+                assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
+            }
+        }
+    }
 
     #[test]
     fn four_navigation_tabs_fit_compact_header() {

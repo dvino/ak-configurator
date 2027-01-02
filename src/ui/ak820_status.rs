@@ -157,8 +157,9 @@ impl EntropyApp {
     pub(super) fn draw_demo_action(&self, ui: &mut egui::Ui) {
         let ru = self.app_settings.language == crate::i18n::Language::Russian;
         let failed = egui::Id::unique("ak820_demo_launch_error");
-        if crate::ui_style::modern_button(
+        if crate::ui_style::icon_button(
             ui,
+            crate::ui_icons::Icon::Keyboard,
             if ru {
                 "Открыть демо AK820"
             } else {
@@ -239,7 +240,15 @@ impl EntropyApp {
                         "К подключению",
                         "Back to connection",
                     );
-                    if crate::ui_style::modern_button(ui, caption, back.size(), true).clicked() {
+                    if crate::ui_style::icon_button(
+                        ui,
+                        crate::ui_icons::Icon::ArrowLeft,
+                        caption,
+                        back.size(),
+                        true,
+                    )
+                    .clicked()
+                    {
                         self.main_menu_tab = MainMenuTab::Keyboard;
                         self.settings_tab = SettingsTab::AppSettings;
                     }

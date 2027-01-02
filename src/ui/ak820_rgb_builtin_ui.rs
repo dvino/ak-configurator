@@ -214,8 +214,8 @@ impl EntropyApp {
                 } else {
                     "Shows the last colors read. Open Scenes to edit per-key lighting."
                 });
-                if crate::ui_style::modern_button(
-                    ui,
+                if crate::ui_style::icon_button(
+                    ui, crate::ui_icons::Icon::RefreshCw,
                     if ru {
                         "Прочитать цвета"
                     } else {
@@ -280,8 +280,8 @@ impl EntropyApp {
                 && self.active_rgb_request().is_none()
                 && self.rgb_draft.is_none()
                 && self.ak820_rgb_controls_ready();
-            if crate::ui_style::modern_button(
-                ui,
+            if crate::ui_style::icon_button(
+                ui, crate::ui_icons::Icon::Save,
                 if ru {
                     "Сохранить в клавиатуре"
                 } else {

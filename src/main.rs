@@ -39,6 +39,10 @@ mod ak820_rgb_builtin;
 mod ak820_rgb_compositor;
 #[cfg(not(target_arch = "wasm32"))]
 mod ak820_rgb_apps;
+#[cfg(not(target_arch = "wasm32"))]
+mod ak820_rgb_layers;
+#[cfg(not(target_arch = "wasm32"))]
+mod ak820_rgb_library;
 mod ak820_rgb_scheduler;
 #[cfg(not(target_arch = "wasm32"))]
 mod ak820_rgb_source;
@@ -102,6 +106,7 @@ mod rynk;
 mod smart_input;
 mod startup;
 mod text_expander;
+mod ui_icons;
 mod ui_style;
 mod ui_textures;
 mod universal_symbols;

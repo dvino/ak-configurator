@@ -109,6 +109,8 @@ pub(crate) struct Status {
     pub frame_id: u16,
     pub generation: u32,
     pub flags: u8,
+    /// Present only on the opt-in GET that immediately precedes composition.
+    pub active_layers: Option<u8>,
 }
 
 type Packet = [u8; 32];
@@ -142,7 +144,15 @@ pub(crate) fn negotiate(send: &mut impl FnMut(&[u8]) -> Result<Packet>) -> Resul
 }
 
 pub(crate) fn status(send: &mut impl FnMut(&[u8]) -> Result<Packet>) -> Result<Status> {
-    let r = send(&packet(8, 0x47))?;
+    read_status(send, false)
+}
+
+// Byte 11 is a request/response field only on a separately qualified image.
+// A prior firmware or an unlock rejection can echo 01. Neither carries a mask.
+fn read_status(send: &mut impl FnMut(&[u8]) -> Result<Packet>, layers: bool) -> Result<Status> {
+    let mut request = packet(8, 0x47);
+    request[11] = u8::from(layers);
+    let r = send(&request)?;
     ensure!(
         r[..2] == [8, 0x47] && r[2] <= 6 && r[3] <= 82 && r[10] & !7 == 0,
         "Malformed Direct status"
@@ -153,12 +163,31 @@ pub(crate) fn status(send: &mut impl FnMut(&[u8]) -> Result<Packet>) -> Result<S
         frame_id: u16::from_le_bytes(r[4..6].try_into()?),
         generation: u32::from_le_bytes(r[6..10].try_into()?),
         flags: r[10],
+        active_layers: if layers {
+            ensure!(
+                r[11] & 0xc0 == 0x80 && r[12..].iter().all(|&b| b == 0),
+                "Direct layer status is unavailable or malformed"
+            );
+            ensure!(r[10] & 4 == 0, "Direct lighting is suspended");
+            Some(r[11] & 0x3f)
+        } else {
+            None
+        },
     })
 }
 
 /// Only a generation race restarts a read, at most three times. Every malformed
 /// response or transport failure stops immediately. Final flags are observational.
 pub(crate) fn snapshot(send: &mut impl FnMut(&[u8]) -> Result<Packet>) -> Result<Snapshot> {
+    snapshot_before_frame(send, false).map(|(snapshot, _)| snapshot)
+}
+
+/// Only the final status can supply the mask for an initial frame. Generation
+/// races discard both the tentative snapshot and the associated sample.
+pub(crate) fn snapshot_before_frame(
+    send: &mut impl FnMut(&[u8]) -> Result<Packet>,
+    layers: bool,
+) -> Result<(Snapshot, Status)> {
     negotiate(send)?;
     for _ in 0..3 {
         let generation = status(send)?.generation;
@@ -191,13 +220,16 @@ pub(crate) fn snapshot(send: &mut impl FnMut(&[u8]) -> Result<Packet>) -> Result
             }
         }
         if !stale {
-            let final_status = status(send)?;
+            let final_status = read_status(send, layers)?;
             if final_status.generation == generation {
-                return Ok(Snapshot {
-                    generation,
-                    flags: final_status.flags,
-                    hsv,
-                });
+                return Ok((
+                    Snapshot {
+                        generation,
+                        flags: final_status.flags,
+                        hsv,
+                    },
+                    final_status,
+                ));
             }
         }
     }
@@ -271,15 +303,24 @@ pub(crate) fn wait_ready(
     expected_generation: u32,
     cancel: &AtomicBool,
 ) -> Result<bool> {
+    Ok(wait_for_frame(send, expected_generation, cancel, false)?.is_some())
+}
+
+pub(crate) fn wait_for_frame(
+    send: &mut impl FnMut(&[u8]) -> Result<Packet>,
+    expected_generation: u32,
+    cancel: &AtomicBool,
+    layers: bool,
+) -> Result<Option<Status>> {
     let start = std::time::Instant::now();
     loop {
         check_cancel(cancel)?;
-        let s = status(send)?;
+        let s = read_status(send, layers)?;
         if s.generation != expected_generation {
-            return Ok(false);
+            return Ok(None);
         }
         match s.state {
-            0 | 5 | 6 => return Ok(true),
+            0 | 5 | 6 => return Ok(Some(s)),
             2..=4 if start.elapsed() < std::time::Duration::from_millis(1000) => {
                 std::thread::sleep(std::time::Duration::from_millis(5))
             }
@@ -391,6 +432,137 @@ pub(crate) mod tests {
             }
             Ok(r)
         }
+    }
+
+    #[test]
+    fn layers_are_an_opt_in_sample_on_the_existing_ready_request() {
+        let cancel = AtomicBool::new(false);
+        for mask in 0..64 {
+            let mut requests = Vec::new();
+            let current = wait_for_frame(
+                &mut |q| {
+                    let mut expected = packet(8, 0x47);
+                    expected[11] = 1;
+                    assert_eq!(q, expected);
+                    requests.push(expected);
+                    expected[11] = 0x80 | mask;
+                    Ok(expected)
+                },
+                0,
+                &cancel,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(current.active_layers, Some(mask));
+            assert_eq!(requests.len(), 1);
+        }
+        let mut f = Fake::default();
+        let data = status(&mut |q| {
+            assert_eq!(q, packet(8, 0x47));
+            f.send(q)
+        })
+        .unwrap();
+        assert_eq!(data.active_layers, None);
+    }
+
+    #[test]
+    fn only_the_final_ready_mask_is_used_even_if_layers_change_during_publication() {
+        // The firmware marks conversion, queueing and publication replies too.
+        // Consume none of those masks and require no extra status packet.
+        let mut polls = 0;
+        let result = wait_for_frame(&mut |q| {
+            assert_eq!(q[11], 1);
+            let mut r = packet(8,0x47);
+            r[2]=[2,3,4,5][polls];
+            r[3]=82;
+            r[4]=1;
+            r[6]=37;
+            r[10]=3;
+            r[11]=[0x82,0x81,0xa0,0x94][polls];
+            polls+=1;
+            Ok(r)
+        },37,&AtomicBool::new(false),true).unwrap().unwrap();
+        assert_eq!(result.active_layers,Some(0x14));
+        assert_eq!(polls,4);
+    }
+
+    #[test]
+    fn layers_reject_legacy_echo_unlock_suspend_bad_status_and_stale_generation() {
+        let cancel = AtomicBool::new(false);
+        for (index, bad) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (2, 7),
+            (3, 83),
+            (10, 4),
+            (10, 8),
+            (11, 0),
+            (11, 1),
+            (11, 0x40),
+            (11, 0xc0),
+            (12, 1),
+            (31, 1),
+        ] {
+            let mut calls = 0;
+            let response = wait_for_frame(
+                &mut |q| {
+                    calls += 1;
+                    let mut reply: Packet = q.try_into()?;
+                    reply[11] = 0x83;
+                    reply[index] = bad;
+                    Ok(reply)
+                },
+                0,
+                &cancel,
+                true,
+            );
+            assert!(response.is_err(), "byte {index} = {bad}");
+            assert_eq!(calls, 1);
+        }
+        let mut fake = Fake::default();
+        let stale = wait_for_frame(
+            &mut |q| {
+                let mut r = fake.send(q)?;
+                r[11] = 0xbf;
+                Ok(r)
+            },
+            42,
+            &cancel,
+            true,
+        )
+        .unwrap();
+        assert!(stale.is_none() && fake.writes.is_empty());
+    }
+
+    #[test]
+    fn initial_palette_uses_only_the_final_coherent_layer_sample() {
+        let mut fake = Fake::default();
+        let mut queries = 0;
+        let mut samples = 0;
+        let (snapshot, ready) = snapshot_before_frame(
+            &mut |q| {
+                queries += 1;
+                let mut r = fake.send(q)?;
+                if q[..2] == [8, 0x47] && q[11] == 1 {
+                    samples += 1;
+                    if samples == 1 {
+                        fake.generation = 0;
+                        r[6..10].fill(0);
+                        r[11] = 0x83;
+                    } else {
+                        r[11] = 0xa0;
+                    }
+                }
+                Ok(r)
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!((snapshot.generation, ready.active_layers), (0, Some(32)));
+        assert_eq!((queries, samples), (29, 2));
+        assert!(fake.writes.is_empty());
     }
 
     #[test]

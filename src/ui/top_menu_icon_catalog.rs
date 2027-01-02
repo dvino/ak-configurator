@@ -1,7 +1,7 @@
 //! Catalog of the top menu icons.
 //!
 //! A menu row names its icon with [`TopMenuIcon`]. The catalog maps the icon
-//! to a glyph and to its semantic group, and maps groups to tints.
+//! to an icon and to its semantic group, and maps groups to tints.
 //! The renderer in `top_dropdown.rs` uses the first icon group in each
 //! divider-delimited visual block as the tint for that entire block. A
 //! single-row semantic group can join its neighbor without changing hue.
@@ -148,57 +148,54 @@ impl TopMenuIcon {
         TopMenuIcon::AboutEntropy,
     ];
 
-    /// Catalog line of the icon: its glyph and its group.
-    ///
-    /// Glyphs must exist in the embedded fonts (Noto Emoji, Noto Sans
-    /// Symbols 2, DejaVu) and render as line art there. Keycap-style emoji
-    /// such as "📶" or "⏺" render as solid boxes and are avoided.
-    fn entry(self) -> (&'static str, TopMenuGroup) {
+    /// Catalog line of the icon and its semantic group.
+    fn entry(self) -> (crate::ui_icons::Icon, TopMenuGroup) {
+        use crate::ui_icons::Icon;
         use TopMenuGroup::*;
         match self {
-            TopMenuIcon::Device => ("⌨", Devices),
-            TopMenuIcon::KeyLegendOrder => ("🌐", Layers),
-            TopMenuIcon::LayerOperations => ("☰", Layers),
-            TopMenuIcon::ShowHideKeys => ("▧", Layers),
-            TopMenuIcon::Backups => ("💾", Files),
-            TopMenuIcon::Project => ("📂", Files),
-            TopMenuIcon::Reread => ("⟳", Devices),
-            TopMenuIcon::ImportLayout => ("📥", Files),
-            TopMenuIcon::ExportLayout => ("📤", Files),
-            TopMenuIcon::ExportImage => ("🖼", Files),
-            TopMenuIcon::LayoutIndicator => ("📌", Meta),
-            TopMenuIcon::AboutDevice => ("🛈", Meta),
-            TopMenuIcon::TextExpander => ("📝", HostTools),
-            TopMenuIcon::TypingTrainer => ("🎯", HostTools),
-            TopMenuIcon::Macros => ("📜", KeyBehavior),
-            TopMenuIcon::TapDance => ("👆", KeyBehavior),
-            TopMenuIcon::Combo => ("🔗", KeyBehavior),
-            TopMenuIcon::AutoShift => ("⇧", KeyBehavior),
-            TopMenuIcon::KeyOverrides => ("⇄", KeyBehavior),
-            TopMenuIcon::AltRepeat => ("🔁", KeyBehavior),
-            TopMenuIcon::Rgb => ("💡", Lighting),
-            TopMenuIcon::LayerLeds => ("🚦", Lighting),
-            TopMenuIcon::Display => ("🖥", Lighting),
-            TopMenuIcon::DisplayPresets => ("🎞", Lighting),
-            TopMenuIcon::Encoders => ("🎛", Input),
-            TopMenuIcon::Touchpad => ("🖱", Input),
-            TopMenuIcon::Modules => ("🧩", Input),
-            TopMenuIcon::Bluetooth => ("📡", Input),
-            TopMenuIcon::LiveFeatures => ("⚡", Input),
-            TopMenuIcon::MouseKeys => ("🖲", Input),
-            TopMenuIcon::TapHold => ("⏱", KeyBehavior),
-            TopMenuIcon::Magic => ("🪄", KeyBehavior),
-            TopMenuIcon::MatrixTester => ("▦", Service),
-            TopMenuIcon::Lock => ("🔒", Service),
-            TopMenuIcon::Unlock => ("🔓", Service),
-            TopMenuIcon::AppSettings => ("⚙", Meta),
-            TopMenuIcon::ApplicationLayouts => ("▤", HostTools),
-            TopMenuIcon::Help => ("❓", Meta),
-            TopMenuIcon::AboutEntropy => ("🛈", Meta),
+            TopMenuIcon::Device => (Icon::Keyboard, Devices),
+            TopMenuIcon::KeyLegendOrder => (Icon::Languages, Layers),
+            TopMenuIcon::LayerOperations => (Icon::Layers, Layers),
+            TopMenuIcon::ShowHideKeys => (Icon::Eye, Layers),
+            TopMenuIcon::Backups => (Icon::DatabaseBackup, Files),
+            TopMenuIcon::Project => (Icon::FolderOpen, Files),
+            TopMenuIcon::Reread => (Icon::RefreshCw, Devices),
+            TopMenuIcon::ImportLayout => (Icon::FileUp, Files),
+            TopMenuIcon::ExportLayout => (Icon::FileDown, Files),
+            TopMenuIcon::ExportImage => (Icon::Image, Files),
+            TopMenuIcon::LayoutIndicator => (Icon::Pin, Meta),
+            TopMenuIcon::AboutDevice => (Icon::Info, Meta),
+            TopMenuIcon::TextExpander => (Icon::TextCursorInput, HostTools),
+            TopMenuIcon::TypingTrainer => (Icon::Target, HostTools),
+            TopMenuIcon::Macros => (Icon::ScrollText, KeyBehavior),
+            TopMenuIcon::TapDance => (Icon::Fingerprint, KeyBehavior),
+            TopMenuIcon::Combo => (Icon::Link, KeyBehavior),
+            TopMenuIcon::AutoShift => (Icon::MoveUp, KeyBehavior),
+            TopMenuIcon::KeyOverrides => (Icon::Replace, KeyBehavior),
+            TopMenuIcon::AltRepeat => (Icon::Repeat2, KeyBehavior),
+            TopMenuIcon::Rgb => (Icon::Lightbulb, Lighting),
+            TopMenuIcon::LayerLeds => (Icon::Layers2, Lighting),
+            TopMenuIcon::Display => (Icon::Monitor, Lighting),
+            TopMenuIcon::DisplayPresets => (Icon::GalleryHorizontalEnd, Lighting),
+            TopMenuIcon::Encoders => (Icon::SlidersVertical, Input),
+            TopMenuIcon::Touchpad => (Icon::Touchpad, Input),
+            TopMenuIcon::Modules => (Icon::Blocks, Input),
+            TopMenuIcon::Bluetooth => (Icon::Bluetooth, Input),
+            TopMenuIcon::LiveFeatures => (Icon::Zap, Input),
+            TopMenuIcon::MouseKeys => (Icon::Mouse, Input),
+            TopMenuIcon::TapHold => (Icon::Timer, KeyBehavior),
+            TopMenuIcon::Magic => (Icon::WandSparkles, KeyBehavior),
+            TopMenuIcon::MatrixTester => (Icon::Grid3x3, Service),
+            TopMenuIcon::Lock => (Icon::LockKeyhole, Service),
+            TopMenuIcon::Unlock => (Icon::LockKeyholeOpen, Service),
+            TopMenuIcon::AppSettings => (Icon::Settings, Meta),
+            TopMenuIcon::ApplicationLayouts => (Icon::AppWindow, HostTools),
+            TopMenuIcon::Help => (Icon::CircleHelp, Meta),
+            TopMenuIcon::AboutEntropy => (Icon::BadgeInfo, Meta),
         }
     }
 
-    pub(super) fn glyph(self) -> &'static str {
+    pub(super) fn icon(self) -> crate::ui_icons::Icon {
         self.entry().0
     }
 
@@ -285,30 +282,7 @@ mod tests {
         ] {
             let mut seen = std::collections::HashSet::new();
             for icon in menu {
-                assert!(seen.insert(icon.glyph()), "duplicate glyph for {icon:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn menu_icon_glyphs_exist_in_the_icon_font_family() {
-        use ab_glyph::Font as _;
-
-        // Same fonts and order as the "emoji_preview" family.
-        let fonts = [
-            include_bytes!("../../assets/NotoEmoji-Regular.ttf").as_slice(),
-            include_bytes!("../../assets/NotoSansSymbols2-Regular.ttf").as_slice(),
-            include_bytes!("../../assets/DejaVuSans.ttf").as_slice(),
-        ]
-        .map(|bytes| ab_glyph::FontRef::try_from_slice(bytes).expect("embedded font parses"));
-
-        for icon in TopMenuIcon::ALL {
-            for ch in icon.glyph().chars() {
-                assert!(
-                    fonts.iter().any(|font| font.glyph_id(ch).0 != 0),
-                    "{icon:?} glyph U+{:04X} is missing from the embedded fonts",
-                    ch as u32
-                );
+                assert!(seen.insert(icon.icon()), "duplicate icon for {icon:?}");
             }
         }
     }

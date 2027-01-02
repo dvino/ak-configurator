@@ -112,24 +112,20 @@ impl EntropyApp {
         let text_color = ui.visuals().widgets.inactive.fg_stroke.color;
         let quiet_text = app_top_bar_quiet_text(ui.visuals().dark_mode);
         let hover_fill = app_hover_fill(ui.visuals().dark_mode);
-        let font = FontId::proportional(14.0);
         let controls_rect = egui::Rect::from_min_size(left_top, Vec2::new(total_w, height));
         let controls_hovered = ui.rect_contains_pointer(controls_rect);
 
         let draw_control =
-            |ui: &mut egui::Ui, rect: egui::Rect, label: &str, enabled: bool| -> egui::Response {
+            |ui: &mut egui::Ui, rect: egui::Rect, icon: crate::ui_icons::Icon, label: &str, enabled: bool| -> egui::Response {
                 let response = ui.allocate_rect(rect, Sense::CLICK);
                 if response.hovered() && enabled {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     ui.painter().rect_filled(rect, 7.0, hover_fill);
                 }
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    font.clone(),
-                    ui_scale_control_text_color(text_color, quiet_text, controls_hovered, enabled),
-                );
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+                response.clone().on_hover_text(label);
+                icon.paint(ui, rect.center(), 14.0,
+                    ui_scale_control_text_color(text_color, quiet_text, controls_hovered, enabled));
                 response
             };
 
@@ -145,11 +141,17 @@ impl EntropyApp {
 
         let can_decrease = self.app_settings.ui_scale > UI_SCALE_MIN + 0.001;
         let can_increase = self.app_settings.ui_scale < UI_SCALE_MAX - 0.001;
-        if draw_control(ui, minus_rect, "−", can_decrease).clicked() && can_decrease {
+        let (zoom_out, zoom_in, reset) = match self.app_settings.language {
+            crate::i18n::Language::Russian => ("Уменьшить масштаб", "Увеличить масштаб", "Сбросить масштаб"),
+            _ => ("Zoom out", "Zoom in", "Reset zoom"),
+        };
+        if draw_control(ui, minus_rect, crate::ui_icons::Icon::ZoomOut, zoom_out, can_decrease).clicked() && can_decrease {
             self.step_ui_scale(ui.ctx(), -1);
         }
 
         let label_response = ui.allocate_rect(label_rect, Sense::CLICK);
+        label_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, reset));
+        label_response.clone().on_hover_text(reset);
         if label_response.hovered() && self.ui_scale_percent() != 100 {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter().rect_filled(label_rect, 7.0, hover_fill);
@@ -165,7 +167,7 @@ impl EntropyApp {
             ui_scale_control_text_color(text_color, quiet_text, controls_hovered, true),
         );
 
-        if draw_control(ui, plus_rect, "+", can_increase).clicked() && can_increase {
+        if draw_control(ui, plus_rect, crate::ui_icons::Icon::ZoomIn, zoom_in, can_increase).clicked() && can_increase {
             self.step_ui_scale(ui.ctx(), 1);
         }
 

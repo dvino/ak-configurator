@@ -468,6 +468,25 @@ impl Playback {
         }
         found
     }
+    pub(crate) fn active_name(&self, active: usize) -> Option<&str> {
+        self.scenes
+            .get(active)
+            .map(|(target, _)| target.short_name())
+    }
+
+    /// The overlay uses the same ceiling as the scene below it, even
+    /// when the application's own quiet hours are more restrictive.
+    pub(crate) fn brightness_at(&self, desktop: &Scene, active: Option<usize>, minute: u16) -> u8 {
+        let cap = desktop.brightness_at(minute);
+        match active {
+            None => cap,
+            Some(i) => self
+                .scenes
+                .get(i)
+                .map_or(0, |(_, scene)| cap.min(scene.brightness_at(minute))),
+        }
+    }
+
     pub(crate) fn frame(
         &self,
         desktop: &Scene,
@@ -494,6 +513,33 @@ mod tests {
             window_title: "PRIVATE WINDOW TITLE".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn layer_colors_follow_the_earliest_app_or_desktop_cap() {
+        let mut desktop = Look::Game.scene();
+        desktop.base.brightness = 106;
+        desktop.quiet_hours = Some(QuietHours {
+            start_minute: 1320,
+            end_minute: 300,
+            brightness: 12,
+        });
+        let mut game = Look::Game.scene();
+        game.base.brightness = 80;
+        game.quiet_hours = Some(QuietHours {
+            start_minute: 1260,
+            end_minute: 30,
+            brightness: 28,
+        });
+        let p = Playback {
+            scenes: vec![(Target::from_app(&app("/games/game")).unwrap(), game)],
+        };
+        assert_eq!(p.active_name(0), Some("game"));
+        assert_eq!(p.brightness_at(&desktop, Some(0), 750), 80);
+        assert_eq!(p.brightness_at(&desktop, Some(0), 1290), 28);
+        assert_eq!(p.brightness_at(&desktop, Some(0), 1320), 12);
+        assert_eq!(p.brightness_at(&desktop, None, 1290), 106);
+        assert_eq!(p.brightness_at(&desktop, Some(100), 1290), 0);
     }
 
     #[test]

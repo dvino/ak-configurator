@@ -119,19 +119,62 @@ pub(crate) fn draw_theme_selector_labels(
                         .selectable(false),
                 );
             }
-            let key = match choice {
-                egui::ThemePreference::System => "app_chrome.auto_theme",
-                egui::ThemePreference::Light => "app_chrome.light_light",
-                egui::ThemePreference::Dark => "app_chrome.dark_dark",
+            let (icon, label) = match (choice, lang) {
+                (egui::ThemePreference::System, crate::i18n::Language::English) => {
+                    (crate::ui_icons::Icon::Monitor, "Auto")
+                }
+                (egui::ThemePreference::System, crate::i18n::Language::Russian) => {
+                    (crate::ui_icons::Icon::Monitor, "Авто")
+                }
+                (egui::ThemePreference::Light, crate::i18n::Language::English) => {
+                    (crate::ui_icons::Icon::Sun, "Light")
+                }
+                (egui::ThemePreference::Light, crate::i18n::Language::Russian) => {
+                    (crate::ui_icons::Icon::Sun, "Светлая")
+                }
+                (egui::ThemePreference::Dark, crate::i18n::Language::English) => {
+                    (crate::ui_icons::Icon::Moon, "Dark")
+                }
+                (egui::ThemePreference::Dark, crate::i18n::Language::Russian) => {
+                    (crate::ui_icons::Icon::Moon, "Тёмная")
+                }
             };
-            let resp = ui.add(
-                egui::Label::new(
-                    RichText::new(crate::i18n::tr_catalog(lang, key))
-                        .size(12.0)
-                        .color(if selected == choice { active } else { inactive }),
+            let color = if selected == choice { active } else { inactive };
+            let galley = ui.painter().layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(12.0),
+                color,
+            );
+            let (rect, resp) = ui.allocate_exact_size(
+                egui::vec2(19.0 + galley.size().x, 20.0),
+                egui::Sense::click(),
+            );
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    selected == choice,
+                    label,
                 )
-                .selectable(false)
-                .sense(egui::Sense::click()),
+            });
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    3.0,
+                    egui::Stroke::new(1.0, active),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            icon.paint(
+                ui,
+                egui::pos2(rect.left() + 7.0, rect.center().y),
+                14.0,
+                color,
+            );
+            ui.painter().galley(
+                egui::pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                color,
             );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

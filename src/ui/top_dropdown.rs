@@ -68,11 +68,6 @@ pub(super) const TOP_DROPDOWN_ICON_COLUMN: f32 = 24.0;
 /// Left inset of the label in a row with an icon.
 pub(super) const TOP_DROPDOWN_ICON_TEXT_LEFT: f32 = 10.0 + TOP_DROPDOWN_ICON_COLUMN;
 
-// Named family that resolves symbols from Noto Emoji first.
-// The proportional family would pick some glyphs from egui's bundled
-// emoji fonts, which are drawn in a different style.
-const TOP_MENU_ICON_FAMILY: &str = "emoji_preview";
-
 /// Decides which menu groups get a divider after them, given the number
 /// of visible rows per group. A group with a single row is too small to
 /// stand alone: it joins the block before it, or the next block when it
@@ -307,11 +302,10 @@ fn top_dropdown_item_with_accessory(
         }
 
         if accessory == TopDropdownItemAccessory::Submenu {
-            ui.painter().text(
-                egui::pos2(rect.right() - 10.0, rect.center().y - 1.0),
-                egui::Align2::RIGHT_CENTER,
-                "›",
-                egui::FontId::proportional(18.0),
+            crate::ui_icons::Icon::ChevronRight.paint(
+                ui,
+                egui::pos2(rect.right() - 12.0, rect.center().y),
+                16.0,
                 if !enabled {
                     app_muted_text(dark)
                 } else if selected || hovered {
@@ -344,45 +338,8 @@ pub(super) fn top_menu_text_width(ui: &egui::Ui, label: &str, font_size: f32) ->
     })
 }
 
-fn top_menu_icon_family(ui: &egui::Ui) -> egui::FontFamily {
-    let family = egui::FontFamily::Name(TOP_MENU_ICON_FAMILY.into());
-    // egui panics on an unregistered family, so fall back to the UI font.
-    if ui.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
-        family
-    } else {
-        egui::FontFamily::Proportional
-    }
-}
-
-// Glyphs come from fonts with different metrics. Size and position follow
-// the drawn shape, not the font line box, so every icon gets the same
-// optical size and sits on the row center.
 fn paint_top_menu_icon(ui: &egui::Ui, center: egui::Pos2, icon: TopMenuIcon, color: Color32) {
-    const BASE_FONT_SIZE: f32 = 15.0;
-    const TARGET_EXTENT: f32 = 16.0;
-
-    let family = top_menu_icon_family(ui);
-    let layout = |size: f32| {
-        ui.painter().layout_no_wrap(
-            icon.glyph().to_owned(),
-            egui::FontId::new(size, family.clone()),
-            color,
-        )
-    };
-    let extent =
-        |galley: &egui::Galley| galley.mesh_bounds.width().max(galley.mesh_bounds.height());
-
-    let mut galley = layout(BASE_FONT_SIZE);
-    let base_extent = extent(&galley);
-    if base_extent > 0.0 {
-        let scale = (TARGET_EXTENT / base_extent).clamp(0.8, 1.5);
-        if (scale - 1.0).abs() > 0.05 {
-            galley = layout(BASE_FONT_SIZE * scale);
-        }
-    }
-    let ink_center = galley.mesh_bounds.center();
-    ui.painter()
-        .galley(center - ink_center.to_vec2(), galley, color);
+    icon.icon().paint(ui, center, 16.0, color);
 }
 
 pub(super) fn top_menu_divider_stroke(dark: bool) -> egui::Stroke {
@@ -561,7 +518,7 @@ mod tests {
                     TopMenuIcon::Touchpad,
                     TopMenuIcon::Magic,
                 ] {
-                    top_dropdown_icon_item(ui, 160.0, icon, icon.glyph(), true, false);
+                    top_dropdown_icon_item(ui, 160.0, icon, &format!("{icon:?}"), true, false);
                     assert_eq!(
                         top_menu_block_tint(ui, icon, dark),
                         TopMenuGroup::Lighting.tint(dark)

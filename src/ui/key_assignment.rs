@@ -292,6 +292,9 @@ impl EntropyApp {
             .map(|l| l.get_encoder_keycode(layer, encoder_visual_idx))
             .unwrap_or(0);
 
+        if (self.ak820_demo || self.keycode_picker.ak820_profile) && !is_undo && old_kc == kc_value {
+            return true;
+        }
         if !is_undo && !self.admit_action_assignment(kc_value.into(), Some(old_kc.into()), crate::keycode_picker::BindingTarget::Encoder) {
             return true;
         }
@@ -304,17 +307,29 @@ impl EntropyApp {
             keycode: kc_value,
             is_undo,
         };
+        let ak820 = self.ak820_assignment_target();
         match self.start_vial_hid_operation(ctx, operation) {
             super::vial_hid_task::VialHidTaskStart::Started => {
-                if let Some(layout) = &mut self.layout {
-                    layout.set_encoder_keycode(layer, encoder_visual_idx, kc_value);
+                if !ak820 {
+                    if let Some(layout) = &mut self.layout {
+                        layout.set_encoder_keycode(layer, encoder_visual_idx, kc_value);
+                    }
+                    self.status_msg = "Saving…".into();
                 }
-                self.status_msg = "Saving…".into();
                 true
             }
             super::vial_hid_task::VialHidTaskStart::Busy => false,
+            // The live AK820 owner was rejected. Do not silently turn the
+            // operation into a local edit on the previously selected layout.
+            super::vial_hid_task::VialHidTaskStart::NoDevice if ak820 => true,
             super::vial_hid_task::VialHidTaskStart::NoDevice => {
-                if !is_undo {
+                if !is_undo && self.ak820_demo {
+                    let slot = crate::ak820::AssignmentSlot::Encoder {
+                        index: encoder.encoder_idx,
+                        direction: encoder.direction,
+                    };
+                    self.record_assignment(layer, encoder_visual_idx, slot, old_kc.into(), kc_value.into());
+                } else if !is_undo {
                     self.undo_stack.push(UndoAction::Encoder {
                         layer,
                         encoder_visual_idx,
@@ -324,9 +339,9 @@ impl EntropyApp {
                 if let Some(layout) = &mut self.layout {
                     layout.set_encoder_keycode(layer, encoder_visual_idx, kc_value);
                 }
-                self.status_msg =
-                    "Read-only: encoder changed locally, firmware write disabled for this device"
-                        .into();
+                if !self.ak820_demo {
+                    self.status_msg = "Read-only: encoder changed locally, firmware write disabled for this device".into();
+                }
                 true
             }
         }
@@ -638,11 +653,17 @@ impl EntropyApp {
             None => return true,
         };
 
+        if (self.ak820_demo || self.keycode_picker.ak820_profile) && !is_undo && old_binding == binding {
+            return true;
+        }
         if !is_undo && !self.admit_action_assignment(binding, Some(old_binding), crate::keycode_picker::BindingTarget::Key) {
             return true;
         }
         let commit_local_assignment = |this: &mut Self, record_undo: bool| {
-            if record_undo {
+            if record_undo && this.ak820_demo {
+                let slot = crate::ak820::AssignmentSlot::Key { row: key.row, col: key.col };
+                this.record_assignment(layer, ki, slot, old_binding, binding);
+            } else if record_undo {
                 this.undo_stack.push(UndoAction::Key {
                     layer,
                     key_idx: ki,
@@ -664,20 +685,26 @@ impl EntropyApp {
             binding,
             is_undo,
         };
+        let ak820 = self.ak820_assignment_target();
         match self.start_vial_hid_operation(ctx, operation) {
             super::vial_hid_task::VialHidTaskStart::Started => {
-                // Apply the edit immediately in memory. The worker owns the HID
-                // round trip; failures reconcile this optimistic value.
-                commit_local_assignment(self, false);
-                self.status_msg = "Saving…".into();
+                // Keep the last confirmed assignment visible on the AK820.
+                // Its pending caption shows the proposed change until readback.
+                if !ak820 {
+                    commit_local_assignment(self, false);
+                    self.status_msg = "Saving…".into();
+                }
                 true
             }
             super::vial_hid_task::VialHidTaskStart::Busy => false,
+            // The live AK820 owner was rejected. Do not silently turn the
+            // operation into a local edit on the previously selected layout.
+            super::vial_hid_task::VialHidTaskStart::NoDevice if ak820 => true,
             super::vial_hid_task::VialHidTaskStart::NoDevice => {
                 commit_local_assignment(self, !is_undo);
-                self.status_msg =
-                    "Read-only: key changed locally, firmware write disabled for this device"
-                        .into();
+                if !self.ak820_demo {
+                    self.status_msg = "Read-only: key changed locally, firmware write disabled for this device".into();
+                }
                 true
             }
         }
@@ -900,10 +927,16 @@ impl EntropyApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn perform_layout_undo(&mut self, ctx: &egui::Context) {
         if self.ak820_persistent_edits_blocked() { return; }
+        if matches!(self.undo_stack.last(), Some(UndoAction::Assignment(_))) {
+            self.replay_assignment(ctx, false);
+            return;
+        }
         let Some(action) = self.undo_stack.pop() else {
             return;
         };
+        self.assignment_redo.clear();
         match action {
+            UndoAction::Assignment(_) => unreachable!("checked above"),
             UndoAction::ApplicationLayoutLayer {
                 device_key,
                 layout_id,
@@ -1543,6 +1576,60 @@ mod tests {
             firmware: FirmwareProtocol::Vial,
             live_features: Default::default(),
         }
+    }
+
+    #[test]
+    fn demo_assignment_history_roundtrip_branch_and_conflict() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new(&cc);
+        app.ak820_demo = true;
+        app.layout = Some(test_layout(&[4], &[5]));
+        assert!(app.assign_key_binding(&ctx, 0, 0, 6u16.into()));
+        assert!(app.assign_encoder_keycode(&ctx, 0, 0, 7));
+        app.undo(&ctx);
+        assert_eq!(app.layout.as_ref().unwrap().get_encoder_keycode(0, 0), 5);
+        app.undo(&ctx);
+        assert_eq!(app.layout.as_ref().unwrap().get_key_binding(0, 0), 4u16.into());
+        app.replay_assignment(&ctx, true);
+        app.replay_assignment(&ctx, true);
+        assert_eq!(app.layout.as_ref().unwrap().get_key_binding(0, 0), 6u16.into());
+        assert_eq!(app.layout.as_ref().unwrap().get_encoder_keycode(0, 0), 7);
+        app.undo(&ctx);
+        assert!(app.assign_key_binding(&ctx, 0, 0, 6u16.into())); // no-op preserves redo
+        assert!(app.assignment_redo_available());
+        assert!(app.assign_key_binding(&ctx, 0, 0, 8u16.into()));
+        assert!(!app.assignment_redo_available());
+        app.undo(&ctx);
+        app.layout.as_mut().unwrap().set_keycode(0, 0, 9);
+        app.replay_assignment(&ctx, true);
+        assert_eq!(app.layout.as_ref().unwrap().get_key_binding(0, 0), 9u16.into());
+        assert!(app.undo_stack.is_empty());
+        assert!(!app.assignment_redo_available());
+    }
+
+    #[test]
+    fn demo_history_uses_saved_layer_after_layer_switch() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = EntropyApp::new(&cc);
+        app.ak820_demo = true;
+        let mut layout = test_layout(&[4], &[5]);
+        layout.layers.push(vec![8u16.into()]);
+        layout.encoder_layers.push(vec![9]);
+        app.layout = Some(layout);
+        assert!(app.assign_key_binding(&ctx, 0, 0, 6u16.into()));
+        assert!(app.assign_encoder_keycode(&ctx, 0, 0, 7));
+        app.selected_layer = 1;
+        app.undo(&ctx);
+        app.undo(&ctx);
+        app.replay_assignment(&ctx, true);
+        app.replay_assignment(&ctx, true);
+        let layout = app.layout.as_ref().unwrap();
+        assert_eq!(layout.get_key_binding(0, 0), 6u16.into());
+        assert_eq!(layout.get_encoder_keycode(0, 0), 7);
+        assert_eq!(layout.get_key_binding(1, 0), 8u16.into());
+        assert_eq!(layout.get_encoder_keycode(1, 0), 9);
     }
 
     #[test]

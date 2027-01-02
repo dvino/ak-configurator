@@ -1165,8 +1165,9 @@ fn draw_controls(
         true,
         control_width,
         |ui| {
-            if crate::ui_style::modern_button(
+            if crate::ui_style::icon_button(
                 ui,
+                crate::ui_icons::Icon::FolderOpen,
                 tr(ru, "Open backup…", "Открыть копию…"),
                 control_size,
                 !busy,
@@ -1185,8 +1186,9 @@ fn draw_controls(
         true,
         control_width,
         |ui| {
-            if crate::ui_style::modern_button(
+            if crate::ui_style::icon_button(
                 ui,
+                crate::ui_icons::Icon::FolderOpen,
                 tr(ru, "Choose backup folder…", "Папка для копий…"),
                 control_size,
                 !busy,
@@ -1721,8 +1723,9 @@ fn draw_save(
         metrics,
         ..
     } = view;
-    if crate::ui_style::modern_button(
+    if crate::ui_style::icon_button(
         ui,
+        crate::ui_icons::Icon::DatabaseBackup,
         tr(ru, "Save backup", "Сохранить копию"),
         metrics.size(168.0, 32.0),
         !busy && can_capture,

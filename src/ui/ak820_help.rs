@@ -145,8 +145,9 @@ pub(super) fn show(ctx: &egui::Context, language: Language) {
             {
                 state.reset_scroll = true;
             }
-            if crate::ui_style::modern_button(
+            if crate::ui_style::icon_button(
                 ui,
+                crate::ui_icons::Icon::X,
                 tr("Clear", "Очистить"),
                 egui::vec2(88.0, 30.0),
                 !state.query.is_empty(),
@@ -251,18 +252,22 @@ pub(super) fn show(ctx: &egui::Context, language: Language) {
         ui.separator();
         ui.horizontal(|ui| {
             let position = matches.iter().position(|&i| i == state.selected);
-            if crate::ui_style::action_button(
+            if crate::ui_style::icon_button(
                 ui,
-                tr("← Previous topic", "← Предыдущая тема"),
+                crate::ui_icons::Icon::ArrowLeft,
+                tr("Previous topic", "Предыдущая тема"),
+                egui::vec2(if ru { 158.0 } else { 125.0 }, 32.0),
                 position.is_some_and(|i| i > 0),
             )
             .clicked()
             {
                 select(&mut state, matches[position.unwrap() - 1]);
             }
-            if crate::ui_style::action_button(
+            if crate::ui_style::icon_button(
                 ui,
-                tr("Next topic →", "Следующая тема →"),
+                crate::ui_icons::Icon::ArrowRight,
+                tr("Next topic", "Следующая тема"),
+                egui::vec2(if ru { 155.0 } else { 105.0 }, 32.0),
                 position.is_some_and(|i| i + 1 < matches.len()),
             )
             .clicked()
@@ -270,7 +275,14 @@ pub(super) fn show(ctx: &egui::Context, language: Language) {
                 select(&mut state, matches[position.unwrap() + 1]);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if crate::ui_style::action_button(ui, tr("Close", "Закрыть"), true).clicked()
+                if crate::ui_style::icon_button(
+                    ui,
+                    crate::ui_icons::Icon::X,
+                    tr("Close", "Закрыть"),
+                    egui::vec2(88.0, 32.0),
+                    true,
+                )
+                .clicked()
                 {
                     state.open = false;
                 }

@@ -1,3 +1,4 @@
+use crate::ui_icons::Icon;
 use egui::{Color32, FontId, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -18,6 +19,18 @@ pub fn accent() -> Color32 {
         ((rgb >> 8) & 0xff) as u8,
         (rgb & 0xff) as u8,
     )
+}
+
+/// Choose the more legible of black and white on an opaque sRGB fill.
+/// The two contrast ratios coincide at a relative luminance of about 0.179.
+pub(crate) fn contrast_ink(color: Color32) -> Color32 {
+    let linear = egui::Rgba::from(color);
+    let y = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
+    if y > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 pub fn popup_below_widget<R>(
@@ -615,6 +628,30 @@ pub(crate) fn settings_segmented_click(
     selected: usize,
     size: Vec2,
 ) -> Option<usize> {
+    segmented_click(ui, id_source, labels, &[], selected, size)
+}
+
+pub(crate) fn icon_segmented_control(
+    ui: &mut Ui,
+    id_source: impl egui::AsIdSalt,
+    labels: &[String],
+    icons: &[Icon],
+    selected: usize,
+    size: Vec2,
+) -> Option<usize> {
+    debug_assert_eq!(labels.len(), icons.len());
+    segmented_click(ui, id_source, labels, icons, selected, size)
+        .filter(|&idx| idx != selected.min(labels.len().saturating_sub(1)))
+}
+
+fn segmented_click(
+    ui: &mut Ui,
+    id_source: impl egui::AsIdSalt,
+    labels: &[String],
+    icons: &[Icon],
+    selected: usize,
+    size: Vec2,
+) -> Option<usize> {
     if labels.is_empty() {
         return None;
     }
@@ -691,26 +728,8 @@ pub(crate) fn settings_segmented_click(
             muted_text(dark)
         };
         let text_rect = segment_rect.shrink2(Vec2::new(8.0, 0.0));
-        let mut font_size = 12.5_f32;
-        let mut galley =
-            ui.painter()
-                .layout_no_wrap(label.clone(), FontId::proportional(font_size), text_color);
-        while galley.size().x > text_rect.width() && font_size > 8.5 {
-            font_size -= 0.5;
-            galley = ui.painter().layout_no_wrap(
-                label.clone(),
-                FontId::proportional(font_size),
-                text_color,
-            );
-        }
-        ui.painter().with_clip_rect(text_rect).galley(
-            egui::pos2(
-                text_rect.center().x - galley.size().x * 0.5,
-                text_rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            text_color,
-        );
+        let content = icons.get(idx).copied().map_or(ButtonContent::Text, ButtonContent::WithIcon);
+        paint_button_content(ui, text_rect, label, content, 12.5, text_color);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -848,6 +867,7 @@ pub fn modern_row_action_button(
 #[derive(Clone, Copy)]
 enum ModernButtonStyle {
     Filled,
+    Toggle(bool),
     Primary { surface_width: f32 },
     Quiet,
 }
@@ -872,6 +892,126 @@ pub fn modern_primary_button_with_font(
     )
 }
 
+#[derive(Clone, Copy)]
+enum ButtonContent {
+    Text,
+    WithIcon(Icon),
+    IconOnly(Icon),
+    ColorSample(Color32),
+    Choice(Icon),
+}
+
+fn paint_one_line(ui: &Ui, rect: Rect, label: &str, font_size: f32, color: Color32) -> bool {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(), FontId::proportional(font_size), color,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(1.));
+    let galley = ui.painter().layout_job(job);
+    let elided = galley.elided;
+    ui.painter().with_clip_rect(rect).galley(
+        egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5), galley, color,
+    );
+    elided
+}
+
+/// Text also provides the accessible name when a compact control paints
+/// just the icon. Never squeeze the caption to make space for an icon.
+fn paint_button_content(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    content: ButtonContent,
+    mut font_size: f32,
+    color: Color32,
+) {
+    if !ui.is_rect_visible(rect) { return; }
+    let side = if rect.height() < 25.0 { 14.0 } else { 16.0 };
+    if let ButtonContent::IconOnly(icon) = content {
+        icon.paint(ui, rect.center(), side, color);
+        return;
+    }
+    if let ButtonContent::ColorSample(fill) = content {
+        let center = rect.center();
+        Icon::Palette.paint(ui, center - egui::vec2(0., 3.), side, color);
+        let sample = Rect::from_center_size(center + egui::vec2(0., 8.), egui::vec2(19., 5.));
+        ui.painter().rect(sample, 2., fill, Stroke::new(1., color.gamma_multiply(0.35)), egui::StrokeKind::Outside);
+        return;
+    }
+    if let ButtonContent::Choice(icon) = content {
+        let mut text = rect;
+        icon.paint(ui, rect.left_center() + egui::vec2(4. + side * 0.5, 0.), side, color);
+        text.min.x += side + 10.;
+        paint_one_line(ui, text, label, font_size, color);
+        return;
+    }
+    let mut galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(font_size), color);
+    while galley.size().x > rect.width() && font_size > 8.5 {
+        font_size -= 0.5;
+        galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(font_size), color);
+    }
+    let mut left = rect.center().x - galley.size().x * 0.5;
+    if let ButtonContent::WithIcon(icon) = content {
+        let inset = side + 5.0;
+        if galley.size().x + inset <= rect.width() {
+            left += inset * 0.5;
+            icon.paint(ui, egui::pos2(left - inset + side * 0.5, rect.center().y), side, color);
+        }
+    }
+    ui.painter().with_clip_rect(rect).galley(
+        egui::pos2(left, rect.center().y - galley.size().y * 0.5), galley, color,
+    );
+}
+
+pub(crate) fn icon_button(ui: &mut Ui, icon: Icon, label: &str, size: Vec2, enabled: bool) -> egui::Response {
+    draw_button(ui, label, size, 12.5, enabled, None, ModernButtonStyle::Filled, ButtonContent::WithIcon(icon))
+}
+
+pub(crate) fn primary_icon_button(ui: &mut Ui, icon: Icon, label: &str, size: Vec2, enabled: bool) -> egui::Response {
+    draw_button(ui, label, size, 13., enabled, None, ModernButtonStyle::Primary { surface_width: size.x }, ButtonContent::WithIcon(icon))
+}
+
+pub(crate) fn icon_only_button(ui: &mut Ui, icon: Icon, label: &str, size: Vec2, enabled: bool) -> egui::Response {
+    draw_button(ui, label, size, 12.5, enabled, None, ModernButtonStyle::Filled, ButtonContent::IconOnly(icon))
+        .on_hover_text(label)
+}
+
+pub(crate) fn color_sample_button(ui: &mut Ui, fill: Color32, label: &str) -> egui::Response {
+    draw_button(
+        ui, label, egui::vec2(34., 32.), 12.5, true, None,
+        ModernButtonStyle::Filled, ButtonContent::ColorSample(fill),
+    ).on_hover_text(label)
+}
+
+pub(crate) fn icon_choice(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    width: f32,
+    selected: bool,
+) -> egui::Response {
+    draw_button(
+        ui, label, egui::vec2(width, 30.), 12.5, true, None,
+        ModernButtonStyle::Toggle(selected), ButtonContent::Choice(icon),
+    ).on_hover_text(label)
+}
+
+pub(crate) fn icon_toggle_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let title = ui.painter().layout_no_wrap(
+        label.to_owned(), FontId::proportional(12.5), ui.visuals().text_color(),
+    );
+    let size = Vec2::new((title.size().x + 40.).ceil(), 28.);
+    draw_button(
+        ui, label, size, 12.5, enabled, None,
+        ModernButtonStyle::Toggle(selected), ButtonContent::WithIcon(icon),
+    )
+}
+
 fn modern_button_impl(
     ui: &mut Ui,
     label: &str,
@@ -881,6 +1021,20 @@ fn modern_button_impl(
     progress: Option<f32>,
     style: ModernButtonStyle,
 ) -> egui::Response {
+    draw_button(ui, label, size, font_size, enabled, progress, style, ButtonContent::Text)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_button(
+    ui: &mut Ui,
+    label: &str,
+    size: Vec2,
+    font_size: f32,
+    enabled: bool,
+    progress: Option<f32>,
+    style: ModernButtonStyle,
+    content: ButtonContent,
+) -> egui::Response {
     let enabled = enabled && ui.is_enabled() && progress.is_none();
     let dark = ui.visuals().dark_mode;
     let sense = if enabled {
@@ -889,12 +1043,18 @@ fn modern_button_impl(
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    resp.widget_info(|| match style {
+        ModernButtonStyle::Toggle(selected) => {
+            egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label)
+        }
+        _ => egui::WidgetInfo::labeled(egui::Role::Button, enabled, label),
+    });
     let active = enabled && resp.is_pointer_button_down_on();
     let hovered = enabled && resp.hovered();
     let quiet = matches!(style, ModernButtonStyle::Quiet);
     let focused = enabled && resp.has_focus();
     let (surface, primary) = match style {
+        ModernButtonStyle::Toggle(true) => (rect, enabled),
         ModernButtonStyle::Primary { surface_width } => (
             Rect::from_center_size(
                 rect.center(),
@@ -940,7 +1100,9 @@ fn modern_button_impl(
                     if focused || hovered { 0.88 } else { 0.53 },
                 ),
             )
-        } else if quiet && !focused {
+        } else if focused {
+            Stroke::new(1.5, accent())
+        } else if quiet {
             Stroke::NONE
         } else {
             modal_outline_stroke(dark)
@@ -965,28 +1127,7 @@ fn modern_button_impl(
     }
     let text_color = button_text_color(dark, enabled || progress.is_some());
     let text_rect = surface.shrink2(Vec2::new(6.0, 2.0));
-    let mut fitted_font_size = font_size;
-    let mut galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::proportional(fitted_font_size),
-        text_color,
-    );
-    while galley.size().x > text_rect.width() && fitted_font_size > 8.5 {
-        fitted_font_size -= 0.5;
-        galley = ui.painter().layout_no_wrap(
-            label.to_owned(),
-            FontId::proportional(fitted_font_size),
-            text_color,
-        );
-    }
-    ui.painter().with_clip_rect(text_rect).galley(
-        egui::pos2(
-            text_rect.center().x - galley.size().x * 0.5,
-            text_rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        text_color,
-    );
+    paint_button_content(ui, text_rect, label, content, font_size, text_color);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1359,39 +1500,17 @@ pub fn modern_dropdown_button_sized(
     );
     let chevron_x = dropdown_rect.right() - 15.0;
     let text_clip = egui::Rect::from_min_max(
-        egui::pos2(dropdown_rect.left() + 8.0, dropdown_rect.top()),
+        egui::pos2(dropdown_rect.left() + 11.0, dropdown_rect.top()),
         egui::pos2(chevron_x - 9.0, dropdown_rect.bottom()),
     );
-    ui.painter().with_clip_rect(text_clip).text(
-        egui::pos2(dropdown_rect.left() + 12.0, dropdown_rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        selected_text,
-        FontId::proportional(font_size),
-        text_color,
-    );
-    paint_dropdown_chevron(
-        ui.painter(),
-        egui::pos2(chevron_x, dropdown_rect.center().y + 1.0),
-        muted_text(dark),
-    );
-    dropdown_resp
-}
-
-pub fn paint_dropdown_chevron(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
-    painter.line_segment(
-        [
-            egui::pos2(center.x - 4.5, center.y - 2.0),
-            egui::pos2(center.x, center.y + 2.5),
-        ],
-        Stroke::new(1.4_f32, color),
-    );
-    painter.line_segment(
-        [
-            egui::pos2(center.x, center.y + 2.5),
-            egui::pos2(center.x + 4.5, center.y - 2.0),
-        ],
-        Stroke::new(1.4_f32, color),
-    );
+    let elided = paint_one_line(ui, text_clip, selected_text, font_size, text_color);
+    let arrow = if dropdown_open { Icon::ChevronUp } else { Icon::ChevronDown };
+    arrow.paint(ui, egui::pos2(chevron_x, dropdown_rect.center().y), 16., muted_text(dark));
+    if elided {
+        dropdown_resp.on_hover_text(selected_text)
+    } else {
+        dropdown_resp
+    }
 }
 
 pub fn modern_dropdown_select_sized(
@@ -2829,6 +2948,37 @@ fn settings_switch_impl(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dropdown_truncates_long_unicode_names_and_preserves_the_full_value() {
+        let ctx = egui::Context::default();
+        crate::keycode_picker::setup_picker_test_fonts(&ctx);
+        for (text, width, elided) in [
+            ("Для закрепления", 149., false),
+            ("Длинное имя группы клавиш", 120., true),
+            ("Layer one", 138., false),
+        ] {
+            let output = crate::app::discard_texture_deltas(ctx.run_ui(
+                egui::RawInput::default(),
+                |ui| {
+                    modern_dropdown_button_sized(
+                        ui, egui::Id::unique("dropdown-test"), text, Color32::WHITE, width, 34., 12.5,
+                    );
+                },
+            ));
+            let painted = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t),
+                _ => None,
+            }).expect("selected value");
+            assert_eq!(painted.galley.job.text, text);
+            assert_eq!(painted.galley.rows.len(), 1);
+            assert_eq!(painted.galley.elided, elided, "{text}");
+            if elided {
+                assert_eq!(painted.galley.rows[0].glyphs.last().unwrap().chr, '…');
+            }
+            output.drop_without_applying_deltas();
+        }
+    }
+
     #[test]
     fn text_preview_has_a_visible_ellipsis_and_a_full_field_click_target() {
         for (text, width) in [("hello".to_owned(), 168.0), ("long text ".repeat(80), 90.0)] {

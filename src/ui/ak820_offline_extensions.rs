@@ -271,8 +271,14 @@ pub(super) fn show_page(app: &mut super::EntropyApp, ui: &mut egui::Ui, rect: eg
                                 "Проверьте выбранные значения",
                             ),
                         );
-                        if crate::ui_style::action_button(ui, text(lang, "Undo", "Отменить"), true)
-                            .clicked()
+                        if crate::ui_style::icon_button(
+                            ui,
+                            crate::ui_icons::Icon::Undo2,
+                            text(lang, "Undo", "Отменить"),
+                            egui::vec2(110.0, 32.0),
+                            true,
+                        )
+                        .clicked()
                         {
                             state.discard();
                         }

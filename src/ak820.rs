@@ -77,6 +77,13 @@ pub fn recognize_image(manifest: &[u8], computed_code_hash: &[u8; 32]) -> bool {
     identify_image(manifest, computed_code_hash).is_some()
 }
 
+/// One physical assignment. Visual keyboard indices never cross the HID boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AssignmentSlot {
+    Key { row: u8, col: u8 },
+    Encoder { index: u8, direction: u8 },
+}
+
 /// A verified image determines every later setting and protocol permission.
 /// Catalog membership is not device verification: callers must first hash the
 /// complete installed CODE range and compare it with the manifest.
@@ -154,6 +161,9 @@ impl ImageContract {
             && self.direct_protocol() == Some(1)
             && self.has_feature("vialrgb-direct")
             && self.rgb_modes().contains(&1)
+    }
+    pub(crate) fn layer_status(self) -> bool {
+        crate::ak820_current::ACTIVE_LAYER_STATUS && self.volatile_rgb()
     }
     pub(crate) fn direct_protocol(self) -> Option<u8> {
         self.matrix_profile()?

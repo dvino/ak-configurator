@@ -2618,11 +2618,17 @@ impl KeycodePicker {
                         .font(egui::FontId::proportional(12.5))
                         .align(egui::Align2::LEFT_CENTER)
                         .margin(egui::Margin {
-                            left: 8,
+                            left: 26,
                             right: 26,
                             top: 2,
                             bottom: 2,
                         }),
+                );
+                crate::ui_icons::Icon::Search.paint(
+                    ui,
+                    egui::pos2(search_resp.rect.left() + 13.0, search_resp.rect.center().y),
+                    14.0,
+                    crate::ui_style::muted_text(ui.visuals().dark_mode),
                 );
                 if std::mem::take(&mut self.search.focus_pending) && !self.search.physical_capture {
                     search_resp.request_focus();
@@ -2650,13 +2656,7 @@ impl KeycodePicker {
                     } else {
                         crate::ui_style::muted_text(ui.visuals().dark_mode)
                     };
-                    ui.painter().text(
-                        clear_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "✕",
-                        egui::FontId::proportional(12.0),
-                        color,
-                    );
+                    crate::ui_icons::Icon::X.paint(ui, clear_rect.center(), 14.0, color);
                     if clear_resp.clicked() {
                         self.search.reset();
                     }
@@ -2668,7 +2668,14 @@ impl KeycodePicker {
                     } else {
                         tr_picker(self.language, "key_picker.physical_pick")
                     };
-                    let capture = ui.add(egui::Button::selectable(self.search.physical_capture, label));
+                    let icon = if self.search.physical_capture {
+                        crate::ui_icons::Icon::X
+                    } else {
+                        crate::ui_icons::Icon::Keyboard
+                    };
+                    let capture = crate::ui_style::icon_toggle_button(
+                        ui, icon, label, self.search.physical_capture, true,
+                    );
                     if capture.clicked() {
                         if self.search.physical_capture {
                             self.search.start_search();

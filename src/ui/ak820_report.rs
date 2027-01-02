@@ -230,12 +230,11 @@ pub(super) fn show(app: &mut EntropyApp, root: &mut egui::Ui) {
                     (ui.available_width() - 3.0 * ui.spacing().item_spacing.x - 162.0) / 3.0
                 };
                 let size = egui::vec2(width, 32.0);
-                if crate::ui_style::modern_primary_button_with_font(
+                if crate::ui_style::primary_icon_button(
                     ui,
+                    crate::ui_icons::Icon::Save,
                     tr("Сохранить…", "Save…"),
                     size,
-                    size.x,
-                    12.5,
                     true,
                 )
                 .clicked()
@@ -249,8 +248,14 @@ pub(super) fn show(app: &mut EntropyApp, root: &mut egui::Ui) {
                         &ctx,
                     ))));
                 }
-                if crate::ui_style::modern_button(ui, tr("Копировать", "Copy"), size, true)
-                    .clicked()
+                if crate::ui_style::icon_button(
+                    ui,
+                    crate::ui_icons::Icon::Copy,
+                    tr("Копировать", "Copy"),
+                    size,
+                    true,
+                )
+                .clicked()
                 {
                     ctx.copy_text((*json).clone());
                     state.feedback = Some(tr("Отчёт скопирован.", "Report copied."));
@@ -260,8 +265,9 @@ pub(super) fn show(app: &mut EntropyApp, root: &mut egui::Ui) {
                 } else {
                     egui::vec2(162.0, 32.0)
                 };
-                if crate::ui_style::modern_button(
+                if crate::ui_style::icon_button(
                     ui,
+                    crate::ui_icons::Icon::ExternalLink,
                     tr("Сообщить об ошибке", "Report an issue"),
                     issue_size,
                     true,
@@ -274,8 +280,14 @@ pub(super) fn show(app: &mut EntropyApp, root: &mut egui::Ui) {
                         "Could not open the browser.",
                     ));
                 }
-                close = crate::ui_style::modern_button(ui, tr("Закрыть", "Close"), size, true)
-                    .clicked();
+                close = crate::ui_style::icon_button(
+                    ui,
+                    crate::ui_icons::Icon::X,
+                    tr("Закрыть", "Close"),
+                    size,
+                    true,
+                )
+                .clicked();
             });
             close
         });

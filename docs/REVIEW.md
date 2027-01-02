@@ -5,6 +5,8 @@
 - Use the exact supported wired AK820 image. Its release number is not a substitute for image verification.
 - In 0.2.0-beta.1, updates from recognized older images to 0.7.0-beta.1 reset settings without transfer. Old projects and backups cannot be imported or migrated. Installing the configurator does not change the keyboard.
 - Saved keyboard changes require the device to be unlocked. Firmware update, restore and reset use a fresh physical confirmation.
+- Undo and redo can write assignments to the connected keyboard. Stop if a read fails, the keyboard changes or storage reports a fault. Read the device state again before another edit.
+- Scenes, groups and app rules stay on the computer. Editing a playing scene can change the lighting immediately. The eyedropper samples the keyboard diagram in the app.
 - Keep ROM copies and backups private. The app does not send them to the Internet.
 - The demo is local and does not access USB, capture audio or listen on OpenRGB.
 

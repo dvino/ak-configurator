@@ -1,6 +1,6 @@
 use super::*;
 use crate::ak820_rgb_apps::{Binding, Rules, Target, MAX_RULES};
-use crate::ui_style::{modern_button, modern_dropdown_select_sized, settings_segmented_control};
+use crate::ui_style::{icon_button, modern_dropdown_select_sized, icon_segmented_control};
 
 #[derive(Clone, Default)]
 struct Choices {
@@ -8,13 +8,23 @@ struct Choices {
     manual: bool,
     name: String,
     scene: SceneChoice,
+    shelf: library_ui::Shelf,
     desktop: bool,
     error: Option<String>,
+    preview: Option<std::sync::Arc<PreviewCache>>,
+}
+
+// Keep only one immutable decoded binding across repaints. The full binding is
+// the key because identity validation is part of Binding::scene.
+struct PreviewCache {
+    binding: Binding,
+    scene: Result<Scene, &'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SceneChoice {
     Preset(Look),
+    Library(usize),
     Editor,
     Saved,
 }
@@ -30,20 +40,20 @@ impl SceneChoice {
         binding.look.map(Self::Preset).unwrap_or(Self::Saved)
     }
 
+    #[cfg(test)]
     fn preview(self, binding: Option<&Binding>, desktop: &Scene) -> Option<Scene> {
         match self {
             Self::Preset(look) => Some(look.scene()),
             Self::Editor => Some(desktop.clone()),
             Self::Saved => binding?.scene().ok(),
+            Self::Library(_) => None,
         }
     }
 
-    fn differs(self, binding: Option<&Binding>, desktop: &Scene) -> bool {
+    fn differs(self, binding: Option<&Binding>, desktop: &Scene, decoded: Option<&Scene>) -> bool {
         match self {
             Self::Saved => false,
-            Self::Editor => {
-                binding.is_none_or(|b| b.look.is_some() || b.scene().as_ref() != Ok(desktop))
-            }
+            Self::Editor | Self::Library(_) => binding.is_none_or(|b| b.look.is_some() || decoded != Some(desktop)),
             Self::Preset(look) => binding.is_none_or(|b| b.look != Some(look)),
         }
     }
@@ -54,6 +64,24 @@ pub(super) fn reset_selection(ctx: &egui::Context, id: egui::Id) {
 }
 
 impl Choices {
+    fn decoded(&mut self, binding: Option<&Binding>) -> Option<&Scene> {
+        let Some(binding) = binding else {
+            self.preview = None;
+            return None;
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_none_or(|cached| cached.binding != *binding)
+        {
+            self.preview = Some(std::sync::Arc::new(PreviewCache {
+                binding: binding.clone(),
+                scene: binding.scene(),
+            }));
+        }
+        self.preview.as_ref()?.scene.as_ref().ok()
+    }
+
     fn active(&self, rules: &Rules) -> Option<usize> {
         let target = self.selected.as_ref()?;
         rules
@@ -63,6 +91,7 @@ impl Choices {
     }
 
     fn choose(&mut self, rules: &Rules, target: Option<Target>) {
+        self.preview = None;
         self.manual = target.is_none();
         self.selected = target;
         self.error = None;
@@ -73,18 +102,28 @@ impl Choices {
             .unwrap_or_default();
     }
 
+    fn sync_library(&mut self, current: Option<&std::sync::Arc<crate::ak820_rgb_library::Library>>, rules: &Rules) {
+        if self.shelf.sync(current) && matches!(self.scene, SceneChoice::Library(_)) {
+            // A deletion or a new favorite can move every index. Do not select
+            // another item under a stale index.
+            self.scene = self.active(rules).map(|i| SceneChoice::stored(&rules.entries[i])).unwrap_or_default();
+            self.preview = None;
+        }
+    }
+
     fn assign(
         &self,
         rules: &mut Rules,
         target: Target,
         desktop: &Scene,
     ) -> Result<(), &'static str> {
-        let look = match self.scene {
-            SceneChoice::Preset(look) => Some(look),
-            SceneChoice::Editor => None,
+        let (look, source) = match self.scene {
+            SceneChoice::Preset(look) => (Some(look), desktop),
+            SceneChoice::Editor => (None, desktop),
+            SceneChoice::Library(i) => (None, &self.shelf.scenes().get(i).ok_or("missing saved scene")?.1),
             SceneChoice::Saved => return Err("select a new scene before saving"),
         };
-        rules.bind(target, look, desktop)?;
+        rules.bind(target, look, source)?;
         rules.compile()?;
         rules.desktop = Some(desktop.encode_preset()?);
         Ok(())
@@ -110,6 +149,16 @@ fn choose_scene(
         .into(),
     );
     options.push(SceneChoice::Editor);
+    for (i,(item,_)) in choices.shelf.scenes().iter().enumerate() {
+        let prefix = match (item.favorite(),ru) {
+            (true,true) => "Избранное",
+            (true,false) => "Favorite",
+            (false,true) => "Библиотека",
+            (false,false) => "Library",
+        };
+        labels.push(format!("{prefix} · {}",item.name()));
+        options.push(SceneChoice::Library(i));
+    }
     if binding.is_some_and(|b| b.look.is_none()) {
         labels.push(
             if ru {
@@ -128,26 +177,16 @@ fn choose_scene(
     choices.scene = options[selected];
     if let Some(i) = modern_dropdown_select_sized(ui, id, &labels, selected, width, 34., 13.).1 {
         choices.scene = options[i];
+        choices.preview = None;
         choices.desktop = false;
         choices.error = None;
     }
 }
 
 pub(super) fn save_rules(app: &mut EntropyApp, rules: Rules, ru: bool) -> Result<(), String> {
-    let previous = app.app_settings.ak820_lighting.take();
-    if rules.desktop.is_some() || !rules.entries.is_empty() {
-        app.app_settings.ak820_lighting = Some(rules);
-    }
-    if !app.ak820_demo && try_save_app_settings(&app.app_settings).is_err() {
-        app.app_settings.ak820_lighting = previous;
-        return Err(if ru {
-            "Не удалось сохранить привязки."
-        } else {
-            "Could not save app lighting."
-        }
-        .into());
-    }
-    Ok(())
+    let mut settings = app.app_settings.clone();
+    settings.ak820_lighting = (rules.desktop.is_some() || !rules.entries.is_empty()).then_some(rules);
+    super::save_lighting_settings(app, settings, ru)
 }
 
 #[cfg(target_os = "linux")]
@@ -212,7 +251,9 @@ pub(super) fn apps_page(
         .ctx()
         .data(|d| d.get_temp::<Choices>(id))
         .unwrap_or_default();
-    let mut rules = app.app_settings.ak820_lighting.clone().unwrap_or_default();
+    let empty = Rules::default();
+    let rules = app.app_settings.ak820_lighting.as_ref().unwrap_or(&empty);
+    choices.sync_library(app.app_settings.ak820_library.as_ref(), rules);
     let running = app.ak820_rgb_scene_running();
     let playing = app.ak820_rgb_apps_running();
     let mut apps: Vec<_> = rules.entries.iter().map(|b| b.target.clone()).collect();
@@ -255,7 +296,7 @@ pub(super) fn apps_page(
         )
     };
     if choices.selected.is_none() && !choices.manual {
-        choices.choose(&rules, apps.first().cloned());
+        choices.choose(rules, apps.first().cloned());
     }
     let manual_label = if ru {
         "Указать вручную…"
@@ -287,6 +328,7 @@ pub(super) fn apps_page(
         && gnome_setup(app, ui, ru, unavailable, playing);
     #[cfg(not(target_os = "linux"))]
     let setup_shown = false;
+    let rules = app.app_settings.ak820_lighting.as_ref().unwrap_or(&empty);
     if !setup_shown {
         ui.label(match (unavailable, playing, ru) {
             (true,true,true) => "Активное окно недоступно. Включена подсветка рабочего стола.",
@@ -317,12 +359,25 @@ pub(super) fn apps_page(
             )
             .1
             {
-                choices.choose(&rules, apps.get(i).cloned());
+                choices.choose(rules, apps.get(i).cloned());
             }
-            let binding = choices.active(&rules).and_then(|i| rules.entries.get(i));
+            let binding = choices.active(rules).and_then(|i| rules.entries.get(i));
             choose_scene(ui, id.with("scene"), ru, &mut choices, binding, scene_width);
             let replace = binding.is_some();
-            let changed = choices.scene.differs(binding, desktop);
+            let scene_choice = choices.scene;
+            let shelf = choices.shelf.clone();
+            let source = match scene_choice {
+                SceneChoice::Library(i) => &shelf.scenes()[i].1,
+                _ => desktop,
+            };
+            let decoded = if matches!(scene_choice, SceneChoice::Editor | SceneChoice::Library(_))
+                && binding.is_some_and(|b| b.look.is_none())
+            {
+                choices.decoded(binding)
+            } else {
+                None
+            };
+            let changed = scene_choice.differs(binding, source, decoded);
             let caption = if !changed {
                 if ru {
                     "Сохранено"
@@ -337,8 +392,7 @@ pub(super) fn apps_page(
                     (false, false) => "Assign",
                 }
             };
-            save = modern_button(
-                ui,
+            save = icon_button(ui, Icon::Save,
                 caption,
                 Vec2::new(button_width, 34.),
                 changed && (choices.selected.is_some() || !choices.name.trim().is_empty()),
@@ -371,10 +425,10 @@ pub(super) fn apps_page(
         if let Some(target) = target {
             let mut next = rules.clone();
             if choices.assign(&mut next, target.clone(), desktop).is_ok() {
-                choices.error = save_rules(app, next.clone(), ru).err();
+                choices.error = save_rules(app, next, ru).err();
+                let rules = app.app_settings.ak820_lighting.as_ref().unwrap_or(&empty);
                 if choices.error.is_none() {
-                    rules = next;
-                    choices.choose(&rules, Some(target));
+                    choices.choose(rules, Some(target));
                     choices.name.clear();
                 }
             } else if rules.entries.len() >= MAX_RULES {
@@ -408,8 +462,10 @@ pub(super) fn apps_page(
         }
     }
     ui.add_space(8.);
-    let active = choices.active(&rules);
-    let focus_id = if choices.desktop { None } else { active };
+    let rules = app.app_settings.ak820_lighting.as_ref().unwrap_or(&empty);
+    let active = choices.active(rules);
+    let mut start = false;
+    let mut focus = None;
     let preview_only = app.ak820_demo || !running;
     ui.horizontal_wrapped(|ui| {
         if preview_only {
@@ -420,16 +476,17 @@ pub(super) fn apps_page(
             }
             .map(String::from)
             .to_vec();
-            if let Some(i) = settings_segmented_control(
+            if let Some(i) = icon_segmented_control(
                 ui,
                 "ak820-preview-app",
                 &tabs,
+                &[Icon::AppWindow, Icon::Monitor],
                 usize::from(choices.desktop),
                 Vec2::new(254., 32.),
             ) {
                 choices.desktop = i == 1;
                 if app.ak820_demo && playing {
-                    app.ak820_rgb_demo_focus(if choices.desktop { None } else { active });
+                    focus = Some(if choices.desktop { None } else { active });
                 }
             }
         }
@@ -437,29 +494,36 @@ pub(super) fn apps_page(
             super::pause_button(ui, ru);
         } else if !running {
             let label = if ru { "Включить" } else { "Start" };
-            if modern_button(
-                ui,
+            if icon_button(ui, Icon::Play,
                 label,
                 Vec2::new(116., 32.),
                 !unavailable && !rules.entries.is_empty() && app.ak820_rgb_controls_ready(),
             )
             .clicked()
             {
-                if let Ok(book) = rules.compile() {
-                    app.ak820_rgb_apps_start(desktop.clone(), book, focus_id);
-                } else {
-                    choices.error = Some(
-                        if ru {
-                            "Проверьте сохранённые сцены."
-                        } else {
-                            "Check saved scenes."
-                        }
-                        .into(),
-                    );
-                }
+                start = true;
             }
         }
     });
+    if start {
+        match rules.compile() {
+            Ok(book) => {
+                let active = if choices.desktop { None } else { active };
+                app.ak820_rgb_apps_start(desktop.clone(), book, active);
+            }
+            Err(_) => {
+                choices.error = Some(
+                    if ru {
+                        "Проверьте сохранённые сцены."
+                    } else {
+                        "Check saved scenes."
+                    }
+                    .into(),
+                )
+            }
+        }
+    }
+    let rules = app.app_settings.ak820_lighting.as_ref().unwrap_or(&empty);
     if let Some(error) = &choices.error {
         ui.label(error);
     }
@@ -470,10 +534,19 @@ pub(super) fn apps_page(
         super::schedule_preview(ui, super::animated(desktop), &[desktop]);
         desktop.render(elapsed, minute).ok()
     } else {
-        let selected = choices
-            .scene
-            .preview(active.and_then(|i| rules.entries.get(i)), desktop);
-        let scene = selected.as_ref().unwrap_or(desktop);
+        let choice = choices.scene;
+        let preset = match choice {
+            SceneChoice::Preset(look) => Some(look.scene()),
+            _ => None,
+        };
+        let scene = match choice {
+            SceneChoice::Preset(_) => preset.as_ref().unwrap(),
+            SceneChoice::Editor => desktop,
+            SceneChoice::Library(i) => &choices.shelf.scenes()[i].1,
+            SceneChoice::Saved => choices
+                .decoded(active.and_then(|i| rules.entries.get(i)))
+                .unwrap_or(desktop),
+        };
         super::schedule_preview(ui, super::animated(scene), &[scene, desktop]);
         scene
             .render_capped(elapsed, minute, desktop.brightness_at(minute))
@@ -502,8 +575,7 @@ pub(super) fn apps_page(
         });
         ui.push_id(i, |ui| {
             ui.horizontal(|ui| {
-                if modern_button(
-                    ui,
+                if icon_button(ui, Icon::Trash2,
                     if ru { "Убрать" } else { "Remove" },
                     Vec2::new(86., 30.),
                     !running,
@@ -516,20 +588,26 @@ pub(super) fn apps_page(
                     .selectable_label(active == Some(i), binding.target.display_label())
                     .clicked()
                 {
-                    choices.choose(&rules, Some(binding.target.clone()));
+                    choices.choose(rules, Some(binding.target.clone()));
                     if app.ak820_demo && playing {
-                        app.ak820_rgb_demo_focus(Some(i));
+                        focus = Some(Some(i));
                     }
                 }
                 ui.weak(text);
             });
         });
     }
-    if remove.is_some_and(|i| rules.remove(i).is_ok()) {
-        choices.error = save_rules(app, rules, ru).err();
-        if choices.error.is_none() && remove == active {
-            choices.scene = SceneChoice::default();
+    if let Some(i) = remove {
+        let mut next = rules.clone();
+        if next.remove(i).is_ok() {
+            choices.error = save_rules(app, next, ru).err();
+            if choices.error.is_none() && remove == active {
+                choices.scene = SceneChoice::default();
+            }
         }
+    }
+    if let Some(target) = focus {
+        app.ak820_rgb_demo_focus(target);
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, choices));
 }
@@ -537,6 +615,59 @@ pub(super) fn apps_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assigning_a_library_snapshot_preserves_desktop_and_is_independent_of_favorite_order() {
+        let desktop = Look::Game.scene();
+        let other = Look::Sunset.scene();
+        let mut library = crate::ak820_rgb_library::Library::default();
+        library.add_scene("Custom", &other).unwrap();
+        library.add_scene("Another", &Look::Rain.scene()).unwrap();
+        let mut choices = Choices::default();
+        let mut rules = Rules::default();
+        let target = Target::named("test-app").unwrap();
+        let first = std::sync::Arc::new(library.clone());
+        choices.sync_library(Some(&first), &rules);
+        choices.choose(&rules,Some(target.clone()));
+        choices.scene = SceneChoice::Library(0);
+        choices.assign(&mut rules,target.clone(),&desktop).unwrap();
+        assert_eq!(rules.desktop_scene().as_ref(),Some(&desktop));
+        assert_eq!(rules.entries[0].scene().unwrap(),other);
+        library.toggle_favorite(&choices.shelf.scenes()[0].0).unwrap();
+        choices.sync_library(Some(&std::sync::Arc::new(library)),&rules);
+        assert_eq!(choices.scene,SceneChoice::Saved);
+        assert_eq!(rules.entries[0].scene().unwrap(),other);
+        choices.sync_library(None,&rules);
+        choices.scene=SceneChoice::Library(0);
+        let before=rules.clone();
+        assert!(choices.assign(&mut rules,target,&desktop).is_err());
+        assert_eq!(rules,before);
+    }
+
+    #[test]
+    fn preview_cache_reuses_only_exact_binding() {
+        let mut rules = Rules::default();
+        let target = Target::named("game.exe").unwrap();
+        let first = Look::Sunset.scene();
+        let second = Look::Tide.scene();
+        rules.bind(target, None, &first).unwrap();
+        let mut choices = Choices::default();
+        assert_eq!(choices.decoded(rules.entries.first()), Some(&first));
+        let cached = choices.preview.as_ref().unwrap().clone();
+        assert_eq!(choices.decoded(rules.entries.first()), Some(&first));
+        assert!(std::sync::Arc::ptr_eq(
+            &cached,
+            choices.preview.as_ref().unwrap()
+        ));
+        rules.set_scene(0, &second).unwrap();
+        assert_eq!(choices.decoded(rules.entries.first()), Some(&second));
+        assert!(!std::sync::Arc::ptr_eq(
+            &cached,
+            choices.preview.as_ref().unwrap()
+        ));
+        assert!(choices.decoded(None).is_none());
+        assert!(choices.preview.is_none());
+    }
+
     #[test]
     fn editor_preview_matches_what_will_be_saved_and_preserves_a_snapshot() {
         let mut rules = Rules::default();
@@ -548,11 +679,13 @@ mod tests {
         choices.choose(&rules, Some(target.clone()));
         let current = rules.entries.first();
         assert_eq!(choices.scene, SceneChoice::Saved);
-        assert_eq!(choices.scene.preview(current, &edited), Some(old));
-        assert!(!choices.scene.differs(current, &edited));
+        assert_eq!(choices.scene.preview(current, &edited), Some(old.clone()));
+        assert!(!choices.scene.differs(current, &edited, None));
         assert!(choices.assign(&mut rules, target.clone(), &edited).is_err());
         choices.scene = SceneChoice::Editor;
-        assert!(choices.scene.differs(rules.entries.first(), &edited));
+        assert!(choices
+            .scene
+            .differs(rules.entries.first(), &edited, Some(&old)));
         let displayed = choices
             .scene
             .preview(rules.entries.first(), &edited)
@@ -567,7 +700,7 @@ mod tests {
                 .preview(rules.entries.first(), &Look::Game.scene()),
             Some(displayed)
         );
-        assert!(!SceneChoice::Editor.differs(rules.entries.first(), &edited));
+        assert!(!SceneChoice::Editor.differs(rules.entries.first(), &edited, Some(&edited)));
         choices.choose(&rules, None);
         assert_eq!(choices.scene, SceneChoice::Preset(Look::Game));
         assert!(choices.active(&rules).is_none());

@@ -28,11 +28,28 @@ pub(crate) fn scale_input(frame: Frame, brightness: u8) -> Frame {
 }
 
 impl Input {
+    pub(crate) fn brightness_at(&self, scene: &Scene, minute: u16) -> u8 {
+        match self {
+            Self::Applications { rules, active, .. } => rules.brightness_at(scene, *active, minute),
+            _ => scene.brightness_at(minute),
+        }
+    }
+
     pub(crate) fn frame(
         &mut self,
         scene: &Scene,
         elapsed: u64,
         minute: u16,
+    ) -> Result<Option<Frame>, String> {
+        self.playback_frame(scene, elapsed, minute, false)
+    }
+
+    pub(crate) fn playback_frame(
+        &mut self,
+        scene: &Scene,
+        elapsed: u64,
+        minute: u16,
+        sample_layers: bool,
     ) -> Result<Option<Frame>, String> {
         let brightness = scene.brightness_at(minute);
         match self {
@@ -54,9 +71,14 @@ impl Input {
                 .render(elapsed, minute)
                 .map(Some)
                 .map_err(str::to_owned),
-            Self::Music { capture, options } => capture
-                .poll()
-                .map(|bars| bars.map(|bars| audio::render(&bars, options, brightness))),
+            Self::Music { capture, options } => {
+                let bars = if sample_layers {
+                    capture.poll_spectrum(true)?
+                } else {
+                    capture.poll()?
+                };
+                Ok(bars.map(|bars| audio::render(&bars, options, brightness)))
+            }
             Self::MusicDemo(options) => Ok(Some(audio::render(
                 &audio::demo_bars(elapsed),
                 options,

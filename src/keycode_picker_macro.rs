@@ -1191,11 +1191,10 @@ impl KeycodePicker {
                                     },
                                     |ui, small_size| {
                                         let up_response =
-                                            crate::ui_style::modern_row_action_button(
-                                                ui,
-                                                "↑",
-                                                small_size,
-                                                action_idx > 0,
+                                            crate::ui_style::icon_only_button(
+                                                ui, crate::ui_icons::Icon::ArrowUp,
+                                                crate::i18n::tr_catalog(language, "macro_editor.move_up"),
+                                                small_size, action_idx > 0,
                                             )
                                             .on_hover_text(crate::i18n::tr_catalog(
                                                 language,
@@ -1205,11 +1204,10 @@ impl KeycodePicker {
                                             move_up = Some(action_idx);
                                         }
                                         let down_response =
-                                            crate::ui_style::modern_row_action_button(
-                                                ui,
-                                                "↓",
-                                                small_size,
-                                                action_idx + 1 < action_count,
+                                            crate::ui_style::icon_only_button(
+                                                ui, crate::ui_icons::Icon::ArrowDown,
+                                                crate::i18n::tr_catalog(language, "macro_editor.move_down"),
+                                                small_size, action_idx + 1 < action_count,
                                             )
                                             .on_hover_text(crate::i18n::tr_catalog(
                                                 language,
@@ -1221,8 +1219,10 @@ impl KeycodePicker {
                                         }
 
                                         let remove_response =
-                                            crate::ui_style::modern_row_action_button(
-                                                ui, "×", small_size, true,
+                                            crate::ui_style::icon_only_button(
+                                                ui, crate::ui_icons::Icon::X,
+                                                crate::i18n::tr_catalog(language, "macro_editor.remove_this_action"),
+                                                small_size, true,
                                             )
                                             .on_hover_text(crate::i18n::tr_catalog(
                                                 language,

@@ -1,7 +1,7 @@
 //! Local AK820 lighting editor. Running-app discovery needs control and explicit consent.
 use crate::ak820_rgb::{Palette, Rgb, LED_COUNT, MAPPING_ID, SLOT_MAP};
 use crate::ak820_rgb_apps::{Look, Rules, Target};
-use crate::ak820_rgb_compositor::{Axis, Effect, Layer, QuietHours, Scene, LED_POINTS};
+use crate::ak820_rgb_compositor::{Advanced, Axis, Effect, Layer, QuietHours, Scene, LED_POINTS};
 use chrono::Timelike;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -36,6 +36,8 @@ pub(super) struct LayerInput {
     opacity: u8,
     period_ms: u32,
     axis: AxisInput,
+    #[serde(default)]
+    advanced: Option<Advanced>,
 }
 impl From<LayerInput> for Layer {
     fn from(v: LayerInput) -> Self {
@@ -54,6 +56,7 @@ impl From<LayerInput> for Layer {
             color2: Rgb(v.color2),
             opacity: v.opacity,
             period_ms: v.period_ms,
+            advanced: v.advanced,
             axis: match v.axis {
                 AxisInput::Horizontal => Axis::Horizontal,
                 AxisInput::Vertical => Axis::Vertical,
@@ -814,6 +817,19 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn advanced_layer_input_remains_optional_and_rejects_unknown_fields() {
+        let base = serde_json::json!({"name":"wave", "enabled":true, "mask":[0], "effect":"wave", "color":[255,0,0], "color2":[0,0,0], "opacity":255, "period_ms":1000, "axis":"horizontal"});
+        let old: super::LayerInput = serde_json::from_value(base.clone()).unwrap();
+        assert!(super::Layer::from(old).advanced.is_none());
+        let mut advanced = base;
+        advanced["advanced"] = serde_json::json!({"wave_reverse":true,"wave_phase":511});
+        let layer: super::LayerInput = serde_json::from_value(advanced.clone()).unwrap();
+        assert!(super::Layer::from(layer).advanced.unwrap().wave_reverse);
+        advanced["advanced"]["unknown"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<super::LayerInput>(advanced).is_err());
+    }
+
     use super::*;
     fn request(value: Value) -> Request {
         serde_json::from_value(value).unwrap()

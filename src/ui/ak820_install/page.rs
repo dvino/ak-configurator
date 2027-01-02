@@ -6,8 +6,7 @@ use crate::ak820::ImageContract;
 use crate::ak820_install_executor::{cancelling, HANDOFF};
 use crate::ak820_update::{Issue, SettingsEffect, Source};
 use crate::ui_style::{
-    allocate_ui_at_rect, modern_button, modern_primary_button_with_font,
-    paint_floating_scrollbar_handle, settings_list_row, settings_value_label, ResponsiveMetrics,
+    allocate_ui_at_rect, modern_button, paint_floating_scrollbar_handle, settings_list_row, settings_value_label, ResponsiveMetrics,
 };
 
 fn available_for(app: &EntropyApp) -> Option<Arc<Offer>> {
@@ -546,7 +545,8 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 } else {
                     tr(ru, "Retry", "Повторить")
                 };
-                if modern_button(ui, title, size, true).clicked() {
+                let icon = if needs_app { crate::ui_icons::Icon::Info } else { crate::ui_icons::Icon::RefreshCw };
+                if crate::ui_style::icon_button(ui, icon, title, size, true).clicked() {
                     if needs_app {
                         app.open_about_entropy_page();
                     } else if !crate::isolated_runtime() {
@@ -567,12 +567,11 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                 }
             } else {
                 let ready = ready_for_click(app);
-                if modern_primary_button_with_font(
+                if crate::ui_style::primary_icon_button(
                     ui,
+                    crate::ui_icons::Icon::Download,
                     tr(ru, "Update firmware", "Обновить прошивку"),
                     size,
-                    size.x,
-                    m.settings_control_font_size(),
                     ready,
                 )
                 .clicked()

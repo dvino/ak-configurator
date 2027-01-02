@@ -167,11 +167,8 @@ impl KeycodePicker {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(
-                    RichText::new(tab.style().glyph)
-                        .size(12.0)
-                        .color(tab.style().tint(dark)),
-                );
+                let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                tab.style().icon.paint(ui, icon_rect.center(), 14.0, tab.style().tint(dark));
                 let mut heading = picker_tab_label(self.language, tab).to_string();
                 let section = if section.is_empty() {
                     self.tab_heading(tab).unwrap_or("")
