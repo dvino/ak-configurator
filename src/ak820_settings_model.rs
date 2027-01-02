@@ -118,37 +118,36 @@ pub(crate) fn validate_nvm(nvm: &[u8], schema: u32) -> BackupResult<NvmMetadata>
     layout.validate_macros(nvm)
 }
 fn macro_commands(stream: &[u8]) -> BackupResult<Value> {
+    macro_steps(stream, |name, bytes| match name {
+        Some(name) => json!({"command": name, "operands_hex": hex(bytes)}),
+        None => json!({"text_hex": hex(bytes)}),
+    })
+}
+
+/// The shared validator checks opcodes, operand widths and the sixteen
+/// terminators. No command operand can contain a zero byte.
+pub(crate) fn macro_steps(
+    stream: &[u8],
+    describe: impl Fn(Option<&'static str>, &[u8]) -> Value,
+) -> BackupResult<Value> {
     let logical = macro_logical_length(stream)?;
-    let mut result = Vec::new();
-    let mut commands = Vec::new();
-    let mut text = Vec::new();
-    let mut at = 0;
-    fn flush(text: &mut Vec<u8>, commands: &mut Vec<Value>) {
-        if !text.is_empty() {
-            commands.push(json!({"text_hex":hex(text)}));
-            text.clear();
-        }
-    }
-    while at < logical {
-        let value = stream[at];
-        at += 1;
-        match value {
-            0 => {
-                flush(&mut text, &mut commands);
-                result.push(Value::Array(std::mem::take(&mut commands)));
+    let names = ["", "tap", "down", "up", "delay", "tap16", "down16", "up16"];
+    let mut result = Vec::with_capacity(16);
+    for mut bytes in stream[..logical - 1].split(|b| *b == 0) {
+        let mut steps = Vec::new();
+        while !bytes.is_empty() {
+            if bytes[0] == 1 {
+                let op = bytes[1] as usize;
+                let end = if op <= 3 { 3 } else { 4 };
+                steps.push(describe(Some(names[op]), &bytes[2..end]));
+                bytes = &bytes[end..];
+            } else {
+                let end = bytes.iter().position(|b| *b == 1).unwrap_or(bytes.len());
+                steps.push(describe(None, &bytes[..end]));
+                bytes = &bytes[end..];
             }
-            1 => {
-                flush(&mut text, &mut commands);
-                let opcode = stream[at];
-                let width = if opcode <= 3 { 1 } else { 2 };
-                let name =
-                    ["", "tap", "down", "up", "delay", "tap16", "down16", "up16"][opcode as usize];
-                commands
-                    .push(json!({"command":name,"operands_hex":hex(&stream[at+1..at+1+width])}));
-                at += 1 + width;
-            }
-            _ => text.push(value),
         }
+        result.push(Value::Array(steps));
     }
     Ok(Value::Array(result))
 }

@@ -758,6 +758,15 @@ impl DeviceManager {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn scan_devices() -> Result<Vec<Device>, String> {
+        Self::scan_with_probe(|_| {})
+    }
+
+    /// The empty native screen can inspect factory collections in this same
+    /// inventory. Factory candidates never become editor or MCP devices.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn scan_with_probe(probe: impl FnOnce(&hidapi::HidApi)) -> Result<Vec<Device>, String> {
+        #[cfg(test)]
+        let _ = probe;
         #[cfg(not(test))]
         if crate::isolated_runtime() {
             return Err("HID discovery is disabled in isolated application modes".into());
@@ -779,6 +788,7 @@ impl DeviceManager {
             #[cfg(target_os = "macos")]
             let _hid_lock = crate::hid::macos_hid_operation_lock();
             let api = hidapi::HidApi::new().map_err(|error| format!("HID scan failed: {error}"))?;
+            probe(&api);
             for info in api.device_list() {
                 // Filter: Vial usage page 0xFF60, usage 0x61
                 if info.usage_page() == 0xFF60 && info.usage() == 0x61 {

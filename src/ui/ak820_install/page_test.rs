@@ -279,6 +279,7 @@ fn future_offer_stops_an_active_scene_once_and_never_uses_a_stale_returned_owner
     assert!(!app.ak820_install_runtime.owns_hid());
     app.ak820_install_runtime.waiting = Some(Waiting {
         offer,
+        path: None,
         since: std::time::Instant::now(),
     });
     app.connection_generation += 1;
@@ -1996,5 +1997,81 @@ fn shared_lock_and_preview_return_without_replacing_saved_settings() {
     assert_eq!(app.rgb_settings.brightness, 50);
     assert_eq!(app.connection_generation, generation);
     assert!(app.ak820_connected_image.as_ref().unwrap().key_behavior.is_some());
+    assert!(recorder.requests().is_empty());
+}
+
+#[test]
+fn reset_offers_save_as_and_explicit_skip_without_implicitly_starting() {
+    let _scope = ScopedTempConfig::new();
+    for lang in [Language::Russian, Language::English] {
+        let ru = lang == Language::Russian;
+        let (app, recorder) = previous_model(&egui::Context::default(), lang, false);
+        let mut h = harness(app);
+        let save = tr(ru, "Save settings as…", "Сохранить настройки как…");
+        let skip = tr(ru, "Continue without a copy", "Продолжить без копии");
+        let cancel = tr(ru, "Cancel", "Отмена");
+        let update = tr(ru, "Update firmware", "Обновить прошивку");
+        h.run();
+        h.get_by_label(update).click();
+        h.run();
+        assert!(h.state().ak820_install_runtime.copy.pending());
+        assert!(h.state().ak820_install_runtime.pending_offer.is_some());
+        assert!(h.query_by_label(skip).is_some());
+        assert!(h
+            .query_by_label_contains(tr(ru, "Macros may contain", "В макросах может быть"))
+            .is_some());
+        h.get_by_label(save).click();
+        h.run();
+        // Offline fixtures always use the local browser.
+        assert!(h.query_by_label(skip).is_none());
+        h.get_by_label(cancel).click();
+        h.run();
+        assert!(h.query_by_label(save).is_some());
+        assert!(h.query_by_label(skip).is_some());
+        assert!(!h.state().ak820_install_runtime.owns_hid());
+        h.get_by_label(cancel).click();
+        h.run();
+        assert!(!h.state().ak820_install_runtime.waiting_for_owner());
+        assert!(!h.state().ak820_install_runtime.copy.pending());
+        h.get_by_label(update).click();
+        h.run();
+        h.get_by_label(skip).click();
+        h.run();
+        assert!(!h.state().ak820_install_runtime.waiting_for_owner());
+        assert!(!h.state().ak820_install_runtime.owns_hid());
+        assert!(recorder.requests().is_empty());
+    }
+}
+
+#[test]
+fn changing_the_connection_closes_the_pre_reset_prompt() {
+    let _scope = ScopedTempConfig::new();
+    let (app, recorder) = previous_model(&egui::Context::default(), Language::English, true);
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("Update firmware").click();
+    h.run();
+    assert!(h.query_by_label("Save settings as…").is_some());
+    h.state_mut().connection_generation += 1;
+    h.run();
+    assert!(!h.state().ak820_install_runtime.copy.pending());
+    assert!(h.state().ak820_install_runtime.pending_offer.is_none());
+    assert!(h.query_by_label("Continue without a copy").is_none());
+    assert!(recorder.requests().is_empty());
+}
+
+#[test]
+fn optional_copy_decision_is_retained_and_never_accepted_for_a_second_offer() {
+    let _scope = ScopedTempConfig::new();
+    let (mut app, recorder) = previous_model(&egui::Context::default(), Language::English, false);
+    request_update(&mut app);
+    let pinned = app.ak820_install_runtime.pending_offer.clone().unwrap();
+    let source = pinned.source.clone();
+    discovery::simulate(&mut app, Ok(Arc::new(ak820_update::test_bundled(&source))));
+    assert!(!Arc::ptr_eq(&pinned, &available_for(&app).unwrap()));
+    let mut h = harness(app);
+    h.run();
+    assert!(h.state().ak820_install_runtime.pending_offer.is_none());
+    assert!(!h.state().ak820_install_runtime.owns_hid());
     assert!(recorder.requests().is_empty());
 }

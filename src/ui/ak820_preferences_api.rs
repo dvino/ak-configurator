@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
+pub(crate) use transfer::choose_update_report;
 
 const MAX_SETTINGS_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -944,11 +945,15 @@ mod tests {
         let data = default_data();
         let (original, _) = process(&data, Request::Read {}).unwrap();
         assert_eq!(original["sync_caps_word"], false);
-        assert_eq!(original["sync_caps_word_supported"], crate::ak820_current::CAPS_WORD_SYNC);
+        assert_eq!(
+            original["sync_caps_word_supported"],
+            crate::ak820_current::CAPS_WORD_SYNC
+        );
         let update = |revision: &Value, sync: bool| {
             serde_json::from_value(json!({
                 "action": "set", "revision": revision, "sync_caps_word": sync
-            })).unwrap()
+            }))
+            .unwrap()
         };
         let result = process(&data, update(&original["revision"], true));
         if !crate::ak820_current::CAPS_WORD_SYNC {

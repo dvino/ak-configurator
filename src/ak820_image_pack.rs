@@ -365,7 +365,7 @@ pub(crate) enum NativeVariant {
     Patched,
 }
 /// Immutable revision checks from validate_native; not ownership proof.
-pub(crate) fn validate_native_revision(rom: &[u8]) -> BackupResult<NativeVariant> {
+pub(crate) fn validate_factory_hardware(rom: &[u8]) -> BackupResult<NativeVariant> {
     need(rom.len() == 65536, "Incorrect ROM image size")?;
     let mut protected = rom[..0x27c0].to_vec();
     protected.extend_from_slice(&rom[APP_END..]);
@@ -388,8 +388,23 @@ pub(crate) fn validate_native_revision(rom: &[u8]) -> BackupResult<NativeVariant
         rom[0x27c0..0x27c4] == [0xaa, 0x55, 0x33, 0xcc],
         "OEM boot marker missing",
     )?;
+    Ok(variant)
+}
+
+/// Legacy migration has an extra profile prerequisite. A fresh installation
+/// replaces all OEM settings and does not read or interpret that profile.
+pub(crate) fn validate_native_revision(rom: &[u8]) -> BackupResult<NativeVariant> {
+    let variant = validate_factory_hardware(rom)?;
     need(rom[0xa040] == 0, "Select native profile 0 before migration")?;
     Ok(variant)
+}
+
+/// Called only by the bundled reset-only first-install planner.
+pub(crate) fn pack_first_install(ihx: &str, symbols: &Symbols, stock: &[u8], defaults: &[u8])
+    -> BackupResult<OfflineCandidate> {
+    validate_factory_hardware(stock)?;
+    pack_with_routine(ihx, symbols, stock, &stock[0xe650..0xe6a7],
+        defaults, EntryMode::Permanent, crate::ak820::ImageContract::CurrentMain)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EntryMode {
@@ -941,6 +956,29 @@ fn private_current_packer_agrees_with_reference() {
     let payload = read("AK820_BETA7_PERMANENT_PATH");
     let model = read("AK820_BETA7_MODEL_ROM");
     let native = read("AK820_BETA7_NATIVE");
+    // Model the exact local bundle without a backup, including a nonzero
+    // profile and unknown bytes in the protected marker page.
+    for profile in [0, 1, 0xff] {
+        let mut stock = native.clone();
+        stock[0xa040] = profile;
+        stock[0x27c4] ^= 0x5a;
+        assert_eq!(validate_native_revision(&stock).is_ok(),profile==0);
+        let plan = crate::ak820_update::first_install::Plan::prepare(stock.clone()).unwrap();
+        assert!(plan.original()==stock);
+        let mut expected = stock.clone();
+        expected[APP_START..APP_END].copy_from_slice(plan.payload());
+        assert!(plan.verify_readback(&expected).is_ok());
+        for offset in [0,0x27c0,0x27c4,0x27ff,APP_START,CODE_END,APP_END-1,APP_END,65535] {
+            expected[offset]^=1;
+            assert!(plan.verify_readback(&expected).is_err());
+            expected[offset]^=1;
+        }
+        for offset in [0,0x27c0,APP_START,0xe650,APP_END,65535] {
+            stock[offset]^=1;
+            assert!(validate_factory_hardware(&stock).is_err());
+            stock[offset]^=1;
+        }
+    }
     let ihx = String::from_utf8(read("AK820_BETA7_IHX")).expect("IHX text");
     let map = String::from_utf8(read("AK820_BETA7_MAP")).expect("map text");
     assert_eq!(

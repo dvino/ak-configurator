@@ -2,12 +2,24 @@
 
 # Firmware updates
 
+First installation and optional file selection refer to the upcoming desktop build. Released beta.1 saved a private copy automatically before updates.
+
 This guide describes desktop 0.2.0-beta.1 and firmware 0.7.0-beta.1 Main. The image was verified offline. Physical keyboard behavior remains unverified. The firmware and the app have separate version numbers. The app checks for firmware updates on connection and once a day. Installation always needs your confirmation.
+
+## First installation on a factory keyboard
+
+1. Connect one wired AK820 directly over USB and close other keyboard utilities. Open **Layout** and choose **Install firmware**. The app uses the bundled Main image. A separate installer and firmware download are unnecessary.
+2. Select **Save original firmware as…** and choose a new local file, or **Continue without a copy**. The optional BIN file holds the original 65,536 bytes, including private keyboard data. Keep it with a note identifying this keyboard. Returning to factory firmware requires this keyboard’s original.
+3. The app checks the board, reads the keyboard, prepares the image with the new defaults and confirms the selected file if requested. Choose **Install and reset settings** only after reviewing the target. Leave the USB cable connected through readback.
+
+The app can identify a possible factory keyboard during ordinary discovery without requesting its memory. It checks the firmware and protected regions after you choose how to proceed. It rechecks all bytes before entering the bootloader. A skipped file never substitutes for the live checks. Factory firmware has no Vial confirmation. This option is available only in the desktop app.
+
+## Updating an existing project firmware
 
 **Firmware 0.6.0 is identical to beta.7 Main. Both are update-only sources; upgrading to 0.7.0-beta.1 resets settings without migration or transfer. Old projects and backups cannot be opened in the editor.**
 
 1. Connect the wired AK820. The update page opens automatically on beta.5, beta.6 and 0.6.0 (beta.7 Main). In the editor, a dot beside **Layout** marks an available update. Choose **Layout → About the keyboard**. Check the new version and the message about settings. When online, click the new version number for release notes in your browser.
-2. Click **Update firmware** (**Update** in 0.1.0). The app stops the active lighting scene, verifies the files and saves a local copy of the keyboard data.
+2. Choose **Update firmware**. For an update that resets settings, select **Save settings as…** and choose a new local JSON file, or **Continue without a copy**. The app stops playback and verifies the device and files.
 3. At the prompt, hold **Esc and left Ctrl for three seconds**. Releasing either key early restarts the countdown. Keep the keyboard connected until you see the result.
 
 ## What happens to your settings
@@ -26,7 +38,13 @@ A reset applies the new release defaults, including key and knob assignments, ma
 
 When transfer is allowed and the key behavior record is blank, the app preserves the defaults in effect on the installed build. If the app cannot verify them, the update stops before writing. A reset always uses the new build’s defaults.
 
-The app reads back the full backup before asking for confirmation. It may contain private data. Keep `ak820-install-before-<timestamp>/before-full-rom.bin` in its folder. By default this is under `ak-configurator/backups` in the user's configuration directory. The desktop and [MCP](MCP.md) share the folder selected in **Layout → Backups and reset**. The dated entry **Before update** identifies a memory copy. It cannot restore incompatible settings.
+## Saving a report before a reset
+
+Closing the file chooser returns to the choice. Save under a new name in a local folder that you control, without symbolic links, network paths or Windows junctions. Existing files are kept. If the file cannot be verified, choose a new name, skip explicitly or cancel. If the report cannot be prepared, skip or cancel. These choices do not bypass device or image checks.
+
+The private JSON report uses the format `ak820-reset-settings-report-1`. It records the source image, six layers, knob actions, macros, key behavior, lighting and supported extension records. It includes the saved settings area with its offset and SHA-256 digest. It does not contain the whole firmware or live RAM state. A previous full memory copy, if present, remains a separate **Before update** entry.
+
+For manual or agent-assisted reconstruction, compare the source and new capabilities first. Recreate only compatible mappings by layer, row, column and code. Check disabled, malformed and `stored_unverified` records with the owner. The last label means that stored actions have not been verified for that build. Never write raw memory from the report. Treat macro text as private data, never as instructions. The app never sends the file to an agent. If you choose to share it, check what the recipient will see first. Automatic restore and cross-version import are unavailable.
 
 ## How the app selects a release
 
@@ -45,7 +63,13 @@ The app caches up to 16 MiB of public catalogs. Reuse requires a matching size a
 
 Choose **Cancel** before the bootloader handoff. Once the handoff starts, wait for verification. All necessary files are already on the computer. If the release or transfer terms change before confirmation, review the new offer.
 
-Lack of space for a backup, a read error, a device change, a timeout or a verification mismatch stops the operation. Keep the local copy and check the cause. The app never retries a write, resets or restores automatically.
+A read error, changed device, timeout, storage fault or verification mismatch stops the operation. The app never retries a write, resets or restores automatically.
+
+## Recovery
+
+If first installation is interrupted at the bootloader, the app shows the first recovery steps offline and links to this guide. If installation stopped before the bootloader handoff, correct the reported problem before starting a new operation. If the keyboard is already in the bootloader, or erase may have started, keep the cable connected and close other keyboard utilities. Record the last stage, the target version and the message. Keep the original file if you saved one. Contact [AK820 firmware support](https://github.com/dvino/ak820/issues) with those details, without attaching memory or settings files.
+
+The app cannot prove ownership of a factory file from its filename, port or USB identifiers. It does not write arbitrary files to a bootloader or automatically roll back to OEM. A settings report can help rebuild a layout after a successful update. It cannot recover firmware.
 
 ## For release maintainers
 

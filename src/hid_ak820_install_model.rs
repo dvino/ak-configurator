@@ -41,6 +41,8 @@ pub(super) struct InstallConnection {
     erased: bool,
     reconnected: bool,
     commands: Vec<u8>,
+    raw_calls: Vec<Vec<u8>>,
+    fail_raw_at: Option<usize>,
 }
 
 impl InstallConnection {
@@ -60,6 +62,8 @@ impl InstallConnection {
             erased: false,
             reconnected: false,
             commands: Vec::new(),
+            raw_calls: Vec::new(),
+            fail_raw_at: None,
         }
     }
 
@@ -75,6 +79,8 @@ impl InstallConnection {
     }
 
     pub(super) fn raw(&mut self, p: &[u8]) -> Result<[u8; 32]> {
+        self.raw_calls.push(p.to_vec());
+        ensure!(self.fail_raw_at != Some(self.raw_calls.len()), "Injected transaction failure");
         ensure!(
             self.phase == 0 || self.reconnected,
             "Application not present"
@@ -327,10 +333,8 @@ pub(crate) fn exercise_install_wire(
             | Fault::LockLost
             | Fault::BadStatus => {
                 if matches!(fault, Fault::InstantUnlock | Fault::EarlyUnlock) {
-                    assert!(
-                        !io.confirmed && !io.hold_started,
-                        "Early confirmation was not relocked"
-                    );
+                    assert!(io.confirmed && io.hold_started);
+                    assert_eq!(io.raw_calls.last().map(Vec::as_slice), Some(&[0xfe, 7][..]));
                 }
                 assert_eq!(result.firmware, Outcome::NotAttempted);
                 assert!(!io.erased && io.commands.is_empty() && result.error.is_some());
@@ -372,6 +376,33 @@ pub(crate) fn exercise_install_wire(
                 .is_err());
         }
     };
+    // Exercise cancellation on the actual helper state and its original model
+    // connection. Every failed exchange must retire that connection immediately.
+    for confirmed in [false, true] {
+        for fail_at in [None, Some(1), Some(2), Some(3)] {
+            let endpoint = InstallConnection::new(rom, None, Fault::None);
+            let mut usb = InstallUsb::new(endpoint);
+            usb.sealed = Some((offer.clone(),
+                PreparedInstallation::prepare(rom.to_vec(), inputs, offer).unwrap()));
+            usb.hold = if confirmed { Hold::Confirmed } else { Hold::Waiting };
+            usb.io.backed_up = true;
+            usb.io.hold_started = !confirmed;
+            usb.io.confirmed = confirmed;
+            usb.io.fail_raw_at = fail_at;
+            let result = usb.command(WireCommand::CancelHold);
+            assert_eq!(result.is_err(), fail_at.is_some());
+            let expected: &[&[u8]] = &[&[0xfe, 5], &[0xfe, 8], &[0xfe, 5]];
+            let count = fail_at.unwrap_or(3);
+            assert_eq!(usb.io.raw_calls.iter().map(Vec::as_slice).collect::<Vec<_>>(), expected[..count]);
+            let prior = usb.io.raw_calls.len();
+            assert!(usb.command(WireCommand::CancelHold).is_err());
+            assert_eq!(usb.io.raw_calls.len(), prior);
+        }
+    }
+    // A different, unprepared owner cannot issue cancellation traffic.
+    let mut other = InstallUsb::new(InstallConnection::new(rom, None, Fault::None));
+    assert!(other.command(WireCommand::CancelHold).is_err());
+    assert!(other.io.raw_calls.is_empty());
     run(Fault::None, sealed);
     if faults {
         for fault in [

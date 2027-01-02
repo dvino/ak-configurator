@@ -561,6 +561,10 @@ impl EntropyApp {
             self.finish_deferred_exit_after_hid_write(ctx);
             return;
         }
+        self.ak820_install_runtime.factory.poll(ctx);
+        if self.ak820_install_runtime.factory.active() {
+            return;
+        }
         self.poll_ak820_install(ctx);
         if self.ak820_install_runtime.owns_hid() {
             ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -3017,6 +3021,11 @@ impl eframe::App for EntropyApp {
             }
             self.draw_canvas_footer(ui, ctx);
             #[cfg(not(target_arch = "wasm32"))]
+            if self.ak820_install_runtime.factory.active() {
+                self.draw_factory_install(ui, ctx);
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             let reconnecting_with_layout =
                 self.bluetooth_reconnect_active() && self.layout.is_some();
             #[cfg(target_arch = "wasm32")]
@@ -3112,6 +3121,10 @@ impl eframe::App for EntropyApp {
                     return;
                 }
 
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.device_manager.devices().is_empty() && self.draw_factory_install(ui, ctx) {
+                    return;
+                }
                 if !self.device_manager.devices().is_empty() {
                     self.draw_device_selection_empty_state(ui, rect);
                     return;

@@ -250,7 +250,9 @@ impl EntropyApp {
     }
 
     fn start_device_scan_kind(&mut self, usb_only: bool) {
-        if !matches!(self.device_scan_state, DeviceScanState::Idle) {
+        if self.ak820_install_runtime.factory.active()
+            || !matches!(self.device_scan_state, DeviceScanState::Idle)
+        {
             return;
         }
 
@@ -276,9 +278,16 @@ impl EntropyApp {
             return;
         }
         let wake = self.device_result_context.clone();
+        let probe = (!usb_only && !self.headless && !self.ak820_demo
+            && self.selected_device.is_none() && self.hid_device.is_none())
+            .then(|| self.ak820_install_runtime.factory.begin_probe());
         std::thread::spawn(move || {
             let result = if usb_only {
                 DeviceManager::scan_usb_devices()
+            } else if let Some(tx) = probe {
+                DeviceManager::scan_with_probe(|api| {
+                    let _ = tx.send(crate::hid::hid_ak820::oem::inspect(api));
+                })
             } else {
                 DeviceManager::scan_devices()
             };
@@ -324,6 +333,9 @@ impl EntropyApp {
 
         self.device_scan_state = DeviceScanState::Idle;
         if let Some((generation, usb_only, result)) = completed {
+            self.ak820_install_runtime.factory.finish_probe(
+                !usb_only && generation == self.connection_generation && result.is_ok()
+            );
             if generation != self.connection_generation {
                 log::debug!(
                     "Ignoring HID scan from connection generation {generation}; current generation is {}",

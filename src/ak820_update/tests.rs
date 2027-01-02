@@ -172,6 +172,23 @@ fn private_approved_updates_match_tagged_packers() {
     let approved = published_predecessors();
     assert_eq!(sources.len(), approved.len() * 65536);
     assert_eq!(expected.len(), APP_END - APP_START);
+    let mut original = read("AK820_UPDATE_ORIGINAL");
+    assert_eq!(original.len(), 65536);
+    for profile in [0, 1] {
+        original[0xa040] = profile;
+        let factory = super::first_install::Plan::prepare(original.clone())
+            .expect("exact factory model");
+        assert!(factory.original() == original);
+        assert!(factory.payload() == expected, "first install differs from tagged packer");
+        let mut after = original.clone();
+        after[APP_START..APP_END].copy_from_slice(&expected);
+        assert!(factory.verify_readback(&after).is_ok());
+        for pos in [0, 0x27c0, 0x27c4, 0x27ff, APP_START, 0x2830, 0xe650, APP_END, 0xffff] {
+            after[pos] ^= 1;
+            assert!(factory.verify_readback(&after).is_err());
+            after[pos] ^= 1;
+        }
+    }
     let mut installed = sources[..65536].to_vec();
     installed[APP_START..APP_END].copy_from_slice(&expected);
     crate::hid::hid_ak820::exercise_update_connection(&installed, &Source::current());
@@ -183,6 +200,24 @@ fn private_approved_updates_match_tagged_packers() {
             sha256(&rom[APP_START..end]) == source.code
         }).cloned().expect("exact predecessor CODE at its own schema boundary");
         assert!(seen.insert(source.code.clone()));
+        // The anonymous, exact predecessor includes settings but never leaves
+        // this process. No OEM loader, executable or tail belongs in a report.
+        let bytes = super::reset_report::render(&source, rom).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let start = crate::ak820_storage::nvm_start(source.schema()).unwrap();
+        let nvm = &rom[start..crate::ak820_storage::END];
+        assert_eq!(report["source"]["code_sha256"], source.code);
+        assert!(report["raw_nvm"]["sha256"] == sha256(nvm));
+        assert!(report["raw_nvm"]["hex"].as_str().unwrap().len() == nvm.len() * 2);
+        assert_eq!(report["layers"].as_array().unwrap().len(), 6);
+        assert_eq!(report["macros"]["entries"].as_array().unwrap().len(), 16);
+        assert!(bytes.len() < 2 * 1024 * 1024);
+        let mut changed = rom.to_vec();
+        for offset in [0x27c0, APP_START, start, 0xef40, APP_END] {
+            changed[offset] ^= 1;
+            assert!(super::reset_report::render(&source, &changed).is_err());
+            changed[offset] ^= 1;
+        }
         crate::hid::hid_ak820::exercise_update_connection(rom, &source);
         let offer = bundled(&source, false).unwrap();
         assert_eq!(offer.effect, SettingsEffect::Reset);
@@ -195,6 +230,14 @@ fn private_approved_updates_match_tagged_packers() {
             "target application differs from the tagged packer"
         );
         assert!(plan.validate(&source, &offer).is_ok());
+        let mut after = rom.to_vec();
+        after[APP_START..APP_END].copy_from_slice(&expected);
+        assert!(plan.verify_readback(&after).is_ok());
+        for offset in [0, 0x27bf, 0x27c0, 0x27c4, 0x27ff, APP_START, APP_END - 1, APP_END, 65535] {
+            after[offset] ^= 1;
+            assert!(plan.verify_readback(&after).is_err());
+            after[offset] ^= 1;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let history = History(tmp.path().into());
         let obs = ReleaseObservation::default();

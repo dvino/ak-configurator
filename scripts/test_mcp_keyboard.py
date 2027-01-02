@@ -174,6 +174,8 @@ def exercise_keyboard(client, control):
                 client.tool(tool, {**session, "action": "check", field: value}, "INVALID_ARGUMENT")
                 client.tool(tool, {**session, "action": "start", field: value}, "INVALID_ARGUMENT")
             client.tool(tool, {**session, "action": "start", **extra, "reset_settings": "true"}, "INVALID_ARGUMENT")
+            client.tool(tool, {**session, "action": "start", **extra, "settings_copy": "/tmp/report"}, "INVALID_ARGUMENT")
+            client.tool(tool, {**session, "action": "start", **extra, "settings_copy": "choose_file", "path": "/tmp/report"}, "INVALID_ARGUMENT")
         args = {**session, "action": "start", **extra}
         if control:
             _wait(client, client.tool(tool, args), "IMAGE_POLICY")

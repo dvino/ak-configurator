@@ -7,6 +7,9 @@ use crate::ak820_loader::Command;
 use crate::ak820_settings_backup::BackupResult;
 use std::sync::atomic::AtomicU32;
 
+#[path = "hid_ak820_oem.rs"]
+pub(crate) mod oem;
+
 impl HidDevice {
     pub(crate) fn ak820_execute_install(
         &self,
@@ -182,6 +185,14 @@ pub(crate) enum WireCommand {
     Block { bytes: Vec<u8> },
     Reconnect,
 }
+// Inspect the same live owner before locking it. A failed or malformed
+// transaction is terminal: do not send a lock or retry after that failure.
+fn cancel_install_hold(mut send: impl FnMut(&[u8]) -> Result<[u8; 32]>) -> Result<()> {
+    let status = send(&[0xfe, 5])?;
+    validate_unlock_reply(5, &status)?;
+    verify_lock_exchange(send)
+}
+
 /// Scope a successful hold to one attempt on the current handle. The
 /// keyboard checks the physical combination and measures the hold itself.
 #[derive(Debug, PartialEq, Eq)]
@@ -324,6 +335,89 @@ pub(crate) use model::exercise_install_wire;
 #[cfg(test)]
 use model::InstallConnection;
 
+/// Every bootloader collection participates in admission, including endpoints
+/// without usage metadata. The boot keyboard can appear before its control
+/// interface. Neither collection can be duplicated or on a different port.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LoaderCollection {
+    shape: (i32, u16, u16),
+    usb: bool,
+    same_port: bool,
+}
+
+fn loader_inventory(entries: &[LoaderCollection]) -> Result<Option<usize>> {
+    let mut control = None;
+    let mut keyboard = false;
+    for (index, entry) in entries.iter().enumerate() {
+        ensure!(entry.usb && entry.same_port, "Unexpected loader connection");
+        match entry.shape {
+            (1, 12, 1) if control.is_none() => control = Some(index),
+            (0, 1, 6) if !keyboard => keyboard = true,
+            _ => bail!("Ambiguous or unsupported loader collection"),
+        }
+    }
+    Ok(control)
+}
+
+#[test]
+fn loader_inventory_rejects_unknown_duplicate_or_unbound_collections_before_open() {
+    let control = LoaderCollection {
+        shape: (1, 12, 1),
+        usb: true,
+        same_port: true,
+    };
+    let keyboard = LoaderCollection {
+        shape: (0, 1, 6),
+        ..control
+    };
+    assert_eq!(loader_inventory(&[]).unwrap(), None);
+    assert_eq!(loader_inventory(&[keyboard]).unwrap(), None);
+    assert_eq!(loader_inventory(&[control]).unwrap(), Some(0));
+    assert_eq!(loader_inventory(&[keyboard, control]).unwrap(), Some(1));
+    for extra in [
+        control,
+        keyboard,
+        LoaderCollection {
+            shape: (-1, 0, 0),
+            ..control
+        },
+        LoaderCollection {
+            shape: (1, 1, 2),
+            ..control
+        },
+        LoaderCollection {
+            usb: false,
+            ..control
+        },
+        LoaderCollection {
+            same_port: false,
+            ..keyboard
+        },
+    ] {
+        assert!(loader_inventory(&[keyboard, control, extra]).is_err());
+    }
+    for bad in [
+        LoaderCollection {
+            same_port: false,
+            ..control
+        },
+        LoaderCollection {
+            usb: false,
+            ..control
+        },
+    ] {
+        assert!(loader_inventory(&[bad]).is_err());
+    }
+    assert!(loader_inventory(&[
+        control,
+        LoaderCollection {
+            same_port: false,
+            ..keyboard
+        }
+    ])
+    .is_err());
+}
+
 #[cfg(not(test))]
 struct InstallConnection {
     port: std::path::PathBuf,
@@ -416,30 +510,43 @@ impl InstallConnection {
         loop {
             let api = hidapi::HidApi::new()?;
             let mut found = None;
+            let mut loaders = Vec::new();
+            let mut collections = Vec::new();
+            let mut same_port_application = false;
+            let has_loader = loader
+                && api
+                    .device_list()
+                    .any(|d| (d.vendor_id(), d.product_id()) == (0x0c45, 0x7687));
             for info in api.device_list() {
-                let eligible = if loader {
-                    info.vendor_id() == 0x0c45
-                        && info.product_id() == 0x7687
-                        && info.interface_number() == 1
-                        && info.usage_page() == 12
-                        && info.usage() == 1
-                } else {
-                    info.vendor_id() == 0x320f
-                        && info.product_id() == 0x505b
-                        && (info.usage_page() == 0xff60 && info.usage() == 0x61)
-                };
-                if eligible {
+                let id = (info.vendor_id(), info.product_id());
+                if loader && id == (0x0c45, 0x7687) {
+                    loaders.push(info);
+                    collections.push(LoaderCollection {
+                        shape: (info.interface_number(), info.usage_page(), info.usage()),
+                        usb: matches!(info.bus_type(), hidapi::BusType::Usb),
+                        same_port: usb_port(info.path())? == self.port,
+                    });
+                    continue;
+                }
+                if id != (0x320f, 0x505b) {
+                    continue;
+                }
+                if loader {
+                    if has_loader {
+                        same_port_application |= usb_port(info.path())? == self.port;
+                    }
+                    continue;
+                }
+                if info.usage_page() == 0xff60 && info.usage() == 0x61 {
                     ensure!(
                         matches!(info.bus_type(), hidapi::BusType::Usb),
                         "Non-USB installation endpoint"
                     );
                     // Other already-connected keyboards survive the update.
-                    // A second loader, however, was absent at preflight.
                     if usb_port(info.path())? != self.port {
-                        ensure!(!loader, "An unexpected loader appeared on another USB port");
                         continue;
                     }
-                    if !loader && self.binding != [0; 32] {
+                    if self.binding != [0; 32] {
                         use sha2::Digest;
                         let serial = info
                             .serial_number()
@@ -455,11 +562,19 @@ impl InstallConnection {
                         );
                     }
                     ensure!(found.is_none(), "Ambiguous installation endpoint");
-                    found = Some(info.open_device(&api)?);
+                    found = Some(info);
                 }
             }
+            if loader {
+                ensure!(
+                    !same_port_application || collections.is_empty(),
+                    "Application and loader overlap"
+                );
+                found = loader_inventory(&collections)?.map(|index| loaders[index]);
+            }
             if let Some(found) = found {
-                return Ok(found);
+                // Check the whole listing for ambiguity before opening a handle.
+                return Ok(found.open_device(&api)?);
             }
             ensure!(
                 std::time::Instant::now() < deadline,
@@ -644,8 +759,7 @@ impl InstallUsb {
                                 || self.io.now().saturating_duration_since(started)
                                     < std::time::Duration::from_secs(3)
                             {
-                                self.hold.end()?;
-                                verify_lock_exchange(|p| self.io.raw(p))?;
+                                // A semantically impossible reply is terminal.
                                 bail!("Physical confirmation arrived too early");
                             }
                         }
@@ -660,7 +774,7 @@ impl InstallUsb {
                     "Physical confirmation already ended"
                 );
                 self.hold.end()?;
-                verify_lock_exchange(|p| self.io.raw(p))?;
+                cancel_install_hold(|p| self.io.raw(p))?;
             }
             WireCommand::Transition => {
                 ensure!(
@@ -675,7 +789,7 @@ impl InstallUsb {
                 );
                 if release.recheck().is_err() {
                     self.hold.end()?;
-                    verify_lock_exchange(|p| self.io.raw(p))?;
+                    cancel_install_hold(|p| self.io.raw(p))?;
                     bail!("Release changed during hold");
                 }
                 self.readback.clear();

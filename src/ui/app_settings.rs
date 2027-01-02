@@ -1287,18 +1287,28 @@ pub(super) fn linux_vial_udev_rules_installed() -> bool {
 
 #[cfg(target_os = "linux")]
 fn ak820_udev_rule_is_current(contents: &str) -> bool {
-    const VERSION_MARKER: &str = "# AK Configurator AK820 hidraw access v1";
-    const KERNEL_MARKER: &str = r#"KERNEL=="hidraw*""#;
-    const VENDOR_MARKER: &str = r#"ATTRS{idVendor}=="320f""#;
-    const PRODUCT_MARKER: &str = r#"ATTRS{idProduct}=="505b""#;
-
-    contents.contains(VERSION_MARKER)
-        && contents.contains(KERNEL_MARKER)
-        && contents.contains(VENDOR_MARKER)
-        && contents.contains(PRODUCT_MARKER)
-        && contents.contains("SUBSYSTEM==\"hidraw\"")
-        && contents.contains("MODE=\"0660\"")
-        && contents.contains("TAG+=\"uaccess\"")
+    let has_rule = |vendor: &str, product: &str| {
+        let vendor = format!("ATTRS{{idVendor}}==\"{vendor}\"");
+        let product = format!("ATTRS{{idProduct}}==\"{product}\"");
+        contents.lines().any(|line| {
+            let tokens: Vec<_> = line.split(',').map(str::trim).collect();
+            [
+                r#"KERNEL=="hidraw*""#,
+                r#"SUBSYSTEM=="hidraw""#,
+                vendor.as_str(),
+                product.as_str(),
+                r#"MODE="0660""#,
+                r#"TAG+="uaccess""#,
+            ]
+            .iter()
+            .all(|token| tokens.contains(token))
+        })
+    };
+    contents
+        .lines()
+        .any(|line| line.trim() == "# AK Configurator AK820 hidraw access v2")
+        && has_rule("320f", "505b")
+        && has_rule("0c45", "7687")
 }
 
 #[cfg(target_os = "linux")]
@@ -1374,8 +1384,9 @@ mod linux_udev_tests {
 
     const OLD_VIAL_RULE: &str = r#"# Entropy Vial hidraw access v2
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{serial}=="*vial:f64c2b3c*", MODE="0660", TAG+="uaccess""#;
-    const CURRENT_RULE: &str = r#"# AK Configurator AK820 hidraw access v1
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", ATTRS{idProduct}=="505b", MODE="0660", GROUP="1000", TAG+="uaccess""#;
+    const CURRENT_RULE: &str = r#"# AK Configurator AK820 hidraw access v2
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", ATTRS{idProduct}=="505b", MODE="0660", GROUP="1000", TAG+="uaccess"
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="7687", MODE="0660", GROUP="1000", TAG+="uaccess""#;
 
     #[test]
     fn inherited_vial_rule_is_not_accepted() {
@@ -1394,6 +1405,15 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", ATTRS{idProduct
         assert!(!ak820_udev_rule_is_current(
             &CURRENT_RULE.replace("KERNEL==\"hidraw*\", ", "")
         ));
+        assert!(!ak820_udev_rule_is_current(&CURRENT_RULE.replace("v2", "v1")));
+        assert!(!ak820_udev_rule_is_current(&CURRENT_RULE.replace("7687", "7688")));
+        let incomplete = CURRENT_RULE.lines().take(2).collect::<Vec<_>>().join("\n");
+        assert!(!ak820_udev_rule_is_current(&incomplete));
+        let commented_loader = CURRENT_RULE.replace(
+            "KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0c45\"",
+            "# KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0c45\"",
+        );
+        assert!(!ak820_udev_rule_is_current(&commented_loader));
     }
 
     #[test]
@@ -1401,9 +1421,11 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="320f", ATTRS{idProduct
         let installer = include_str!("../../linux/udev/install-vial-rules.sh");
 
         assert!(installer.contains("/etc/udev/rules.d/59-ak820.rules"));
-        assert!(installer.contains("# AK Configurator AK820 hidraw access v1"));
+        assert!(installer.contains("# AK Configurator AK820 hidraw access v2"));
         assert!(installer.contains(r#"ATTRS{idVendor}==\"320f\""#));
         assert!(installer.contains(r#"ATTRS{idProduct}==\"505b\""#));
+        assert!(installer.contains(r#"ATTRS{idVendor}==\"0c45\""#));
+        assert!(installer.contains(r#"ATTRS{idProduct}==\"7687\""#));
         assert!(installer.contains(r#"GROUP=\"$user_gid\""#));
         assert!(installer.contains("udevadm trigger --subsystem-match=hidraw"));
         assert!(!installer.contains("udevadm trigger\n"));

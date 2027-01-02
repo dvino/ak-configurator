@@ -211,7 +211,7 @@ fn build_tools() -> Vec<Tool> {
         ),
         definition::<backend::maintenance::UpdateRequest>(
             "ak820_update",
-            "Check the newest official release for this verified keyboard. Show the version, settings effect and reason before starting. Start requires control access, the returned offer_id and exact reset_settings value, a verified local copy and a fresh physical hold. Poll ak820_operation. No image, URL or target selection.",
+            "Check the newest official release for this verified keyboard. Show the version, settings effect and reason before starting. Start requires control access, the returned offer_id and exact reset_settings value and a fresh physical hold. For a reset, explicitly choose settings_copy: choose_file opens a local save dialog for a settings report; skip starts without a report. Poll ak820_operation. No caller-supplied path, image, URL or target selection.",
             false,
         ),
         definition::<backend::maintenance::BackupInput>(

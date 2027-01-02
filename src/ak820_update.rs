@@ -9,7 +9,11 @@ mod discovery;
 mod discovery_tests;
 mod github;
 mod history;
+pub(crate) mod first_install;
 mod package;
+mod reset_report;
+mod install_copy;
+pub(crate) use install_copy::{CopyDecision, CopyEvent, InstallCopy};
 mod protocol;
 use crate::ak820_install_executor::{
     self as executor, InstallFirmwareOutcome, PreparedInstallation,
@@ -21,7 +25,6 @@ pub(crate) use discovery::{check, resolve_source, Issue, Offer, SettingsEffect};
 #[cfg(test)]
 pub(crate) use discovery_tests::{test_successor, test_successor_with_protocol};
 pub(crate) use package::Inputs;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 /// Construct release notes locally. No URL from downloaded text or an MCP
@@ -46,12 +49,9 @@ pub(crate) fn current_defaults() -> Result<&'static [u8], String> {
     static CHECKED: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     CHECKED
         .get_or_init(|| {
-            let source = catalog::first_previous();
-            let offer = discovery::bundled(&source, true).map_err(|_| "Invalid update metadata")?;
-            let inputs = Inputs::read(&offer, crate::ak820_current::BUNDLE)
-            .map_err(|_| "Invalid bundled release")?;
+            let (release, inputs) = first_install::bundled().map_err(|_| "Invalid bundled release")?;
             let symbols = crate::ak820_image_pack::read_symbols(&inputs.map)?;
-            let nvm = inputs.defaults(&offer.release.image, &symbols)?;
+            let nvm = inputs.defaults(&release.image, &symbols)?;
             verify_editor_defaults(&nvm)?;
             Ok(nvm)
         })
@@ -107,7 +107,6 @@ pub(crate) enum Failure {
     Release(Issue),
     Unavailable,
     Connection,
-    Folder,
     Capture,
     Preparation,
     Safety,
@@ -131,10 +130,6 @@ impl Failure {
                 "Check the USB connection and read the keyboard again.",
                 "Проверьте подключение по USB и перечитайте клавиатуру.",
             ),
-            Self::Folder => (
-                "Could not open the backup folder. Check access and disk space.",
-                "Проверьте доступ к папке для резервных копий и место на диске.",
-            ),
             Self::Capture => (
                 "Could not verify the current settings. The update stopped.",
                 "Не удалось проверить настройки. Обновление прошивки остановлено.",
@@ -144,8 +139,8 @@ impl Failure {
                 "Не удалось проверить прошивку. В память клавиатуры ничего не записано.",
             ),
             Self::Safety => (
-                "Could not save and verify the backup. Check disk space.",
-                "Не удалось сохранить и проверить копию. Проверьте место на диске.",
+                "Could not verify the settings copy. Choose another filename or continue without a copy.",
+                "Не удалось проверить копию настроек. Выберите другое имя или продолжите без копии.",
             ),
             Self::Hold => (
                 "Confirmation was not received. Release both keys.",
@@ -156,12 +151,12 @@ impl Failure {
                 "Обновление прошивки остановлено до записи. Проверьте подключение клавиатуры.",
             ),
             Self::Handoff => (
-                "Bootloader connection failed before writing. Keep the backup and check the keyboard.",
-                "Связь с загрузчиком не установлена. Запись не началась. Сохраните копию и проверьте клавиатуру.",
+                "Bootloader connection failed before writing. Check the keyboard and keep any copy you saved.",
+                "Связь с загрузчиком не установлена. Запись не началась. Проверьте клавиатуру. Если сохранили копию, не удаляйте её.",
             ),
             Self::Unverified => (
-                "Could not verify the update. Keep the backup and check the keyboard.",
-                "Обновление прошивки не подтверждено. Сохраните копию и проверьте клавиатуру.",
+                "Could not verify the update. Check the keyboard and keep any copy you saved.",
+                "Обновление прошивки не подтверждено. Проверьте клавиатуру. Если сохранили копию, не удаляйте её.",
             ),
             Self::Timeout => (
                 "Time ran out before installation. Release both keys.",
@@ -373,7 +368,7 @@ fn countdown_only_reports_confirmed_device_samples_including_early_release() {
 pub(crate) fn run(
     hid: &HidDevice,
     offer: &Offer,
-    folder: &Path,
+    copy: &InstallCopy,
     observation: &ReleaseObservation,
     cancel: &AtomicBool,
     progress: &AtomicU32,
@@ -400,7 +395,6 @@ pub(crate) fn run(
     if hid.ak820_update_source().as_ref() != Some(&offer.source) {
         return Err(Failure::Connection);
     }
-    crate::app::ensure_ak820_backup_folder(folder).map_err(|_| Failure::Folder)?;
     let inputs = offer.preflight(cancel, observation).map_err(|issue| {
         if cancelled() {
             Failure::Cancelled
@@ -421,11 +415,11 @@ pub(crate) fn run(
         PreparedInstallation::prepare(source, &inputs, offer).map_err(|_| Failure::Preparation)?;
     offer.recheck().map_err(Failure::Release)?;
     check()?;
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
-    let snapshot = folder.join(format!("ak820-install-before-{stamp}"));
     let result = hid
         .ak820_execute_install(&plan, offer, cancel, progress, hold, |rom| {
-            crate::ak820_backup_files::publish_install_snapshot(&snapshot, rom, None)?;
+            if offer.effect.reset() {
+                copy.save(cancel, || reset_report::render(&offer.source, rom))?;
+            }
             Ok(())
         })
         .map_err(|error| {
@@ -441,7 +435,7 @@ pub(crate) fn run(
             Ok(())
         }
         InstallFirmwareOutcome::NotAttempted if result.hold_failed => Err(Failure::Hold),
-        InstallFirmwareOutcome::NotAttempted if result.cancelled => Err(Failure::Cancelled),
+        InstallFirmwareOutcome::NotAttempted if result.cancelled || cancelled() => Err(Failure::Cancelled),
         InstallFirmwareOutcome::NotAttempted if result.expired => Err(Failure::Timeout),
         InstallFirmwareOutcome::NotAttempted => Err(match progress.load(Ordering::Acquire) {
             5 => Failure::Safety,
@@ -554,7 +548,7 @@ mod tests {
                 run(
                     &hid,
                     &offer,
-                    Path::new("not-created"),
+                    &InstallCopy::once(Some("not-created".into())),
                     &observation,
                     &AtomicBool::new(cancelled),
                     &progress,

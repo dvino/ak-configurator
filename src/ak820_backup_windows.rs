@@ -685,6 +685,10 @@ impl Stage {
         file.write_all(bytes).map_err(|_| invalid())?;
         file.sync_all().map_err(|_| invalid())
     }
+    pub(super) fn publish_member(&self, target: &OsStr) -> BackupResult<()> {
+        let file = open(&self.dir, OsStr::new(MANIFEST), false, false, null_mut(), true)?;
+        rename(&file, &self.parent, target)
+    }
     pub(super) fn publish(&mut self, target: &OsStr) -> BackupResult<()> {
         rename(&self.dir, &self.parent, target)?;
         self.published = true;

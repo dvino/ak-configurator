@@ -16,8 +16,9 @@ install_rule() {
     trap 'rm -f "$tmp_file"' EXIT
 
     printf '%s\n' \
-        "# AK Configurator AK820 hidraw access v1" \
+        "# AK Configurator AK820 hidraw access v2" \
         "KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"320f\", ATTRS{idProduct}==\"505b\", MODE=\"0660\", GROUP=\"$user_gid\", TAG+=\"uaccess\"" \
+        "KERNEL==\"hidraw*\", SUBSYSTEM==\"hidraw\", ATTRS{idVendor}==\"0c45\", ATTRS{idProduct}==\"7687\", MODE=\"0660\", GROUP=\"$user_gid\", TAG+=\"uaccess\"" \
         > "$tmp_file"
 
     install -D -m 0644 "$tmp_file" "$rule_path"

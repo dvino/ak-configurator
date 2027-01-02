@@ -2307,7 +2307,8 @@ mod tests {
                 .unwrap();
         let offer = Arc::new(ak820_update::test_bundled(&source));
         let device = fixture_device(crate::ak820::VID, crate::ak820::PID);
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
+        let (hid, log) =
+            HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         hid.test_set_update_source(source.clone());
         log.bind_device(device.clone());
         e.hid = Some(hid);
@@ -2339,6 +2340,10 @@ mod tests {
             "https://github.com/dvino/ak820/releases/tag/v0.7.0-beta.1"
         );
         assert_eq!(answer["reset_settings"], true);
+        assert_eq!(
+            answer["settings_copy_choices"],
+            json!(["choose_file", "skip"])
+        );
         assert_eq!(answer["message_ru"], offer.effect.message(true));
         assert_eq!(answer["settings_reason"], "no_backward_compatibility");
         assert_eq!(answer["target_editor_supported"], true);
@@ -2349,6 +2354,7 @@ mod tests {
             let checked = maintenance::publish_update(&mut None, &current, Ok(future));
             assert_eq!(checked["available"], true);
             assert_eq!(checked["reset_settings"], false);
+            assert_eq!(checked["settings_copy_choices"], json!([]));
             assert_eq!(checked["target_editor_supported"], false);
             assert_eq!(checked["target_update_source_supported"], declared);
         }
@@ -2374,6 +2380,12 @@ mod tests {
                 "CHECK_REQUIRED"
             );
         }
+        e.update = Some(Arc::clone(&offer));
+        assert_eq!(
+            e.maintenance(&s, start(12, &offer.id(), true))["error"]["code"],
+            "INVALID_ARGUMENT"
+        );
+        assert!(log.requests().is_empty());
         e.update = Some(Arc::clone(&offer));
         assert!(
             maintenance::accept_update(&mut e.update, &Source::current(), &offer.id(), true)
@@ -2423,7 +2435,8 @@ mod tests {
                 candidates: vec![],
                 open: Box::new(|_| panic!("unexpected open")),
             });
-            let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
+            let (hid, log) =
+                HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
             let stop = s.cancel.clone();
             let mut locked = 0;
             let mut open = false;
@@ -2541,7 +2554,8 @@ mod tests {
     #[test]
     fn beta7_stdio_eof_ends_a_pending_hold_on_the_worker_before_join() {
         let backend = Backend::with_access(false, true, false);
-        let (hid, log) = HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
+        let (hid, log) =
+            HidDevice::test_loaded_ak820_image(crate::ak820::ImageContract::CurrentMain);
         let (signal, started) = std::sync::mpsc::sync_channel(1);
         log.respond_by(move |p| {
             let mut r = [0; 32];

@@ -4,6 +4,10 @@ use super::*;
 use crate::ak820_update::{self, Failure, Offer};
 #[path = "ak820_install/discovery.rs"]
 mod discovery;
+#[path = "ak820_install/copy.rs"]
+mod copy;
+#[path = "ak820_install/factory.rs"]
+mod factory;
 pub(super) use discovery::{HelperNotice, HelperUpdates};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
@@ -19,17 +23,21 @@ struct Worker {
 /// time to finish. A borrowed handle never admits the update itself.
 struct Waiting {
     offer: Arc<Offer>,
+    path: Option<std::path::PathBuf>,
     since: std::time::Instant,
 }
 
 #[derive(Default)]
 pub(crate) struct Runtime {
+    pub(super) factory: factory::State,
     worker: Option<Worker>,
     discovery: Option<discovery::Discovery>,
     active: Option<Arc<Offer>>,
     #[cfg(test)]
     target: Option<&'static str>,
     waiting: Option<Waiting>,
+    pending_offer: Option<Arc<Offer>>,
+    copy: copy::Flow,
     result: Option<Result<(), Failure>>,
     #[cfg(test)]
     simulated_offer: bool,
@@ -41,6 +49,8 @@ impl Runtime {
     pub(super) fn show_overview(&mut self) {
         if !self.owns_hid() {
             self.waiting = None;
+            self.pending_offer = None;
+            self.copy = copy::Flow::default();
             self.result = None;
             self.active = None;
             #[cfg(test)]
@@ -50,7 +60,7 @@ impl Runtime {
         }
     }
     pub(super) fn waiting_for_owner(&self) -> bool {
-        self.waiting.is_some()
+        self.waiting.is_some() || self.pending_offer.is_some()
     }
     pub(super) fn owns_hid(&self) -> bool {
         self.worker.is_some()
@@ -59,7 +69,7 @@ impl Runtime {
         self.result.is_some()
     }
     pub(super) fn blocks_exit(&self) -> bool {
-        self.owns_hid()
+        self.owns_hid() || self.factory.busy()
     }
     fn progress(&self) -> Option<u32> {
         self.worker
@@ -71,6 +81,8 @@ impl Runtime {
             crate::ak820_install_executor::request_cancel(&worker.progress, &worker.cancel);
         }
         self.waiting = None;
+        self.pending_offer = None;
+        self.copy = copy::Flow::default();
     }
 }
 
@@ -80,7 +92,6 @@ fn report_failure(failure: Failure) -> crate::ak820_report::Operation {
         Failure::Release(issue) => issue.code(),
         Failure::Unavailable => "update_unavailable",
         Failure::Connection => "connection_failed",
-        Failure::Folder => "backup_folder_unavailable",
         Failure::Capture => "snapshot_unverified",
         Failure::Preparation => "preparation_failed",
         Failure::Safety => "backup_unverified",
@@ -138,13 +149,7 @@ fn tr<'a>(ru: bool, en: &'a str, russian: &'a str) -> &'a str {
     }
 }
 
-fn launch(app: &mut EntropyApp, offer: Arc<Offer>) -> Result<(), Failure> {
-    let folder = app
-        .app_settings
-        .ak820_backup_folder
-        .clone()
-        .or_else(super::ak820_default_backup_folder)
-        .ok_or(Failure::Folder)?;
+fn launch(app: &mut EntropyApp, offer: Arc<Offer>, path: Option<std::path::PathBuf>) -> Result<(), Failure> {
     let owner = app.hid_device.take().ok_or(Failure::Connection)?;
     let hid = match owner.into_vial() {
         Ok(hid) => hid,
@@ -165,6 +170,7 @@ fn launch(app: &mut EntropyApp, offer: Arc<Offer>) -> Result<(), Failure> {
         hold: Arc::clone(&hold),
     };
     app.shared_hid_output = None;
+    let copy = app.ak820_install_runtime.copy.start(path);
     app.ak820_install_runtime.worker = Some(worker);
     app.ak820_install_runtime.active = Some(Arc::clone(&offer));
     app.ak820_install_runtime.discovery = None;
@@ -176,7 +182,7 @@ fn launch(app: &mut EntropyApp, offer: Arc<Offer>) -> Result<(), Failure> {
             let result = ak820_update::run(
                 &hid,
                 &offer,
-                &folder,
+                &copy,
                 &observation,
                 &cancel,
                 &progress,
@@ -196,10 +202,15 @@ impl EntropyApp {
             || self.settings_tab != SettingsTab::AboutDevice
         {
             runtime.waiting = None;
+            if !runtime.owns_hid() {
+                runtime.pending_offer = None;
+                runtime.copy = copy::Flow::default();
+            }
         }
         let Some(worker) = &runtime.worker else {
             return;
         };
+        runtime.copy.poll(copy::Kind::Settings);
         let result = match worker.result.try_recv() {
             Ok(outcome) => outcome,
             Err(mpsc::TryRecvError::Empty) => {
@@ -209,6 +220,7 @@ impl EntropyApp {
             Err(mpsc::TryRecvError::Disconnected) => Err(Failure::Unverified),
         };
         runtime.worker = None;
+        runtime.copy = copy::Flow::default();
         runtime.result = Some(result);
         self.clear_connected_keyboard_state("");
         self.ak820_connected_image = None;

@@ -128,6 +128,7 @@ pub(crate) struct Source {
     defaults: Option<SettingsRecord>,
 }
 
+#[cfg(test)]
 pub(super) fn first_previous() -> Source {
     Source::pinned(PREVIOUS_IMAGES[0].0).expect("pinned update source")
 }
@@ -177,6 +178,11 @@ impl Source {
     // 0.6.0 still needs the v4 boundary when it becomes update-only.
     pub(crate) fn is_previous(code: &str) -> bool {
         code == BETA6_CODE || PREVIOUS_IMAGES.iter().any(|(packed, _)| *packed == code)
+    }
+
+    /// Only for labeling a verified reset report. Keep this table internal.
+    pub(super) fn beta5_index(&self) -> Option<usize> {
+        PREVIOUS_IMAGES.iter().position(|(code, ihx)| self.code == *code && self.ihx == *ihx)
     }
 
     pub(super) fn stable_update_source() -> Self {

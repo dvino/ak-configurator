@@ -4,7 +4,7 @@ use super::*;
 #[cfg(test)]
 use crate::ak820::ImageContract;
 use crate::ak820_install_executor::{cancelling, HANDOFF};
-use crate::ak820_update::{Issue, SettingsEffect, Source};
+use crate::ak820_update::{CopyDecision, Issue, SettingsEffect, Source};
 use crate::ui_style::{
     allocate_ui_at_rect, modern_button, paint_floating_scrollbar_handle, settings_list_row, settings_value_label, ResponsiveMetrics,
 };
@@ -38,10 +38,13 @@ pub(super) fn selected_verified(app: &EntropyApp) -> Option<(crate::device::Devi
 }
 
 fn user_can_request(app: &EntropyApp) -> bool {
+    matches!(app.connect_state, ConnectState::Idle) && user_actions_available(app)
+}
+
+pub(super) fn user_actions_available(app: &EntropyApp) -> bool {
     let runtime = &app.ak820_install_runtime;
     !app.ak820_demo
         && !app.headless
-        && matches!(app.connect_state, ConnectState::Idle)
         && !runtime.owns_hid()
         && app.pending_layer_name_writes.is_empty()
         && app.pending_universal_geometry.is_none()
@@ -96,19 +99,60 @@ fn request_update(app: &mut EntropyApp) {
     if !ready_for_click(app) {
         return;
     }
+    if offer.effect.reset() {
+        let runtime = &mut app.ak820_install_runtime;
+        runtime.pending_offer = Some(offer);
+        runtime.copy.ask(copy::Kind::Settings);
+        return;
+    }
+    start_chosen(app, offer, None);
+}
+
+fn start_chosen(app: &mut EntropyApp, offer: Arc<Offer>, path: Option<std::path::PathBuf>) {
+    if !ready_for_click(app) || !available_for(app).is_some_and(|o| Arc::ptr_eq(&o, &offer)) {
+        return;
+    }
     // Stop producing new frames. No RGB restore command is sent here.
     app.ak820_rgb_scene_stop();
     if borrowing(app) {
         app.ak820_install_runtime.waiting = Some(Waiting {
             offer,
+            path,
             since: std::time::Instant::now(),
         });
     } else {
-        begin(app);
+        begin(app, path);
     }
 }
 
-fn begin(app: &mut EntropyApp) {
+fn choose_copy(app: &mut EntropyApp, ctx: &egui::Context, ru: bool) {
+    if !app.ak820_install_runtime.copy.pending() {
+        return;
+    }
+    if let Some(expected) = &app.ak820_install_runtime.pending_offer {
+        if !available_for(app).is_some_and(|o| Arc::ptr_eq(&o, expected)) {
+            app.ak820_install_runtime.cancel();
+            return;
+        }
+    }
+    let mut flow = std::mem::take(&mut app.ak820_install_runtime.copy);
+    let decision = flow.show(app, ctx, ru);
+    app.ak820_install_runtime.copy = flow;
+    let Some(choice) = decision else { return };
+    let path = match choice {
+        CopyDecision::Cancel => {
+            app.ak820_install_runtime.cancel();
+            return;
+        }
+        CopyDecision::Save(path) => Some(path),
+        CopyDecision::Skip => None,
+    };
+    if let Some(offer) = app.ak820_install_runtime.pending_offer.take() {
+        start_chosen(app, offer, path);
+    }
+}
+
+fn begin(app: &mut EntropyApp, path: Option<std::path::PathBuf>) {
     let Some(offer) = available_for(app) else {
         return;
     };
@@ -118,7 +162,7 @@ fn begin(app: &mut EntropyApp) {
     {
         return;
     }
-    if let Err(failure) = launch(app, offer) {
+    if let Err(failure) = launch(app, offer, path) {
         app.ak820_install_runtime.result = Some(Err(failure));
     }
 }
@@ -128,7 +172,7 @@ pub(super) fn update_stage(progress: u32, ru: bool) -> &'static str {
         p if cancelling(p) => tr(ru, "Cancelling…", "Отменяем обновление прошивки…"),
         0 => tr(ru, "Verifying firmware files…", "Проверяем файлы прошивки…"),
         1..=4 => tr(ru, "Checking the keyboard…", "Проверяем клавиатуру…"),
-        5..=9 => tr(ru, "Saving the backup…", "Сохраняем резервную копию…"),
+        5..=9 => tr(ru, "Preparing the update…", "Готовим обновление…"),
         10 => tr(
             ru,
             "Hold Esc and Left Ctrl for 3 seconds",
@@ -297,7 +341,7 @@ fn result_page(
             // or a preflight failure. Never retry a failed USB exchange here.
             if matches!(
                 result,
-                Ok(()) | Err(Failure::Cancelled | Failure::Release(_) | Failure::Folder)
+                Ok(()) | Err(Failure::Cancelled | Failure::Release(_))
             ) && !crate::isolated_runtime()
                 && app.hid_device.is_none()
             {
@@ -318,7 +362,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(20));
         } else if same && idle_owner(app) && selected_verified(app).is_some() {
-            begin(app);
+            begin(app, token.path);
         } else {
             app.ak820_install_runtime.result = Some(Err(Failure::Connection));
         }
@@ -327,7 +371,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
         return result_page(app, ui, rect, ru, result);
     }
     let progress = app.ak820_install_runtime.progress();
-    let waiting = app.ak820_install_runtime.waiting_for_owner();
+    let waiting = app.ak820_install_runtime.waiting.is_some();
     let lookup = app.keyboard_update_check();
     let issue = lookup
         .and_then(|d| d.result.as_ref()?.as_ref().err())
@@ -489,14 +533,16 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                     tr(ru, "Playback will stop", "Сцена остановится"),
                 ));
             }
-            rows.push((
-                tr(ru, "Backup", "Резервная копия"),
-                if progress.is_some_and(|p| p >= 10 && !cancelling(p)) {
-                    tr(ru, "Saved and verified", "Сохранена и проверена")
-                } else {
-                    tr(ru, "Automatic", "Создаётся автоматически")
-                },
-            ));
+            if effect.reset() {
+                rows.push((
+                    tr(ru, "Settings copy", "Копия настроек"),
+                    match app.ak820_install_runtime.copy.saved() {
+                        Some(true) => tr(ru, "Saved and verified", "Сохранена и проверена"),
+                        Some(false) => tr(ru, "Skipped", "Пропущена"),
+                        None => tr(ru, "Optional JSON report", "Отчёт JSON по желанию"),
+                    },
+                ));
+            }
         } else if let Some(source) = &source {
             if source.supports_editor() {
                 rows.push((tr(ru, "Layers", "Слои"), &layers));
@@ -566,7 +612,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
                     app.ak820_install_runtime.cancel();
                 }
             } else {
-                let ready = ready_for_click(app);
+                let ready = ready_for_click(app) && !app.ak820_install_runtime.copy.pending();
                 if crate::ui_style::primary_icon_button(
                     ui,
                     crate::ui_icons::Icon::Download,
@@ -581,6 +627,7 @@ pub(crate) fn show_page(app: &mut EntropyApp, ui: &mut egui::Ui, rect: egui::Rec
             }
         });
     });
+    choose_copy(app, ui.ctx(), ru);
 }
 
 #[cfg(test)]

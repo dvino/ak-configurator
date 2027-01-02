@@ -125,6 +125,11 @@ impl Editor {
 enum Dialog {
     BackupFolder,
     Settings(Direction),
+    UpdateReport,
+}
+
+pub(crate) fn choose_update_report(cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
+    select_file(Dialog::UpdateReport, cancel)
 }
 
 pub(super) fn choose_folder(cancel: &AtomicBool) -> Result<Option<PathBuf>, String> {
@@ -141,6 +146,13 @@ fn select_file(dialog: Dialog, cancel: &AtomicBool) -> Result<Option<PathBuf>, S
         let picker = rfd::AsyncFileDialog::new();
         let selection = match dialog {
             Dialog::BackupFolder => picker.pick_folder().await,
+            Dialog::UpdateReport => {
+                picker
+                .add_filter("Settings report", &["json"])
+                .set_file_name("ak820-settings-report.json")
+                    .save_file()
+                    .await
+            }
             Dialog::Settings(direction) => {
                 let picker = picker.add_filter("AK Configurator settings", &["entsettings"]);
                 match direction {
@@ -180,6 +192,9 @@ fn select_file(dialog: Dialog, cancel: &AtomicBool) -> Result<Option<PathBuf>, S
     let command = match dialog {
         Dialog::BackupFolder => {
             r#"POSIX path of (choose folder with prompt "Choose the AK Configurator backup folder")"#
+        }
+        Dialog::UpdateReport => {
+            r#"POSIX path of (choose file name with prompt "Save AK820 settings report" default name "ak820-settings-report.json")"#
         }
         Dialog::Settings(Direction::Import) => {
             r#"POSIX path of (choose file with prompt "Import AK Configurator settings")"#

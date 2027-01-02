@@ -2595,6 +2595,7 @@ mod restore_executor;
 
 #[path = "hid_ak820_install.rs"]
 mod install;
+pub(crate) use install::oem;
 #[cfg(test)]
 pub(crate) use install::exercise_install_wire;
 #[cfg(any(not(test), unix))]

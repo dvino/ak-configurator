@@ -4,6 +4,8 @@
 
 This guide describes AK Configurator 0.2.0-beta.1 and wired AK820 firmware 0.7.0-beta.1 Main contract. The image was verified offline. Physical keyboard behavior remains unverified. Firmware 0.6.0 is identical to beta.7 Main; both are update sources only. Updating to 0.7.0-beta.1 resets settings without migration.
 
+The first installation and optional file choices below describe the upcoming desktop build. Released beta.1 used an automatic private copy before updates.
+
 [Download, check and launch the app](INSTALL.md) before following these steps.
 
 ## Try a layout without a keyboard
@@ -108,7 +110,7 @@ Open **Layout → Backups and reset**. Without a keyboard, **Layout → Backups*
 - **Reset keyboard…** restores factory keys, knob, key behavior and lighting. It clears macros, Combo, Tap Dance, Key Overrides and Alternate Repeat rules. It keeps the installed firmware and the settings on this computer.
 - Before a change, the app saves a verified copy of the current settings. Wait for the prompt, then hold Esc and left Ctrl for three seconds. Keep the keyboard connected through verification. Restoring a matching backup skips the write. A factory reset always reapplies the base layer and resets temporary settings, even if the saved values already match.
 - To undo a reset or restore, select **Restore previous settings…** or choose the dated copy in the list. Review the differences and confirm again. Stopping after a write can leave partial changes. The app does not attempt an automatic rollback.
-- **Delete…** removes the selected settings backup after confirmation. A full memory copy made before an update appears separately and cannot be used to transfer settings.
+- **Delete…** removes the selected settings backup after confirmation. A full memory copy from a previous update appears separately and cannot transfer settings.
 
 ### If a macro upload was interrupted
 
@@ -132,15 +134,17 @@ While the editor is closed, the enabled helper checks for firmware updates on co
 
 ## Lighting
 
-Open **Config → RGB**. Preview a built-in effect, then choose **Save to keyboard** to keep its parameters. [Scenes, music and OpenRGB](RGB-PLAN.md) run on the computer. Direct colors and streamed frames are temporary.
+Open **Lighting**. Preview a built-in effect, then choose **Save to keyboard** to keep its parameters. [Scenes, music and OpenRGB](RGB-PLAN.md) run on the computer. Direct colors and streamed frames are temporary.
 
 ## Updating the firmware
 
+**First installation.** Connect one wired keyboard with supported original firmware. Choose **Install firmware**, then **Save original firmware as…** or **Continue without a copy**. Check the target and choose **Install and reset settings**. Keep the original file private. See [first installation and recovery](KEYBOARD-UPDATE.md) before proceeding.
+
 1. Connect the keyboard. With beta.5, beta.6 or 0.6.0 (beta.7 Main), the update page can offer the bundled 0.7.0-beta.1 build. Otherwise open **Layout → About the keyboard**. Check the version and the message about your settings.
-2. Click **Update firmware** (**Update** in 0.1.0) once. The app stops playback, checks the files and saves a private copy. If the copy cannot be verified, the update stops.
+2. Choose **Update firmware**. Before a reset, choose **Save settings as…** to save a private JSON report for reconstruction or **Continue without a copy**. Choose a new local filename. Cancelling the file picker returns to this step.
 3. Wait for the prompt. Hold Esc and left Ctrl together for three seconds. The keyboard reports the countdown. Releasing either key early restarts it. Keep the keyboard connected through verification.
 
-**Beta.5, beta.6 or 0.6.0 (beta.7 Main) → 0.7.0-beta.1 resets keyboard settings; there is no migration or transfer.** App preferences, input-language indicator settings, offline projects and scene files stay on the computer. The separate full memory copy made before the update is private and is not an ordinary settings backup or a supported restore source. See [keyboard updates](KEYBOARD-UPDATE.md) for future versions, offline use and cancellation.
+**Beta.5, beta.6 or 0.6.0 (beta.7 Main) → 0.7.0-beta.1 resets keyboard settings.** App preferences, input language settings, offline projects and scenes stay on the computer. The report can help you or an agent recreate compatible settings manually. It can contain private macro text. The app cannot import this report. See [keyboard updates](KEYBOARD-UPDATE.md) for details.
 
 If a read times out, storage fails or readback differs, check the reported cause. Avoid a blind retry or reset. [Verification status](STATUS.md) distinguishes offline checks from physical behavior.
 

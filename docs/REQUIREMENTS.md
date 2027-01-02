@@ -12,7 +12,7 @@ This document sets requirements for AK Configurator, maintained in the separate 
 
 The native desktop configurator is the first milestone. No browser client is implemented in this milestone. Browser requirements marked **Web** apply to a later stage that starts after the desktop editor is reasonably working. Standalone application requirements are marked **Desktop**. Each acceptance criterion is checked against the exact target image and stated keyboard model.
 
-The approved target for the 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten exact beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updates from these images to 0.7.0-beta.1 reset settings without transfer; old projects and backups cannot be imported or migrated. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. Website, first OEM installation and recovery are separate work. See [status](STATUS.md) for verified scope.
+The approved target for the 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-beta.1 Main image with all 17 modules. The ten exact beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updates from these images to 0.7.0-beta.1 reset settings without transfer; old projects and backups cannot be imported or migrated. [Keyboard updates](KEYBOARD-UPDATE.md) have a separate admission policy. The desktop development branch adds first installation on supported original firmware. Browser support and factory recovery are separate work. See [status](STATUS.md) for verified scope.
 
 ## 1. Goal and scope
 
@@ -116,15 +116,15 @@ The approved target for the 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-b
 
 **Acceptance:** before applying, the file is checked for format, ranges, mappings, and compatibility. Incompatibility is explained along with the required version.
 
-**AKW-041 · Web/Desktop.** A backup can be downloaded, imported from a local file, viewed, restored, or deleted. Before import, the changes are summarized and the current state is backed up. “Undo settings import” restores the previous configuration and checks the result. Automatic backups made before flashing, reset, or import are shown with their date and reason.
+**AKW-041 · Web/Desktop.** A settings backup can be downloaded, imported from a local file, viewed, restored or deleted. Before import, summarize the changes and back up the current state. Undo must restore and verify the previous configuration. Show the date and reason for automatic copies created before reset, restore or import. Preserve earlier pre-update copies.
 
-**Acceptance** Stop on backup or read failure. Never discard or silently truncate incompatible data. Preserve private files from previous versions without accepting them.
+**Acceptance** Stop a restore, reset or import on a required backup or read failure. Preserve incompatible data without silently truncating it. Optional exports for installation and update follow AKW-042 and AKW-043.
 
-**AKW-042 · Web/Desktop.** Verify the keyboard and preserve any existing local backups before an update. For updates from the recognized older images to 0.7.0-beta.1, use the new release defaults without transferring settings. Show the reset warning before the user clicks Update and again at confirmation.
+**AKW-042 · Web/Desktop.** Verify the keyboard and preserve any existing local backups before an update. For updates from the recognized older images to 0.7.0-beta.1, use the new release defaults without transferring settings. Show the reset warning before the user clicks Update and again at confirmation. Offer a local JSON report before every reset update. Let the user choose a new file, explicitly skip the report or cancel. Explain the limits of manual or agent-assisted reconstruction and keep the report private.
 
-**Acceptance** Distinguish no backward compatibility, unknown compatibility and unsupported transfer. Never switch from promised retention to reset on error. Keep the private copy and verify the resulting image including settings.
+**Acceptance** Distinguish incompatible, unknown and unsupported transfers. Never switch from promised retention to reset on error. Keep any selected copy and verify the resulting image including settings. A failed export is never implicit consent to proceed. Dismissing a chooser returns to the choice.
 
-**AKW-043 · Web.** Before the first installation from OEM firmware, the site attempts to read, check, and save the factory image locally in the browser and as a separate file. Saving this backup is optional for installation. If it is missing, a warning that return to stock firmware will not be possible is shown before selection and again at confirmation. Updates do not overwrite this backup, and deleting it requires separate confirmation and an offer to download the file.
+**AKW-043 · Web/Desktop.** Before the first installation from OEM firmware, the site attempts to read, check, and save the factory image locally in the browser and as a separate file. Saving this backup is optional for installation. If it is missing, a warning that return to stock firmware will not be possible is shown before selection and again at confirmation. Updates do not overwrite this backup, and deleting it requires separate confirmation and an offer to download the file. On desktop use the verified live OEM image, offer a separate file at a user-selected path or explicit skip and require final confirmation of replacement and reset. The desktop app does not import untrusted recovery files.
 
 **Acceptance:** an unverified OEM file cannot be used for rollback. If the browser copy is missing, the selected file is opened and checked before use. The user is told that local browser data may be lost.
 
@@ -140,11 +140,11 @@ The approved target for the 0.2.0-beta.1 editor is the exact wired AK820 0.7.0-b
 
 **AKW-050 · Web.** The complete first-version workflow runs on the website. A separate installer does not satisfy this requirement. Browser flashing is not considered ready unless a safe path through the factory bootloader has been confirmed.
 
-**AKW-051 · Web/Desktop.** Before requesting confirmation, verify the device, transition, revocation status and files, prepare the backup and final bytes, and show the effect on settings. Warn against disconnection. Pause competing work and check the same device again before handoff. After writing, reconnect and verify the image and transferred settings by readback.
+**AKW-051 · Web/Desktop.** Before requesting confirmation, verify the device, transition, revocation status and files, finish the optional copy decision, prepare the final bytes, and show the effect on settings. Warn against disconnection. Pause competing work and check the same device again before handoff. After writing, reconnect and verify the image and transferred settings by readback.
 
 **Acceptance:** success is shown only after checking the image and selected settings. A bootloader checksum alone does not prove successful installation.
 
-**AKW-052 · Confirmation.** For the current target require a fresh three-second Esc and left Ctrl hold for the specific update. Show progress. A previous unlock, typed text, separate Vial session or manual loader transition cannot substitute for this hold. Apply the same rule to MCP.
+**AKW-052 · Confirmation.** For updates from Vial require a fresh three-second Esc and left Ctrl hold for the specific update. Show progress. A previous unlock, typed text, separate Vial session or manual loader transition cannot substitute for this hold. Apply the same rule to MCP. Factory firmware has no Vial unlock. Its separate on-screen confirmation is valid only for the current prepared installation.
 
 **Acceptance:** confirmation applies to the displayed image and action. Changing the image requires new confirmation.
 

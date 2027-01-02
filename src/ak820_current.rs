@@ -146,10 +146,10 @@ pub(crate) fn supports_keycode(code: u16, source: KeycodeSource) -> bool {
     profiles::supports_keycode_for_row(matrix(), code, source)
 }
 
-#[cfg(feature = "mcp")]
-fn setting_descriptions() -> Vec<serde_json::Value> {
+/// Names and wire units shared with the read-only reference report.
+/// Availability and effective values still come from the precise source image.
+pub(crate) fn setting_fields() -> [(u16, &'static str, serde_json::Value); 30] {
     use serde_json::json;
-    let defaults = storage::KeyboardSettings::factory().expect("checked current defaults");
     [
         (1, "grave_escape", json!({"unit":"flags","bits":{"alt":1,"ctrl":2,"gui":4,"shift":8}})),
         (2, "combo_term", json!({"unit":"ms"})),
@@ -185,7 +185,14 @@ fn setting_descriptions() -> Vec<serde_json::Value> {
         (LEADER_TIMEOUT, "leader_timeout", json!({"unit":"ms"})),
         (storage::DEFAULT_LAYER_MASK, "default_layer_mask", json!({"unit":"choice","choices":{"layer_0":1,"layer_1":2,"layer_2":4,"layer_3":8,"layer_4":16,"layer_5":32}})),
         (storage::ONE_SHOT_ENABLED, "one_shot_enabled", json!({"unit":"boolean"})),
-    ].into_iter().map(|(id, name, mut value)| {
+    ]
+}
+
+#[cfg(feature = "mcp")]
+fn setting_descriptions() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let defaults = storage::KeyboardSettings::factory().expect("checked current defaults");
+    setting_fields().into_iter().map(|(id, name, mut value)| {
         let (min, max) = storage::KeyboardSettings::bounds(id).expect("known setting");
         value["qsid"] = json!(storage::selector(id).expect("known selector").1);
         value["name"] = json!(name);

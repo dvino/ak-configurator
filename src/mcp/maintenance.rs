@@ -34,6 +34,9 @@ pub(crate) enum UpdateRequest {
         session_generation: u64,
         offer_id: String,
         reset_settings: bool,
+        /// For reset updates, choose a local settings report or explicitly skip it.
+        #[serde(default)]
+        settings_copy: Option<SettingsCopy>,
     },
 }
 pub(super) enum Update {
@@ -41,7 +44,14 @@ pub(super) enum Update {
     Start {
         offer_id: String,
         reset_settings: bool,
+        settings_copy: Option<SettingsCopy>,
     },
+}
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SettingsCopy {
+    ChooseFile,
+    Skip,
 }
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -166,12 +176,14 @@ impl From<UpdateRequest> for Request<Action> {
                 session_generation,
                 offer_id,
                 reset_settings,
+                settings_copy,
             } => Self {
                 device_session_id,
                 session_generation,
                 action: Action::Update(Update::Start {
                     offer_id,
                     reset_settings,
+                    settings_copy,
                 }),
             },
         }
@@ -467,6 +479,11 @@ pub(super) fn publish_update(
             answer["release_notes_url"] = json!(ak820_update::release_notes_url(offer.target()));
             answer["offer_id"] = json!(offer.id());
             answer["reset_settings"] = json!(offer.effect.reset());
+            answer["settings_copy_choices"] = if offer.effect.reset() {
+                json!(["choose_file", "skip"])
+            } else {
+                json!([])
+            };
             answer["settings_reason"] = json!(offer.effect.code());
             answer["message"] = json!(offer.effect.message(false));
             answer["message_ru"] = json!(offer.effect.message(true));
@@ -716,6 +733,7 @@ impl Engine {
         let Update::Start {
             offer_id,
             reset_settings,
+            settings_copy,
         } = action
         else {
             let response = ak820_update::check(&source, &s.cancel);
@@ -725,7 +743,25 @@ impl Engine {
             return Err(("authorization_denied", "Control access is required"));
         }
         let offer = accept_update(&mut self.update, &source, offer_id, *reset_settings)?;
-        let root = crate::app::ak820_configured_backup_folder().ok_or(UNAVAILABLE)?;
+        let selection = update_copy_decision(offer.effect.reset(), *settings_copy)?;
+        let path = if selection {
+            check_cancel(s)?;
+            let selected = crate::app::ak820_preferences_api::choose_update_report(&s.cancel)
+                .map_err(|_| {
+                    match check_cancel(s) {
+                        Err(error) => error,
+                        Ok(()) => (
+                            "DIALOG_UNAVAILABLE",
+                            "Could not open the local settings report dialog",
+                        ),
+                    }
+                })?;
+            check_cancel(s)?;
+            Some(selected.ok_or(CANCELLED)?)
+        } else {
+            None
+        };
+        let copy = ak820_update::InstallCopy::once(path);
         let observation = crate::app::read_release_observation()
             .map_err(|_| {
                 (
@@ -741,7 +777,7 @@ impl Engine {
         let result = ak820_update::run(
             hid,
             &offer,
-            &root,
+            &copy,
             &observation,
             &s.cancel,
             &s.progress,
@@ -756,6 +792,7 @@ impl Engine {
             Err(Failure::Cancelled) => Err(CANCELLED),
             Err(Failure::Timeout) => Err(("TIMEOUT", Failure::Timeout.message(false))),
             Err(Failure::Release(issue)) => Err(("OFFER_CHANGED", issue.message(false))),
+            Err(Failure::Safety) => Err(("UPDATE_STOPPED", "Could not save the settings report. Check the update again and choose a new path or explicitly start without a backup.")),
             Err(failure) => Err(("UPDATE_STOPPED", failure.message(false))),
         }
     }
@@ -983,6 +1020,58 @@ impl Engine {
         )
         .map_err(|_| UNAVAILABLE)?;
         Ok(json!({"backup_id":archive.manifest_sha256}))
+    }
+}
+
+fn update_copy_decision(reset: bool, choice: Option<SettingsCopy>) -> Result<bool, Error> {
+    match (reset, choice) {
+        (true, Some(SettingsCopy::ChooseFile)) => Ok(true),
+        (true, Some(SettingsCopy::Skip)) | (false, None) => Ok(false),
+        (true, None) => Err((
+            "INVALID_ARGUMENT",
+            "Choose settings_copy: choose_file or skip",
+        )),
+        (false, Some(_)) => Err((
+            "INVALID_ARGUMENT",
+            "settings_copy is only available for reset updates",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod update_copy_tests {
+    use super::*;
+
+    #[test]
+    fn reset_requires_an_explicit_choice_and_preservation_needs_none() {
+        assert_eq!(
+            update_copy_decision(true, None).unwrap_err().0,
+            "INVALID_ARGUMENT"
+        );
+        assert!(update_copy_decision(true, Some(SettingsCopy::ChooseFile)).unwrap());
+        assert!(!update_copy_decision(true, Some(SettingsCopy::Skip)).unwrap());
+        assert!(!update_copy_decision(false, None).unwrap());
+        assert!(update_copy_decision(false, Some(SettingsCopy::Skip)).is_err());
+    }
+
+    #[test]
+    fn update_request_rejects_paths_and_unknown_choices() {
+        let base = json!({"action":"start", "device_session_id":"s", "session_generation":1,
+            "offer_id":"offer", "reset_settings":true});
+        for choice in ["skip", "choose_file"] {
+            let mut input = base.clone();
+            input["settings_copy"] = json!(choice);
+            assert!(serde_json::from_value::<UpdateRequest>(input).is_ok());
+        }
+        for (field, value) in [
+            ("path", json!("/tmp/report")),
+            ("settings_copy", json!("/tmp/report")),
+        ] {
+            let mut input = base.clone();
+            input[field] = value;
+            assert!(serde_json::from_value::<UpdateRequest>(input).is_err());
+        }
+        assert!(serde_json::from_value::<UpdateRequest>(base).is_ok());
     }
 }
 

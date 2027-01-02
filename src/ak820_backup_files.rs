@@ -446,6 +446,16 @@ mod anchored {
             file.write_all(bytes).map_err(|_| invalid())?;
             file.sync_all().map_err(|_| invalid())
         }
+        pub(super) fn publish_member(&self, target: &OsStr) -> BackupResult<()> {
+            let source = name(OsStr::new(MANIFEST))?;
+            let target = name(target)?;
+            // linkat creates the destination only if absent, including dangling links.
+            if unsafe { libc::linkat(self.dir.as_raw_fd(), source.as_ptr(),
+                self.parent.as_raw_fd(), target.as_ptr(), 0) } != 0 {
+                return Err(invalid());
+            }
+            Ok(())
+        }
         pub(super) fn publish(&mut self, target: &OsStr) -> BackupResult<()> {
             let target = name(target)?;
             #[cfg(target_os = "linux")]
@@ -1081,6 +1091,71 @@ fn publish_memory_snapshot(
     }
 }
 
+/// Publish user-selected private bytes once, without replacing an existing entry.
+pub(crate) fn publish_private_file(path: &Path, bytes: &[u8]) -> BackupResult<()> {
+    if !path.is_absolute() || bytes.len() > 2 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (path, bytes);
+        Err("Private file export is unavailable on this platform".into())
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        #[cfg(target_os = "windows")]
+        use windows as anchored;
+        let target = path.file_name().ok_or_else(invalid)?;
+        let parent = path.parent().ok_or_else(invalid)?;
+        let stage = anchored::Stage::new(anchored::directory(parent)?)?;
+        stage.write(MANIFEST, bytes)?;
+        if anchored::regular(&stage.dir, MANIFEST, 2 * 1024 * 1024)? != bytes {
+            return Err("Private file export reread differs".into());
+        }
+        #[cfg(not(target_os = "windows"))]
+        stage.dir.sync_all().map_err(|_| invalid())?;
+        #[cfg(not(target_os = "windows"))]
+        let parent = stage.parent.try_clone().map_err(|_| invalid())?;
+        stage.publish_member(target)?;
+        drop(stage);
+        #[cfg(not(target_os = "windows"))]
+        parent.sync_all().map_err(|_| invalid())?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test,any(target_os="linux",target_os="macos",target_os="windows")))]
+#[test]
+fn private_export_to_a_new_local_filename_never_replaces_or_follows_ancestors() {
+    use std::fs;
+    let temp=tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir,fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path=dir.join("Проводная AK820 1.bin");
+    let bytes=vec![0x51;65536];
+    publish_private_file(&path,&bytes).unwrap();
+    assert!(publish_private_file(&path,b"do not replace").is_err());
+    assert_eq!(fs::read(path).unwrap(),bytes);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+    let link=dir.join("redirect");
+    #[cfg(unix)]
+    let symlink=std::os::unix::fs::symlink(&dir,&link);
+    #[cfg(windows)]
+    let symlink=std::os::windows::fs::symlink_dir(&dir,&link);
+    if symlink.is_ok(){
+        assert!(publish_private_file(&link.join("file.json"),b"synthetic").is_err());
+        assert!(!dir.join("file.json").exists());
+    }
+    #[cfg(windows)] {
+        for name in [r"\\server\share\file.json",r"\\?\UNC\server\share\file.json"] {
+            assert!(publish_private_file(Path::new(name),b"synthetic").is_err());
+        }
+    }
+}
+
 /// Only a first-capture manifest remembered by this installation of the app may
 /// supply OEM ownership evidence. A self-authored/imported receipt cannot add
 /// itself to that registry, even if its public hashes are internally consistent.
@@ -1352,6 +1427,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         temp
+    }
+
+    #[test]
+    fn private_file_export_is_bounded_private_and_never_replaces() {
+        let temp = private_parent();
+        let target = temp.path().join("export.json");
+        let bytes = b"synthetic export";
+        publish_private_file(&target, bytes).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(publish_private_file(&target, b"replacement").is_err());
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        let link = temp.path().join("link");
+        symlink("missing", &link).unwrap();
+        assert!(publish_private_file(&link, bytes).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(publish_private_file(Path::new("relative"), bytes).is_err());
+        assert!(publish_private_file(&temp.path().join("large"), &vec![0; 2 * 1024 * 1024 + 1]).is_err());
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
     }
 
     #[test]

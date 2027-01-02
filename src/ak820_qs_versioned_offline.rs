@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bounds and canonical encoding for the ten current settings. The caller
-//! chooses the exact image defaults for erased storage. Historical codecs
-//! are confined to tests and cannot admit an image or migrate a project.
+//! chooses the exact image defaults for erased storage. The report can read
+//! old records without normalizing them. Migration is confined to tests.
 
 type CodecResult<T> = Result<T, String>;
 
@@ -129,6 +129,37 @@ pub(crate) struct SettingsRecord {
     values: [u16; 10],
 }
 impl SettingsRecord {
+    /// Look up the values that are actually present. Earlier QS records do
+    /// not implicitly acquire fields or defaults of the installed image.
+    pub(crate) fn reference_values(raw: &[u8; 24], beta5: bool) -> CodecResult<Vec<(u16, u16)>> {
+        // beta.6 accepts only a v3 header and widens several fields.
+        // beta.5 uses its narrower bounds even on a v3 record.
+        if !beta5 {
+            let record = Self::decode_current_record(raw)?;
+            return FIELDS.iter().map(|f| Ok((f.0, record.get(f.0)?))).collect();
+        }
+        let count = match &raw[..5] {
+            b"QS\x01\x0b\x3f" if raw[16..22] == [0; 6] => 6,
+            b"QS\x02\x0f\x7f" if raw[20..22] == [0; 2] => 9,
+            b"QS\x03\x11\xff" => 10,
+            _ => return Err("Unknown or noncanonical QS record".into()),
+        };
+        if raw[22..] != crc(&raw[..22]).to_le_bytes() {
+            return Err("Invalid QS CRC".into());
+        }
+        let mut values = Vec::with_capacity(count);
+        for &(id, at, width, lo, hi, _) in &FIELDS[..count] {
+            let value = if width == 1 { u16::from(raw[at]) } else {
+                u16::from_le_bytes([raw[at], raw[at + 1]])
+            };
+            if !(lo..=hi).contains(&value) || (id == 3 && value & !0x1d != 0) {
+                return Err("Invalid stored field".into());
+            }
+            values.push((id, value));
+        }
+        Ok(values)
+    }
+
     /// Only the version and canonical bytes for the current model are accepted.
     /// This does not normalize or replace any recorded values.
     pub(crate) fn decode_current_record(raw: &[u8; 24]) -> CodecResult<Self> {

@@ -1,5 +1,5 @@
-//! Cross-process cooperative ownership, held by the actual HID helper.
-//! Independent of GUI instance settings and released only when the helper exits.
+//! Cross-process cooperative ownership, held by the HID owner (Vial helper
+//! or native first-install worker) through the last handle drop.
 //! External programs that do not use this guard still require HID/OS arbitration.
 #[cfg(unix)]
 use anyhow::Context;
@@ -48,16 +48,28 @@ pub(crate) fn test_contended_lease_error() -> anyhow::Error {
 
 #[cfg(any(not(test), unix))]
 fn key(device: &crate::device::Device) -> Result<String> {
-    use sha2::{Digest, Sha256};
     if !device.is_ak820() || device.path.is_empty() {
         bail!("Cannot establish AK820 device ownership");
     }
     let path = std::ffi::CString::new(device.path.as_bytes())?;
     let port = crate::hid::hid_ak820::usb_port(&path)?;
-    Ok(format!(
-        "{:x}",
-        Sha256::digest(format!("ak820-usb-port:{}", port.display()).as_bytes())
-    ))
+    Ok(port_key(&port))
+}
+
+#[cfg(any(not(test), unix))]
+fn port_key(port: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(format!("ak820-usb-port:{}", port.display()).as_bytes()))
+}
+
+#[cfg(not(test))]
+impl DeviceLease {
+    pub(crate) fn for_factory_port(port: &std::path::Path) -> Result<Self> {
+        if port.as_os_str().is_empty() {
+            bail!("Physical USB port unavailable");
+        }
+        Self::named(&port_key(port))
+    }
 }
 
 #[cfg(unix)]
@@ -69,6 +81,10 @@ pub(crate) struct DeviceLease {
 #[cfg(unix)]
 impl DeviceLease {
     pub(crate) fn acquire(device: &crate::device::Device) -> Result<Self> {
+        Self::named(&key(device)?)
+    }
+
+    fn named(key: &str) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         // Do not honor TMPDIR/config overrides: all cooperating application
         // instances must rendezvous in the same OS-owned directory.
@@ -82,7 +98,7 @@ impl DeviceLease {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(root)
             .context("Cannot open device ownership directory")?;
-        Self::at(&directory, &key(device)?)
+        Self::at(&directory, key)
     }
 
     fn at(directory: &std::fs::File, key: &str) -> Result<Self> {

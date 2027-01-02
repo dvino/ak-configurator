@@ -358,7 +358,9 @@ def main():
     sources = os.memfd_create("update-sources")
     target = os.memfd_create("update-target")
     future = os.memfd_create("update-model")
+    original = os.memfd_create("factory-model")
     try:
+        require(os.write(original, native) == len(native), "Incomplete anonymous original")
         subprocess.run([sys.executable, *sys.argv, "--sources-fd", str(sources)],
                        pass_fds=(sources,), check=True, timeout=60)
         subprocess.run([sys.executable, *sys.argv, "--main-fd", str(sources)],
@@ -373,13 +375,15 @@ def main():
         require(os.write(target, payload) == len(payload), "Incomplete anonymous target")
         env = dict(os.environ, AK820_UPDATE_SOURCES=f"/proc/self/fd/{sources}",
                    AK820_UPDATE_TARGET=f"/proc/self/fd/{target}",
+                   AK820_UPDATE_ORIGINAL=f"/proc/self/fd/{original}",
                    AK820_UPDATE_MODEL=f"/proc/self/fd/{future}")
         test = "ak820_update::discovery_tests::private_approved_updates_match_tagged_packers"
         result = subprocess.run([args.runner, "--ignored", "--exact", test], env=env,
-                                pass_fds=(sources, target, future), stdout=subprocess.PIPE,
+                                pass_fds=(sources, target, future, original), stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=120, check=False)
         require(result.returncode == 0 and "test result: ok. 1 passed;" in result.stdout,
                 "Update model failed or test was missing")
+        print("PASS first install from factory settings and another active profile against the tagged packer")
         print("PASS 10 beta.5 sources, beta.6 Main, 0.6.0" +
               (" and beta.1" if needs_beta0701 else "") +
               " against the exact " + catalog["tag"] + " reset package")
@@ -388,6 +392,7 @@ def main():
         os.close(sources)
         os.close(target)
         os.close(future)
+        os.close(original)
 
 
 if __name__ == "__main__":
