@@ -323,7 +323,7 @@ impl Editor {
                 let language = if mock {
                     Some("en")
                 } else {
-                    crate::qmk_hid_host::Ak820LayoutDetector::new().current()
+                    crate::qmk_hid_host::Ak820LayoutDetector::query_once()
                 };
                 Ok(json!({"language":language,"available":language.is_some(),
                     "enabled":settings.enabled,"mode":settings.mode(language),"synthetic":mock,

@@ -87,13 +87,19 @@ with tempfile.TemporaryDirectory() as home:
         display = ctypes.c_void_p(x11.XOpenDisplay(None))
         assert display
         try:
-            revision = call(client, "ak820_preferences", "read")["revision"]
-            call(client, "ak820_preferences", "set", revision=revision, indicator_enabled=True,
-                 indicator_english="off", indicator_russian="breathing")
-            def verify(language, mode):
+            initial = call(client, "ak820_preferences", "read")
+            supported = initial["sync_caps_word_supported"]
+            assert type(supported) is bool and initial["sync_caps_word"] is False
+            changed = call(client, "ak820_preferences", "set", revision=initial["revision"],
+                           indicator_enabled=True, indicator_english="off", indicator_russian="breathing")
+
+            def verify(language, mode, *, enabled=True, sync=False):
                 result = call(client, "ak820_preferences", "input_language")
                 assert result == {"language": language, "available": language is not None, "mode": mode,
-                                  "enabled": True, "synthetic": False}, result
+                                  "enabled": enabled, "synthetic": False, "sync_caps_word": sync,
+                                  "sync_caps_word_supported": supported}, result
+                assert result["sync_caps_word"] is sync and result["sync_caps_word_supported"] is supported
+
             for index, language, mode in [(0, "en", "off"), (1, "ru", "breathing"), (0, "en", "off")]:
                 assert x11.XkbLockGroup(display, 0x100, index) == 1
                 x11.XSync(display, 0)
@@ -102,6 +108,13 @@ with tempfile.TemporaryDirectory() as home:
             verify("ru", "breathing")
             subprocess.run(["setxkbmap", "-layout", "de"], check=True)
             verify(None, None)
+            if supported:
+                # Read only the desktop language. No keyboard session or follow_layout.
+                call(client, "ak820_preferences", "set", revision=changed["revision"],
+                     indicator_enabled=False, sync_caps_word=True)
+                verify(None, "normal", enabled=False, sync=True)
+                subprocess.run(["setxkbmap", "-layout", "ru"], check=True)
+                verify("ru", "normal", enabled=False, sync=True)
         finally:
             client.close()
             x11.XCloseDisplay(display)

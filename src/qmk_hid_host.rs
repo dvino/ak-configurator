@@ -3087,6 +3087,15 @@ pub(crate) struct Ak820LayoutDetector {
 }
 
 impl Ak820LayoutDetector {
+    #[cfg(feature = "mcp")]
+    pub(crate) fn query_once() -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        if let Some(requests) = mcp_layout::HEADLESS.get() {
+            return requests.query_language();
+        }
+        Self::new().current()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             tracker: LayoutTracker::new(),
@@ -3330,7 +3339,7 @@ fn macos_layout_code_on_main_thread() -> Option<String> {
         if value.is_null() {
             return None;
         }
-        let mut buffer = [0i8; 64];
+        let mut buffer = [0i8; 256];
         if !CFStringGetCString(
             value,
             buffer.as_mut_ptr(),

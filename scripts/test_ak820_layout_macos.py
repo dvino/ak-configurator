@@ -8,6 +8,7 @@ import argparse
 import ctypes
 from pathlib import Path
 import sys
+import time
 
 from test_mcp_desktop import Client, VERSIONS, call, check_indicator_reply
 
@@ -52,10 +53,15 @@ def exercise(binary, read_source=current_source):
         client = Client(binary, version, backend="hid", access="read-only")
         try:
             indicator = call(client, "ak820_preferences", "read")["indicator"]
-            for _ in range(2):
+            for attempt in (1, 2):
                 before = read_source()
+                start = time.monotonic()
                 reply = call(client, "ak820_preferences", "input_language")
-                if before != read_source():
+                elapsed_ms = (time.monotonic() - start) * 1000
+                after = read_source()
+                print(f"{version} input language query {attempt} took {elapsed_ms:.1f} ms",
+                      flush=True)
+                if before != after:
                     raise RuntimeError("Input source changed during the reference check")
                 language = before if before in ("en", "ru") else None
                 check_indicator_reply(reply, indicator, language)

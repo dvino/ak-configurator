@@ -3,24 +3,54 @@
 //! service returns no sample, never the previous language or a guessed value.
 use std::future::Future;
 use std::sync::{mpsc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc as queue;
 
-type Reply = mpsc::SyncSender<Option<String>>;
+// A direct query can wait for Carbon to initialize. Live indicators share
+// their worker with playback and retain the shorter sampling budget.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(4);
+const LIVE_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct Request {
+    deadline: Instant,
+    reply: mpsc::SyncSender<Option<String>>,
+}
+
+impl Request {
+    fn answer(self, read: &mut impl FnMut() -> Option<String>) {
+        if Instant::now() < self.deadline {
+            let code = read();
+            if Instant::now() < self.deadline {
+                let _ = self.reply.try_send(code);
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 pub(super) static HEADLESS: OnceLock<LayoutRequests> = OnceLock::new();
 
-pub(super) struct LayoutRequests(queue::Sender<Reply>);
+pub(super) struct LayoutRequests(queue::Sender<Request>);
 
 impl LayoutRequests {
     pub(super) fn sample(&self) -> Option<String> {
+        self.sample_within(LIVE_TIMEOUT)
+    }
+
+    pub(super) fn query_language(&self) -> Option<&'static str> {
+        let code = self.sample_within(QUERY_TIMEOUT)?;
+        let index = super::language_index(&code)?;
+        super::DEFAULT_LAYOUT_CODES.get(index as usize).copied()
+    }
+
+    fn sample_within(&self, budget: Duration) -> Option<String> {
+        let deadline = Instant::now() + budget;
         let (reply, result) = mpsc::sync_channel(1);
-        self.0.try_send(reply).ok()?;
-        result
-            .recv_timeout(Duration::from_millis(500))
-            .ok()
-            .flatten()
+        self.0.try_send(Request { deadline, reply }).ok()?;
+        let code = result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()?;
+        code.filter(|_| Instant::now() < deadline)
     }
 }
 
@@ -46,7 +76,7 @@ async fn with_sampler<S: Future>(
             // Drop queued reply senders before Backend::shutdown joins the worker.
             biased;
             result = &mut server => return result,
-            Some(reply) = inbox.recv() => { let _ = reply.try_send(read()); }
+            Some(request) = inbox.recv() => request.answer(&mut read),
         }
     }
 }
@@ -85,6 +115,51 @@ mod tests {
     }
 
     #[test]
+    fn explicit_query_can_outlast_the_live_budget_without_reusing_a_language() {
+        let requests = Arc::new(OnceLock::<LayoutRequests>::new());
+        let worker = requests.clone();
+        let mut codes = ["en-US", "uk", "ru_RU"].into_iter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let observed = runtime.block_on(with_sampler(
+            &requests,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    std::array::from_fn::<_, 3, _>(|_| worker.get().unwrap().query_language())
+                })
+                .await
+                .unwrap()
+            },
+            || {
+                let code = codes.next().unwrap();
+                if code == "en-US" {
+                    thread::sleep(LIVE_TIMEOUT + Duration::from_millis(50));
+                }
+                Some(code.to_owned())
+            },
+        ));
+        assert_eq!(observed, [Some("en"), None, Some("ru")]);
+    }
+
+    #[test]
+    fn expired_request_is_skipped_before_a_fresh_sample() {
+        let (tx, mut rx) = queue::channel(1);
+        let requests = LayoutRequests(tx);
+        assert_eq!(requests.sample_within(Duration::ZERO), None);
+        rx.try_recv()
+            .unwrap()
+            .answer(&mut || panic!("expired request sampled"));
+        thread::scope(|scope| {
+            let query = scope.spawn(|| requests.query_language());
+            rx.blocking_recv()
+                .unwrap()
+                .answer(&mut || Some("ru".into()));
+            assert_eq!(query.join().unwrap(), Some("ru"));
+        });
+    }
+
+    #[test]
     fn eof_drops_waiting_replies_and_a_full_queue_never_blocks_the_server() {
         let requests = OnceLock::<LayoutRequests>::new();
         let (reply, result) = mpsc::sync_channel(1);
@@ -95,7 +170,13 @@ mod tests {
             &requests,
             async {
                 let active = requests.get().unwrap();
-                active.0.try_send(reply).unwrap();
+                active
+                    .0
+                    .try_send(Request {
+                        deadline: Instant::now() + QUERY_TIMEOUT,
+                        reply,
+                    })
+                    .unwrap();
                 assert_eq!(active.sample(), None);
             },
             || panic!("a sample outlived the server"),
