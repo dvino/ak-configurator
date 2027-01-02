@@ -17,6 +17,12 @@ Select **Open AK820 demo** on the connection screen, or launch `ak-configurator 
 
 On `desktop-dev`, search already has focus when the action picker opens. To assign a key by pressing it, choose **Use a physical key**. Esc returns to search. Select Esc from the list to assign Escape itself. Buttons **0–5** next to the layer name switch the displayed layer when space permits. In Layout, Ctrl+Z undoes a change and Ctrl+Shift+Z redoes a key or knob assignment. Use Cmd on macOS. The history holds up to 128 assignments for this connection. The tooltip shows the affected layer and the old and new actions. A new assignment clears redo. The [scene editor](RGB-PLAN.md) has its own history.
 
+On `desktop-dev`, type a QMK name or a hexadecimal value such as `0xC1` to find a key in the current list. Choose `KC_MEH` for Ctrl+Shift+Alt alone or `KC_HYPR` to include GUI. Right-click a paired modifier button for the right-hand keys. Additional HID keys appear at the end of **Special**. Some systems ignore these usages.
+
+On AK820, `0xBF` opens Control Panel and `0xC0` requests the system assistant. Mission Control and Launchpad use `0xC1` and `0xC2`. The corrected captions leave stored codes unchanged. Check assignments made using earlier labels.
+
+`DF` changes the default layer until restart. `PDF` saves it. Hold `TT` to activate a layer or tap the configured number of times to toggle it. Search for `TL_LOWR` and `TL_UPPR` for the two Tri Layer actions. Holding both activates layer 3 with the default mapping.
+
 With a connected AK820, assigning, undoing and redoing can all write to the original layer. The app checks the selected keyboard and the previous assignment first. While the write is pending, the status line shows the proposed change. The layout keeps the previous assignment until readback on the same keyboard succeeds. If verification fails or the keyboard has changed, stop and read the keymap again. The demo keeps these edits on the computer.
 
 The file contains local assignments, layer names, macros and advanced settings. It may contain private text. Only a project for the exact supported build opens; older projects and backups cannot be opened in the editor or migrated. Lighting scenes have separate files. Neither file is a backup of the keyboard.

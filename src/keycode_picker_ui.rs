@@ -98,14 +98,12 @@ impl KeycodePicker {
                 String::new()
             } else {
                 number_row_shifted_label(
-                    crate::app::key_binding_label_with_macro_names(
-                        binding,
-                        &layout.custom_keycodes,
-                        layer_names,
-                        &self.macro_names,
-                        &self.tap_dance_names,
-                        self.key_legend_layout,
-                    ),
+                    self.ak820_label(binding.vial_keycode()).unwrap_or_else(|| {
+                        crate::app::key_binding_label_with_macro_names(
+                            binding, &layout.custom_keycodes, layer_names, &self.macro_names,
+                            &self.tap_dance_names, self.key_legend_layout,
+                        )
+                    }),
                     self.show_shifted_number_symbols,
                     self.key_legend_layout,
                     binding,

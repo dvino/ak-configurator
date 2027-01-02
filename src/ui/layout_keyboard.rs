@@ -251,8 +251,8 @@ impl EntropyApp {
                 | KeyBinding::Rynk(rmk_types_rynk::action::KeyAction::TapHold(..))
         );
         let mut tip = if show_binding {
-            let text = if let Some(action) = self.keycode_picker.ak820_control(binding.vial_keycode()) {
-                action.words(language).1.to_owned()
+            let text = if let Some(description) = self.keycode_picker.ak820_description(binding.vial_keycode()) {
+                description
             } else if let Some((slot, name, _)) = resource_metadata.filter(|_| !compound) {
                 slot.resource_title(name)
             } else {
@@ -652,8 +652,8 @@ impl EntropyApp {
                         .unwrap_or_default();
                     let label = if fallback_binding.is_no() || fallback_binding.is_transparent() {
                         String::new()
-                    } else if let Some(action) = self.keycode_picker.ak820_control(fallback_binding.vial_keycode()) {
-                        action.words(self.app_settings.language).0.to_owned()
+                    } else if let Some(label) = self.keycode_picker.ak820_label(fallback_binding.vial_keycode()) {
+                        label
                     } else {
                         key_binding_label_with_macro_names(
                             fallback_binding,
@@ -684,8 +684,7 @@ impl EntropyApp {
             } else {
                 paint_layout_keycap(painter, draw_rect, key.rotation, bg, key_border_stroke);
                 let label = number_row_shifted_label(
-                    self.keycode_picker.ak820_control(kc)
-                        .map(|action| action.words(self.app_settings.language).0.to_owned())
+                    self.keycode_picker.ak820_label(kc)
                         .unwrap_or_else(|| key_binding_label_with_macro_names(
                         binding,
                         &layout.custom_keycodes,
@@ -713,12 +712,10 @@ impl EntropyApp {
         let encoder_macro_names = self.keycode_picker.macro_names.clone();
         let encoder_tap_dance_names = self.keycode_picker.tap_dance_names.clone();
         let encoder_key_legend_layout = self.app_settings.key_legend_layout;
-        let encoder_language = self.app_settings.language;
-        let ak820_controls = self.keycode_picker.ak820_profile
-            && self.keycode_picker.ak820_image == Some(crate::ak820::ImageContract::CurrentMain);
+        let ak820_controls = self.keycode_picker.ak820_label_language();
         let encoder_value_label = |kc: u16| -> String {
-            if let Some(action) = crate::ak820_actions::control(kc).filter(|_| ak820_controls) {
-                return action.words(encoder_language).0.replace('\n', " ");
+            if let Some(label) = ak820_controls.and_then(|lang| crate::ak820_actions::label(kc, lang)) {
+                return label.replace('\n', " ");
             }
             keycode_label_with_macro_names(
                 kc,

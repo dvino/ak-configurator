@@ -87,7 +87,7 @@ pub(crate) enum AssignmentSlot {
 /// A verified image determines every later setting and protocol permission.
 /// Catalog membership is not device verification: callers must first hash the
 /// complete installed CODE range and compare it with the manifest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ImageContract {
     CurrentMain,
     #[cfg(test)]

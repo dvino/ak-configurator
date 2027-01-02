@@ -46,7 +46,7 @@ fn osm_mod_bits(value: u16) -> Option<u16> {
     (0x52A0..=0x52BF).contains(&value).then_some(value & 0x1F)
 }
 
-fn osm_mod_short_name(bits: u16) -> String {
+pub(crate) fn osm_mod_short_name(bits: u16) -> String {
     let gui = gui_sym();
     match bits & 0x0F {
         0x01 => "Ctrl".to_string(),
@@ -68,7 +68,7 @@ fn osm_mod_short_name(bits: u16) -> String {
     }
 }
 
-fn modifier_full_name_from_bits(bits: u16) -> String {
+pub(crate) fn modifier_full_name_from_bits(bits: u16) -> String {
     let right = bits & 0x10 != 0;
     let side = if right { "Right" } else { "Left" };
     let gui = gui_mod_name();

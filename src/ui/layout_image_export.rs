@@ -168,40 +168,27 @@ fn export_safe_key_label(label: String) -> String {
     }
 }
 
-fn export_keycode_label_with_macro_names(
-    value: u16,
-    custom: &[crate::keyboard::CustomKeycode],
-    layer_names: &[String],
-    macro_names: &[String],
-    tap_dance_names: &[String],
-    key_legend_layout: KeyLegendLayout,
-) -> String {
-    export_safe_key_label(keycode_label_with_macro_names(
-        value,
-        custom,
-        layer_names,
-        macro_names,
-        tap_dance_names,
-        key_legend_layout,
-    ))
-}
-
 fn export_key_binding_label_with_macro_names(
     binding: crate::keyboard::KeyBinding,
+    picker: &crate::keycode_picker::KeycodePicker,
     custom: &[crate::keyboard::CustomKeycode],
     layer_names: &[String],
     macro_names: &[String],
     tap_dance_names: &[String],
     key_legend_layout: KeyLegendLayout,
 ) -> String {
-    export_safe_key_label(key_binding_label_with_macro_names(
+    let specific = match binding {
+        crate::keyboard::KeyBinding::Vial(value) => picker.ak820_label(value),
+        _ => None,
+    };
+    export_safe_key_label(specific.unwrap_or_else(|| key_binding_label_with_macro_names(
         binding,
         custom,
         layer_names,
         macro_names,
         tap_dance_names,
         key_legend_layout,
-    ))
+    )))
 }
 
 fn draw_format_dropdown(
@@ -990,6 +977,7 @@ impl EntropyApp {
                     Some(fallback_binding) => (
                         export_key_binding_label_with_macro_names(
                             fallback_binding,
+                            &self.keycode_picker,
                             &layout.custom_keycodes,
                             &self.layer_names,
                             &self.keycode_picker.macro_names,
@@ -1005,6 +993,7 @@ impl EntropyApp {
                 (
                     export_key_binding_label_with_macro_names(
                         binding,
+                        &self.keycode_picker,
                         &layout.custom_keycodes,
                         &self.layer_names,
                         &self.keycode_picker.macro_names,
@@ -1177,6 +1166,7 @@ impl EntropyApp {
                     Some(fallback_binding) => (
                         export_key_binding_label_with_macro_names(
                             fallback_binding,
+                            &self.keycode_picker,
                             &layout.custom_keycodes,
                             &self.layer_names,
                             &self.keycode_picker.macro_names,
@@ -1192,6 +1182,7 @@ impl EntropyApp {
                 (
                     export_key_binding_label_with_macro_names(
                         binding,
+                        &self.keycode_picker,
                         &layout.custom_keycodes,
                         &self.layer_names,
                         &self.keycode_picker.macro_names,
@@ -1497,12 +1488,12 @@ fn export_encoder_press_label(
     key_idx: usize,
     app: &EntropyApp,
 ) -> (String, bool) {
-    let keycode = layout.get_keycode(layer_idx, key_idx);
-    let (keycode, dimmed) = if keycode == 0x0001 {
+    let keycode = layout.get_key_binding(layer_idx, key_idx);
+    let (keycode, dimmed) = if keycode.is_transparent() {
         let fallback = (0..layer_idx)
             .rev()
-            .map(|fallback_layer| layout.get_keycode(fallback_layer, key_idx))
-            .find(|fallback| !matches!(*fallback, 0x0000 | 0x0001));
+            .map(|fallback_layer| layout.get_key_binding(fallback_layer, key_idx))
+            .find(|fallback| !fallback.is_no() && !fallback.is_transparent());
         match fallback {
             Some(fallback) => (fallback, true),
             None => return ("▽".to_owned(), false),
@@ -1510,13 +1501,14 @@ fn export_encoder_press_label(
     } else {
         (keycode, false)
     };
-    if keycode == 0x0000 {
+    if keycode.is_no() {
         return (String::new(), false);
     }
 
     (
-        export_keycode_label_with_macro_names(
+        export_key_binding_label_with_macro_names(
             keycode,
+            &app.keycode_picker,
             &layout.custom_keycodes,
             &app.layer_names,
             &app.keycode_picker.macro_names,
@@ -1593,9 +1585,10 @@ fn draw_encoder_export(
         );
     }
 
-    let encoder_value_label = |kc: u16| -> String {
-        export_keycode_label_with_macro_names(
+    let encoder_value_label = |kc: crate::keyboard::KeyBinding| -> String {
+        export_key_binding_label_with_macro_names(
             kc,
+            &app.keycode_picker,
             &layout.custom_keycodes,
             &app.layer_names,
             &app.keycode_picker.macro_names,
@@ -1604,14 +1597,14 @@ fn draw_encoder_export(
         )
         .replace('\n', " ")
     };
-    let encoder_label = |visual_idx: usize, kc: u16| -> (String, bool) {
+    let encoder_label = |visual_idx: usize, kc: crate::keyboard::KeyBinding| -> (String, bool) {
         match kc {
-            0x0000 => (String::new(), false),
-            0x0001 => {
+            value if value.is_no() => (String::new(), false),
+            value if value.is_transparent() => {
                 let fallback = (0..layer_idx)
                     .rev()
-                    .map(|fallback_layer| layout.get_encoder_keycode(fallback_layer, visual_idx))
-                    .find(|fallback| !matches!(*fallback, 0x0000 | 0x0001));
+                    .map(|fallback_layer| layout.get_encoder_binding(fallback_layer, visual_idx))
+                    .find(|fallback| !fallback.is_no() && !fallback.is_transparent());
                 match fallback {
                     Some(fallback_kc) => (encoder_value_label(fallback_kc), true),
                     None => ("▽".to_string(), false),
@@ -1624,7 +1617,7 @@ fn draw_encoder_export(
     if let Some(visual_idx) = group.cw {
         let (label, dimmed) = encoder_label(
             visual_idx,
-            layout.get_encoder_keycode(layer_idx, visual_idx),
+            layout.get_encoder_binding(layer_idx, visual_idx),
         );
         draw_text_centered_rotated(
             image,
@@ -1650,7 +1643,7 @@ fn draw_encoder_export(
     if let Some(visual_idx) = group.ccw {
         let (label, dimmed) = encoder_label(
             visual_idx,
-            layout.get_encoder_keycode(layer_idx, visual_idx),
+            layout.get_encoder_binding(layer_idx, visual_idx),
         );
         draw_text_centered_rotated(
             image,
@@ -1767,9 +1760,10 @@ fn write_encoder_svg(
         )?;
     }
 
-    let encoder_value_label = |kc: u16| -> String {
-        export_keycode_label_with_macro_names(
+    let encoder_value_label = |kc: crate::keyboard::KeyBinding| -> String {
+        export_key_binding_label_with_macro_names(
             kc,
+            &app.keycode_picker,
             &layout.custom_keycodes,
             &app.layer_names,
             &app.keycode_picker.macro_names,
@@ -1778,14 +1772,14 @@ fn write_encoder_svg(
         )
         .replace('\n', " ")
     };
-    let encoder_label = |visual_idx: usize, kc: u16| -> (String, bool) {
+    let encoder_label = |visual_idx: usize, kc: crate::keyboard::KeyBinding| -> (String, bool) {
         match kc {
-            0x0000 => (String::new(), false),
-            0x0001 => {
+            value if value.is_no() => (String::new(), false),
+            value if value.is_transparent() => {
                 let fallback = (0..layer_idx)
                     .rev()
-                    .map(|fallback_layer| layout.get_encoder_keycode(fallback_layer, visual_idx))
-                    .find(|fallback| !matches!(*fallback, 0x0000 | 0x0001));
+                    .map(|fallback_layer| layout.get_encoder_binding(fallback_layer, visual_idx))
+                    .find(|fallback| !fallback.is_no() && !fallback.is_transparent());
                 match fallback {
                     Some(fallback_kc) => (encoder_value_label(fallback_kc), true),
                     None => ("▽".to_string(), false),
@@ -1798,7 +1792,7 @@ fn write_encoder_svg(
     if let Some(visual_idx) = group.cw {
         let (label, dimmed) = encoder_label(
             visual_idx,
-            layout.get_encoder_keycode(layer_idx, visual_idx),
+            layout.get_encoder_binding(layer_idx, visual_idx),
         );
         svg_text_centered_rotated(
             svg,
@@ -1823,7 +1817,7 @@ fn write_encoder_svg(
     if let Some(visual_idx) = group.ccw {
         let (label, dimmed) = encoder_label(
             visual_idx,
-            layout.get_encoder_keycode(layer_idx, visual_idx),
+            layout.get_encoder_binding(layer_idx, visual_idx),
         );
         svg_text_centered_rotated(
             svg,

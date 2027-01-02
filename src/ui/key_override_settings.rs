@@ -1090,26 +1090,26 @@ impl EntropyApp {
         let trigger_label = if edited.trigger.is_no() {
             String::new()
         } else {
-            key_binding_label_with_macro_names(
+            self.keycode_picker.ak820_label(edited.trigger.vial_keycode()).filter(|_| matches!(edited.trigger, crate::keyboard::KeyBinding::Vial(_))).unwrap_or_else(|| key_binding_label_with_macro_names(
                 edited.trigger,
                 custom,
                 &self.layer_names,
                 &self.keycode_picker.macro_names,
                 &self.keycode_picker.tap_dance_names,
                 self.app_settings.key_legend_layout,
-            )
+            ))
         };
         let replacement_label = if edited.replacement.is_no() {
             String::new()
         } else {
-            key_binding_label_with_macro_names(
+            self.keycode_picker.ak820_label(edited.replacement.vial_keycode()).filter(|_| matches!(edited.replacement, crate::keyboard::KeyBinding::Vial(_))).unwrap_or_else(|| key_binding_label_with_macro_names(
                 edited.replacement,
                 custom,
                 &self.layer_names,
                 &self.keycode_picker.macro_names,
                 &self.keycode_picker.tap_dance_names,
                 self.app_settings.key_legend_layout,
-            )
+            ))
         };
         let trigger_tip = if edited.trigger.is_no() {
             crate::i18n::tr_catalog(
@@ -1126,7 +1126,9 @@ impl EntropyApp {
                 &self.keycode_picker.macro_descriptions,
                 &self.keycode_picker.tap_dance_names,
             );
-            crate::i18n::tr_text(self.app_settings.language, &tip)
+            if matches!(edited.trigger, crate::keyboard::KeyBinding::Vial(_)) {
+                self.keycode_picker.ak820_description(edited.trigger.vial_keycode())
+            } else { None }.unwrap_or_else(|| crate::i18n::tr_text(self.app_settings.language, &tip))
         };
         let replacement_tip = if edited.replacement.is_no() {
             crate::i18n::tr_catalog(
@@ -1143,7 +1145,9 @@ impl EntropyApp {
                 &self.keycode_picker.macro_descriptions,
                 &self.keycode_picker.tap_dance_names,
             );
-            crate::i18n::tr_text(self.app_settings.language, &tip)
+            if matches!(edited.replacement, crate::keyboard::KeyBinding::Vial(_)) {
+                self.keycode_picker.ak820_description(edited.replacement.vial_keycode())
+            } else { None }.unwrap_or_else(|| crate::i18n::tr_text(self.app_settings.language, &tip))
         };
 
         crate::ui_style::modal_content(

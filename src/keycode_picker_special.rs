@@ -192,6 +192,7 @@ Repeat"
                 let show = match action.code {
                     0x5221 => self.layer_count > 1,
                     0x7c10..=0x7c15 => self.supports_auto_shift,
+                    0x7c58 => self.supports_compact_leader,
                     0x7c5d..=0x7c5f => self.ak820_key_overrides_supported,
                     _ => self.ak820_compact_controls(),
                 };
@@ -203,7 +204,7 @@ Repeat"
                 entries.push((label.into(), action.code, tip.into()));
             }
         }
-        if self.supports_compact_leader {
+        if self.supports_compact_leader && self.ak820_control(0x7c58).is_none() {
             entries.push((
                 "Leader".into(),
                 0x7C58,
@@ -304,6 +305,9 @@ Repeat"
             MEDIA_KEYS
                 .iter()
                 .map(|(_, value)| *value)
+                // AK820 places Mission Control and Launchpad after
+                // Control Panel and Assistant, at 0xC1 and 0xC2.
+                .chain([0xc1, 0xc2].into_iter().filter(|v| self.ak820_control(*v).is_some()))
                 .filter(|value| self.picker_value_supported(*value))
                 .map(|value| self.table_keycode_row(tab, media, value)),
         );
@@ -364,7 +368,7 @@ Repeat"
                 tab,
                 magic,
                 value,
-                crate::keycode::keycode_label(value),
+                self.ak820_label(value).unwrap_or_else(|| crate::keycode::keycode_label(value)),
                 crate::i18n::tr_text(lang, &self.picker_keycode_tooltip(value, &[])),
             ));
         }
@@ -424,6 +428,18 @@ Repeat"
             ));
         }
 
+        if self.ak820_label_language().is_some() {
+            let section = match lang {
+                crate::i18n::Language::English => "Additional HID keys",
+                crate::i18n::Language::Russian => "Дополнительные клавиши HID",
+            };
+            for action in crate::ak820_actions::ADDITIONAL {
+                if self.picker_value_supported(action.code) {
+                    let (label, tip) = action.words(lang);
+                    rows.push(self.vial_row(tab, section, action.code, label, tip));
+                }
+            }
+        }
         rows
     }
 

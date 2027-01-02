@@ -93,24 +93,20 @@ struct Entry {
 
 impl Entry {
     fn new(value: u16) -> Self {
-        let (name, label, detail, detail_ru) =
-            if let Some(action) = crate::ak820_actions::control(value) {
-                let (label, en) = action.words(Language::English);
-                (
-                    Some(action.name),
-                    label.to_owned(),
-                    en.to_owned(),
-                    action.words(Language::Russian).1.to_owned(),
-                )
-            } else {
-                let name = find_keycode(value).map(|key| key.name);
-                let detail = keycode_tooltip(value, &[], &[]);
-                let detail_ru = tr_text(Language::Russian, &detail);
-                (name, keycode_label(value), detail, detail_ru)
-            };
-        let label = label.replace('\n', " ");
-        let search =
-            format!("{} {label} {detail} {detail_ru}", name.unwrap_or_default()).to_lowercase();
+        use crate::ak820_actions as actions;
+        let action = actions::control(value);
+        let name = action.map(|a| a.name)
+            .or_else(|| actions::modifier_chord(value))
+            .or_else(|| find_keycode(value).map(|key| key.name));
+        let label = actions::label(value, Language::English)
+            .unwrap_or_else(|| keycode_label(value)).replace('\n', " ");
+        let detail = actions::description(value, Language::English, &[])
+            .unwrap_or_else(|| keycode_tooltip(value, &[], &[]));
+        let detail_ru = actions::description(value, Language::Russian, &[])
+            .unwrap_or_else(|| tr_text(Language::Russian, &detail));
+        let aliases = action.map(|a| a.aliases()).unwrap_or_default();
+        let search = format!("{} {aliases} {label} {detail} {detail_ru}", name.unwrap_or_default())
+            .to_lowercase();
         Self {
             value,
             name,
@@ -247,6 +243,38 @@ mod tests {
     fn find(value: Value) -> Value {
         search(serde_json::from_value(value).unwrap()).unwrap()
     }
+    #[test]
+    fn exact_action_names_and_aliases_follow_the_pinned_matrix() {
+        let mut search = Search::default();
+        for (code, queries) in [
+            (0xbfu16, ["KC_CPNL", "KC_CONTROL_PANEL", "панель управления"]),
+            (0xc0, ["KC_ASST", "KC_ASSISTANT", "системного ассистента"]),
+            (0xc1, ["KC_MCTL", "KC_MISSION_CONTROL", "Mission Control"]),
+            (0xc2, ["KC_LPAD", "KC_LAUNCHPAD", "Launchpad"]),
+            (0x7c77, ["TL_LOWR", "QK_TRI_LAYER_LOWER", "FN_MO13"]),
+            (0x7c78, ["TL_UPPR", "QK_TRI_LAYER_UPPER", "FN_MO23"]),
+            (0x7c58, ["QK_LEAD", "QK_LEADER", "Leader"]),
+            (0x7c16, ["QK_GESC", "QK_GRAVE_ESCAPE", "KC_GESC"]),
+            (0x782d, ["RGB_M_R", "RGB_MATRIX_CYCLE_LEFT_RIGHT", "слева направо"]),
+        ] {
+            for query in queries {
+                let row = search.search(serde_json::from_value(json!({"query":query})).unwrap()).unwrap();
+                assert_eq!(row["entries"][0]["keycode"], code, "{query}");
+            }
+        }
+        for (code, name) in [(0x700, "KC_MEH"), (0xf00, "KC_HYPR")] {
+            assert_eq!(find(json!({"target":"override_replacement","query":name}))["entries"][0]["keycode"], code);
+            assert_eq!(find(json!({"target":"override_trigger","query":name}))["total"], 0);
+        }
+        let query = find(json!({"target":"combo_output", "keycode":0x01c2}));
+        assert!(query["entries"][0]["description"].as_str().unwrap().contains("Launchpad"));
+        for code in [0x00bf, 0x00c0, 0x01bf, 0x01c0, 0x21bf, 0x21c0, 0x43bf, 0x43c0] {
+            for query in ["Launchpad", "Mission Control"] {
+                assert_eq!(find(json!({"keycode":code, "query":query}))["total"], 0);
+            }
+        }
+    }
+
     #[test]
     fn exact_names_and_translations_match_the_desktop() {
         for query in ["KC_VOLU", "Volume up", "громкость выше", "0xA9"] {

@@ -329,7 +329,9 @@ impl KeycodePicker {
                                     )
                                     .to_owned()
                                 } else {
-                                    crate::i18n::tr_text(
+                                    (if matches!(value, crate::keyboard::KeyBinding::Vial(_)) {
+                                        self.ak820_description(value.vial_keycode())
+                                    } else { None }).unwrap_or_else(|| crate::i18n::tr_text(
                                         language,
                                         &crate::app::key_binding_tooltip_with_macro_names(
                                             value,
@@ -339,7 +341,7 @@ impl KeycodePicker {
                                             &self.macro_descriptions,
                                             &self.tap_dance_names,
                                         ),
-                                    )
+                                    ))
                                 };
                                 tap_dance_value_row(
                                     ui, single_control, content_width, row_content_width, row_height,
@@ -608,14 +610,16 @@ impl KeycodePicker {
                 "None".to_string()
             };
         }
-        crate::app::key_binding_label_with_macro_names(
+        (if matches!(value, crate::keyboard::KeyBinding::Vial(_)) {
+            self.ak820_label(value.vial_keycode())
+        } else { None }).unwrap_or_else(|| crate::app::key_binding_label_with_macro_names(
             value,
             custom_pairs,
             &self.layer_names,
             &self.macro_names,
             &self.tap_dance_names,
             self.key_legend_layout,
-        )
+        ))
     }
 
     pub(crate) fn set_ak820_tap_dance_owner(&mut self, live: bool) {

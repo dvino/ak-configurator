@@ -122,6 +122,15 @@ pub(super) struct RowCache {
     fingerprint: Option<u64>,
     tabs: Vec<(KeycodeTab, Arc<Vec<PickerRow>>)>,
     basic_cells: Option<Arc<Vec<BasicGridCell>>>,
+    visible: Option<Vec<KeycodeTab>>,
+    search: Option<Arc<Vec<SearchGroup>>>,
+}
+
+/// Normalized search text for a shared block of visible rows. Build it on
+/// the first nonempty query and keep user-defined slot names in this cache.
+pub(super) struct SearchGroup {
+    pub(super) rows: Arc<Vec<PickerRow>>,
+    pub(super) text: Vec<String>,
 }
 
 /// Section heading above a group of keycaps.
@@ -199,8 +208,7 @@ impl KeycodePicker {
             }
             let section = self.named_catalog_section(tab, key);
             let Some(row) = self.picker_row_in_context(
-                self.table_keycode_row(tab, section, key.value)
-                    .with_aliases(key.name),
+                self.table_keycode_row(tab, section, key.value),
             ) else {
                 continue;
             };
@@ -339,6 +347,9 @@ impl KeycodePicker {
         self.layer_names.hash(&mut hasher);
         self.custom_keycodes.hash(&mut hasher);
         self.ak820_profile.hash(&mut hasher);
+        self.ak820_image.hash(&mut hasher);
+        #[cfg(test)]
+        self.ak820_keycodes.hash(&mut hasher);
         self.ak820_combo_caps_word.hash(&mut hasher);
         self.ak820_key_overrides_supported.hash(&mut hasher);
         self.ak820_compact_controls().hash(&mut hasher);
@@ -394,6 +405,10 @@ impl KeycodePicker {
     /// Rows of the tab, built once per picker state.
     pub(super) fn cached_tab_rows(&mut self, tab: KeycodeTab) -> Arc<Vec<PickerRow>> {
         self.refresh_row_cache();
+        self.tab_rows_in_cache(tab)
+    }
+
+    fn tab_rows_in_cache(&mut self, tab: KeycodeTab) -> Arc<Vec<PickerRow>> {
         if let Some((_, rows)) = self
             .row_cache
             .tabs
@@ -418,12 +433,48 @@ impl KeycodePicker {
         cells
     }
 
-    /// Everything the search index covers: the rows of every visible tab plus
-    /// the macro and Tap Dance slots behind the Special tab choosers.
-    pub(super) fn search_rows(&mut self) -> Vec<PickerRow> {
+    pub(super) fn cached_visible_vial_tabs(&mut self) -> Vec<KeycodeTab> {
+        self.refresh_row_cache();
+        if let Some(tabs) = &self.row_cache.visible {
+            return tabs.clone();
+        }
+        let visible: Vec<_> = KeycodeTab::VIAL_TABS.iter().copied()
+            .filter(|&tab| !self.tab_rows_in_cache(tab).is_empty())
+            .collect();
+        self.row_cache.visible = Some(visible.clone());
+        visible
+    }
+
+    pub(super) fn cached_search_index(&mut self) -> Arc<Vec<SearchGroup>> {
+        self.refresh_row_cache();
+        if let Some(index) = &self.row_cache.search {
+            return Arc::clone(index);
+        }
+        let mut blocks: Vec<_> = self.cached_visible_vial_tabs().into_iter()
+            .map(|tab| self.tab_rows_in_cache(tab)).collect();
+        if !self.contextual_key_pick() {
+            blocks.push(Arc::new(self.slot_rows()));
+        }
+        let index = Arc::new(blocks.into_iter().map(|rows| {
+            let text = rows.iter().map(|row| {
+                // NUL separates fields so a substring cannot straddle a
+                // caption and an alias. A literal NUL uses the field matcher.
+                [&*row.label, &row.aliases, &row.tooltip, row.section,
+                    self.tab_heading(row.tab).unwrap_or_default()]
+                    .join("\0").replace('\n', " ").to_lowercase()
+            }).collect();
+            SearchGroup { rows, text }
+        }).collect::<Vec<_>>());
+        self.row_cache.search = Some(Arc::clone(&index));
+        index
+    }
+
+    /// Independent unindexed reference for the search parity tests.
+    #[cfg(test)]
+    pub(super) fn search_rows(&self) -> Vec<PickerRow> {
         let mut rows = Vec::new();
-        for tab in self.visible_vial_tabs() {
-            rows.extend(self.cached_tab_rows(tab).iter().cloned());
+        for &tab in KeycodeTab::VIAL_TABS {
+            rows.extend(self.tab_rows(tab));
         }
         // Contextual tabs already expand their slot choosers from this source.
         if !self.contextual_key_pick() {
@@ -450,6 +501,7 @@ impl KeycodePicker {
         );
         if let Some(action) = self.ak820_control(value) {
             return row.with_aliases(action.name)
+                .with_aliases(action.aliases())
                 .with_aliases(action.words(crate::i18n::Language::English).1)
                 .with_aliases(action.words(crate::i18n::Language::Russian).1);
         }
@@ -470,12 +522,9 @@ impl KeycodePicker {
             tab,
             section,
             value,
-            keycode_label_with_names_and_layout(
-                value,
-                &[],
-                &self.layer_names,
-                self.key_legend_layout,
-            ),
+            self.ak820_label(value).unwrap_or_else(|| {
+                keycode_label_with_names_and_layout(value, &[], &self.layer_names, self.key_legend_layout)
+            }),
             crate::i18n::tr_text(self.language, &self.picker_keycode_tooltip(value, &[])),
         )
     }
@@ -596,10 +645,10 @@ impl KeycodePicker {
         row: &PickerRow,
         states: SlotDataStates,
     ) {
-        let Some(row) = self.picker_row_in_context(row.clone()) else {
+        let Some(action) = self.picker_action_in_context(row.action) else {
             return;
         };
-        if let PickerAction::ChooseSlot(kind) = row.action {
+        if let PickerAction::ChooseSlot(kind) = action {
             self.show_special_action_kind_button(
                 ui,
                 kind,
@@ -609,7 +658,15 @@ impl KeycodePicker {
             );
             return;
         }
-        if let Some(action) = row_button(ui, &row) {
+        let secondary = row.secondary.and_then(|choice| self.picker_action_in_context(choice));
+        let projected;
+        let display = if action == row.action && secondary == row.secondary {
+            row
+        } else {
+            projected = PickerRow { action, secondary, ..row.clone() };
+            &projected
+        };
+        if let Some(action) = row_button(ui, display) {
             self.perform_picker_action(action);
         }
     }

@@ -131,6 +131,19 @@ impl KeycodePicker {
                 if !self.picker_value_supported(key.value) {
                     continue;
                 }
+                let pinned_matrix = self.ak820_label_language().is_some()
+                    && (0x7820..=0x782d).contains(&key.value);
+                let heading = if pinned_matrix {
+                    crate::i18n::tr_catalog(self.language, "key_picker_text.rgb_matrix_controls")
+                } else {
+                    heading
+                };
+                if let Some(action) = self.ak820_control(key.value) {
+                    let (caption, detail) = action.words(self.language);
+                    rows.push(self.vial_row(KeycodeTab::Rgb, heading, key.value, caption, detail)
+                        .with_aliases(*label));
+                    continue;
+                }
                 rows.push(
                     self.vial_row(
                         KeycodeTab::Rgb,

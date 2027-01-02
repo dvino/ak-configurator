@@ -687,16 +687,18 @@ impl EntropyApp {
                                     let button_label = if value.is_no() {
                                         String::new()
                                     } else {
-                                        key_binding_label_with_macro_names(
+                                        app.keycode_picker.ak820_label(value.vial_keycode()).filter(|_| matches!(value, crate::keyboard::KeyBinding::Vial(_))).unwrap_or_else(|| key_binding_label_with_macro_names(
                                             value,
                                             custom,
                                             &app.layer_names,
                                             &app.keycode_picker.macro_names,
                                             &app.keycode_picker.tap_dance_names,
                                             app.app_settings.key_legend_layout,
-                                        )
+                                        ))
                                     };
-                                    let hover_label = button_label.replace('\n', " ");
+                                    let hover_label = if matches!(value, crate::keyboard::KeyBinding::Vial(_)) {
+                                        app.keycode_picker.ak820_description(value.vial_keycode())
+                                    } else { None }.unwrap_or_else(|| button_label.replace('\n', " "));
                                     let resp = crate::ui_style::modern_keycap_button_sized(
                                         ui,
                                         &button_label,
@@ -744,14 +746,14 @@ impl EntropyApp {
                                 let button_label = if value.is_no() {
                                     String::new()
                                 } else {
-                                    key_binding_label_with_macro_names(
+                                    app.keycode_picker.ak820_label(value.vial_keycode()).filter(|_| matches!(value, crate::keyboard::KeyBinding::Vial(_))).unwrap_or_else(|| key_binding_label_with_macro_names(
                                         value,
                                         custom,
                                         &app.layer_names,
                                         &app.keycode_picker.macro_names,
                                         &app.keycode_picker.tap_dance_names,
                                         app.app_settings.key_legend_layout,
-                                    )
+                                    ))
                                 };
                                 let hover_label = button_label.replace('\n', " ");
                                 let resp = crate::ui_style::modern_keycap_button_sized(
@@ -769,10 +771,10 @@ impl EntropyApp {
                                         &app.keycode_picker.macro_descriptions,
                                         &app.keycode_picker.tap_dance_names,
                                     );
-                                    resp.clone().on_hover_text(crate::i18n::tr_text(
-                                        app.app_settings.language,
-                                        &tooltip,
-                                    ));
+                                    let tooltip = if matches!(value, crate::keyboard::KeyBinding::Vial(_)) {
+                                        app.keycode_picker.ak820_description(value.vial_keycode())
+                                    } else { None }.unwrap_or_else(|| crate::i18n::tr_text(app.app_settings.language, &tooltip));
+                                    resp.clone().on_hover_text(tooltip);
                                 }
                                 combo_keycap_hovered |= resp.hovered();
                                 if resp.clicked_by(egui::PointerButton::Primary) {

@@ -3267,34 +3267,8 @@ impl eframe::App for EntropyApp {
         // Keycode picker modal
         self.draw_vial_unlock_overlay(ctx);
 
-        if self.keycode_picker.has_open_modal() {
-            let screen_rect = ctx.content_rect();
-            egui::Area::new(egui::Id::unique("window_backdrop"))
-                .order(egui::Order::Middle)
-                .fixed_pos(screen_rect.min)
-                .show(ctx, |ui| {
-                    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, screen_rect.size());
-                    let response = ui.interact(
-                        rect,
-                        ui.scope_id().with("backdrop_click"),
-                        egui::Sense::click(),
-                    );
-                    ui.painter().rect_filled(
-                        rect,
-                        0.0,
-                        Color32::from_black_alpha(crate::ui_style::modal_backdrop_alpha(
-                            ctx.global_style().visuals.dark_mode,
-                        )),
-                    );
-                    if response.clicked() {
-                        self.keycode_picker.close_from_backdrop();
-                        if let Some(id) = ctx.memory(|m| m.focused()) {
-                            ctx.memory_mut(|m| m.surrender_focus(id));
-                        }
-                    }
-                });
-        }
-
+        let backdrop = self.keycode_picker.picker_backdrop(ctx);
+        let mut picker_cover = egui::Rect::NOTHING;
         if !self.unlock_open && !self.vial_unlock_polling {
             self.keycode_picker.language = self.app_settings.language;
             self.keycode_picker.rynk_board = self.rynk_board_connected();
@@ -3349,7 +3323,7 @@ impl eframe::App for EntropyApp {
             } else {
                 None
             };
-            self.keycode_picker.show_with_keyboard(
+            picker_cover = self.keycode_picker.show_with_keyboard(
                 ctx,
                 macro_data_state,
                 tap_dance_data_state,
@@ -3360,6 +3334,9 @@ impl eframe::App for EntropyApp {
                 self.retry_picker_deferred_data(tab);
             }
             self.apply_picker_results(ctx);
+        }
+        if let Some(backdrop) = backdrop {
+            backdrop.paint(picker_cover);
         }
 
         if self.combo_pick_target.is_some()

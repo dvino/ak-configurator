@@ -1,4 +1,6 @@
 use super::*;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 // Picker search. Pipeline: query -> normalize -> memo check -> rows of every
 // visible tab plus the macro and Tap Dance slots -> substring match -> one
@@ -14,7 +16,7 @@ pub(super) struct PickerSearch {
     resolved_query: String,
     /// `KeycodePicker::row_fingerprint` the cached results were computed for.
     resolved_fingerprint: Option<u64>,
-    results: Vec<PickerRow>,
+    results: Arc<Vec<PickerRow>>,
     pub(super) focus_pending: bool,
     pub(super) physical_capture: bool,
 }
@@ -25,7 +27,7 @@ impl Default for PickerSearch {
             query: String::new(),
             resolved_query: String::new(),
             resolved_fingerprint: None,
-            results: Vec::new(),
+            results: Arc::default(),
             focus_pending: true,
             physical_capture: false,
         }
@@ -50,7 +52,7 @@ impl PickerSearch {
         self.query.clear();
         self.resolved_query.clear();
         self.resolved_fingerprint = None;
-        self.results.clear();
+        self.results = Arc::default();
     }
 }
 
@@ -61,8 +63,8 @@ fn normalized_query(query: &str) -> String {
 /// Disambiguate equal captions within a search group with their QMK names.
 /// The regular tab keeps its compact keycaps; search can put distinct actions
 /// (e.g. media Stop and browser Stop) right next to one another.
-fn search_result_row(row: &PickerRow, group: &[PickerRow]) -> PickerRow {
-    let mut result = row.clone();
+fn search_result_row<'a>(row: &'a PickerRow, group: &[&PickerRow]) -> Cow<'a, PickerRow> {
+    let mut result = Cow::Borrowed(row);
     if group
         .iter()
         .any(|other| other.action != row.action && other.label == row.label)
@@ -73,7 +75,7 @@ fn search_result_row(row: &PickerRow, group: &[PickerRow]) -> PickerRow {
             .find(|name| name.starts_with("KC_"))
         {
             let caption = row.label.rsplit('\n').next().unwrap_or(&row.label);
-            result.label = format!("{}\n{}", name.trim_start_matches("KC_"), caption);
+            result.to_mut().label = format!("{}\n{}", name.trim_start_matches("KC_"), caption);
         }
     }
     result
@@ -108,21 +110,47 @@ impl KeycodePicker {
         }
         self.search.resolved_query = query.clone();
         self.search.resolved_fingerprint = Some(fingerprint);
-        self.search.results.clear();
         if query.is_empty() {
+            self.search.results = Arc::default();
             return;
         }
 
+        // A numeric lookup uses the same visible rows as text search. In
+        // particular it cannot introduce raw writes or bypass an editor.
+        let hex = self.ak820_label_language().and_then(|_| {
+            query.strip_prefix("0x")
+                .filter(|s| (1..=4).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .and_then(|s| u16::from_str_radix(s, 16).ok())
+        });
         let mut results: Vec<PickerRow> = Vec::new();
-        for row in self.search_rows() {
-            // A key visible on two tabs is listed once, under the first tab.
-            if row.matches(&query, self.tab_heading(row.tab))
-                && !results.iter().any(|hit| hit.action == row.action)
-            {
-                results.push(row);
+        let fallback = query.contains('\0');
+        for group in self.cached_search_index().iter() {
+            for (row, text) in group.rows.iter().zip(&group.text) {
+                let mut hit = Cow::Borrowed(row);
+                let matches = if let Some(value) = hex {
+                    let action = PickerAction::Assign(crate::keyboard::KeyBinding::Vial(value));
+                    if row.secondary == Some(action) {
+                        // An exact right-side lookup assigns that side on a normal click.
+                        let exact = hit.to_mut();
+                        exact.action = action;
+                        exact.secondary = None;
+                        exact.label = self.ak820_label(value)
+                            .unwrap_or_else(|| crate::keycode::keycode_label(value));
+                        exact.tooltip = crate::i18n::tr_text(self.language,
+                            &self.picker_keycode_tooltip(value, &[]));
+                    }
+                    hit.action == action
+                } else if fallback {
+                    row.matches(&query, self.tab_heading(row.tab))
+                } else {
+                    text.contains(&query)
+                };
+                if matches && !results.iter().any(|other| other.action == hit.action) {
+                    results.push(hit.into_owned());
+                }
             }
         }
-        self.search.results = results;
+        self.search.results = Arc::new(results);
     }
 
     pub(super) fn show_vial_search_results(&mut self, ui: &mut egui::Ui, states: SlotDataStates) {
@@ -149,13 +177,13 @@ impl KeycodePicker {
         );
         ui.add_space(4.0);
 
-        let results = self.search.results().to_vec();
+        let results = Arc::clone(&self.search.results);
         let dark = ui.visuals().dark_mode;
 
         // Group hits by (tab, section) in order of first appearance, so every
         // result row says where the key normally lives.
-        let mut groups: Vec<((KeycodeTab, &'static str), Vec<PickerRow>)> = Vec::new();
-        for row in results {
+        let mut groups: Vec<((KeycodeTab, &'static str), Vec<&PickerRow>)> = Vec::new();
+        for row in results.iter() {
             let key = (row.tab, row.section);
             match groups.iter_mut().find(|(group_key, _)| *group_key == key) {
                 Some((_, rows)) => rows.push(row),
@@ -396,10 +424,9 @@ mod tests {
         }
         let media = hit(&results, PickerAction::Assign(KeyBinding::Vial(0x00AD))).unwrap();
         let browser = hit(&results, PickerAction::Assign(KeyBinding::Vial(0x00B8))).unwrap();
-        let stop_group: Vec<PickerRow> = results
+        let stop_group: Vec<_> = results
             .iter()
             .filter(|row| row.section == media_section)
-            .cloned()
             .collect();
         assert_eq!(
             search_result_row(media, &stop_group).accessible_name(),

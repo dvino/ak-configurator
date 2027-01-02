@@ -96,3 +96,13 @@ The 2 January checkpoint above included a shadow under each RGB key. In a separa
 Another eight alternating pairs compared the normal development build with 0.2.0-beta.1 on the same Linux software display. Median process load during animation fell from 49.25% to 40.75% of one logical CPU. Both builds recorded a median of 26 large updates in two seconds. In the static game scene, 52–53 large updates in four seconds fell to zero. Median load fell from 48.375% to below the 10 ms counter resolution. Neither build registered a tick while paused. These measurements do not establish GPU performance or USB latency.
 
 The offline suite passed 3,654 tests and skipped 50. X11, D-Bus, synthetic audio, MCP metadata, the build without MCP and the production self-check passed separately. The demo checks covered both languages, both themes, the eyedropper, brush, undo and redo. All twelve older update sources passed the reset model for the exact 0.7.0-beta.1 target. A separate repack confirmed the identity of beta.1 as a future source. An isolated model checked the extended layer reply and rejected invalid replies without an extra USB request. No new firmware image was authorized by these checks.
+
+## AK820 action search
+
+On 2 January 2027, checks covered editor and MCP labels, hexadecimal search and the right-hand choice on paired keys. The control build already had the corrected labels. The next build cached rows and search text and skipped painting fully covered background items. Results stayed visible after resizing to 800 × 500. After returning to 1200 × 700, the screenshot matched the original.
+
+Eight paired demo runs on Linux x86_64 with software rendering under Xvfb alternated the order of the builds. Each build switched between `0xB` and `0xBF` 256 times. From sending the X11 event to matching the expected result pixels, the median fell from 37.2 to 20.2 ms and the 95th percentile from 48.7 to 28.8 ms. This includes reading the pixels. Physical keyboard and display latency were not measured.
+
+Over six seconds of typing ten queries, median main thread CPU time fell from 1,080 to 495 ms and process CPU time from 5,645 to 5,580 ms. During six seconds of pointer movement, the main thread used 1,510 and 1,065 ms and the process used 7,860 and 8,000 ms. The median number of large window updates during movement rose from 105.5 to 155. CPU time across threads can exceed elapsed time.
+
+A separate run passed 114 focused tests. The full offline suite passed 3,662 tests and skipped 50. Separate checks covered X11, D-Bus, synthetic audio and both MCP protocols. At this checkpoint the editor still accepted only the exact 0.7.0-beta.1 image.

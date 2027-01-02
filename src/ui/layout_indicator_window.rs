@@ -627,6 +627,7 @@ impl EntropyApp {
         } else {
             self.layer_names.clone()
         };
+        let ak820_language = self.keycode_picker.ak820_label_language();
         let macro_names = self.keycode_picker.macro_names.clone();
         let tap_dance_names = self.keycode_picker.tap_dance_names.clone();
         let key_legend_layout = self.app_settings.key_legend_layout;
@@ -885,6 +886,7 @@ impl EntropyApp {
                             ui,
                             layout,
                             sticky_layer,
+                            ak820_language,
                             &layer_names,
                             &macro_names,
                             &tap_dance_names,

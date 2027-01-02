@@ -89,6 +89,8 @@ For Auto Shift, `qsid` 3 holds the full bit mask. Add the values of the desired 
 
 An empty or all-default object is invalid. The scene exporter uses version 3 for advanced layers and version 2 otherwise. The decoder rejects advanced fields in version 2 and files over 64 KiB. Static palettes keep their original format. Local preview time and layer isolation stay out of device streams.
 
+On `desktop-dev`, `ak820_keycodes` uses the AK820 meanings of `KC_CPNL` (0xBF), `KC_ASST` (0xC0), `KC_MCTL` (0xC1) and `KC_LPAD` (0xC2). The names `TL_LOWR` and `TL_UPPR` find the two Tri Layer actions. `KC_MEH` and `KC_HYPR` are modifier combinations without a following key. Set the destination before searching. A result for a key may be unavailable as a trigger.
+
 ## Desktop controls
 
 Read `ak820_preferences` before `set`. Include the current `revision` and only the fields to change. For example, `{"action":"set","revision":"…","theme":"system","accent":"teal"}` uses the system theme and a teal accent. Other accents are `rose`, `violet`, `blue`, `amber` and `copper`. For bilingual legends use `"key_legend_layout":{"layout":"ru","order":"english_first"}`. Alternatives are `ru-engineering`, `ru-typewriter` and `secondary_first`. English-only `en` uses `english_first`. The schema also lists switches for shifted number symbols, hover previews, middle click, the footer and guides. `diagnostics_enabled` changes local desktop logging on the next launch. Logs stay on the computer.

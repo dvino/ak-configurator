@@ -7,7 +7,7 @@ mod fixtures;
 #[cfg(test)]
 pub(crate) use fixtures::*;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ProfileId {
     Main,

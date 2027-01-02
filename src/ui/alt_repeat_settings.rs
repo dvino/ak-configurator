@@ -393,26 +393,26 @@ impl EntropyApp {
         let last_key_label = if edited.keycode == 0 {
             String::new()
         } else {
-            keycode_label_with_macro_names(
+            self.keycode_picker.ak820_label(edited.keycode).unwrap_or_else(|| keycode_label_with_macro_names(
                 edited.keycode,
                 custom,
                 &self.layer_names,
                 &self.keycode_picker.macro_names,
                 &self.keycode_picker.tap_dance_names,
                 self.app_settings.key_legend_layout,
-            )
+            ))
         };
         let alt_key_label = if edited.alt_keycode == 0 {
             String::new()
         } else {
-            keycode_label_with_macro_names(
+            self.keycode_picker.ak820_label(edited.alt_keycode).unwrap_or_else(|| keycode_label_with_macro_names(
                 edited.alt_keycode,
                 custom,
                 &self.layer_names,
                 &self.keycode_picker.macro_names,
                 &self.keycode_picker.tap_dance_names,
                 self.app_settings.key_legend_layout,
-            )
+            ))
         };
         let last_key_tip = if edited.keycode == 0 {
             crate::i18n::tr_catalog(self.app_settings.language, "key_picker_text.pick_key")
@@ -426,7 +426,8 @@ impl EntropyApp {
                 &self.keycode_picker.macro_descriptions,
                 &self.keycode_picker.tap_dance_names,
             );
-            crate::i18n::tr_text(self.app_settings.language, tip.trim_end_matches('.'))
+            self.keycode_picker.ak820_description(edited.keycode).unwrap_or_else(||
+                crate::i18n::tr_text(self.app_settings.language, tip.trim_end_matches('.')))
         };
         let alt_key_tip = if edited.alt_keycode == 0 {
             crate::i18n::tr_catalog(self.app_settings.language, "key_picker_text.pick_key")
@@ -440,7 +441,8 @@ impl EntropyApp {
                 &self.keycode_picker.macro_descriptions,
                 &self.keycode_picker.tap_dance_names,
             );
-            crate::i18n::tr_text(self.app_settings.language, tip.trim_end_matches('.'))
+            self.keycode_picker.ak820_description(edited.alt_keycode).unwrap_or_else(||
+                crate::i18n::tr_text(self.app_settings.language, tip.trim_end_matches('.')))
         };
         let selected_empty = !self.alt_repeat_slot_used(&edited)
             && self

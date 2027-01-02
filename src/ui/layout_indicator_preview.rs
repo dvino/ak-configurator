@@ -14,7 +14,12 @@ fn sticky_layout_should_draw_key(
     ) || is_pressed
 }
 
-type EncoderGroup = (u8, egui::Rect, Option<(usize, u16)>, Option<(usize, u16)>);
+type EncoderGroup = (
+    u8,
+    egui::Rect,
+    Option<(usize, crate::keyboard::KeyBinding)>,
+    Option<(usize, crate::keyboard::KeyBinding)>,
+);
 
 fn sticky_rect_text_scale(rect: egui::Rect) -> f32 {
     (rect.width().min(rect.height()) / STICKY_LAYOUT_BASE_KEY_H).clamp(0.52, 2.4)
@@ -295,6 +300,7 @@ impl EntropyApp {
         ui: &mut egui::Ui,
         layout: &KeyboardLayout,
         layer: usize,
+        ak820_language: Option<crate::i18n::Language>,
         layer_names: &[String],
         macro_names: &[String],
         tap_dance_names: &[String],
@@ -310,6 +316,17 @@ impl EntropyApp {
         dark: bool,
         rect: egui::Rect,
     ) {
+        let binding_label = |binding: crate::keyboard::KeyBinding| {
+            let specific = match binding {
+                crate::keyboard::KeyBinding::Vial(value) => ak820_language
+                    .and_then(|language| crate::ak820_actions::label(value, language)),
+                _ => None,
+            };
+            specific.unwrap_or_else(|| key_binding_label_with_macro_names(
+                binding, &layout.custom_keycodes, layer_names, macro_names,
+                tap_dance_names, key_legend_layout,
+            ))
+        };
         let painter = ui.painter_at(rect);
         let keyboard_rect = rect.shrink(STICKY_LAYOUT_KEYBOARD_MARGIN);
         let geometry = preview_layout_geometry(
@@ -354,7 +371,7 @@ impl EntropyApp {
                 continue;
             }
             let encoder_rect = layout_physical_encoder_rect(encoder, geometry);
-            let kc = layout.get_encoder_keycode(layer, encoder_idx);
+            let kc = layout.get_encoder_binding(layer, encoder_idx);
             if let Some((_, group_rect, ccw, cw)) = encoder_groups
                 .iter_mut()
                 .find(|(idx, _, _, _)| *idx == encoder.encoder_idx)
@@ -443,14 +460,7 @@ impl EntropyApp {
                 continue;
             }
             let label = number_row_shifted_label(
-                key_binding_label_with_macro_names(
-                    label_binding,
-                    &layout.custom_keycodes,
-                    layer_names,
-                    macro_names,
-                    tap_dance_names,
-                    key_legend_layout,
-                ),
+                binding_label(label_binding),
                 show_shifted_number_symbols,
                 key_legend_layout,
                 label_binding,
@@ -465,30 +475,22 @@ impl EntropyApp {
             );
         }
 
-        let encoder_value_label = |kc: u16| -> String {
-            keycode_label_with_macro_names(
-                kc,
-                &layout.custom_keycodes,
-                layer_names,
-                macro_names,
-                tap_dance_names,
-                key_legend_layout,
-            )
-            .replace('\n', " ")
+        let encoder_value_label = |binding: crate::keyboard::KeyBinding| -> String {
+            binding_label(binding).replace('\n', " ")
         };
-        let label_for = |encoder_target: Option<(usize, u16)>| -> (String, bool) {
+        let label_for = |encoder_target: Option<(usize, crate::keyboard::KeyBinding)>| -> (String, bool) {
             let Some((visual_idx, kc)) = encoder_target else {
                 return (String::new(), false);
             };
             let (label, dimmed) = match kc {
-                0x0000 => (String::new(), false),
-                0x0001 => {
+                value if value.is_no() => (String::new(), false),
+                value if value.is_transparent() => {
                     let fallback = (0..layer)
                         .rev()
                         .map(|fallback_layer| {
-                            layout.get_encoder_keycode(fallback_layer, visual_idx)
+                            layout.get_encoder_binding(fallback_layer, visual_idx)
                         })
-                        .find(|fallback| !matches!(*fallback, 0x0000 | 0x0001));
+                        .find(|fallback| !fallback.is_no() && !fallback.is_transparent());
                     match fallback {
                         Some(fallback_kc) => (encoder_value_label(fallback_kc), true),
                         None => ("▽".to_string(), false),
@@ -676,32 +678,12 @@ impl EntropyApp {
                         if fallback_binding.is_no() {
                             ("▽".to_string(), false)
                         } else {
-                            (
-                                key_binding_label_with_macro_names(
-                                    fallback_binding,
-                                    &layout.custom_keycodes,
-                                    layer_names,
-                                    macro_names,
-                                    tap_dance_names,
-                                    key_legend_layout,
-                                ),
-                                true,
-                            )
+                            (binding_label(fallback_binding), true)
                         }
                     } else if binding.is_no() {
                         (String::new(), false)
                     } else {
-                        (
-                            key_binding_label_with_macro_names(
-                                binding,
-                                &layout.custom_keycodes,
-                                layer_names,
-                                macro_names,
-                                tap_dance_names,
-                                key_legend_layout,
-                            ),
-                            false,
-                        )
+                        (binding_label(binding), false)
                     }
                 };
                 let press_label = press_label.replace('\n', " ");

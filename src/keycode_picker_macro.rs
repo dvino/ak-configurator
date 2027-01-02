@@ -1079,9 +1079,7 @@ impl KeycodePicker {
                                         MacroAction::Tap(keycode)
                                         | MacroAction::Down(keycode)
                                         | MacroAction::Up(keycode) => {
-                                            let button_label = self.ak820_profile.then(|| crate::ak820_actions::control(*keycode))
-                                                .flatten()
-                                                .map(|control| control.words(language).0.to_owned())
+                                            let button_label = self.ak820_label(*keycode)
                                                 .or_else(|| (self.supports_universal_macros
                                                 && *keycode & 0xFF00 == 0x7E00)
                                                 .then(|| {

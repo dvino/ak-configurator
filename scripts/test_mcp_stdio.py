@@ -261,6 +261,18 @@ def exercise(binary, version):
             assert result["data"]["entries"][0]["keycode"] == 0xa9
         assert client.tool("ak820_keycodes", {"query": "Fn"})["data"]["entries"][0]["keycode"] == 0x5221
         assert client.tool("ak820_keycodes", {"query": "AS_OFF"})["data"]["entries"][0]["keycode"] == 0x7c14
+        for query, code in [
+            ("KC_CPNL", 0xbf), ("KC_ASSISTANT", 0xc0),
+            ("KC_MCTL", 0xc1), ("KC_LPAD", 0xc2), ("панель управления", 0xbf),
+            ("KC_EXSEL", 0xa4), ("TL_LOWR", 0x7c77), ("TL_UPPR", 0x7c78),
+            ("RGB_MATRIX_CYCLE_LEFT_RIGHT", 0x782d), ("QK_LEADER", 0x7c58),
+        ]:
+            hit = client.tool("ak820_keycodes", {"query": query})["data"]["entries"][0]
+            assert hit["keycode"] == code and hit["description_ru"], (query, hit)
+        for query, code in [("KC_MEH", 0x0700), ("KC_HYPR", 0x0f00)]:
+            hit = client.tool("ak820_keycodes", {"target": "override_replacement", "query": query})
+            assert hit["data"]["entries"][0]["keycode"] == code
+            assert not client.tool("ak820_keycodes", {"target": "override_trigger", "query": query})["data"]["entries"]
         assert client.tool("ak820_keycodes", {"target": "combo_input", "query": "KC_VOLU"})["data"]["entries"][0]["keycode"] == 0xa9
         assert not client.tool("ak820_keycodes", {"target": "combo_input", "keycode": 0x01cd})["data"]["entries"]
         for code in range(0x5700, 0x5708):

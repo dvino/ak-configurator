@@ -178,8 +178,7 @@ fn positions(p: &Project) -> Vec<Value> {
         .map(|(index, &[row, col])| {
             let factory =
                 crate::ak820_current::default_layers()[0][usize::from(row) * 8 + usize::from(col)];
-            let label = crate::ak820_actions::control(factory)
-                .map(|action| action.words(crate::i18n::Language::English).0.to_owned())
+            let label = crate::ak820_actions::label(factory, crate::i18n::Language::English)
                 .unwrap_or_else(|| crate::keycode::keycode_label(factory));
             let bindings: Vec<_> = p.layers.iter().map(|layer| layer[index]).collect();
             json!({"index":index, "row":row, "column":col, "legend":label.replace('\n', " "),

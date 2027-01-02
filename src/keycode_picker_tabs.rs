@@ -261,7 +261,9 @@ impl KeycodePicker {
         let mut rows: Vec<_> = crate::action_support::LAYER_OPERATIONS.iter().map(|op| {
             PickerRow::new(
                 tab, section, format!("Layer\n{}", op.name),
-                crate::i18n::tr_catalog(self.language, op.hint),
+                self.ak820_label_language()
+                    .and_then(|lang| crate::ak820_actions::layer_hint(op.base, lang))
+                    .unwrap_or_else(|| crate::i18n::tr_catalog(self.language, op.hint)),
                 PickerAction::PickLayer(op.base),
             ).with_aliases(op.name)
         }).collect();
@@ -320,6 +322,32 @@ impl KeycodePicker {
             );
         }
 
+        if self.ak820_label_language().is_some() {
+            // Bare modifier combinations have no trailing key. Do not send
+            // them through the Mod+Key builder, which requires an operand.
+            for (left, right) in keycode_picker_constructors::modifier_mask_pairs() {
+                let code = left << 8;
+                if left.count_ones() < 2 || !self.picker_value_supported(code) {
+                    continue;
+                }
+                let name = keycode_picker_constructors::modifier_name(left, gui_mod_name());
+                let tooltip = match lang {
+                    crate::i18n::Language::English =>
+                        format!("{name} only. Right-click for right-side modifiers."),
+                    crate::i18n::Language::Russian =>
+                        format!("Только {name}. Щелчок правой кнопкой выбирает правые модификаторы."),
+                };
+                let caption = keycode_picker_constructors::modifier_caption(left, gui);
+                let mut row = self.vial_row(tab, plain_section, code, caption, tooltip)
+                    .with_aliases(keycode_picker_constructors::modifier_aliases(left, gui))
+                    .with_secondary(PickerAction::Assign((right << 8).into()));
+                if let Some(alias) = crate::ak820_actions::modifier_chord(code) {
+                    row = row.with_aliases(alias);
+                }
+                rows.push(row);
+            }
+        }
+
         rows.extend(self.layer_rows(tab));
 
         let mod_key_section = tr_picker(lang, "key_picker.section_mod_key");
@@ -366,7 +394,15 @@ impl KeycodePicker {
 
         let one_shot_section = tr_picker(lang, "key_picker.section_one_shot_mod");
         for choice in one_shot_modifier_choices(gui, gui_mod_name()) {
-            let tooltip = one_shot_modifier_tooltip(&choice.mod_name, choice.right_value.is_some());
+            let tooltip = if self.ak820_label_language().is_some() {
+                let side = match lang {
+                    crate::i18n::Language::English => "Right-click for right-side modifiers.",
+                    crate::i18n::Language::Russian => "Щелчок правой кнопкой выбирает правые модификаторы.",
+                };
+                format!("{} · {} {side}", choice.mod_name, crate::ak820_actions::one_shot_hint(lang))
+            } else {
+                one_shot_modifier_tooltip(&choice.mod_name, choice.right_value.is_some())
+            };
             let mut row = self
                 .vial_row(
                     tab,

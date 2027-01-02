@@ -32,6 +32,8 @@ use keycode_picker_search::*;
 #[path = "keycode_picker_rows.rs"]
 mod keycode_picker_rows;
 use keycode_picker_rows::*;
+#[path = "keycode_picker_backdrop.rs"]
+mod keycode_picker_backdrop;
 #[path = "keycode_picker_ui.rs"]
 mod keycode_picker_ui;
 pub(crate) use keycode_picker_ui::PickerKeyboard;
@@ -575,6 +577,160 @@ mod tests {
         }
     }
     #[test]
+    fn search_index_tracks_the_visible_actions_in_each_context() {
+        let mut picker = exact_ak820_picker(crate::ak820::ImageContract::CurrentMain);
+        picker.supports_tap_dance = true;
+        picker.tap_dance_entries = vec![TapDanceEntry::default(); 8];
+        picker.supports_mouse_keys = true;
+        picker.supports_persistent_default_layer = true;
+        picker.supports_auto_shift = true;
+        picker.supports_rgb = true;
+        picker.macro_names = vec!["Daily\u{0}notes".into()];
+        picker.layer_names = vec!["Base".into(), "Nav".into()];
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
+            picker.language = language;
+            for target in [
+                BindingTarget::Key, BindingTarget::Encoder, BindingTarget::ComboTrigger,
+                BindingTarget::ComboOutput, BindingTarget::TapDance,
+                BindingTarget::OverrideTrigger, BindingTarget::OverrideReplacement,
+            ] {
+                picker.session = Some(PickerSession::external(target, PickerGrammar::Full, false));
+                picker.ak820_source = if target == BindingTarget::Encoder {
+                    Ak820KeycodeSource::Encoder
+                } else {
+                    Ak820KeycodeSource::Matrix
+                };
+                assert_eq!(picker.cached_visible_vial_tabs(), picker.visible_vial_tabs());
+                let reference = picker.search_rows();
+                let index = picker.cached_search_index();
+                assert!(index.iter().flat_map(|group| group.rows.iter()).eq(&reference),
+                    "stale rows for {language:?} {target:?}");
+                for query in [
+                    "kc_", "MEH", "Play", "Ctrl", "F1", "Alt+Shift", "KC_MCTL", "Три слоя",
+                    "переключить", "Launchpad", "управления", "RGB", "DaiLy\0notes", "notes",
+                    "ЗВУК", "Hyper", " Caps \nlock ", "One-Shot", "no-matches-expected",
+                ] {
+                    let needle = query.trim().replace('\n', " ").to_lowercase();
+                    let mut expected = Vec::<PickerRow>::new();
+                    for row in &reference {
+                        if row.matches(&needle, picker.tab_heading(row.tab))
+                            && !expected.iter().any(|hit| hit.action == row.action)
+                        {
+                            expected.push(row.clone());
+                        }
+                    }
+                    picker.search.query = query.to_string();
+                    picker.refresh_vial_search_results();
+                    assert_eq!(picker.search.results(), &expected, "{target:?} {query:?}");
+                }
+            }
+        }
+        picker.session = Some(PickerSession::external(BindingTarget::Key, PickerGrammar::Full, false));
+        picker.search.query = "TL_LOWR".into();
+        picker.refresh_vial_search_results();
+        assert_eq!(picker.search.results().len(), 1);
+        picker.ak820_image = None;
+        picker.refresh_vial_search_results();
+        assert!(picker.search.results().is_empty());
+    }
+
+    #[test]
+    fn open_picker_rebuilds_index_when_device_data_changes() {
+        let mut picker = exact_ak820_picker(crate::ak820::ImageContract::CurrentMain);
+        let check = |picker: &mut KeycodePicker, change: &str| {
+            let index = picker.cached_search_index();
+            assert!(index.iter().flat_map(|group| group.rows.iter()).eq(&picker.search_rows()),
+                "stale rows after {change}");
+            assert_eq!(picker.cached_visible_vial_tabs(), picker.visible_vial_tabs(), "{change}");
+        };
+        check(&mut picker, "initial population");
+        picker.language = crate::i18n::Language::Russian;
+        check(&mut picker, "language");
+        picker.supports_rgb = true;
+        check(&mut picker, "lighting capability");
+        picker.supports_tap_dance = true;
+        picker.tap_dance_entries = vec![TapDanceEntry::default(); 2];
+        check(&mut picker, "tap dance slots");
+        picker.tap_dance_names = vec!["Switch".into()];
+        check(&mut picker, "tap dance rename");
+        picker.macro_names = vec!["Daily".into()];
+        check(&mut picker, "macro rename");
+        picker.layer_names = vec!["Base".into(), "Nav".into()];
+        check(&mut picker, "layer rename");
+        picker.ak820_source = Ak820KeycodeSource::Encoder;
+        check(&mut picker, "encoder source");
+        picker.ak820_image = None;
+        check(&mut picker, "loss of image identity");
+    }
+
+    #[test]
+    fn current_picker_matches_consumer_usages_and_compact_labels() {
+        for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
+            let mut picker = exact_ak820_picker(crate::ak820::ImageContract::CurrentMain);
+            picker.language = language;
+            picker.supports_rgb = true;
+            picker.supports_mouse_keys = true;
+            picker.supports_persistent_default_layer = true;
+            picker.supports_tap_dance = true;
+            picker.tap_dance_entries = vec![TapDanceEntry::default(); 8];
+            picker.session = Some(PickerSession::external(BindingTarget::Key, PickerGrammar::Full, false));
+            let rows = picker.search_rows();
+            for (value, queries) in [
+                (0xbfu16, ["kc_cpnl", "kc_control_panel", "панель управления"]),
+                (0xc0, ["kc_asst", "kc_assistant", "ассистента"]),
+                (0xc1, ["kc_mctl", "kc_mission_control", "mission control"]),
+                (0xc2, ["kc_lpad", "kc_launchpad", "launchpad"]),
+                (0x7c77, ["tl_lowr", "qk_tri_layer_lower", "fn_mo13"]),
+                (0x7c78, ["tl_uppr", "qk_tri_layer_upper", "fn_mo23"]),
+                (0x7c58, ["qk_lead", "qk_leader", "300"]),
+                (0x7c16, ["kc_gesc", "qk_gesc", "qk_grave_escape"]),
+                (0x7011, ["nk_on", "qk_magic_nkro_on", "nkro"]),
+                (0x782d, ["rgb_m_r", "rgb_matrix_cycle_left_right", "слева направо"]),
+            ] {
+                let mut hits = rows.iter().filter(|row| row.action == PickerAction::Assign(value.into()));
+                let row = hits.next().unwrap_or_else(|| panic!("missing {value:04x}"));
+                assert!(hits.next().is_none(), "duplicate {value:04x}");
+                assert_eq!(row.label, picker.ak820_label(value).unwrap());
+                for query in queries {
+                    assert!(row.matches(query, None), "missing {query} for {value:04x}");
+                }
+                if value == 0xbf || value == 0xc0 {
+                    assert!(!row.matches("mission", None));
+                    assert!(!row.matches("launchpad", None));
+                }
+            }
+            for code in (4u16..=0x00c2).chain(0x00cd..=0x00df) {
+                assert!(rows.iter().any(|row| row.action == PickerAction::Assign(code.into())), "media/mouse {code:#06x}");
+            }
+            for (query, expected) in [
+                ("0xbf", Some(0xbfu16)), ("0x00C2", Some(0xc2)), ("0x7C77", Some(0x7c77)),
+                ("0x1F00", Some(0x1f00)), ("0x7c00", None), ("0x7C03", None), ("0xc3", None),
+            ] {
+                picker.search.query = query.to_string();
+                picker.refresh_vial_search_results();
+                let expected: Vec<_> = expected.into_iter().map(|value| PickerAction::Assign(value.into())).collect();
+                let actual: Vec<_> = picker.search.results().iter().map(|row| row.action).collect();
+                assert_eq!(actual, expected, "{query}");
+            }
+            for target in [BindingTarget::ComboOutput, BindingTarget::TapDance, BindingTarget::OverrideReplacement] {
+                picker.session = Some(PickerSession::external(target, PickerGrammar::Full, false));
+                let rows = picker.search_rows();
+                for code in [0x0700u16, 0x0f00, 0x1700, 0x1f00] {
+                    let action = PickerAction::Assign(code.into());
+                    assert!(rows.iter().any(|row| row.action == action || row.secondary == Some(action)),
+                            "bare chord {code:#06x}, {target:?}");
+                }
+            }
+        }
+        let other = exact_ak820_picker(crate::ak820::ImageContract::Beta3(
+            crate::app::ak820_profile::ProfileId::Main,
+        ));
+        assert!(other.ak820_label(0xbf).is_none());
+        assert!(KeycodePicker::default().ak820_description(0x7c77).is_none());
+        assert_eq!(crate::keycode::find_keycode(0xbf).unwrap().name, "KC_MCTL");
+    }
+
+    #[test]
     fn beta7_compact_control_aliases_and_tooltips_do_not_leak_generic_meanings() {
         let mut picker = exact_ak820_picker(crate::ak820::ImageContract::CurrentMain);
         picker.supports_auto_shift = true;
@@ -879,6 +1035,40 @@ mod tests {
         assert!(screen.contains_rect(clear.rect()));
         assert!(harness.state().search.is_active());
         assert!(!harness.state().search.results().is_empty());
+    }
+
+    #[test]
+    fn open_picker_recenters_after_resizing_without_another_key_press() {
+        for language in crate::i18n::Language::ALL {
+            let ctx = egui::Context::default();
+            setup_picker_test_fonts(&ctx);
+            let mut picker = exact_ak820_picker(crate::ak820::ImageContract::CurrentMain);
+            picker.language = language;
+            picker.search.query = "0x00C2".into();
+            picker.search.focus_pending = false;
+            for (width, height) in [(1200., 700.), (800., 500.), (1200., 700.)] {
+                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+                for pass in 0..4 {
+                    let output = crate::app::discard_texture_deltas(ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(viewport), ..Default::default() },
+                        |ui| picker.show(ui.ctx(), DeferredPickerDataState::Ready, DeferredPickerDataState::Ready),
+                    ));
+                    let id = picker.popup_state.id(PopupKey::PickerWindow);
+                    let window = ctx.memory(|memory| memory.area_rect(id)).unwrap();
+                    if pass > 0 && viewport.contains_rect(window)
+                        && window.width() >= key_picker_main_size(&ctx).x
+                        && (window.center() - viewport.center()).length() < 1.5
+                    {
+                        break;
+                    }
+                    assert!(pass < 3, "off-center {window:?} in {viewport:?}");
+                    assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero(),
+                        "another frame must be requested while the picker is out of place");
+                }
+                assert_eq!(picker.search.query, "0x00C2");
+                assert_eq!(picker.search.results().len(), 1);
+            }
+        }
     }
 
     #[test]
@@ -2159,18 +2349,26 @@ impl KeycodePicker {
         value: u16,
         custom_pairs: &[crate::keyboard::CustomKeycode],
     ) -> String {
-        if let Some(action) = self.ak820_control(value) {
-            return action.words(self.language).1.to_owned();
-        }
-        keycode_tooltip(value, custom_pairs, &self.layer_names)
+        self.ak820_description(value)
+            .unwrap_or_else(|| keycode_tooltip(value, custom_pairs, &self.layer_names))
+    }
+
+    pub(crate) fn ak820_label_language(&self) -> Option<crate::i18n::Language> {
+        (self.ak820_profile && self.ak820_image == Some(crate::ak820::ImageContract::CurrentMain))
+            .then_some(self.language)
     }
 
     pub(crate) fn ak820_control(&self, value: u16) -> Option<&'static crate::ak820_actions::Control> {
-        if self.ak820_profile && self.ak820_image == Some(crate::ak820::ImageContract::CurrentMain) {
-            crate::ak820_actions::control(value)
-        } else {
-            None
-        }
+        self.ak820_label_language()?;
+        crate::ak820_actions::control(value)
+    }
+
+    pub(crate) fn ak820_label(&self, value: u16) -> Option<String> {
+        crate::ak820_actions::label(value, self.ak820_label_language()?)
+    }
+
+    pub(crate) fn ak820_description(&self, value: u16) -> Option<String> {
+        crate::ak820_actions::description(value, self.ak820_label_language()?, &self.layer_names)
     }
 
     pub(crate) fn picker_value_supported(&self, value: u16) -> bool {
@@ -2424,7 +2622,7 @@ impl KeycodePicker {
             Some((name, label, title, _)) => self.custom_keycode_tab(name, label, title),
             _ => KeycodeTab::preferred_for_vial_keycode(value, custom_keycode.is_some()),
         };
-        self.selected_tab = if self.vial_tab_supported(preferred_tab) {
+        self.selected_tab = if self.cached_vial_tab_supported(preferred_tab) {
             preferred_tab
         } else {
             KeycodeTab::Basic
@@ -2476,7 +2674,7 @@ impl KeycodePicker {
         macro_data_state: DeferredPickerDataState,
         tap_dance_data_state: DeferredPickerDataState,
         keyboard: Option<PickerKeyboard<'_>>,
-    ) {
+    ) -> egui::Rect {
         let active = self.is_open();
         let prior_window = self.popup_state.id(PopupKey::PickerWindow);
         let key_selection = self.macro_step_destination().is_some()
@@ -2484,7 +2682,7 @@ impl KeycodePicker {
         self.popup_state.begin_frame(PopupKey::PickerWindow, active);
         self.popup_state.begin_frame(PopupKey::PickLayerWindow, self.layer_picker_base().is_some());
         self.popup_state.begin_frame(PopupKey::AdvancedSlotWindow, self.advanced_slot_kind().is_some());
-        if !active { return; }
+        if !active { return egui::Rect::NOTHING; }
         let invalid = match self.picker_destination() {
             Some(PickerDestination::MacroStep { .. } | PickerDestination::MacroAppend { .. }) => {
                 self.macro_destination_kind().is_none()
@@ -2492,9 +2690,9 @@ impl KeycodePicker {
             Some(PickerDestination::TapDanceField { slot, .. }) => slot >= self.tap_dance_entries.len(),
             _ => false,
         };
-        if invalid { self.cancel_picker_selection(false); return; }
+        if invalid { self.cancel_picker_selection(false); return egui::Rect::NOTHING; }
         // Numeric layer choice is a builder phase, not another key picker.
-        if self.layer_picker_base().is_some() { self.show_pending_picker(ctx); return; }
+        if self.layer_picker_base().is_some() { self.show_pending_picker(ctx); return egui::Rect::NOTHING; }
         let advanced_escape_consumed = self.close_advanced_slot_picker_on_escape(
             self.advanced_slot_kind().is_some() && ctx.input(|input| input.key_pressed(Key::Escape)),
         );
@@ -2509,7 +2707,7 @@ impl KeycodePicker {
         // that opening keystroke as the new step's key.
         let allow_physical_pick = !(just_opened
             && matches!(self.picker_destination(), Some(PickerDestination::MacroAppend { .. })));
-        self.show_vial(
+        let cover = self.show_vial(
             ctx,
             macro_data_state,
             tap_dance_data_state,
@@ -2520,6 +2718,7 @@ impl KeycodePicker {
         if !key_selection {
             self.show_advanced_slot_picker(ctx);
         }
+        cover
     }
 
     // ─────────────────────────── VIAL PICKER ────────────────────────────────
@@ -2532,7 +2731,7 @@ impl KeycodePicker {
         allow_escape_close: bool,
         allow_physical_pick: bool,
         keyboard: Option<&PickerKeyboard<'_>>,
-    ) {
+    ) -> egui::Rect {
         if self.selected_tab == KeycodeTab::Layers {
             self.selected_tab = KeycodeTab::Modifiers;
         }
@@ -2543,11 +2742,11 @@ impl KeycodePicker {
         let selected_supported = if self.selected_tab == KeycodeTab::CurrentKeyboard {
             keyboard.is_some()
         } else {
-            self.vial_tab_supported(self.selected_tab)
+            self.cached_vial_tab_supported(self.selected_tab)
         };
         if !selected_supported {
             self.selected_tab = self
-                .visible_vial_tabs()
+                .cached_visible_vial_tabs()
                 .first()
                 .copied()
                 .unwrap_or(KeycodeTab::Basic);
@@ -2556,12 +2755,12 @@ impl KeycodePicker {
         if allow_escape_close && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.search.physical_capture {
                 self.search.start_search();
-                return;
+                return egui::Rect::NOTHING;
             }
             // Escape backs out of one composition phase; otherwise it closes
             // the active selection without closing its parent feature editor.
             self.cancel_picker_selection(true);
-            return;
+            return egui::Rect::NOTHING;
         }
 
         // The same admission/commit path serves physical keys and clicked rows.
@@ -2586,7 +2785,7 @@ impl KeycodePicker {
                         if let Some(value) = egui_key_to_qmk(key, modifiers) {
                             if self.assign_picker_binding(crate::keyboard::KeyBinding::Vial(value))
                             {
-                                return;
+                                return egui::Rect::NOTHING;
                             }
                         }
                     }
@@ -2594,20 +2793,26 @@ impl KeycodePicker {
             }
         }
 
+        let mut opaque = egui::Rect::NOTHING;
         let mut still_open = true;
         let picker_size = key_picker_main_size(ctx);
         let slot_states = SlotDataStates {
             macro_state: macro_data_state,
             tap_dance_state: tap_dance_data_state,
         };
-        crate::ui_style::centered_modal_window(
+        let window_id = self.popup_state.id(PopupKey::PickerWindow);
+        let previous_size = ctx.memory(|memory| memory.area_rect(window_id)).map(|r| r.size());
+        let shown = crate::ui_style::centered_modal_window(
             ctx,
             tr_picker(self.language, "key_picker.title"),
-            self.popup_state.id(PopupKey::PickerWindow),
+            window_id,
             &mut still_open,
             picker_size,
         )
         .show(ctx, |ui| {
+            // Auto sizing remembers the old content width when the viewport
+            // grows. Restore the width computed for this viewport as well.
+            ui.set_width(picker_size.x);
             apply_picker_button_visuals(ui);
             ui.vertical_centered(|ui| {
                 let search_width = 340.0_f32.min(ui.available_width() - 32.0);
@@ -2692,7 +2897,7 @@ impl KeycodePicker {
             ui.add_space(12.0);
 
             // Tab bar
-            let mut visible_tabs = self.visible_vial_tabs();
+            let mut visible_tabs = self.cached_visible_vial_tabs();
             if keyboard.is_some() {
                 visible_tabs.insert(0, KeycodeTab::CurrentKeyboard);
             }
@@ -2827,13 +3032,21 @@ impl KeycodePicker {
                     },
                 );
             });
+            opaque = keycode_picker_backdrop::opaque_content(ui);
         });
 
+        // The centered area uses the previous pass's size for its origin.
+        // Allow one more pass to recenter after a resize, even with no input.
+        if let (Some(before), Some(window)) = (previous_size, shown) {
+            if (before - window.response.rect.size()).length_sq() > 0.25 {
+                ctx.request_repaint();
+            }
+        }
         if !still_open {
             self.cancel_picker_selection(false);
         }
+        opaque
     }
-
 
 
     fn regular_key_choice_allowed(&self, kc: &crate::keycode::Keycode) -> bool {
@@ -2941,7 +3154,7 @@ impl KeycodePicker {
         }
     }
 
-    fn vial_tab_supported(&self, tab: KeycodeTab) -> bool {
+    fn cached_vial_tab_supported(&mut self, tab: KeycodeTab) -> bool {
         match tab {
             KeycodeTab::Macro => {
                 !self.contextual_key_pick()
@@ -2955,15 +3168,16 @@ impl KeycodePicker {
                         .action_feature_support(crate::action_support::Requirement::TapDance)
                         .is_supported()
             }
-            _ => !self.tab_rows(tab).is_empty(),
+            _ => !self.cached_tab_rows(tab).is_empty(),
         }
     }
 
+    #[cfg(test)]
     fn visible_vial_tabs(&self) -> Vec<KeycodeTab> {
         KeycodeTab::VIAL_TABS
             .iter()
             .copied()
-            .filter(|tab| self.vial_tab_supported(*tab))
+            .filter(|tab| !self.tab_rows(*tab).is_empty())
             .collect()
     }
 

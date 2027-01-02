@@ -88,7 +88,9 @@ impl AssignmentChange {
         let (before, after) = self.values(redo);
         let label = |binding| match binding {
             KeyBinding::Vial(code) => {
-                let text = if let Some(layout) = app.layout.as_ref() {
+                let text = if let Some(label) = app.keycode_picker.ak820_label(code) {
+                    label
+                } else if let Some(layout) = app.layout.as_ref() {
                     crate::keycode::keycode_label_with_names(
                         code,
                         &layout.custom_keycodes,
