@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline checks for the installer CI safety gates."""
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -12,6 +13,7 @@ import build_windows_installer as installer
 import test_windows_installer_runtime as runtime
 import windows_signing_ci as signing
 import windows_upgrade_fixtures as fixtures
+from verify_ak820_release_candidate import verify_upgrade_trials
 import zipfile
 
 
@@ -105,8 +107,21 @@ class UpgradeFixtureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.dict(os.environ, {}, clear=True), \
              mock.patch.object(fixtures.urllib.request, 'urlopen') as download:
             with self.assertRaisesRegex(ValueError, 'GitHub-hosted'):
-                fixtures.download('windows-x86_64', Path(temp))
+                fixtures.download('windows-x86_64', Path(temp), '0.2.0-beta.1')
             download.assert_not_called()
+
+    def test_previous_download_rejects_bad_size_or_digest_before_install(self):
+        for version in fixtures.PINS:
+            for value in (b'a', b'different'):
+                bad = {'windows-x86_64': {'zip': (1, installer.sha256(b'b'))}}
+                with self.subTest(version=version, data=value), tempfile.TemporaryDirectory() as temp, \
+                     mock.patch.object(fixtures, 'require_disposable_runner'), \
+                     mock.patch.dict(fixtures.PINS, {version: bad}), \
+                     mock.patch.object(fixtures.urllib.request, 'urlopen', return_value=io.BytesIO(value)) as get:
+                    with self.assertRaisesRegex(ValueError, 'size or SHA256'):
+                        fixtures.download('windows-x86_64', Path(temp), version)
+                    self.assertIn(f'/v{version}/ak-configurator-{version}-windows-x86_64.zip', get.call_args.args[0])
+                    self.assertFalse(list(Path(temp).iterdir()))
 
     def test_extract_rejects_traversal_and_duplicates(self):
         prefix = 'ak-configurator-0.1.0-windows-x86_64/'
@@ -117,8 +132,23 @@ class UpgradeFixtureTests(unittest.TestCase):
             with zipfile.ZipFile(archive, 'w') as package:
                 package.writestr(prefix + '../escape', b'bad')
             with self.assertRaisesRegex(ValueError, 'Unsafe'):
-                fixtures.extract(archive, 'windows-x86_64', destination)
+                fixtures.extract(archive, 'windows-x86_64', destination, '0.1.0')
             self.assertFalse((Path(temp) / 'escape').exists())
+
+    def test_extract_rejects_wrong_version_or_noncanonical_name(self):
+        prefix = 'ak-configurator-0.2.0-beta.1-windows-x86_64/'
+        for names in (('/bad',), ('nested/./bad',), ('same', 'Same'), ('X:bad',)):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as temp:
+                archive = Path(temp) / 'fixture.zip'
+                destination = Path(temp) / 'out'
+                destination.mkdir()
+                with zipfile.ZipFile(archive, 'w') as package:
+                    for name in names:
+                        package.writestr(prefix + name, b'bad')
+                for version in fixtures.PINS:
+                    with self.assertRaises(ValueError):
+                        fixtures.extract(archive, 'windows-x86_64', destination, version)
+                self.assertFalse(list(destination.iterdir()))
 
     def test_extract_accepts_normal_package(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -127,9 +157,63 @@ class UpgradeFixtureTests(unittest.TestCase):
             destination.mkdir()
             with zipfile.ZipFile(archive, 'w') as package:
                 package.writestr('ak-configurator-0.1.0-windows-arm64/ak-configurator.exe', b'fixture')
-            fixtures.extract(archive, 'windows-arm64', destination)
+            fixtures.extract(archive, 'windows-arm64', destination, '0.1.0')
             self.assertEqual((destination / 'ak-configurator.exe').read_bytes(), b'fixture')
 
+class UpgradeEvidenceTests(unittest.TestCase):
+    def test_both_published_sources_and_all_scenarios_are_required(self):
+        self.assertEqual(set(fixtures.PINS), {'0.1.0', '0.2.0-beta.1'})
+        for target in ('windows-arm64', 'windows-x86_64'):
+            receipts = {
+                version: {
+                    'source_version': version,
+                    'source_setup_sha256': targets[target]['setup.exe'][1],
+                    'source_zip_sha256': targets[target]['zip'][1],
+                    'setup_upgrade_verified': True,
+                    'portable_upgrade_verified': True,
+                    'portable_conversion_verified': True,
+                    'direct_conversion_verified': True,
+                    'settings_bytes_preserved': True,
+                    'unrelated_folder_rejected': True,
+                    'modified_and_linked_targets_rejected': True,
+                } for version, targets in fixtures.PINS.items()
+            }
+            verify_upgrade_trials(target, receipts)
+            other = 'windows-arm64' if target == 'windows-x86_64' else 'windows-x86_64'
+            with self.assertRaises(ValueError):
+                verify_upgrade_trials(other, receipts)
+            for version, receipt in receipts.items():
+                with self.assertRaises(ValueError):
+                    verify_upgrade_trials(target, {version: receipt})
+                for field in receipt:
+                    bad = {**receipt, field: 1 if receipt[field] is True else 'wrong'}
+                    with self.subTest(field=field, source=version), self.assertRaises(ValueError):
+                        verify_upgrade_trials(target, {**receipts, version: bad})
+
+    def test_profile_probe_is_exclusive_and_detects_changes(self):
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(fixtures, 'require_disposable_runner'), \
+             mock.patch.object(runtime, 'known_folder', return_value=Path(temp).resolve()):
+            settings = Path(temp) / 'ak-configurator' / 'app_settings.json'
+            with runtime.settings_probe() as check:
+                self.assertIn('installer_probe', json.loads(settings.read_bytes()))
+                check()
+            self.assertFalse(settings.parent.exists())
+            settings.parent.mkdir()
+            settings.write_bytes(b'original')
+            with self.assertRaises(FileExistsError), runtime.settings_probe():
+                self.fail('Accepted a non-test settings file')
+            self.assertEqual(settings.read_bytes(), b'original')
+            settings.unlink()
+            with self.assertRaisesRegex(ValueError, 'settings probe'), runtime.settings_probe():
+                settings.write_bytes(b'changed')
+            self.assertEqual(settings.read_bytes(), b'changed')
+
+    def test_profile_probe_refuses_non_hosted_runner(self):
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(runtime, 'known_folder') as lookup:
+            with self.assertRaisesRegex(ValueError, 'GitHub-hosted'), runtime.settings_probe():
+                self.fail('Unexpected settings access')
+            lookup.assert_not_called()
 
 
 class SigningGuardTests(unittest.TestCase):

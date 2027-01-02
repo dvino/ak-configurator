@@ -37,7 +37,9 @@ Once 0.2.0-beta.1 appears in [Releases](https://github.com/dvino/ak-configurator
 
 The beta editor supports only the exact 0.7.0-beta.1 Main image. The ten beta.5 images, beta.6 Main and 0.6.0 (identical to beta.7 Main) are update sources only. Updating any of them resets keyboard settings; old projects and backups cannot be imported or migrated. Record your layout first. The image was verified offline. Physical keyboard behavior remains unverified.
 
-For Windows, the in-app update downloads and verifies the installer. Finish keyboard writes, quit with **Ctrl+Q**, then follow the installer. For a manually downloaded installer, verify its own checksum and launch it yourself. In setup choose **Portable copy** to update an extracted ZIP in place, or **Install for this user** for a registered installation. MCP downloads the installer but does not launch it; quit and open it manually. Both modes use the same user settings.
+On Windows, 0.1.0 downloads a portable ZIP. If you installed the app using Setup, download the new `-setup.exe` and its `.sha256` from the release page. Check the installer checksum before running it. Starting with 0.2.0-beta.1, the app downloads and verifies the installer. MCP saves it for manual launch.
+
+Wait for keyboard writes to finish and quit with **Ctrl+Q**. Choose **Portable copy** in Setup to update an extracted ZIP in place, or **Install for this user** for a registered installation. Both modes use the same user settings.
 
 ## Windows
 
@@ -65,7 +67,7 @@ The default location is `%LOCALAPPDATA%\Programs\AK Configurator`. An earlier in
 - **Install for this user** updates a registered installation in its original folder. Select an extracted ZIP folder to convert it to an installed copy with a Start menu shortcut and a Windows uninstaller.
 - **Portable copy** updates an extracted ZIP in place or creates a new copy. It adds no shortcut or uninstaller. Choose a separate folder if you already have a registered copy. Both modes use settings in the current user's profile.
 
-For an in-place ZIP update, choose the directory containing `ak-configurator.exe`, `manifest.json` and `SHA256SUMS`. Setup recognizes the matching architecture of the published 0.1.0 alpha.1, beta.1–3 and stable ZIPs, plus the ZIP used to build this installer. If the check fails, keep the old copy and choose a new empty directory.
+For an in-place ZIP update, choose the directory containing `ak-configurator.exe`, `manifest.json` and `SHA256SUMS`. Setup recognizes the matching architecture of the published 0.1.0 alpha.1, beta.1–3 and stable ZIPs, plus the ZIP used to build this installer. Setup in 0.2.0-beta.2 also recognizes the 0.2.0-beta.1 ZIP. If the check fails, keep the old copy and choose a new empty directory.
 
 ### Portable ZIP
 

@@ -106,3 +106,9 @@ Eight paired demo runs on Linux x86_64 with software rendering under Xvfb altern
 Over six seconds of typing ten queries, median main thread CPU time fell from 1,080 to 495 ms and process CPU time from 5,645 to 5,580 ms. During six seconds of pointer movement, the main thread used 1,510 and 1,065 ms and the process used 7,860 and 8,000 ms. The median number of large window updates during movement rose from 105.5 to 155. CPU time across threads can exceed elapsed time.
 
 A separate run passed 114 focused tests. The full offline suite passed 3,662 tests and skipped 50. Separate checks covered X11, D-Bus, synthetic audio and both MCP protocols. At this checkpoint the editor still accepted only the exact 0.7.0-beta.1 image.
+
+## Preparing Windows upgrade tests
+
+On 2 January 2027, sizes and SHA256 hashes for eight Windows packages from 0.1.0 and 0.2.0-beta.1 were checked against public release metadata. For 0.2.0-beta.1 both installers and all 48 listed files in each ZIP were also verified. Setup now recognizes the digest of each internal checksum list on the matching architecture.
+
+On Linux, 19 offline checks of the Windows scripts passed. Six checks require Windows, including PowerShell and signing tests. No installers ran at this checkpoint. The CI upgrade trials check that a synthetic settings file survives in the disposable account’s profile. Reading those settings in the new app is a separate check.

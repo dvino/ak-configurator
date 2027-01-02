@@ -159,6 +159,25 @@ def verify_internal_checksums(contents):
             raise ValueError(f"Internal checksum mismatch for {filename}")
 
 
+def verify_upgrade_trials(platform, trials):
+    from windows_upgrade_fixtures import PINS
+    if not isinstance(trials, dict) or set(trials) != set(PINS):
+        raise ValueError(f'Incomplete installer upgrade trials: {platform}')
+    for source, targets in PINS.items():
+        record = trials[source]
+        hashes = targets[platform]
+        required = ('settings_bytes_preserved', 'direct_conversion_verified', 'setup_upgrade_verified',
+                    'portable_upgrade_verified', 'portable_conversion_verified', 'unrelated_folder_rejected',
+                    'modified_and_linked_targets_rejected')
+        if (not isinstance(record, dict)
+                or set(record) != {'source_version', 'source_setup_sha256', 'source_zip_sha256', *required}
+                or record.get('source_version') != source
+                or record.get('source_setup_sha256') != hashes['setup.exe'][1]
+                or record.get('source_zip_sha256') != hashes['zip'][1]
+                or not all(record.get(name) is True for name in required)):
+            raise ValueError(f'Invalid installer upgrade smoke: {platform} from {source}')
+
+
 def verify(directory: Path, version: str, commit: str, require_windows_signing=False):
     if tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"] != version:
         raise ValueError("Requested application version differs from checked-out Cargo.toml")
@@ -337,14 +356,7 @@ def verify(directory: Path, version: str, commit: str, require_windows_signing=F
                     or smoke['installed_self_check'] != result['platforms'][platform]['runtime_self_check']):
                 raise ValueError(f'Invalid installer runtime smoke: {platform}')
             if version != '0.1.0':
-                from windows_upgrade_fixtures import PINS
-                expected_upgrade = {'source_version': '0.1.0',
-                    'source_setup_sha256': PINS[platform]['setup.exe'][1],
-                    'source_zip_sha256': PINS[platform]['zip'][1],
-                    'setup_upgrade_verified': True, 'portable_upgrade_verified': True,
-                    'portable_conversion_verified': True, 'unrelated_folder_rejected': True, 'modified_and_linked_targets_rejected': True}
-                if smoke.get('upgrade_trials') != expected_upgrade:
-                    raise ValueError(f'Invalid installer upgrade smoke: {platform}')
+                verify_upgrade_trials(platform, smoke.get('upgrade_trials'))
             result['platforms'][platform]['windows_installer_smoke'] = smoke
     index = {
         "schema_version": 1,

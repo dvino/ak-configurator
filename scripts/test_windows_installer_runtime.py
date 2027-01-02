@@ -3,6 +3,7 @@
 import argparse
 import base64
 import ctypes
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -19,16 +20,16 @@ from test_ak820_installed_candidate import verify_installed_support
 KEY = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\{98D90734-FF33-4BCE-9E69-5434767DD69B}_is1'
 
 
-def programs_folder():
-    # Inno resolves shell folders through Windows, independently of APPDATA.
-    folder_id = ctypes.create_string_buffer(uuid.UUID('a77f5d77-2e2b-44c3-a6a2-aba601054a51').bytes_le)
+def known_folder(guid):
+    # Inno and dirs::config_dir resolve shell folders independently of APPDATA.
+    folder_id = ctypes.create_string_buffer(uuid.UUID(guid).bytes_le)
     value = ctypes.c_void_p()
     shell = ctypes.windll.shell32
     shell.SHGetKnownFolderPath.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     shell.SHGetKnownFolderPath.restype = ctypes.c_long
     status = shell.SHGetKnownFolderPath(folder_id, 0, None, ctypes.byref(value))
     if status != 0:
-        raise OSError(f'Cannot resolve current-user Programs folder: {status}')
+        raise OSError(f'Cannot resolve current-user shell folder {guid}: {status}')
     try:
         return Path(ctypes.wstring_at(value)).resolve(strict=True)
     finally:
@@ -36,6 +37,38 @@ def programs_folder():
         free.argtypes = [ctypes.c_void_p]
         free.restype = None
         free(value)
+
+
+def programs_folder():
+    return known_folder('a77f5d77-2e2b-44c3-a6a2-aba601054a51')
+
+
+@contextmanager
+def settings_probe():
+    """Check byte preservation in the disposable account's actual RoamingAppData."""
+    fixtures.require_disposable_runner()
+    roaming = known_folder('3eb685db-65f9-4cf6-a03a-e3ef65729f3d')
+    directory = roaming / 'ak-configurator'
+    created = not directory.exists()
+    if created:
+        directory.mkdir()
+    if directory.is_symlink() or directory.resolve(strict=True) != directory:
+        raise ValueError('Refusing linked profile directory')
+    path = directory / 'app_settings.json'
+    marker = json.dumps({'installer_probe': uuid.uuid4().hex}).encode('ascii')
+    with path.open('xb') as f:
+        f.write(marker)
+
+    def verify():
+        if (directory.resolve(strict=True) != directory or path.is_symlink()
+                or path.resolve(strict=True) != path or path.read_bytes() != marker):
+            raise ValueError('Setup changed the settings probe')
+
+    yield verify
+    verify()
+    path.unlink()
+    if created:
+        directory.rmdir()
 
 
 def new_group(programs):
@@ -114,6 +147,8 @@ def guard(root, install, expected=None):
 
 
 def execute(setup, report, signing_thumbprint=None, signtool=None, upgrade_fixtures=False):
+    if upgrade_fixtures:
+        fixtures.require_disposable_runner()
     setup = setup.resolve(strict=True)
     if report.exists():
         raise ValueError('Report already exists')
@@ -176,7 +211,14 @@ def execute(setup, report, signing_thumbprint=None, signtool=None, upgrade_fixtu
         raise ValueError('Uninstall or user data preservation failed')
     upgrade_evidence = None
     if upgrade_fixtures:
-        upgrade_evidence = exercise_upgrades(root, setup, build, env, group_name, group_path, binary_hash)
+        upgrade_evidence = {}
+        with settings_probe() as check_settings:
+            for version in fixtures.PINS:
+                trial = root / f'from-{version}'
+                trial.mkdir()
+                upgrade_evidence[version] = exercise_upgrades(
+                    trial, setup, build['platform'], env, group_name, group_path,
+                    binary_hash, version, check_settings)
     evidence = {'format': 'ak-configurator-windows-installer-smoke-1',
         'setup_sha256': hashlib.sha256(setup.read_bytes()).hexdigest(), 'installed_self_check': result,
         'reinstall_verified': True, 'uninstalled': True, 'user_data_preserved': True,
@@ -200,16 +242,16 @@ def create_junction(link, target, env):
                    check=True, env=env, timeout=30)
 
 
-def exercise_upgrades(root, setup, build, env, group_name, group_path, binary_hash):
-    platform = build['platform']
+def exercise_upgrades(root, setup, platform, env, group_name, group_path, binary_hash, version, check_settings):
     guard(root, root / 'upgrade')
-    paths = fixtures.download(platform, root)
+    paths = fixtures.download(platform, root, version)
 
     def command(exe, directory, *extra):
         return [str(exe), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER',
                 f'/DIR={directory}', f'/GROUP={group_name}', *extra]
 
     def check_installed(directory):
+        check_settings()
         verify_installed_support(directory, directory / 'SHA256SUMS')
         if hashlib.sha256((directory / 'ak-configurator.exe').read_bytes()).hexdigest() != binary_hash:
             raise ValueError('Upgrade installed unexpected executable')
@@ -221,6 +263,7 @@ def exercise_upgrades(root, setup, build, env, group_name, group_path, binary_ha
         subprocess.run([str(directory / 'unins000.exe'), '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'],
                        env=env, check=True, timeout=300)
         guard(root, directory)
+        check_settings()
         if (directory / 'ak-configurator.exe').exists() or group_path.exists():
             raise ValueError('Upgrade uninstall left executable or group')
 
@@ -267,6 +310,7 @@ def exercise_upgrades(root, setup, build, env, group_name, group_path, binary_ha
     old = root / 'upgrade'
     subprocess.run(command(paths['setup.exe'], old), env=env, check=True, timeout=300)
     guard(root, old, old)
+    check_settings()
     reject_changed_targets(old, True)
     marker = old / 'preserve-marker.txt'
     marker.write_text('keep', encoding='ascii')
@@ -279,13 +323,14 @@ def exercise_upgrades(root, setup, build, env, group_name, group_path, binary_ha
 
     portable = root / 'portable'
     portable.mkdir()
-    fixtures.extract(paths['zip'], platform, portable)
+    fixtures.extract(paths['zip'], platform, portable, version)
     reject_changed_targets(portable, False)
     marker = portable / 'preserve-marker.txt'
     marker.write_text('keep', encoding='ascii')
     guard(root, portable)
     subprocess.run(command(setup, portable, '/PORTABLE'), env=env, check=True, timeout=300)
     guard(root, portable)
+    check_settings()
     verify_installed_support(portable, portable / 'SHA256SUMS')
     if (hashlib.sha256((portable / 'ak-configurator.exe').read_bytes()).hexdigest() != binary_hash
             or (portable / 'unins000.exe').exists() or group_path.exists()
@@ -297,8 +342,19 @@ def exercise_upgrades(root, setup, build, env, group_name, group_path, binary_ha
     if marker.read_text(encoding='ascii') != 'keep':
         raise ValueError('Portable conversion lost marker')
     uninstall(portable)
-    return {'source_version': '0.1.0', 'source_setup_sha256': fixtures.PINS[platform]['setup.exe'][1],
-            'source_zip_sha256': fixtures.PINS[platform]['zip'][1], 'setup_upgrade_verified': True,
+    # Also convert the old ZIP directly, before any portable update can replace its manifest.
+    direct = root / 'conversion'
+    direct.mkdir()
+    fixtures.extract(paths['zip'], platform, direct, version)
+    guard(root, direct)
+    subprocess.run(command(setup, direct), env=env, check=True, timeout=300)
+    guard(root, direct, direct)
+    check_installed(direct)
+    uninstall(direct)
+    return {'source_version': version,
+            'source_setup_sha256': hashlib.sha256(paths['setup.exe'].read_bytes()).hexdigest(),
+            'source_zip_sha256': hashlib.sha256(paths['zip'].read_bytes()).hexdigest(),
+            'settings_bytes_preserved': True, 'direct_conversion_verified': True, 'setup_upgrade_verified': True,
             'portable_upgrade_verified': True, 'portable_conversion_verified': True,
             'unrelated_folder_rejected': True, 'modified_and_linked_targets_rejected': True}
 
