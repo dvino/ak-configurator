@@ -220,6 +220,16 @@ fn atomic_palette_device_cancellable(
     fail_chunk: Option<u8>,
     cancel_on_read: Option<(std::sync::Arc<AtomicBool>, usize)>,
 ) -> (HidDevice, super::super::TestHidRecorder) {
+    atomic_palette_device_with_layers(initial_mode, fail_chunk, cancel_on_read, None)
+}
+
+// A status adapter around the existing Direct fake; it does not identify an image.
+fn atomic_palette_device_with_layers(
+    initial_mode: u8,
+    fail_chunk: Option<u8>,
+    cancel_on_read: Option<(std::sync::Arc<AtomicBool>, usize)>,
+    layer_response: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+) -> (HidDevice, super::super::TestHidRecorder) {
     let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
     let mut fake = crate::ak820_rgb::direct::tests::Fake::default();
     fake.fail_chunk = fail_chunk;
@@ -239,7 +249,34 @@ fn atomic_palette_device_cancellable(
             (0xfd, 1) => r[..4].copy_from_slice(&[0xfd, 1, 1, 0xa8]),
             (8, 0x41) => r[2..8].copy_from_slice(&mode),
             (7, 0x41) => mode.copy_from_slice(&p[2..8]),
-            _ => return Some(fake.send(p).map_err(|e| e.to_string())),
+            _ => {
+                let mut reply = match fake.send(p) {
+                    Ok(reply) => reply,
+                    Err(error) => return Some(Err(error.to_string())),
+                };
+                if p[..2] == [8, 0x47] && p[11] == 1 {
+                    if let Some(response) = &layer_response {
+                        match response.load(Ordering::Acquire) {
+                            mask @ 0..=0x3f => reply[11] = 0x80 | mask,
+                            0x40 => reply[11] = 1, // legacy echo / unlock rejection
+                            0x41 => reply[11] = 0x40, // invalid tag
+                            0x42 => {
+                                reply[11] = 0x80;
+                                reply[12] = 1;
+                            }
+                            0x43 => {
+                                reply[11] = 0x80;
+                                reply[10] |= 4;
+                            }
+                            _ => {
+                                reply[11] = 0x80;
+                                reply[2] = 7;
+                            }
+                        }
+                    }
+                }
+                return Some(Ok(reply));
+            }
         }
         Some(Ok(r))
     });
@@ -675,6 +712,130 @@ fn rgb_stream_rejects_unsolicited_and_missing_masks_and_caps_the_sampled_layer()
         // The script models a legacy status echo. Stop before any setter.
         assert_eq!(log.requests().last().unwrap()[11], 1);
         assert!(log.requests().iter().all(|p| p[0] != 7));
+    }
+}
+
+// Run only in an isolated test-only model where CurrentMain.layer_status() is
+// enabled, or after the exact qualified image is pinned. This does not qualify
+// the beta.1 image or provide hardware evidence.
+#[test]
+#[ignore = "requires a qualified layer-status image or isolated test-only capability model"]
+fn rgb_stream_layer_status_transport_model() {
+    use std::sync::{atomic::AtomicU8, Arc};
+    assert!(
+        ImageContract::CurrentMain.layer_status(),
+        "enable only in an isolated test model or with the qualified pin"
+    );
+    let mask = Arc::new(AtomicU8::new(0));
+    let (hid, log) = atomic_palette_device_with_layers(1, None, None, Some(mask.clone()));
+    let (legacy, legacy_log) = atomic_palette_device(1, None);
+    let frame = [[30, 70, 50]; 82];
+    let cancel = AtomicBool::new(false);
+    let hints = test_layer_hints();
+    let Ak820RgbStreamResult::Applied(first) = hid
+        .ak820_stream_playback_frame(&frame, None, &cancel, Some(&hints))
+        .unwrap()
+    else {
+        panic!("initial frame")
+    };
+    assert_eq!(first.displayed(), Some((&frame, Some(0)))); // no forced layer zero
+    legacy
+        .ak820_stream_playback_frame(&frame, None, &cancel, None)
+        .unwrap();
+    let initial = log.requests();
+    let legacy_initial = legacy_log.requests();
+    assert_eq!(
+        initial.iter().map(|p| &p[..2]).collect::<Vec<_>>(),
+        legacy_initial.iter().map(|p| &p[..2]).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        initial
+            .iter()
+            .filter(|p| p[..2] == [8, 0x47] && p[11] == 1)
+            .count(),
+        1
+    );
+    assert!(legacy_initial
+        .iter()
+        .filter(|p| p[..2] == [8, 0x47])
+        .all(|p| p[11] == 0));
+    assert_eq!(
+        hid.ak820_direct_snapshot().unwrap().hsv,
+        frame.map(crate::ak820_rgb::rgb_to_hsv)
+    );
+    let before = log.requests().len();
+    let Ak820RgbStreamResult::Applied(second) = hid
+        .ak820_stream_playback_frame(&frame, Some(&first), &cancel, Some(&hints))
+        .unwrap()
+    else {
+        panic!("repeat")
+    };
+    let repeat = log.requests();
+    assert_eq!(
+        repeat[before..]
+            .iter()
+            .map(|p| [p[0], p[1]])
+            .collect::<Vec<_>>(),
+        [[0xfd, 1], [8, 0x41], [8, 0x47], [8, 0x41], [0xfd, 1]]
+    );
+    assert_eq!(repeat[before + 2][11], 1);
+    mask.store(0x20, Ordering::Release);
+    let Ak820RgbStreamResult::Applied(third) = hid
+        .ak820_stream_playback_frame(&frame, Some(&second), &cancel, Some(&hints))
+        .unwrap()
+    else {
+        panic!("changed mask")
+    };
+    let changed = log.requests();
+    assert_eq!(changed.len() - repeat.len(), 35);
+    let overlay = [[19, 0, 19]; 82];
+    assert_eq!(third.displayed(), Some((&overlay, Some(0x20))));
+    assert_eq!(
+        hid.ak820_direct_snapshot().unwrap().hsv,
+        overlay.map(crate::ak820_rgb::rgb_to_hsv)
+    );
+    let before = log.requests().len();
+    assert!(matches!(
+        hid.ak820_stream_rgb_frame(&frame, Some(&third), &cancel)
+            .unwrap(),
+        Ak820RgbStreamResult::Applied(_)
+    ));
+    assert_eq!(log.requests().len() - before, 35);
+    assert!(log.requests()[before..]
+        .iter()
+        .filter(|p| p[..2] == [8, 0x47])
+        .all(|p| p[11] == 0));
+
+    for fault in 0x40..=0x44 {
+        for steady in [false, true] {
+            let response = Arc::new(AtomicU8::new(0));
+            let (hid, log) =
+                atomic_palette_device_with_layers(1, None, None, Some(response.clone()));
+            let owner = if steady {
+                let Ak820RgbStreamResult::Applied(owner) = hid
+                    .ak820_stream_playback_frame(&frame, None, &cancel, Some(&hints))
+                    .unwrap()
+                else {
+                    panic!("setup")
+                };
+                Some(owner)
+            } else {
+                None
+            };
+            response.store(fault, Ordering::Release);
+            let before = log.requests().len();
+            assert!(hid
+                .ak820_stream_playback_frame(&frame, owner.as_ref(), &cancel, Some(&hints))
+                .is_err());
+            let failed = log.requests();
+            assert_eq!(failed.last().unwrap()[..2], [8, 0x47]);
+            assert_eq!(failed.last().unwrap()[11], 1);
+            assert!(failed[before..].iter().all(|p| p[0] != 7));
+            assert!(hid
+                .ak820_stream_playback_frame(&frame, owner.as_ref(), &cancel, Some(&hints))
+                .is_err());
+            assert_eq!(log.requests().len(), failed.len());
+        }
     }
 }
 
@@ -1485,8 +1646,15 @@ fn ak820_assignment_denies_stale_or_malformed_reads_storage_failure_and_bad_read
         },
     ] {
         for failure in [
-            "timeout", "address", "storage", "value", "set", "readback", "cancel",
-            "source_padding", "readback_padding",
+            "timeout",
+            "address",
+            "storage",
+            "value",
+            "set",
+            "readback",
+            "cancel",
+            "source_padding",
+            "readback_padding",
         ] {
             let (hid, log) = HidDevice::test_loaded_ak820_image(ImageContract::CurrentMain);
             let mut wrote = false;
@@ -1598,14 +1766,20 @@ fn ak820_assignment_zero_requires_a_real_reply_before_and_after_set() {
             let slot = Key { row: 0, col: 0 };
             let cancel = AtomicBool::new(false);
             let result = hid.ak820_replace_assignment(0, slot, from, to, &cancel);
-            assert_eq!(result.is_ok(), failure == "none", "{from} -> {to}: {result:?}");
+            assert_eq!(
+                result.is_ok(),
+                failure == "none",
+                "{from} -> {to}: {result:?}"
+            );
             let requests = log.requests();
             assert_eq!(
                 requests.iter().filter(|p| p[0] == 5).count(),
                 usize::from(from != 0 || failure == "none")
             );
             if result.is_err() {
-                assert!(hid.ak820_replace_assignment(0, slot, from, to, &cancel).is_err());
+                assert!(hid
+                    .ak820_replace_assignment(0, slot, from, to, &cancel)
+                    .is_err());
                 assert_eq!(requests.len(), log.requests().len());
             }
         }

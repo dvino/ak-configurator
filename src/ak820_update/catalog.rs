@@ -26,6 +26,12 @@ const STABLE_IHX: &str = "f3e8c497a798fae2c953a73a880b589edf70401cd07cb5a23fcffa
 const BETA6_CODE: &str = "2753259a729a92f0a47745a93c7b89cd356af16fb5ee0795889411f9a4a64c00";
 const BETA6_IHX: &str = "6b21159c2c3fc88475eea40bc872bb8d1a8be7d94a9d5a1d6d3aef48eb7fc64a";
 const BETA6_CATALOG: &str = "0e37842b92d6b09868824395505d824d652899e622e0acda6d604ae2477e9eef";
+const BETA0701_TAG: &str = "v0.7.0-beta.1";
+const BETA0701_CODE: &str = "653a3e11c7df702fe675c20e0b6f3240b8e215ceb5851f3fd543b6d719164f26";
+const BETA0701_IHX: &str = "812c84353b2756f1739bf905368555fb204f5fa1821d396c11d1138e93cef82b";
+const BETA0701_CATALOG: &str = "02eee4b30873dd2c1c76fcc095be21ba28d21c7b5a566a30cad77bbe3e7ce183";
+const BETA0701_CATALOG_BYTES: &[u8] =
+    include_bytes!("../../assets/ak820/beta0701-release-catalog.json");
 const PREVIOUS: &str = "v0.6.0-beta.5";
 pub(super) const BASE_CATALOG: &str =
     "02eee4b30873dd2c1c76fcc095be21ba28d21c7b5a566a30cad77bbe3e7ce183";
@@ -189,9 +195,28 @@ impl Source {
         }
     }
 
+    pub(super) fn beta0701_update_source() -> Self {
+        static ID: OnceLock<String> = OnceLock::new();
+        Self {
+            tag: BETA0701_TAG.into(),
+            code: BETA0701_CODE.into(),
+            ihx: BETA0701_IHX.into(),
+            catalog: BETA0701_CATALOG.into(),
+            build: ID.get_or_init(|| {
+                assert_eq!(sha256(BETA0701_CATALOG_BYTES), BETA0701_CATALOG);
+                build_id(BETA0701_CATALOG_BYTES).expect("pinned beta.1 catalog")
+            }).clone(),
+            settings_compatible: false,
+            defaults: None,
+        }
+    }
+
     pub(crate) fn pinned(code: &str) -> Option<Self> {
         if Some(code) == current::PACKED_CODE_SHA256 {
             return Some(Self::current());
+        }
+        if code == BETA0701_CODE {
+            return Some(Self::beta0701_update_source());
         }
         if code == STABLE_CODE {
             return Some(Self::stable_update_source());
@@ -803,6 +828,11 @@ impl Published {
         if source.schema() != SCHEMA
             || self.current_image_only
             || self.policy.settings_backward_compatible == Some(false)
+            // Only the pinned beta.1 → beta.2 pair has this explicit reset rule.
+            // Newer catalogs must retain their own compatibility warnings.
+            || (self.image.tag == "v0.7.0-beta.2"
+                && self.image == Source::current()
+                && source == &Source::beta0701_update_source())
         {
             return Ok(SettingsEffect::Reset);
         }

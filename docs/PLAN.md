@@ -31,6 +31,8 @@ The 1 January 2027 review used the Linux demo at `19e27c61` (0.2.0-beta.1). Reco
 - Brush and eraser change layer membership. Undo reverses a whole stroke. Select keys with a rectangle, duplicate a layer, sample a color without changing the selection, enter HEX or reuse one of six recent colors. Scrubbing and solo affect only the preview.
 - The local library holds 16 groups and 12 scenes. Mark favorites, compare all 82 colors and see matching app rules before deletion. Rules keep independent copies. Ordinary scenes keep format 2. Advanced effects use format 3 with validation in the editor and MCP.
 - Require the exact final firmware before enabling automatic hints. Reuse the status read before sending a frame. When a frame matches the last verified one, check ownership, mode and generation before skipping the upload. A stalled input, invalid response or lost ownership stops the stream. Verify those cases separately from physical timing.
+- Draw each RGB key and its outline together. Keep the existing order for icons. Compare static, moving and paused scenes after the change. See [the window measurements](STATUS.md#rgb-key-outlines).
+- Check all twelve older update sources on beta.1 and repack beta.1 separately as the next reset source. Require the exact new target for the thirteenth transition. Keep the positive Direct transport test separate until that image is qualified.
 
 ### Firmware decision
 

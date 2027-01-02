@@ -242,6 +242,14 @@ impl EntropyApp {
         }
         let pointer = path.last().copied();
         let mut marquee = [false; LED_COUNT];
+        // Draw the rim and fill together. A second rounded shadow under
+        // every key would mostly be hidden by its opaque fill.
+        let rim = if ui.visuals().dark_mode {
+            Color32::from_white_alpha(32)
+        } else {
+            Color32::from_black_alpha(32)
+        };
+        let outline = Stroke::new(1., rim);
         for (index, key) in layout.keys.iter().enumerate() {
             let center = origin + egui::vec2(key.x + key.w * 0.5, key.y + key.h * 0.5) * unit;
             let size = egui::vec2(key.w, key.h) * unit;
@@ -315,18 +323,7 @@ impl EntropyApp {
             );
             let hovered = interactive && (resp.hovered() || resp.has_focus());
             let radius = (unit * 0.13).round() as u8;
-            painter.rect_filled(
-                rect.translate(egui::vec2(0., 1.)),
-                radius,
-                Color32::from_black_alpha(85),
-            );
-            painter.rect(
-                rect,
-                radius,
-                fill,
-                Stroke::new(1., Color32::from_white_alpha(32)),
-                egui::StrokeKind::Inside,
-            );
+            painter.rect(rect, radius, fill, outline, egui::StrokeKind::Inside);
             if marked || hovered {
                 let edge = if marked {
                     crate::ui_style::accent()

@@ -104,11 +104,20 @@ const INDEX: &str = "https://api.github.com/repos/dvino/ak820/releases?per_page=
 
 fn published_predecessors() -> Vec<Source> {
     let mut sources = BTreeMap::new();
-    for bytes in [
+    let mut catalogs = vec![
         include_bytes!("../../assets/ak820/beta5-release-catalog.json").as_slice(),
         include_bytes!("../../assets/ak820/beta6-release-catalog.json").as_slice(),
         include_bytes!("../../assets/ak820/stable-release-catalog.json").as_slice(),
-    ] {
+    ];
+    let count = match BASE_TAG {
+        "v0.7.0-beta.1" => 12,
+        "v0.7.0-beta.2" => {
+            catalogs.push(include_bytes!("../../assets/ak820/beta0701-release-catalog.json"));
+            13
+        }
+        other => panic!("review the exact predecessors for {other}"),
+    };
+    for bytes in catalogs {
         let catalog = parse_json(bytes).unwrap();
         for row in catalog["flashing_authorized_images"].as_array().unwrap() {
             let code = row["code_sha256"].as_str().unwrap();
@@ -119,7 +128,7 @@ fn published_predecessors() -> Vec<Source> {
             assert!(sources.insert(code.to_owned(), source).is_none());
         }
     }
-    assert_eq!(sources.len(), 12);
+    assert_eq!(sources.len(), count);
     sources.into_values().collect()
 }
 
@@ -160,7 +169,8 @@ fn private_approved_updates_match_tagged_packers() {
     };
     let sources = read("AK820_UPDATE_SOURCES");
     let expected = read("AK820_UPDATE_TARGET");
-    assert_eq!(sources.len(), 12 * 65536);
+    let approved = published_predecessors();
+    assert_eq!(sources.len(), approved.len() * 65536);
     assert_eq!(expected.len(), APP_END - APP_START);
     let mut installed = sources[..65536].to_vec();
     installed[APP_START..APP_END].copy_from_slice(&expected);
@@ -168,13 +178,14 @@ fn private_approved_updates_match_tagged_packers() {
     validate_modeled_successor(installed, read("AK820_UPDATE_MODEL"));
     let mut seen = std::collections::BTreeSet::new();
     for rom in sources.chunks_exact(65536) {
-        let source = published_predecessors().into_iter().find(|source| {
+        let source = approved.iter().find(|source| {
             let end = crate::ak820_storage::nvm_start(source.schema()).unwrap();
             sha256(&rom[APP_START..end]) == source.code
-        }).expect("exact predecessor CODE at its own schema boundary");
+        }).cloned().expect("exact predecessor CODE at its own schema boundary");
         assert!(seen.insert(source.code.clone()));
         crate::hid::hid_ak820::exercise_update_connection(rom, &source);
         let offer = bundled(&source, false).unwrap();
+        assert_eq!(offer.effect, SettingsEffect::Reset);
         let inputs = Inputs::read(&offer, BUNDLED).unwrap();
         let plan =
             PreparedInstallation::prepare(rom.to_vec(), &inputs, &offer).expect("prepare update");
@@ -288,6 +299,7 @@ fn private_approved_updates_match_tagged_packers() {
             }
         );
     }
+    assert_eq!(seen.len(), approved.len());
 }
 
 /// Models the next release in memory; no fixture is an installable input.
@@ -1570,6 +1582,68 @@ fn previous_stable_main_keeps_its_v4_boundary_without_settings_transfer() {
     assert!(source.same_build(&known));
     assert_eq!(known, source);
     assert_eq!(bundled(&known, true).unwrap().effect, SettingsEffect::Reset);
+}
+
+#[test]
+fn beta0701_predecessor_uses_the_archived_identity_without_editor_rights() {
+    let bytes = include_bytes!("../../assets/ak820/beta0701-release-catalog.json");
+    let catalog = parse_json(bytes).unwrap();
+    let row = &catalog["flashing_authorized_images"][0];
+    let old = Source::beta0701_update_source();
+    assert_eq!(catalog["tag"], old.tag);
+    assert_eq!(row["code_sha256"], old.code);
+    assert_eq!(row["ihx_sha256"], old.ihx);
+    assert_eq!(sha256(bytes), old.catalog);
+    assert_eq!(old.schema(), 0x082004);
+    assert!(!old.settings_compatible);
+    assert!(old.defaults().is_err());
+    assert!(!old.supports_editor());
+    let pinned = Source::pinned(&old.code).unwrap();
+    assert!(pinned.same_build(&old));
+    if crate::ak820_current::PACKED_CODE_SHA256 == Some(old.code.as_str()) {
+        assert_eq!(pinned, Source::current());
+        assert!(pinned.supports_editor());
+        assert!(pinned.defaults().is_ok());
+    } else {
+        assert_eq!(pinned, old);
+        assert!(!pinned.supports_editor());
+        assert_eq!(bundled(&pinned, true).unwrap().effect, SettingsEffect::Reset);
+    }
+}
+
+#[test]
+fn beta0701_predecessor_does_not_grant_transfer_or_hide_unknown_compatibility() {
+    let source = Source::beta0701_update_source();
+    let v = "v0.7.0-beta.8";
+    for transfer in [false, true] {
+        let mut files = future_files(v, Value::Null, transfer);
+        if transfer {
+            let mut matrix = parse_json(&files[MATRIX]).unwrap();
+            matrix["settings_transitions"][0]["source"] = json!(source.ihx);
+            let bytes = serde_json::to_vec(&matrix).unwrap();
+            let mut catalog = parse_json(&files[CATALOG]).unwrap();
+            catalog["assets"][MATRIX] = json!({"size":bytes.len(),"sha256":sha256(&bytes)});
+            files.insert(MATRIX, bytes);
+            files.insert(CATALOG, serde_json::to_vec(&catalog).unwrap());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let mut site = Site::new();
+        site.add(v, files);
+        let offer = discover(&source, &ReleaseObservation::default(), &site, &History(temp.path().into())).unwrap();
+        let warning = if transfer { SettingsEffect::UnsupportedTransfer } else { SettingsEffect::Unknown };
+        assert_eq!(offer.effect, warning);
+        assert!(offer.inputs(&site).is_err(), "synthetic metadata does not verify the package");
+    }
+    for (policy, expected) in [
+        (json!({"blocked_sources":[source.code]}), Issue::Conflict),
+        (json!({"minimum_configurator":"9.0.0"}), Issue::NewApp),
+        (json!({"blocked_sources":["*"]}), Issue::Invalid),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut site = Site::new();
+        site.add(v, future_files(v, policy, false));
+        assert_eq!(discover(&source, &ReleaseObservation::default(), &site, &History(temp.path().into())).unwrap_err(), expected);
+    }
 }
 
 fn stable_files() -> BTreeMap<&'static str, Vec<u8>> {

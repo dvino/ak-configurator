@@ -208,8 +208,8 @@ Repeat"
                 "Leader".into(),
                 0x7C58,
                 match self.language {
-                    crate::i18n::Language::English => "Compact Leader prefix; press one basic selector within 300 ms to run the matching saved macro".into(),
-                    crate::i18n::Language::Russian => "Префикс компактного Leader: в течение 300 мс нажмите одну обычную клавишу выбора, чтобы запустить соответствующий сохранённый макрос".into(),
+                    crate::i18n::Language::English => "Press Leader, then a basic key before the timeout to run its saved macro. The default is 300 ms.".into(),
+                    crate::i18n::Language::Russian => "Нажмите Leader, затем обычную клавишу до истечения интервала. Запустится назначенный ей макрос. По умолчанию на выбор даётся 300 мс.".into(),
                 },
             ));
         }

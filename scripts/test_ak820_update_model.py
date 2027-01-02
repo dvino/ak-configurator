@@ -18,6 +18,16 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "assets/ak820"
+# Change with the reviewed current pin and its versioned public assets.
+TARGET_PREFIX = "beta0701"
+TARGET_TAGS = {"beta0701": "v0.7.0-beta.1", "beta0702": "v0.7.0-beta.2"}
+
+
+def target_catalog():
+    require(TARGET_PREFIX in TARGET_TAGS, "Unsupported target prefix")
+    catalog = json.loads((ASSETS / (TARGET_PREFIX + "-release-catalog.json")).read_bytes())
+    require(catalog["tag"] == TARGET_TAGS[TARGET_PREFIX], "Unexpected target catalog")
+    return catalog
 
 
 def require(condition, message):
@@ -112,19 +122,54 @@ def stable_source(source, native, fd):
     require(os.write(fd, rom) == 65536, 'Incomplete anonymous source')
 
 
+def beta0701_source(source, native, fd):
+    # The archived predecessor is packed by its own tagged interpreter.
+    pack = packer(source)
+    pack.validate_native(native)
+    catalog_bytes = (ASSETS / "beta0701-release-catalog.json").read_bytes()
+    require(pack.digest(catalog_bytes) ==
+            "02eee4b30873dd2c1c76fcc095be21ba28d21c7b5a566a30cad77bbe3e7ce183",
+            "Unexpected beta.1 catalog")
+    image, = json.loads(catalog_bytes)["flashing_authorized_images"]
+    raw = (ASSETS / "beta0701-firmware-bundle.zip").read_bytes()
+    require(pack.digest(raw) ==
+            "da9150a6de84cd186689c645581443bfcea316eb1cbfc28e58328c0e3a250bcf",
+            "Unexpected beta.1 bundle")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        ihx = archive.read("profiles/main/firmware/application.ihx")
+        link_map = archive.read("profiles/main/firmware/application.map")
+    require(pack.digest(ihx) == image["ihx_sha256"], "Unexpected beta.1 build")
+    code = pack.parse_ihex_bytes(ihx)
+    symbols = pack.parse_symbols_bytes(link_map)
+    settings = bytearray(factory_nvm(pack, code, symbols, link_map))
+    require(settings[0x40:0x42] != bytes([0, 4]), "Expected a distinct factory key")
+    settings[0x40:0x42] = bytes([0, 4])
+    payload = pack.pack(code, symbols, native, bytes(settings), False, target_build_id=pack.EXTENSION_BUILD_ID)
+    pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
+    require(pack.digest(payload[:pack.CODE_END - pack.APP_START]) == image["code_sha256"],
+            "Unexpected beta.1 packed identity")
+    rom = bytearray(native)
+    rom[pack.APP_START:pack.APP_END] = payload
+    require(os.write(fd, rom) == 65536, "Incomplete anonymous source")
+
+
 def expected(current, build, native):
     pack = packer(current)
     pack.validate_native(native)
     code = pack.read_ihex(build / "ajazz_ak820_vial.ihx")
     link_map = (build / "ajazz_ak820_vial.map").read_bytes()
     symbols = pack.parse_symbols_bytes(link_map)
-    with zipfile.ZipFile(ASSETS / "beta0701-firmware-bundle.zip") as archive:
+    with zipfile.ZipFile(ASSETS / (TARGET_PREFIX + "-firmware-bundle.zip")) as archive:
         require(link_map == archive.read("profiles/main/firmware/application.map")
                 and (build / "ajazz_ak820_vial.ihx").read_bytes() ==
-                archive.read("profiles/main/firmware/application.ihx"), "Unexpected 0.7.0-beta.1 build")
+                archive.read("profiles/main/firmware/application.ihx"), "Unexpected target build")
     defaults = factory_nvm(pack, code, symbols, link_map)
     payload = pack.pack(code, symbols, native, defaults, False, target_build_id=pack.EXTENSION_BUILD_ID)
     pack.verify_payload(payload, target_build_id=pack.EXTENSION_BUILD_ID)
+    image, = target_catalog()["flashing_authorized_images"]
+    require(pack.digest((build / "ajazz_ak820_vial.ihx").read_bytes()) == image["ihx_sha256"] and
+            pack.digest(payload[:pack.CODE_END - pack.APP_START]) == image["code_sha256"],
+            "Unexpected exact target identity")
     return payload, synthetic_successor(pack, code, symbols, native, defaults)
 
 
@@ -193,7 +238,7 @@ def synthetic_successor(pack, code, symbols, native, defaults, *, prior_ihx=None
         return buf.getvalue()
 
     prefix = "profiles/main/"
-    with zipfile.ZipFile(ASSETS / "beta0701-firmware-bundle.zip") as original:
+    with zipfile.ZipFile(ASSETS / (TARGET_PREFIX + "-firmware-bundle.zip")) as original:
         members = {prefix + name: original.read(prefix + name) for name in
                    ("firmware/application.ihx", "firmware/application.map", "reference/vial.json")}
         installer = json.loads(original.read(prefix + "installer-release.json"))
@@ -237,7 +282,7 @@ def synthetic_successor(pack, code, symbols, native, defaults, *, prior_ihx=None
     result["firmware-bundle.zip"] = archive(members)
 
     def read(name):
-        return json.loads((ASSETS / ("beta0701-" + name)).read_bytes())
+        return json.loads((ASSETS / (TARGET_PREFIX + "-" + name)).read_bytes())
 
     catalog = read("release-catalog.json")
     caps = read("capability-catalog.json")
@@ -284,6 +329,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("runner", "previous", "beta6", "stable", "current", "build", "native-reference"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--beta0701", type=Path, help="tagged beta.1 packer; required for a beta.2 target")
+    parser.add_argument("--beta0701-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--sources-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--main-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--stable-fd", type=int, help=argparse.SUPPRESS)
@@ -291,6 +338,14 @@ def main():
     require(hasattr(os, "memfd_create") and not Path("/sys/class/hidraw").exists(),
             "Use the Linux device-free test sandbox")
     native = args.native_reference.read_bytes()
+    catalog = target_catalog()
+    needs_beta0701 = catalog["tag"] == "v0.7.0-beta.2"
+    require(not needs_beta0701 or args.beta0701 is not None,
+            "The beta.2 target requires --beta0701 tagged packer")
+    if args.beta0701_fd is not None:
+        require(needs_beta0701, "beta.1 is not a predecessor of itself")
+        beta0701_source(args.beta0701, native, args.beta0701_fd)
+        return
     if args.sources_fd is not None:
         previous_images(args.previous, native, args.sources_fd)
         return
@@ -310,6 +365,9 @@ def main():
                        pass_fds=(sources,), check=True, timeout=60)
         subprocess.run([sys.executable, *sys.argv, "--stable-fd", str(sources)],
                        pass_fds=(sources,), check=True, timeout=60)
+        if needs_beta0701:
+            subprocess.run([sys.executable, *sys.argv, "--beta0701-fd", str(sources)],
+                           pass_fds=(sources,), check=True, timeout=60)
         payload, model = expected(args.current, args.build, native)
         require(os.write(future, model) == len(model), "Incomplete anonymous successor")
         require(os.write(target, payload) == len(payload), "Incomplete anonymous target")
@@ -322,7 +380,9 @@ def main():
                                 stderr=subprocess.STDOUT, text=True, timeout=120, check=False)
         require(result.returncode == 0 and "test result: ok. 1 passed;" in result.stdout,
                 "Update model failed or test was missing")
-        print("PASS 10 beta.5 sources, beta.6 Main and 0.6.0 against the exact 0.7.0-beta.1 reset package")
+        print("PASS 10 beta.5 sources, beta.6 Main, 0.6.0" +
+              (" and beta.1" if needs_beta0701 else "") +
+              " against the exact " + catalog["tag"] + " reset package")
         print("PASS two modeled successors with explicit and implicit settings, direct transfers and reset bytes")
     finally:
         os.close(sources)
