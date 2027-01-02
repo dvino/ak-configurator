@@ -1847,11 +1847,13 @@ impl EntropyApp {
                 self.selected_combo = self
                     .selected_combo
                     .min(self.combo_visible_count.saturating_sub(1));
-                self.keycode_picker.reset_macro_editor();
-                self.keycode_picker.macro_count = r.macro_texts.len();
-                self.keycode_picker.macro_texts = r.macro_texts.clone();
+                let ak820_image = r
+                    .hid_device
+                    .as_ref()
+                    .and_then(crate::device_session::DeviceSession::ak820_image);
+                self.keycode_picker.load_macro_slots(r.macro_texts, ak820_image);
                 let mut macro_metadata = load_macro_metadata(&self.current_device_name);
-                macro_metadata.resize(r.macro_texts.len());
+                macro_metadata.resize(self.keycode_picker.macro_count);
                 self.keycode_picker.macro_names = macro_metadata.names;
                 self.keycode_picker.macro_descriptions = macro_metadata.descriptions;
                 self.keycode_picker.macro_metadata_dirty = false;
@@ -1873,12 +1875,6 @@ impl EntropyApp {
                 self.supports_rmk_combo_layers = r.supports_rmk_combo_layers;
                 self.keycode_picker.macro_ext_keycodes_disabled_reason =
                     r.macro_ext_keycodes_disabled_reason;
-                // Parse macro texts into actions (Vial protocol v2+ bytecode).
-                self.keycode_picker.macro_actions = r
-                    .macro_texts
-                    .iter()
-                    .map(|bytes| crate::keycode_picker::decode_macro_actions(bytes))
-                    .collect();
 
                 let connected_display_name = self
                     .selected_device
@@ -1934,15 +1930,8 @@ impl EntropyApp {
                     .as_ref()
                     .is_some_and(crate::device_session::DeviceSession::is_ak820_session);
                 self.keycode_picker.ak820_profile = ak820_profile;
-                self.keycode_picker.ak820_combo_caps_word = r
-                    .hid_device
-                    .as_ref()
-                    .and_then(crate::device_session::DeviceSession::ak820_image)
+                self.keycode_picker.ak820_combo_caps_word = ak820_image
                     .is_some_and(|i| i.valid_combo([4, 5, 0, 0], 0x7c73));
-                let ak820_image = r
-                    .hid_device
-                    .as_ref()
-                    .and_then(crate::device_session::DeviceSession::ak820_image);
                 self.ak820_connected_image = ak820_image.and_then(|image| {
                     let device = self.device_manager.devices().get(self.selected_device?)?;
                     Some(super::ak820_status::ConnectedImage {

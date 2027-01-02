@@ -296,6 +296,21 @@ def exercise_keyboard(client, control):
         assert read("key_overrides", include_values=True)["entries"][6]["replacement"] == 7
         first = read("macros", include_values=True, slot=0)
         assert first["actions"] == [{"kind": "tap", "value": 4}] and first["next"] is None
+        # Short-form AK820 operands must survive typed reads and both history directions.
+        steps = [{"kind": op, "value": code} for code in (1, 0xBF, 0xC0, 0xC1, 0xC2)
+                 for op in ("tap", "down", "up")]
+        short_edit = dict(kind="macros", slots=[steps] + [[]] * 15)
+        assert perform("apply", edit=short_edit)["scope"] == "simulation"
+        assert read("macros", include_values=True, slot=0)["actions"] == steps
+        rev = perform("history")["revision"]
+        perform("undo", revision=rev)
+        assert read("macros", include_values=True, slot=0)["actions"] == first["actions"]
+        perform("redo", revision=rev + 1)
+        assert read("macros", include_values=True, slot=0)["actions"] == steps
+        for invalid in (0, 0xC3, 0xCC):
+            bad = dict(kind="macros", slots=[[{"kind": "tap", "value": invalid}]] + [[]] * 15)
+            perform("apply", "INVALID_EDIT", edit=bad)
+        assert read("macros", include_values=True, slot=0)["actions"] == steps
         actions = [{"kind": "tap", "value": 4}] * 64 + [{"kind": "text", "value": "example"}]
         edit = dict(kind="macros", slots=[actions, [{"kind": "text", "value": "other"}]] + [[]] * 14)
         assert perform("apply", edit=edit)["scope"] == "simulation"

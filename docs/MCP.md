@@ -91,6 +91,12 @@ An empty or all-default object is invalid. The scene exporter uses version 3 for
 
 On `desktop-dev`, `ak820_keycodes` uses the AK820 meanings of `KC_CPNL` (0xBF), `KC_ASST` (0xC0), `KC_MCTL` (0xC1) and `KC_LPAD` (0xC2). The names `TL_LOWR` and `TL_UPPR` find the two Tri Layer actions. `KC_MEH` and `KC_HYPR` are modifier combinations without a following key. Set the destination before searching. A result for a key may be unavailable as a trigger.
 
+### Macro steps in desktop-dev
+
+The `tap`, `down` and `up` steps preserve `KC_MCTL` and `KC_LPAD` on readback and in undo history. Submit the keycode itself, such as `0x5200` (20992 in JSON). The encoder handles the reserved `FFxx` byte pattern. Code `0` ends a slot and cannot be a macro operand. One `delay` step accepts 0 to 65024 ms. Split a longer pause across several steps.
+
+When opening a local project, the editor compares each macro’s steps with its saved bytes. If they differ, `import_finish` returns `INVALID_PROJECT` and keeps the open project and its revision. The same check applies to files opened in the desktop app.
+
 ## Desktop controls
 
 Read `ak820_preferences` before `set`. Include the current `revision` and only the fields to change. For example, `{"action":"set","revision":"…","theme":"system","accent":"teal"}` uses the system theme and a teal accent. Other accents are `rose`, `violet`, `blue`, `amber` and `copper`. For bilingual legends use `"key_legend_layout":{"layout":"ru","order":"english_first"}`. Alternatives are `ru-engineering`, `ru-typewriter` and `secondary_first`. English-only `en` uses `english_first`. The schema also lists switches for shifted number symbols, hover previews, middle click, the footer and guides. `diagnostics_enabled` changes local desktop logging on the next launch. Logs stay on the computer.

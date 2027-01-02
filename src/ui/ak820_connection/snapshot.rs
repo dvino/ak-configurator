@@ -102,9 +102,9 @@ impl Snapshot {
     /// Retain the typed source bytes only in an explicitly opted-in session.
     /// No raw-byte fallback, text in errors, or all-slots content response.
     pub(crate) fn macro_page(&self, slot: usize, offset: usize) -> Option<Value> {
-        use crate::keycode_picker::{decode_macro_actions, MacroAction::*};
+        use crate::keycode_picker::{decode_macro_actions_for_image, MacroAction::*};
         let raw = self.macro_data.as_ref()?.get(slot)?;
-        let actions = decode_macro_actions(raw);
+        let actions = decode_macro_actions_for_image(raw, Some(crate::ak820::ImageContract::CurrentMain));
         if offset > actions.len() || actions.iter().any(|a| matches!(a, Raw(_))) {
             return None;
         }

@@ -378,14 +378,7 @@ impl Editor {
                                 MacroEdit::Delay(v) => Action::Delay(v),
                             })
                             .collect();
-                        let mut stream = Vec::new();
-                        for a in &actions {
-                            stream.extend(a.bytes()?);
-                            require(
-                                stream.len() <= crate::ak820_storage::MACRO_BYTES,
-                                "Macro exceeds capacity",
-                            )?;
-                        }
+                        let stream = encode_actions(&actions, storage::MACRO_BYTES - p.macros.len())?;
                         *p.macros.get_mut(index).ok_or("Invalid macro index")? = Macro {
                             stream,
                             actions,

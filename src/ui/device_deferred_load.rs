@@ -1069,13 +1069,8 @@ impl EntropyApp {
                 }
             }
             DeferredLoadPayload::Macros(texts) => {
-                self.keycode_picker.reset_macro_editor();
-                self.keycode_picker.macro_count = texts.len();
-                self.keycode_picker.macro_texts = texts.clone();
-                self.keycode_picker.macro_actions = texts
-                    .iter()
-                    .map(|bytes| crate::keycode_picker::decode_macro_actions(bytes))
-                    .collect();
+                let picker = &mut self.keycode_picker;
+                picker.load_macro_slots(texts, picker.ak820_image.filter(|_| picker.ak820_profile));
                 self.keycode_picker.mark_macros_clean();
                 self.deferred_device_load
                     .set_section_status(DeferredLoadSection::Macros, DeferredLoadStatus::Loaded);

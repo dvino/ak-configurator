@@ -392,6 +392,11 @@ impl ImageContract {
         code: u16,
         source: crate::app::ak820_profile::KeycodeSource,
     ) -> bool {
+        use crate::app::ak820_profile::KeycodeSource::*;
+        // Zero is a valid empty key but terminates a macro slot on the wire.
+        if code == 0 && matches!(source, Macro | MacroTap | MacroDown | MacroUp) {
+            return false;
+        }
         !(0x7C00..=0x7C03).contains(&code) && self.supports_keycode(code, source)
     }
 }

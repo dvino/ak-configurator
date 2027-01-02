@@ -92,13 +92,13 @@ fn check_macro_assignments_inner(
             support.reason().unwrap_or("macro support is unknown")
         ));
     }
-    let previous = previous
-        .map(crate::keycode_picker::decode_macro_actions)
-        .unwrap_or_default();
-    for (index, action) in crate::keycode_picker::decode_macro_actions(bytes)
-        .into_iter()
-        .enumerate()
-    {
+    let image = ak820.and_then(|policy| match policy {
+        AkMacroPolicy::Picker(picker) => picker.ak820_image,
+        AkMacroPolicy::Device(image) => Some(image),
+    });
+    let decode = |raw: &[u8]| crate::keycode_picker::decode_macro_actions_for_image(raw, image);
+    let previous = previous.map(decode).unwrap_or_default();
+    for (index, action) in decode(bytes).into_iter().enumerate() {
         if previous.get(index) == Some(&action) {
             continue;
         }
@@ -403,6 +403,103 @@ mod tests {
         let view = app.action_admission_view(6, 16, 0);
         assert!(check_assignment_with_picker(&view, 0x40f0.into(), None, BindingTarget::Key).is_ok());
         assert!(check_assignment_with_picker(&view, 0x40f0.into(), None, BindingTarget::Encoder).is_err());
+    }
+
+    #[test]
+    fn current_ak820_consumer_macro_passes_picker_and_worker_admission() {
+        use crate::ak820::ImageContract;
+        let image = ImageContract::CurrentMain;
+        let picker = ak_picker(image);
+        for op in 1..=3 {
+            for code in [0, 1, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xcc, 0xcd] {
+                let bytes = [1, op, code];
+                let expected = !matches!(code, 0 | 0xc3..=0xcc);
+                assert_eq!(
+                    check_macro_action_assignments(&picker, &bytes, None).is_ok(),
+                    expected,
+                    "picker op {op} code {code:#04x}"
+                );
+                assert_eq!(
+                    check_macro_assignments_with_policy(
+                        picker.action_capabilities(),
+                        picker.macro_capabilities(),
+                        Some(image),
+                        &bytes,
+                        None,
+                    )
+                    .is_ok(),
+                    expected,
+                    "worker op {op} code {code:#04x}"
+                );
+                if matches!(code, 1 | 0xc1 | 0xc2) {
+                    assert!(check_macro_action_assignments(&qmk_picker(), &bytes, None).is_err());
+                    assert!(check_macro_action_assignments(
+                        &ak_picker(ImageContract::Alpha3),
+                        &bytes,
+                        None
+                    )
+                    .is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn current_ak820_macro_keys_roundtrip_across_picker_and_worker() {
+        use crate::ak820::ImageContract;
+        use crate::app::ak820_profile::KeycodeSource;
+        use crate::keycode_picker::{decode_macro_actions_for_image, MacroAction};
+        let image = ImageContract::CurrentMain;
+        let mut picker = ak_picker(image);
+        picker.layer_count = 6;
+        picker.macro_count = 16;
+        let caps = picker.action_capabilities();
+        let codec = picker.macro_capabilities();
+        for (op, source) in [
+            (1, KeycodeSource::MacroTap),
+            (2, KeycodeSource::MacroDown),
+            (3, KeycodeSource::MacroUp),
+        ] {
+            for code in 0..=u16::MAX {
+                if !image.assignable(code, source) {
+                    continue;
+                }
+                let (lo, hi) = (code as u8, (code >> 8) as u8);
+                let mut wire = [1, op, lo, hi];
+                let bytes = if hi == 0 {
+                    &wire[..3]
+                } else {
+                    wire[1] += 4;
+                    if lo == 0 {
+                        wire[2] = hi;
+                        wire[3] = 0xff;
+                    }
+                    &wire[..]
+                };
+                let expected = match op {
+                    1 => MacroAction::Tap(code),
+                    2 => MacroAction::Down(code),
+                    _ => MacroAction::Up(code),
+                };
+                let mut encoded = Vec::new();
+                expected.append_vial_bytes(&mut encoded);
+                assert_eq!(encoded, bytes, "encode op {op} code {code:#06x}");
+                assert_eq!(
+                    decode_macro_actions_for_image(bytes, Some(image)),
+                    [expected],
+                    "decode op {op} code {code:#06x}"
+                );
+                assert!(
+                    check_macro_action_assignments(&picker, bytes, None).is_ok(),
+                    "picker op {op} code {code:#06x}"
+                );
+                assert!(
+                    check_macro_assignments_with_policy(caps, codec, Some(image), bytes, None)
+                        .is_ok(),
+                    "worker op {op} code {code:#06x}"
+                );
+            }
+        }
     }
 
     #[test]

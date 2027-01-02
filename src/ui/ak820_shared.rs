@@ -229,13 +229,8 @@ impl EntropyApp {
         }
         self.rgb_settings = r.rgb_settings;
         if self.keycode_picker.macro_texts != r.macro_texts {
-            self.keycode_picker.reset_macro_editor();
-            self.keycode_picker.macro_actions = r
-                .macro_texts
-                .iter()
-                .map(|bytes| crate::keycode_picker::decode_macro_actions(bytes))
-                .collect();
-            self.keycode_picker.macro_texts = r.macro_texts;
+            let picker = &mut self.keycode_picker;
+            picker.load_macro_slots(r.macro_texts, picker.ak820_image);
         }
         if self.combo_entries != r.combo_entries {
             self.combo_synced_entries = r.combo_entries.clone();

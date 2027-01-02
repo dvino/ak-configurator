@@ -5,6 +5,7 @@
 - Use the exact supported wired AK820 image. Its release number is not a substitute for image verification.
 - In 0.2.0-beta.1, updates from recognized older images to 0.7.0-beta.1 reset settings without transfer. Old projects and backups cannot be imported or migrated. Installing the configurator does not change the keyboard.
 - On `desktop-dev`, check existing assignments of `0xBF` and `0xC0`. On AK820 these mean Control Panel and Assistant. For Mission Control and Launchpad, choose `0xC1` and `0xC2`. Correcting labels leaves saved codes unchanged.
+- If a project contains different macro steps and bytes, opening it fails. Keep the original file and check the macro in the app that saved it. The current project stays open.
 - Saved keyboard changes require the device to be unlocked. Firmware update, restore and reset use a fresh physical confirmation.
 - Undo and redo can write assignments to the connected keyboard. Stop if a read fails, the keyboard changes or storage reports a fault. Read the device state again before another edit.
 - Scenes, groups and app rules stay on the computer. Editing a playing scene can change the lighting immediately. The eyedropper samples the keyboard diagram in the app.

@@ -50,7 +50,9 @@ use keycode_picker_basic::*;
 mod keycode_picker_lighting_quantum;
 #[path = "keycode_picker_macro.rs"]
 mod keycode_picker_macro;
-pub(crate) use keycode_picker_macro::{decode_macro_actions, macro_storage_used};
+pub(crate) use keycode_picker_macro::{
+    decode_macro_actions, decode_macro_actions_for_image, macro_storage_used,
+};
 use keycode_picker_macro::{MacroClipboard, MacroUndoEntry};
 #[path = "keycode_picker_special.rs"]
 mod keycode_picker_special;
@@ -135,6 +137,8 @@ pub enum MacroAction {
     Raw(Vec<u8>),
 }
 
+/// A Vial delay uses two base-255 digits. Each digit is offset by one on the wire.
+pub(crate) const VIAL_MACRO_DELAY_MAX: u16 = 255 * 255 - 1;
 pub(crate) const MACRO_NAME_CHAR_LIMIT: usize = 7;
 pub(crate) const MACRO_DESCRIPTION_CHAR_LIMIT: usize = 120;
 

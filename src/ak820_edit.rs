@@ -134,6 +134,8 @@ fn code(value: u16, source: KeycodeSource) -> Result<(), String> {
     }
 }
 fn macro_slots(slots: &[Vec<MacroAction>]) -> Result<Vec<Vec<u8>>, String> {
+    use crate::keycode_picker::MacroAction as Step;
+
     if slots.len() != 16 {
         return Err("invalid_macros".into());
     }
@@ -144,44 +146,37 @@ fn macro_slots(slots: &[Vec<MacroAction>]) -> Result<Vec<Vec<u8>>, String> {
         for action in slot {
             match action {
                 MacroAction::Text(text) => {
-                    if !text.bytes().all(|b| (2..128).contains(&b)) {
+                    if text.len() > storage::MACRO_BYTES - total - out.len()
+                        || !text.bytes().all(|b| (2..128).contains(&b))
+                    {
                         return Err("invalid_macros".into());
                     }
                     out.extend_from_slice(text.as_bytes());
                 }
                 MacroAction::Delay(ms) => {
-                    if *ms > 65024 {
+                    if *ms > crate::keycode_picker::VIAL_MACRO_DELAY_MAX {
                         return Err("invalid_macros".into());
                     }
-                    out.extend([1, 4, (*ms % 255 + 1) as u8, (*ms / 255 + 1) as u8]);
+                    Step::Delay(*ms).append_vial_bytes(&mut out);
                 }
                 MacroAction::Tap(k) | MacroAction::Down(k) | MacroAction::Up(k) => {
-                    let (op, source) = match action {
-                        MacroAction::Tap(_) => (1, KeycodeSource::MacroTap),
-                        MacroAction::Down(_) => (2, KeycodeSource::MacroDown),
-                        _ => (3, KeycodeSource::MacroUp),
+                    let (step, source) = match action {
+                        MacroAction::Tap(_) => (Step::Tap(*k), KeycodeSource::MacroTap),
+                        MacroAction::Down(_) => (Step::Down(*k), KeycodeSource::MacroDown),
+                        _ => (Step::Up(*k), KeycodeSource::MacroUp),
                     };
                     code(*k, source)?;
-                    if *k < 256 {
-                        out.extend([1, op, *k as u8]);
-                    } else {
-                        let wire = if k & 255 == 0 { 0xff00 | (k >> 8) } else { *k };
-                        out.extend([1, op + 4]);
-                        out.extend(wire.to_le_bytes());
-                    }
+                    step.append_vial_bytes(&mut out);
                 }
             }
-            if out.len() > crate::ak820_storage::MACRO_BYTES {
+            if out.len() > storage::MACRO_BYTES - total {
                 return Err("invalid_macros".into());
             }
         }
         if out.contains(&0) {
             return Err("invalid_macros".into());
         }
-        total = total.checked_add(out.len()).ok_or("invalid_macros")?;
-        if total > crate::ak820_storage::MACRO_BYTES {
-            return Err("invalid_macros".into());
-        }
+        total += out.len();
         result.push(out);
     }
     Ok(result)
@@ -495,12 +490,16 @@ impl Edit {
                 }
             }
             Self::Macros { .. } => {
-                use crate::keycode_picker::{decode_macro_actions, MacroAction as Action};
+                use crate::keycode_picker::{
+                    decode_macro_actions_for_image, MacroAction as Action,
+                };
                 let data = snapshot.macro_slots()?;
                 let mut slots = Vec::with_capacity(data.len());
                 for raw in data {
                     let mut actions = Vec::new();
-                    for action in decode_macro_actions(raw) {
+                    for action in
+                        decode_macro_actions_for_image(raw, Some(ImageContract::CurrentMain))
+                    {
                         actions.push(match action {
                             Action::Tap(v) => MacroAction::Tap(v),
                             Action::Down(v) => MacroAction::Down(v),
@@ -755,6 +754,40 @@ mod tests {
         slots[0].push(MacroAction::Text("a".repeat(8177)));
         assert!(macro_slots(&slots).is_err());
     }
+    #[test]
+    fn current_ak820_consumer_macro_survives_typed_snapshot_and_undo() {
+        let mut slots: Vec<Vec<MacroAction>> = (0..16).map(|_| Vec::new()).collect();
+        for code in [0xbf, 0xc0, 0xc1, 0xc2] {
+            slots[0].extend([
+                MacroAction::Tap(code),
+                MacroAction::Down(code),
+                MacroAction::Up(code),
+            ]);
+        }
+        let change = Edit::Macros { slots };
+        change.validate().unwrap();
+        let mut snapshot = crate::app::ak820_snapshot::synthetic(true).unwrap();
+        change.simulate(&mut snapshot).unwrap();
+        let page = snapshot
+            .macro_page(0, 0)
+            .expect("all four usages have typed steps");
+        assert_eq!(page["actions"].as_array().unwrap().len(), 12);
+        for (index, action) in page["actions"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(action["kind"], ["tap", "down", "up"][index % 3]);
+            assert_eq!(action["value"], 0xbf + index / 3);
+        }
+        let previous = change.value_in(&snapshot).expect("lossless previous macro");
+        assert!(change.matches_value(&previous));
+        let hidden = crate::app::ak820_snapshot::synthetic(false).unwrap();
+        assert!(change.value_in(&hidden).is_none());
+        assert!(hidden.macro_page(0, 0).is_none());
+        let mut raw = vec![vec![]; 16];
+        raw[0] = vec![1, 1, 0xc3];
+        snapshot.set_macros(raw);
+        assert!(snapshot.macro_page(0, 0).is_none());
+        assert!(change.value_in(&snapshot).is_none());
+    }
+
     #[test]
     fn simulated_changes_and_no_physical_io() {
         let mut snapshot = crate::app::ak820_snapshot::synthetic(false).unwrap();

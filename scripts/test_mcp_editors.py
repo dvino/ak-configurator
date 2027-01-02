@@ -93,6 +93,10 @@ def exercise_editors(client):
     assert project("set_encoder", revision=3, layer=0, index=0, keycode=0x5707)["revision"] == 4
     assert project("read", section="encoders", offset=0, limit=1)["items"][0][0] == 0x5707
     project("set_macro", "INVALID_PROJECT", revision=4, index=0, name="test", description="", actions=[{"kind": "tap", "value": 0x5700}])
+    for op in ("tap", "down", "up"):
+        for code in (0, 0xff01, 0xff52):
+            project("set_macro", "INVALID_PROJECT", revision=4, index=0, name="test", description="",
+                    actions=[{"kind": op, "value": code}])
     assert project("set_macro", revision=4, index=0, name="test", description="", actions=[{"kind": "tap", "value": 4}])["revision"] == 5
     assert project("read", section="macros", offset=0, limit=1)["items"][0]["actions"] == [{"kind": "tap", "value": 4}]
     project("set_qsid", "INVALID_PROJECT", revision=5, qsid=65535, value=1)
@@ -114,6 +118,17 @@ def exercise_editors(client):
             break
         assert len(data) < chunk["total"]
     assert len(data) > 1024
+    forged = json.loads(data)
+    assert forged["macros"][0]["stream"] == [1, 1, 4]
+    forged["macros"][0]["stream"][-1] = 5
+    inconsistent = json.dumps(forged).encode()
+    assert project("import_start", revision=9)["offset"] == 0
+    for offset in range(0, len(inconsistent), 1024):
+        piece = inconsistent[offset:offset + 1024]
+        project("import_chunk", revision=9, offset=offset, data=base64.b64encode(piece).decode())
+    project("import_finish", "INVALID_PROJECT", revision=9)
+    saved = project("read", section="macros", offset=0, limit=1)
+    assert saved["revision"] == 9 and saved["items"][0]["actions"] == [{"kind": "tap", "value": 4}]
     assert project("import_start", revision=9)["offset"] == 0
     project("import_chunk", "INVALID_PROJECT", revision=9, offset=1, data="")
     project("import_chunk", "INVALID_PROJECT", revision=9, offset=0, data="!")

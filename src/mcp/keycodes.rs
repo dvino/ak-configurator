@@ -59,9 +59,7 @@ impl Target {
                 .is_ok()
             }
         };
-        // A zero byte terminates a macro slot and cannot be a macro event.
-        (code != 0 || !matches!(self, Self::MacroTap | Self::MacroDown | Self::MacroUp))
-            && image.assignable(code, source)
+        image.assignable(code, source)
     }
 }
 

@@ -167,6 +167,15 @@ fn append_macro_key_action(encoded: &mut Vec<u8>, basic_opcode: u8, ext_opcode: 
 }
 
 pub(crate) fn decode_macro_actions(bytes: &[u8]) -> Vec<MacroAction> {
+    decode_macro_actions_for_image(bytes, None)
+}
+
+/// The wired AK820 also accepts KC_TRNS, Mission Control and Launchpad as
+/// short macro operands. Leave those bytes opaque on other boards.
+pub(crate) fn decode_macro_actions_for_image(
+    bytes: &[u8],
+    image: Option<crate::ak820::ImageContract>,
+) -> Vec<MacroAction> {
     let mut actions = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
@@ -177,47 +186,25 @@ pub(crate) fn decode_macro_actions(bytes: &[u8]) -> Vec<MacroAction> {
             }
 
             match bytes[i + 1] {
-                SS_TAP_CODE => {
-                    if i + 2 < bytes.len() {
-                        let keycode = bytes[i + 2];
-                        if is_send_string_keycode(keycode) {
-                            actions.push(MacroAction::Tap(keycode as u16));
-                        } else {
-                            actions.push(MacroAction::Raw(bytes[i..i + 3].to_vec()));
-                        }
-                        i += 3;
-                    } else {
+                op @ (SS_TAP_CODE | SS_DOWN_CODE | SS_UP_CODE) => {
+                    let Some(&keycode) = bytes.get(i + 2) else {
                         actions.push(MacroAction::Raw(bytes[i..].to_vec()));
                         break;
-                    }
-                }
-                SS_DOWN_CODE => {
-                    if i + 2 < bytes.len() {
-                        let keycode = bytes[i + 2];
-                        if is_send_string_keycode(keycode) {
-                            actions.push(MacroAction::Down(keycode as u16));
-                        } else {
-                            actions.push(MacroAction::Raw(bytes[i..i + 3].to_vec()));
+                    };
+                    let known = matches!(keycode, 0x04..=0xc0 | 0xcd..=0xe7)
+                        || (image == Some(crate::ak820::ImageContract::CurrentMain)
+                            && matches!(keycode, 0x01 | 0xc1 | 0xc2));
+                    actions.push(if known {
+                        let code = u16::from(keycode);
+                        match op {
+                            SS_TAP_CODE => MacroAction::Tap(code),
+                            SS_DOWN_CODE => MacroAction::Down(code),
+                            _ => MacroAction::Up(code),
                         }
-                        i += 3;
                     } else {
-                        actions.push(MacroAction::Raw(bytes[i..].to_vec()));
-                        break;
-                    }
-                }
-                SS_UP_CODE => {
-                    if i + 2 < bytes.len() {
-                        let keycode = bytes[i + 2];
-                        if is_send_string_keycode(keycode) {
-                            actions.push(MacroAction::Up(keycode as u16));
-                        } else {
-                            actions.push(MacroAction::Raw(bytes[i..i + 3].to_vec()));
-                        }
-                        i += 3;
-                    } else {
-                        actions.push(MacroAction::Raw(bytes[i..].to_vec()));
-                        break;
-                    }
+                        MacroAction::Raw(bytes[i..i + 3].to_vec())
+                    });
+                    i += 3;
                 }
                 SS_DELAY_CODE => {
                     if i + 3 < bytes.len() && bytes[i + 2] != 0 && bytes[i + 3] != 0 {
@@ -266,34 +253,29 @@ pub(crate) fn decode_macro_actions(bytes: &[u8]) -> Vec<MacroAction> {
     actions
 }
 
-fn is_send_string_keycode(keycode: u8) -> bool {
-    matches!(keycode, 0x04..=0xC0 | 0xCD..=0xE7)
+impl MacroAction {
+    /// Encode one action. Each caller enforces its own target and slot limits.
+    pub(crate) fn append_vial_bytes(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Text(s) => out.extend_from_slice(s.as_bytes()),
+            Self::Tap(kc) => append_macro_key_action(out, SS_TAP_CODE, VIAL_MACRO_EXT_TAP, *kc),
+            Self::Down(kc) => append_macro_key_action(out, SS_DOWN_CODE, VIAL_MACRO_EXT_DOWN, *kc),
+            Self::Up(kc) => append_macro_key_action(out, SS_UP_CODE, VIAL_MACRO_EXT_UP, *kc),
+            Self::Delay(ms) => out.extend([
+                SS_QMK_PREFIX,
+                SS_DELAY_CODE,
+                (*ms % 255 + 1) as u8,
+                (*ms / 255 + 1) as u8,
+            ]),
+            Self::Raw(bytes) => out.extend_from_slice(bytes),
+        }
+    }
 }
 
 pub(crate) fn encode_macro_actions(actions: &[MacroAction]) -> Vec<u8> {
     let mut encoded = Vec::new();
     for action in actions {
-        match action {
-            MacroAction::Text(s) => encoded.extend_from_slice(s.as_bytes()),
-            MacroAction::Tap(kc) => {
-                append_macro_key_action(&mut encoded, SS_TAP_CODE, VIAL_MACRO_EXT_TAP, *kc);
-            }
-            MacroAction::Down(kc) => {
-                append_macro_key_action(&mut encoded, SS_DOWN_CODE, VIAL_MACRO_EXT_DOWN, *kc);
-            }
-            MacroAction::Up(kc) => {
-                append_macro_key_action(&mut encoded, SS_UP_CODE, VIAL_MACRO_EXT_UP, *kc);
-            }
-            MacroAction::Delay(ms) => {
-                let hi = (*ms / 255 + 1) as u8;
-                let lo = (*ms % 255 + 1) as u8;
-                encoded.push(SS_QMK_PREFIX);
-                encoded.push(SS_DELAY_CODE);
-                encoded.push(lo);
-                encoded.push(hi);
-            }
-            MacroAction::Raw(bytes) => encoded.extend_from_slice(bytes),
-        }
+        action.append_vial_bytes(&mut encoded);
     }
     encoded
 }
@@ -646,13 +628,10 @@ impl KeycodePicker {
             crate::ui_style::settings_sequence_control_width(metrics, row_content_width);
         let language = self.language;
         let custom_pairs = self.custom_keycode_pairs();
-        let original = self.macro_snapshot(n);
-        let original_actions = original.actions.clone();
-        let mut edited_actions = original_actions.clone();
-        let original_name = self.macro_names[n].clone();
-        let original_description = self.macro_descriptions[n].clone();
-        let mut edited_name = original_name.clone();
-        let mut edited_description = original_description.clone();
+        // Keep only the editable draft. The backing slot stays intact until apply.
+        let mut edited_actions = self.macro_actions[n].clone();
+        let mut edited_name = self.macro_names[n].clone();
+        let mut edited_description = self.macro_descriptions[n].clone();
         let mut picked_slot = None;
         let mut remove_idx = None;
         let mut move_up = None;
@@ -1135,7 +1114,7 @@ impl KeycodePicker {
                                                 field_width + gap + unit_width,
                                                 |ui| {
                                                     let mut value = ms.to_string();
-                                                    if crate::ui_style::modern_text_field_sized(
+                                                    let field = crate::ui_style::modern_text_field_sized(
                                                         ui,
                                                         ui.make_persistent_id((
                                                             "macro_delay",
@@ -1148,16 +1127,26 @@ impl KeycodePicker {
                                                         "",
                                                         5,
                                                         egui::Align::Center,
-                                                    )
-                                                    .on_hover_text(crate::i18n::tr_catalog(
-                                                        language,
-                                                        "macro_editor.delay_is_in_milliseconds",
-                                                    ))
-                                                    .changed()
-                                                    {
-                                                        if let Ok(parsed) = value.parse::<u16>() {
+                                                    );
+                                                    if field.changed() {
+                                                        if let Some(parsed) = value
+                                                            .parse::<u16>()
+                                                            .ok()
+                                                            .filter(|&v| v <= VIAL_MACRO_DELAY_MAX)
+                                                        {
                                                             *ms = parsed;
                                                         }
+                                                    }
+                                                    let hint = crate::i18n::tr_catalog(
+                                                        language,
+                                                        "macro_editor.delay_is_in_milliseconds",
+                                                    );
+                                                    if field.has_focus() && ui.is_rect_visible(field.rect) {
+                                                        egui::Tooltip::for_widget(&field).show(|ui| {
+                                                            ui.label(hint);
+                                                        });
+                                                    } else {
+                                                        field.on_hover_text(hint);
                                                     }
                                                     ui.label(
                                                         RichText::new(suffix)
@@ -1388,15 +1377,15 @@ impl KeycodePicker {
             let previous = self.macro_text_ascii_replaced.map_or(0, |(_, count)| count);
             self.macro_text_ascii_replaced = Some((n, previous + ascii_replaced));
         }
-        let actions_changed = edited_actions != original_actions;
+        let actions_changed = edited_actions != self.macro_actions[n];
         if !read_only && (actions_changed
-            || edited_name != original_name
-            || edited_description != original_description)
+            || edited_name != self.macro_names[n]
+            || edited_description != self.macro_descriptions[n])
         {
             let bytecode = if actions_changed {
                 encode_macro_actions(&edited_actions)
             } else {
-                original.bytecode
+                self.macro_texts[n].clone()
             };
             self.apply_macro_snapshot(
                 n,
@@ -1413,7 +1402,10 @@ impl KeycodePicker {
         let replaced_slot = match command {
             Some(MacroEditorCommand::Copy) => {
                 let mut snapshot = self.macro_snapshot(n);
-                snapshot.actions = decode_macro_actions(&snapshot.bytecode);
+                snapshot.actions = decode_macro_actions_for_image(
+                    &snapshot.bytecode,
+                    self.ak820_image.filter(|_| self.ak820_profile),
+                );
                 let source_lossless = self.portable_macro_supported(&snapshot)
                     && (!self.rynk_board
                         || native.is_some_and(|session| session.cached_macro_projects_losslessly(n)));
@@ -1669,9 +1661,17 @@ impl KeycodePicker {
             }
         }
         if let Some((_, capacity)) = memory_use {
-            let mut projected = self.macro_texts.clone();
-            projected[n] = snapshot.bytecode.clone();
-            if macro_storage_used(&projected, self.macro_count, self.rynk_board) > capacity {
+            let used = if self.rynk_board {
+                // Rynk accounts for native operations, not the Vial byte count.
+                let mut projected = self.macro_texts.clone();
+                projected[n] = snapshot.bytecode.clone();
+                macro_storage_used(&projected, self.macro_count, true)
+            } else {
+                // Replacing a slot leaves the number of separators unchanged.
+                crate::hid::macro_buffer_len(&self.macro_texts) - self.macro_texts[n].len()
+                    + snapshot.bytecode.len()
+            };
+            if used > capacity {
                 return Some("macro_editor.paste_memory_full");
             }
         }
@@ -1701,6 +1701,20 @@ impl KeycodePicker {
         crate::app::action_admission::check_macro_action_assignments(self, &snapshot.bytecode, None)
             .is_ok()
             && (!self.rynk_board || crate::rynk::macros::vial_macro_ops(&snapshot.bytecode).1.is_empty())
+    }
+
+    pub(crate) fn load_macro_slots(
+        &mut self,
+        slots: Vec<Vec<u8>>,
+        image: Option<crate::ak820::ImageContract>,
+    ) {
+        self.reset_macro_editor();
+        self.macro_count = slots.len();
+        self.macro_actions = slots
+            .iter()
+            .map(|bytes| decode_macro_actions_for_image(bytes, image))
+            .collect();
+        self.macro_texts = slots;
     }
 
     pub(crate) fn reset_macro_editor(&mut self) {
@@ -3007,6 +3021,102 @@ mod tests {
     }
 
     #[test]
+    fn macro_delay_field_never_creates_a_zero_byte() {
+        for language in [
+            crate::i18n::Language::English,
+            crate::i18n::Language::Russian,
+        ] {
+            let ctx = egui::Context::default();
+            let mut picker = KeycodePicker {
+                language,
+                macro_count: 1,
+                macro_texts: vec![vec![1, 4, 255, 255]],
+                macro_actions: vec![vec![MacroAction::Delay(65_024)]],
+                ..Default::default()
+            };
+            let _ = macro_settings_frame(&mut picker, &ctx, vec![]);
+            let frame = macro_settings_frame(&mut picker, &ctx, vec![]);
+            let pos = macro_picker_text_position(&frame, "65024").unwrap();
+            for pressed in [true, false] {
+                let _ = macro_settings_frame(
+                    &mut picker,
+                    &ctx,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            let paste = |picker: &mut KeycodePicker, value: &str| {
+                let _ = macro_settings_frame(
+                    picker,
+                    &ctx,
+                    vec![
+                        egui::Event::Key {
+                            key: egui::Key::A,
+                            physical_key: Some(egui::Key::A),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::COMMAND,
+                        },
+                        egui::Event::Paste(value.into()),
+                    ],
+                );
+            };
+            for invalid in ["65025", "65535", "99999"] {
+                paste(&mut picker, invalid);
+                assert_eq!(picker.macro_texts[0], [1, 4, 255, 255]);
+                assert_eq!(picker.macro_actions[0], [MacroAction::Delay(65_024)]);
+                assert!(!picker.macros_dirty && picker.macro_undo_stack.is_empty());
+            }
+            paste(&mut picker, "0");
+            assert_eq!(picker.macro_texts[0], [1, 4, 1, 1]);
+            assert_eq!(picker.macro_actions[0], [MacroAction::Delay(0)]);
+            paste(&mut picker, "65024");
+            assert_eq!(picker.macro_texts[0], [1, 4, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn macro_paste_checks_the_new_length_with_all_slot_separators() {
+        let mut picker = KeycodePicker {
+            macro_count: 16,
+            macro_texts: vec![vec![b'a'; 255]; 16],
+            ..Default::default()
+        };
+        for size in [0, 1, 254, 255, 256, 4096] {
+            let bytes = vec![b'x'; size];
+            picker.macro_clipboard = Some(MacroClipboard {
+                snapshot: MacroSnapshot {
+                    bytecode: bytes.clone(),
+                    actions: decode_macro_actions(&bytes),
+                    ..Default::default()
+                },
+                same_editor: true,
+                source_lossless: true,
+            });
+            for slot in [0, 3, 15] {
+                let mut reference = picker.macro_texts.clone();
+                reference[slot] = bytes.clone();
+                let exact = crate::hid::macro_buffer_len(&reference);
+                assert_eq!(
+                    picker.macro_paste_blocked(slot, Some((0, exact)), None),
+                    None
+                );
+                assert_eq!(
+                    picker.macro_paste_blocked(slot, Some((0, exact - 1)), None),
+                    Some("macro_editor.paste_memory_full")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn read_only_macro_controls_do_not_clear_or_undo_in_either_language() {
         for language in [crate::i18n::Language::English, crate::i18n::Language::Russian] {
             let ctx = egui::Context::default();
@@ -3554,6 +3664,62 @@ mod tests {
         );
         assert_eq!(encode_macro_actions(&actions), raw_macro);
     }
+    #[test]
+    fn current_ak820_consumer_macro_decodes_each_short_opcode_losslessly() {
+        use crate::ak820::ImageContract;
+        use crate::app::ak820_profile::KeycodeSource;
+        let current = ImageContract::CurrentMain;
+        let mut picker = KeycodePicker::default();
+        for (op, source) in [
+            (SS_TAP_CODE, KeycodeSource::MacroTap),
+            (SS_DOWN_CODE, KeycodeSource::MacroDown),
+            (SS_UP_CODE, KeycodeSource::MacroUp),
+        ] {
+            for key in 0..=u8::MAX {
+                let wire = [SS_QMK_PREFIX, op, key];
+                let actions = decode_macro_actions_for_image(&wire, Some(current));
+                let typed = |steps: &[MacroAction]| {
+                    matches!(
+                        steps,
+                        [MacroAction::Tap(_) | MacroAction::Down(_) | MacroAction::Up(_)]
+                    )
+                };
+                assert_eq!(
+                    typed(&actions),
+                    current.assignable(u16::from(key), source),
+                    "op {op} key {key:#04x}"
+                );
+                assert_eq!(encode_macro_actions(&actions), wire);
+                let legacy = decode_macro_actions(&wire);
+                assert_eq!(typed(&legacy), matches!(key, 0x04..=0xc0 | 0xcd..=0xe7));
+                assert_eq!(
+                    decode_macro_actions_for_image(&wire, Some(ImageContract::Alpha3)),
+                    legacy
+                );
+            }
+            let short = [SS_QMK_PREFIX, op];
+            assert_eq!(
+                decode_macro_actions_for_image(&short, Some(current)),
+                [MacroAction::Raw(short.to_vec())]
+            );
+        }
+        let bytes = vec![1, 1, 0xc1, 1, 2, 0xc2, 1, 3, 0xc2];
+        picker.load_macro_slots(vec![bytes.clone()], Some(current));
+        assert_eq!(picker.macro_count, 1);
+        assert_eq!(
+            picker.macro_actions[0],
+            [
+                MacroAction::Tap(0xc1),
+                MacroAction::Down(0xc2),
+                MacroAction::Up(0xc2)
+            ]
+        );
+        picker.load_macro_slots(vec![bytes], None);
+        assert!(picker.macro_actions[0]
+            .iter()
+            .all(|a| matches!(a, MacroAction::Raw(_))));
+    }
+
     #[test]
     fn macro_text_typable_matches_firmware_ascii_table() {
         for c in [' ', 'a', '~', '\t', '\n', '\u{08}', '\u{1B}', '\u{7F}'] {

@@ -119,7 +119,7 @@ fn legend(kc: u16, label: &str) -> &str {
         0x4c => "Del",
         0x4b => "PgUp",
         0x4e => "PgDn",
-        0xe3 | 0xe7 => "Win",
+        0xe3 | 0xe7 => crate::keycode::gui_label(kc == 0xe7),
         _ if label.starts_with("MO(") => "Fn",
         _ => label.lines().next_back().unwrap_or(label).trim(),
     }
@@ -545,5 +545,7 @@ mod tests {
         assert_eq!(legend(0x4e, "Page\nDown"), "PgDn");
         assert_eq!(legend(0, "%\n5"), "5");
         assert_eq!(legend(0, "MO(1)"), "Fn");
+        assert_eq!(legend(0xe3, ""), crate::keycode::gui_label(false));
+        assert_eq!(legend(0xe7, ""), crate::keycode::gui_label(true));
     }
 }

@@ -154,7 +154,8 @@ pub(crate) fn profile_id(raw: &[u8]) -> Result<ProfileId> {
 }
 fn check_code(profile: ProfileId, code: u16, source: KeycodeSource) -> Result<()> {
     require(
-        profile == ProfileId::Main && crate::ak820::ImageContract::CurrentMain.assignable(code, source),
+        profile == ProfileId::Main
+            && crate::ak820::ImageContract::CurrentMain.assignable(code, source),
         "Keycode is unsupported for profile/source",
     )
 }
@@ -215,39 +216,45 @@ impl Action {
             Self::Raw(v) => MacroAction::Raw(v.clone()),
         }
     }
-    fn bytes(&self) -> Result<Vec<u8>> {
-        let mut out = vec![];
-        match self {
-            Self::Text(v) => {
+}
+
+/// Validate the typed operands before encoding. FFxx is the wire escape for
+/// xx00, so checking only the decoded stream could admit a different action.
+fn encode_actions(actions: &[Action], capacity: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for action in actions {
+        let remaining = capacity - out.len();
+        match action {
+            Action::Text(v) => {
+                require(v.len() <= remaining, "Macro exceeds capacity")?;
                 require(
                     v.bytes().all(|b| (2..128).contains(&b)),
-                    "Macro text must be non-control ASCII",
+                    "Macro text must be ASCII without reserved bytes",
                 )?;
-                out.extend(v.bytes());
+                out.extend_from_slice(v.as_bytes());
+                continue;
             }
-            Self::Raw(v) => out.extend(v),
-            Self::Delay(ms) => {
-                require(*ms <= 65024, "Macro delay exceeds wire capacity")?;
-                out.extend([1, 4, (*ms % 255 + 1) as u8, (*ms / 255 + 1) as u8]);
+            Action::Raw(v) => {
+                require(v.len() <= remaining, "Macro exceeds capacity")?;
+                // Opaque fragments must not consume the next displayed step.
+                validate_stream(ProfileId::Main, v)?;
+                out.extend_from_slice(v);
+                continue;
             }
-            Self::Tap(k) | Self::Down(k) | Self::Up(k) => {
-                let op = match self {
-                    Self::Tap(_) => 1,
-                    Self::Down(_) => 2,
-                    _ => 3,
-                };
-                if *k < 256 {
-                    out.extend([1, op, *k as u8]);
-                } else {
-                    let wire = if k & 255 == 0 { 0xff00 | (k >> 8) } else { *k };
-                    out.extend([1, op + 4]);
-                    out.extend(wire.to_le_bytes());
-                }
-            }
+            Action::Delay(ms) => require(
+                *ms <= crate::keycode_picker::VIAL_MACRO_DELAY_MAX,
+                "Macro delay exceeds wire capacity",
+            )?,
+            Action::Tap(k) => check_code(ProfileId::Main, *k, KeycodeSource::MacroTap)?,
+            Action::Down(k) => check_code(ProfileId::Main, *k, KeycodeSource::MacroDown)?,
+            Action::Up(k) => check_code(ProfileId::Main, *k, KeycodeSource::MacroUp)?,
         }
-        Ok(out)
+        action.action().append_vial_bytes(&mut out);
+        require(out.len() <= capacity, "Macro exceeds capacity")?;
     }
+    Ok(out)
 }
+
 fn carrier() -> Vec<u8> {
     storage::fresh_settings()
 }
@@ -379,26 +386,23 @@ impl Project {
                 check_code(profile, k, KeycodeSource::Encoder)?;
             }
         }
-        let mut stream_capacity = 16;
-        let mut action_capacity = 16;
+        let mut remaining = storage::MACRO_BYTES - self.macros.len();
         for m in &self.macros {
             require(
                 m.name.chars().count() <= 7 && m.description.chars().count() <= 120,
                 "Macro metadata exceeds limits",
             )?;
+            require(
+                m.stream.len() <= remaining,
+                "Macros exceed profile capacity",
+            )?;
+            require(
+                encode_actions(&m.actions, m.stream.len())? == m.stream,
+                "Macro steps differ from the stored bytes",
+            )?;
             validate_stream(profile, &m.stream)?;
-            stream_capacity += m.stream.len();
-            let mut encoded = vec![];
-            for a in &m.actions {
-                encoded.extend(a.bytes()?);
-            }
-            validate_stream(profile, &encoded)?;
-            action_capacity += encoded.len();
+            remaining -= m.stream.len();
         }
-        require(
-            stream_capacity <= storage::MACRO_BYTES && action_capacity <= storage::MACRO_BYTES,
-            "Macros exceed profile capacity",
-        )?;
         require(
             self.combo_term.is_some_and(|v| {
                 SettingsRecord::bounds(2).is_some_and(|(lo, hi)| (lo..=hi).contains(&v))
@@ -584,6 +588,71 @@ pub(crate) fn import_project(
 #[cfg(test)]
 mod current_tests {
     use super::*;
+    #[test]
+    fn current_ak820_project_requires_matching_macro_steps_and_bytes() {
+        let template = || crate::app::ak820_local_project_template().unwrap();
+        let mut project = template();
+        let stream = vec![1, 1, 0xc1, 1, 2, 0x01, 1, 3, 0x01, 1, 5, 0x52, 0xff];
+        project.macro_texts[0] = stream.clone();
+        project.macro_actions[0] = vec![
+            MacroAction::Tap(0xc1),
+            MacroAction::Down(1),
+            MacroAction::Up(1),
+            MacroAction::Tap(0x5200),
+        ];
+        let raw = export_project(&project).unwrap();
+        let reopened = import_project(&raw, template()).unwrap();
+        assert_eq!(reopened.macro_texts[0], stream);
+        assert_eq!(reopened.macro_actions[0], project.macro_actions[0]);
+
+        let mut inconsistent = parse(&raw).unwrap();
+        inconsistent.macros[0].stream[2] = 0xc2;
+        assert!(import_project(&serde_json::to_vec(&inconsistent).unwrap(), template()).is_err());
+        project.macro_texts[0][2] = 0xc2;
+        assert!(export_project(&project).is_err());
+    }
+
+    #[test]
+    fn current_ak820_project_bounds_opaque_steps_and_the_shared_budget() {
+        let mut project = crate::app::ak820_local_project_template().unwrap();
+        project.macro_texts[0] = vec![1, 1, 0x41];
+        project.macro_actions[0] = vec![MacroAction::Raw(vec![1, 1, 0x41])];
+        let raw = export_project(&project).unwrap();
+        let same =
+            import_project(&raw, crate::app::ak820_local_project_template().unwrap()).unwrap();
+        assert_eq!(same.macro_actions[0], project.macro_actions[0]);
+        project.macro_actions[0] =
+            vec![MacroAction::Raw(vec![1, 1]), MacroAction::Text("A".into())];
+        assert!(export_project(&project).is_err());
+        project.macro_actions[0] = vec![MacroAction::Tap(0x41)];
+        let remaining = storage::MACRO_BYTES - 16 - 3;
+        project.macro_actions[15] = vec![MacroAction::Text("A".repeat(remaining))];
+        project.macro_texts[15] = vec![b'A'; remaining];
+        assert!(export_project(&project).is_ok());
+        project.macro_actions[15].push(MacroAction::Text("B".into()));
+        project.macro_texts[15].push(b'B');
+        assert!(export_project(&project).is_err());
+    }
+
+    #[test]
+    fn current_ak820_project_rejects_reserved_macro_aliases() {
+        let mut project = crate::app::ak820_local_project_template().unwrap();
+        for code in [0xff52, 0xff01] {
+            for (op, step) in [
+                (5, MacroAction::Tap(code)),
+                (6, MacroAction::Down(code)),
+                (7, MacroAction::Up(code)),
+            ] {
+                project.macro_texts[0] = vec![1, op, code as u8, 0xff];
+                project.macro_actions[0] = vec![step];
+                assert!(
+                    export_project(&project).is_err(),
+                    "op {op} input {code:#06x}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn current_records_roundtrip_and_reject_prior_and_boundaries() {
         let nvm = carrier();

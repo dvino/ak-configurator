@@ -34,6 +34,7 @@ The 1 January 2027 review used the Linux demo at `19e27c61` (0.2.0-beta.1). Reco
 - Draw each RGB key and its outline together. Keep the existing order for icons. Compare static, moving and paused scenes after the change. See [the window measurements](STATUS.md#rgb-key-outlines).
 - Check all twelve older update sources on beta.1 and repack beta.1 separately as the next reset source. Require the exact new target for the thirteenth transition. Keep the positive Direct transport test separate until that image is qualified.
 - Use AK820 labels for the four final consumer usages, Tri Layer, matrix presets and session controls. Offer modifier-only combinations and the remaining keyboard usages. Match exact hexadecimal searches to visible actions. Reuse tab rows and index their text once per picker state.
+- Use the same macro encoding in the editor, saved projects and MCP. Reject a difference between the steps and stored bytes before replacing a project. Check every allowed tap, press and release, the 16 slot terminators and the 4096-byte limit. Keep the delay within the two-byte range. Avoid extra copies of the edited slot and the entire macro buffer when checking a paste.
 - Skip background painting only where the opaque part of the current picker covers it. Check search and return to the layout after resizing to 800 × 500. Measure the delay until results appear separately from CPU load.
 
 ### Firmware decision

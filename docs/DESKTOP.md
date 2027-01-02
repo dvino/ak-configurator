@@ -21,6 +21,8 @@ On `desktop-dev`, type a QMK name or a hexadecimal value such as `0xC1` to find 
 
 On AK820, `0xBF` opens Control Panel and `0xC0` requests the system assistant. Mission Control and Launchpad use `0xC1` and `0xC2`. The corrected captions leave stored codes unchanged. Check assignments made using earlier labels.
 
+On `desktop-dev`, the macro editor also recognizes Mission Control and Launchpad in tap, press and release steps. A delay step accepts 0 to 65024 ms. Add another delay step for a longer pause. Layout and RGB use the same label for the system key. It reads Win on Windows, Cmd on macOS and Super on Linux.
+
 `DF` changes the default layer until restart. `PDF` saves it. Hold `TT` to activate a layer or tap the configured number of times to toggle it. Search for `TL_LOWR` and `TL_UPPR` for the two Tri Layer actions. Holding both activates layer 3 with the default mapping.
 
 With a connected AK820, assigning, undoing and redoing can all write to the original layer. The app checks the selected keyboard and the previous assignment first. While the write is pending, the status line shows the proposed change. The layout keeps the previous assignment until readback on the same keyboard succeeds. If verification fails or the keyboard has changed, stop and read the keymap again. The demo keeps these edits on the computer.
